@@ -11,7 +11,9 @@ import { cleanupSyncedPoints, getPendingCount, getPendingPoints, markPointsFaile
 
 const MAX_BATCH_SIZE = 20;
 const MAX_RETRIES = 5;
-const MIN_SYNC_INTERVAL = 3000; // Don't sync more often than every 3 seconds
+// Upload batches at most every 15s (points are still captured every 5s locally).
+// Well inside the server watchdog's 90s GPS-delay threshold; heartbeat runs every 30s.
+const MIN_SYNC_INTERVAL = 15000;
 
 let isSyncing = false;
 let syncTimer = null;
@@ -46,18 +48,20 @@ export const stopSyncLoop = () => {
 /**
  * Sync pending points from SQLite to the server
  * Uses Socket.IO with acknowledgment, falls back to REST API
+ * @param {boolean} force - Legacy flag from the background task. Still batched to
+ *   MIN_SYNC_INTERVAL (the background task fires every ~5s, so it hits the window).
+ * @param {boolean} immediate - Skip the batching window (first point, backlog drain, punch-out)
  */
-export const syncPendingPoints = async (force = false) => {
+export const syncPendingPoints = async (force = false, immediate = false) => {
   // Prevent concurrent syncs
   if (isSyncing) return;
 
-  // Rate limiting (bypass when force is true, e.g. from background TaskManager)
+  // Batch window: one upload per MIN_SYNC_INTERVAL unless explicitly immediate
   const now = Date.now();
-  if (!force && now - lastSyncTime < MIN_SYNC_INTERVAL) return;
+  if (!immediate && now - lastSyncTime < MIN_SYNC_INTERVAL) return;
 
   try {
     isSyncing = true;
-    lastSyncTime = now;
 
     // Get pending points from SQLite
     const pendingPoints = await getPendingPoints(MAX_BATCH_SIZE);
@@ -67,6 +71,9 @@ export const syncPendingPoints = async (force = false) => {
       await cleanupSyncedPoints(24);
       return;
     }
+
+    // Only advance the batch window when we actually have points to upload
+    lastSyncTime = now;
 
     let userId = await AsyncStorage.getItem('userId');
     if (!userId) {
@@ -131,10 +138,10 @@ export const syncPendingPoints = async (force = false) => {
       retryCount = 0;
       console.log(`[SyncService] ✓ ${batch.length} points synced successfully`);
 
-      // If there are more pending points, schedule another sync quickly
+      // If there are more pending points (offline backlog), drain them quickly
       const remaining = await getPendingCount();
       if (remaining > 0) {
-        setTimeout(() => syncPendingPoints(), 500);
+        setTimeout(() => syncPendingPoints(false, true), 500);
       }
     } else {
       // Mark as failed with retry counter
@@ -199,7 +206,7 @@ export const forceSyncAll = async () => {
   let loopCount = 0;
 
   while (remaining > 0 && loopCount < 12) {
-    await syncPendingPoints();
+    await syncPendingPoints(false, true);
     await new Promise(resolve => setTimeout(resolve, 1200));
 
     const nextRemaining = await getPendingCount();

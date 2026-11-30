@@ -330,12 +330,12 @@ const createAndSendNotification = async (notificationData, ioInstance = null) =>
     await NotificationLog.insertMany(logsToCreate);
   }
 
-  // 5. Emit socket events for real-time dashboards
+  // 5. Emit socket events only to the target employees' own rooms (not every socket)
   if (ioInstance) {
-    // Notify employees who are online to refresh their badge count
     targetUsers.forEach(user => {
-      ioInstance.emit(`notificationBadgeUpdate:${user._id}`, { unreadCountIncrement: 1 });
-      ioInstance.emit(`notificationReceived:${user._id}`, {
+      const room = `user:${user._id}`;
+      ioInstance.to(room).emit(`notificationBadgeUpdate:${user._id}`, { unreadCountIncrement: 1 });
+      ioInstance.to(room).emit(`notificationReceived:${user._id}`, {
         title,
         body: description,
         type,
@@ -343,15 +343,6 @@ const createAndSendNotification = async (notificationData, ioInstance = null) =>
         metadata: data || null,
         notificationId: notification._id
       });
-    });
-
-    // Notify admins about live status updates
-    ioInstance.emit('notificationLiveUpdate', {
-      notificationId: notification._id,
-      title: notification.title,
-      type: notification.type,
-      sentCount: logsToCreate.filter(l => l.deliveryStatus === 'delivered' || l.deliveryStatus === 'sent').length,
-      failedCount: logsToCreate.filter(l => l.deliveryStatus === 'failed').length,
     });
   }
 
@@ -376,15 +367,6 @@ const markAsRead = async (employeeId, employeeNotificationId, ioInstance = null)
       { notificationId: empNotif.notificationId, employeeId },
       { isRead: true, readAt: new Date(), deliveryStatus: 'read' }
     );
-
-    // Notify Admin Dashboard dynamically about the read event
-    if (ioInstance) {
-      ioInstance.emit('notificationLiveUpdate', {
-        notificationId: empNotif.notificationId,
-        action: 'read',
-        employeeId,
-      });
-    }
   }
 
   return empNotif;
@@ -413,14 +395,7 @@ const markAllAsRead = async (employeeId, ioInstance = null) => {
   }
 
   if (ioInstance) {
-    ioInstance.emit(`notificationBadgeUpdate:${employeeId}`, { unreadCount: 0 });
-    notificationIds.forEach(id => {
-      ioInstance.emit('notificationLiveUpdate', {
-        notificationId: id,
-        action: 'read-all',
-        employeeId,
-      });
-    });
+    ioInstance.to(`user:${employeeId}`).emit(`notificationBadgeUpdate:${employeeId}`, { unreadCount: 0 });
   }
 
   return { success: true };

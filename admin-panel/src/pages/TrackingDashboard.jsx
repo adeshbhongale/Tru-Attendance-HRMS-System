@@ -23,7 +23,7 @@ import {
 } from 'recharts';
 import api from '../api/axios';
 import CalendarPicker from '../components/CalendarPicker';
-import socket from '../socket';
+import socket, { subscribeTracking } from '../socket';
 
 const calculateDistanceMeters = (lat1, lon1, lat2, lon2) => {
   const R = 6371e3;
@@ -197,8 +197,8 @@ const TrackingDashboard = () => {
                 longitude: payload.longitude,
                 time: payload.timestamp || new Date().toISOString()
               } : emp.lastKnownLocation,
-              distance: payload.totalDistance !== undefined ? payload.totalDistance : emp.distance,
-              batteryLevel: payload.batteryLevel !== undefined ? payload.batteryLevel : emp.batteryLevel,
+              distance: payload.totalDistance !== undefined ? payload.totalDistance : (payload.distance !== undefined ? payload.distance : emp.distance),
+              batteryLevel: payload.batteryLevel !== undefined ? payload.batteryLevel : (payload.battery !== undefined ? payload.battery : emp.batteryLevel),
               signalQuality: payload.signalQuality || emp.signalQuality
             };
           }
@@ -234,7 +234,10 @@ const TrackingDashboard = () => {
 
     socket.on('liveTrackingUpdate', handleLiveTrackingUpdate);
     socket.on('employeeOutstationAlert', handleOutstationAlert);
+    // Live GPS is only streamed while this page is open and showing today
+    const unsubscribe = selectedDate === getTodayStr() ? subscribeTracking('dashboard') : null;
     return () => {
+      unsubscribe?.();
       socket.off('liveTrackingUpdate', handleLiveTrackingUpdate);
       socket.off('employeeOutstationAlert', handleOutstationAlert);
     };

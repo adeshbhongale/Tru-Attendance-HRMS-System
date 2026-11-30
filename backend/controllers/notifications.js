@@ -7,8 +7,7 @@ const Department = require('../models/Department');
 const notificationService = require('../services/notificationService');
 const notificationAnalyticsService = require('../services/notificationAnalyticsService');
 const { dispatchNotificationDocument } = require('../services/notificationSchedulerService');
-const PDFDocument = require('pdfkit');
-const XLSX = require('xlsx');
+
 
 /**
  * Controller to handle all notification-related requests
@@ -417,6 +416,7 @@ exports.getNotificationReports = async (req, res) => {
       } 
       
       if (exportFormat === 'xlsx') {
+        const XLSX = require('xlsx'); // lazy: keep out of RAM until an export runs
         const ws = XLSX.utils.json_to_sheet(formattedReports);
         const wb = XLSX.utils.book_new();
         XLSX.utils.book_append_sheet(wb, ws, 'Notification Report');
@@ -427,6 +427,7 @@ exports.getNotificationReports = async (req, res) => {
       }
 
       if (exportFormat === 'pdf') {
+        const PDFDocument = require('pdfkit'); // lazy: keep out of RAM until an export runs
         const doc = new PDFDocument({ margin: 30 });
         res.setHeader('Content-Type', 'application/pdf');
         res.setHeader('Content-Disposition', `attachment; filename=notification_report_${Date.now()}.pdf`);

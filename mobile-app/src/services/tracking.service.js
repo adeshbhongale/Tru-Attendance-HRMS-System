@@ -129,10 +129,13 @@ export const collectPoint = async (loc = null) => {
     // Save to SQLite
     await insertTrackingPoint(point);
 
-    // Trigger immediate upload in the background to show results instantly on the dashboard
-    syncPendingPoints().catch(err => {
-      console.warn('[LocationService] Instant sync failed:', err.message);
-    });
+    // Upload the first point of a trip immediately so the employee appears on the
+    // dashboard right after punch-in; later points go out in 15s batches via the sync loop.
+    if (!lastPoint) {
+      syncPendingPoints(false, true).catch(err => {
+        console.warn('[LocationService] Instant sync failed:', err.message);
+      });
+    }
 
     // Update last known point for next validation
     lastPoint = {

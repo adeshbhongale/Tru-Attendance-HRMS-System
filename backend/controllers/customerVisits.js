@@ -6,7 +6,7 @@ const Attendance = require('../models/Attendance');
 const { getISTDateComponents, getStartOfDayIST, getEndOfDayIST, createDateFromIST } = require('../utils/timezone');
 const { uploadToCloudinary } = require('../config/cloudinary');
 const notificationService = require('../services/notificationService');
-const XLSX = require('xlsx');
+
 
 // Helper to calculate distance in meters between two coordinates
 const calculateDistance = (lat1, lon1, lat2, lon2) => {
@@ -873,6 +873,7 @@ exports.getVisitReports = async (req, res) => {
       }
 
       if (exportFormat === 'xlsx') {
+        const XLSX = require('xlsx'); // lazy: keep out of RAM until an export runs
         const ws = XLSX.utils.json_to_sheet(formattedReports);
         const wb = XLSX.utils.book_new();
         XLSX.utils.book_append_sheet(wb, ws, 'Visits Report');

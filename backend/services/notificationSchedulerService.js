@@ -187,18 +187,10 @@ const dispatchNotificationDocument = async (notification, io = null) => {
     }
     await notification.save();
 
-    // 4. Fire Socket.io real-time updates
+    // 4. Fire Socket.io real-time updates only to the target employees' own rooms
     if (io) {
       targetUsers.forEach(user => {
-        io.emit(`notificationBadgeUpdate:${user._id}`, { unreadCountIncrement: 1 });
-      });
-
-      io.emit('notificationLiveUpdate', {
-        notificationId: notification._id,
-        title: notification.title,
-        type: notification.type,
-        sentCount: logsToCreate.filter(l => l.deliveryStatus === 'delivered' || l.deliveryStatus === 'sent').length,
-        failedCount: logsToCreate.filter(l => l.deliveryStatus === 'failed').length,
+        io.to(`user:${user._id}`).emit(`notificationBadgeUpdate:${user._id}`, { unreadCountIncrement: 1 });
       });
     }
 
@@ -231,21 +223,35 @@ const processAutomaticWorkflows = async (io = null) => {
 
     const autoNotif = require('./autoNotificationService');
 
-    // 2. Fetch active employees with their shifts and level populated
+    // 2. Fetch active employees with their shifts and level populated (lean: read-only plain objects)
     const employees = await User.find({
       status: { $in: ['ACTIVE', 'active'] },
       role: { $nin: ['superadmin', 'super_admin'] }
-    }).populate('shift').populate('levelRef');
+    }).populate('shift').populate('levelRef').lean();
 
     const configCache = new Map();
     const getConfigForCompany = async (compId) => {
       if (!compId) return null;
       const key = compId.toString();
       if (!configCache.has(key)) {
-        const cfg = await MobileAppConfig.findOne({ companyId: compId });
+        const cfg = await MobileAppConfig.findOne({ companyId: compId }).lean();
         configCache.set(key, cfg);
       }
       return configCache.get(key);
+    };
+
+    // Holidays are per company, so look each company up once per cycle (not once per employee)
+    const holidayCache = new Map();
+    const getHolidayToday = async (compId) => {
+      const key = compId ? compId.toString() : 'none';
+      if (!holidayCache.has(key)) {
+        holidayCache.set(key, await Holiday.findOne({
+          status: 'active',
+          ...(compId ? { companyId: compId } : {}),
+          holiday_date: { $gte: todayStart, $lte: todayEnd }
+        }).select('_id').lean());
+      }
+      return holidayCache.get(key);
     };
 
     for (const employee of employees) {
@@ -272,11 +278,7 @@ const processAutomaticWorkflows = async (io = null) => {
       }
 
       // Check if today is an active holiday for this specific company
-      const holidayToday = await Holiday.findOne({
-        status: 'active',
-        ...(compId ? { companyId: compId } : {}),
-        holiday_date: { $gte: todayStart, $lte: todayEnd }
-      });
+      const holidayToday = await getHolidayToday(compId);
 
       // 3. Skip checking if the employee has an approved leave today
       const onLeave = await Leave.findOne({
@@ -284,7 +286,7 @@ const processAutomaticWorkflows = async (io = null) => {
         status: 'Approved',
         startDate: { $lte: todayEnd },
         endDate: { $gte: todayStart }
-      });
+      }).lean();
       if (onLeave) {
         if (onLeave.duration !== 'Half Day') {
           continue; // Full day leave
@@ -305,7 +307,7 @@ const processAutomaticWorkflows = async (io = null) => {
       const attendance = await Attendance.findOne({
         user: employee._id,
         date: { $gte: todayStart, $lte: todayEnd }
-      });
+      }).select('punchIn.time punchOut.time').lean();
 
       const hasPunchedIn = attendance && attendance.punchIn && attendance.punchIn.time;
 
@@ -467,10 +469,10 @@ const startScheduler = (io = null) => {
   // Run check immediately on start
   checkAndDispatchScheduled(io);
 
-  // Set periodic timer (every 30 seconds)
+  // Set periodic timer (every 60 seconds; scheduled notifications are minute-granular)
   schedulerInterval = setInterval(() => {
     checkAndDispatchScheduled(io);
-  }, 30000);
+  }, 60000);
 };
 
 /**

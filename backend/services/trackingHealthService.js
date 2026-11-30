@@ -1,5 +1,6 @@
 const Attendance = require('../models/Attendance');
 const cache = require('./trackingCache');
+const trackingRooms = require('../config/trackingRooms');
 
 /**
  * Process a heartbeat event from the mobile app.
@@ -9,8 +10,14 @@ const cache = require('./trackingCache');
  */
 async function processHeartbeat(userId, heartbeatData, companyId) {
   try {
+    // Resolve companyId from RAM user cache when missing so LiveStatus cache keys never split
+    let resolvedCompanyId = companyId;
+    if (!resolvedCompanyId && userId) {
+      const user = await cache.getUser(userId);
+      resolvedCompanyId = user?.companyId || user?.company || null;
+    }
     // CACHE: Read/write LiveStatus from RAM (0 MongoDB queries)
-    const liveStatus = await cache.liveStatus.get(userId, companyId);
+    const liveStatus = await cache.liveStatus.get(userId, resolvedCompanyId);
 
     liveStatus.lastHeartbeat = new Date();
     
@@ -40,7 +47,7 @@ async function processHeartbeat(userId, heartbeatData, companyId) {
     }
 
     // Mark dirty — will flush to MongoDB in next 30s cycle
-    cache.liveStatus.markDirty(userId, companyId);
+    cache.liveStatus.markDirty(userId, resolvedCompanyId);
     return liveStatus;
   } catch (err) {
     console.error('[TrackingHealthService] Error in processHeartbeat:', err.message);
@@ -53,8 +60,13 @@ async function processHeartbeat(userId, heartbeatData, companyId) {
  */
 async function processHealthUpdate(userId, healthData, companyId) {
   try {
+    let resolvedCompanyId = companyId;
+    if (!resolvedCompanyId && userId) {
+      const user = await cache.getUser(userId);
+      resolvedCompanyId = user?.companyId || user?.company || null;
+    }
     // CACHE: Read/write LiveStatus from RAM (0 MongoDB queries)
-    const liveStatus = await cache.liveStatus.get(userId, companyId);
+    const liveStatus = await cache.liveStatus.get(userId, resolvedCompanyId);
 
     if (healthData.trackingHealth) {
       liveStatus.trackingHealth = healthData.trackingHealth;
@@ -62,7 +74,7 @@ async function processHealthUpdate(userId, healthData, companyId) {
     }
     
     liveStatus.lastUpdate = new Date();
-    cache.liveStatus.markDirty(userId, companyId);
+    cache.liveStatus.markDirty(userId, resolvedCompanyId);
     return liveStatus;
   } catch (err) {
     console.error('[TrackingHealthService] Error in processHealthUpdate:', err.message);
@@ -79,11 +91,15 @@ async function processHealthUpdate(userId, healthData, companyId) {
  */
 async function runWatchdogCycle(io) {
   try {
-    // This single query runs once per 30s globally — acceptable overhead
+    // This single query runs once per 30s globally. Lean + projected so it stays
+    // a few hundred bytes per active employee instead of full hydrated documents.
     const activeAttendances = await Attendance.find({
       "punchIn.time": { $gte: new Date(Date.now() - 24 * 60 * 60 * 1000) },
       "punchOut.time": { $exists: false }
-    }).populate('user');
+    })
+      .select('user')
+      .populate('user', '_id email companyId company')
+      .lean();
 
     if (activeAttendances.length === 0) return;
 
@@ -159,16 +175,21 @@ async function runWatchdogCycle(io) {
         // CACHE: Mark dirty — will flush in next 30s cycle (was: individual .save() per status)
         cache.liveStatus.markDirty(userIdStr, attCompanyId);
         
-        // Emit live update to admins via company-scoped room
-        const updatePayload = {
-          userId: att.user._id,
-          companyId: attCompanyId,
-          trackingHealth: liveStatus.trackingHealth,
-          trackingHealthReason: liveStatus.trackingHealthReason,
-          currentStatus: liveStatus.currentStatus
-        };
+        // Emit live health update only to admin pages that are currently watching
         if (io.to && attCompanyId) {
-          io.to(`company:${attCompanyId}:admin`).emit('liveTrackingUpdate', updatePayload);
+          const rooms = [
+            trackingRooms.dashboardRoom(attCompanyId),
+            trackingRooms.userRoom(attCompanyId, userIdStr)
+          ].filter(r => trackingRooms.roomSize(io, r) > 0);
+          if (rooms.length > 0) {
+            io.to(rooms).emit('liveTrackingUpdate', {
+              userId: userIdStr,
+              companyId: attCompanyId,
+              trackingHealth: liveStatus.trackingHealth,
+              trackingHealthReason: liveStatus.trackingHealthReason,
+              currentStatus: liveStatus.currentStatus
+            });
+          }
         }
       }
     }

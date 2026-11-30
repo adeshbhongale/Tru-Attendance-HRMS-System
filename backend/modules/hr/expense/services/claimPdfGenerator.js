@@ -1,4 +1,4 @@
-const PDFDocument = require('pdfkit');
+
 const axios = require('axios');
 const { isManagementUser } = require('./expenseAccess');
 
@@ -614,6 +614,7 @@ async function generateClaimPdf(claim, res) {
       return { ...proof, ...imgRes };
     })
   );
+  const PDFDocument = require('pdfkit'); // lazy: keep out of RAM until a PDF is generated
   const doc = new PDFDocument({
     size: 'A4',
     margin: 36,

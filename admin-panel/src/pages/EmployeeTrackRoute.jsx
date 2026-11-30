@@ -22,7 +22,7 @@ import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import api from '../api/axios';
 import CalendarPicker from '../components/CalendarPicker';
 
-import socket from '../socket';
+import socket, { subscribeTracking } from '../socket';
 
 const getDistanceBetween = (lat1, lon1, lat2, lon2) => {
   const R = 6371e3; // metres
@@ -341,7 +341,10 @@ const EmployeeTrackRoute = () => {
 
     socket.on('locationUpdated', handleLocationUpdate);
     socket.on('liveTrackingUpdate', handleLiveUpdate);
+    // Live points for this employee are only streamed while this page shows today
+    const unsubscribe = isToday && userId ? subscribeTracking('user', userId) : null;
     return () => {
+      unsubscribe?.();
       socket.off('locationUpdated', handleLocationUpdate);
       socket.off('liveTrackingUpdate', handleLiveUpdate);
     };

@@ -169,6 +169,16 @@ const LoginScreen = ({ navigation }) => {
       await AsyncStorage.setItem("userId", user._id || user.id);
       await AsyncStorage.setItem("companyCode", trimmedCode);
 
+      // Re-authenticate the socket (it may have connected on the login screen without a token),
+      // so server-side personal rooms (restart_tracking, punch-out stop, badges) reach this device.
+      try {
+        const socket = require("../socket").default;
+        if (socket) {
+          socket.disconnect();
+          socket.connect();
+        }
+      } catch (_) { }
+
       // Fetch mobile access config from server
       let mobileAccess = { loginAllowed: true, trackingEnabled: true, allowedScreens: [], blockedScreens: [] };
       try {

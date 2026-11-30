@@ -6,6 +6,16 @@ const roadDistanceCache = new Map();
 const inFlightRoadDistance = new Map();
 let googleMatrixCooldownUntil = 0;
 
+// Bounded insert: Map keeps insertion order, so dropping the first key evicts the oldest.
+// Prevents these caches from growing for the lifetime of the process.
+const boundedSet = (map, key, value, max) => {
+  if (map.has(key)) map.delete(key);
+  map.set(key, value);
+  if (map.size > max) map.delete(map.keys().next().value);
+};
+const ROAD_CACHE_MAX = 1000;
+const ADDRESS_CACHE_MAX = 2000;
+
 exports.getGoogleRoadDistance = async (lat1, lng1, lat2, lng2) => {
   if (lat1 == null || lng1 == null || lat2 == null || lng2 == null || isNaN(lat1) || isNaN(lng1) || isNaN(lat2) || isNaN(lng2)) {
     return null;
@@ -40,7 +50,7 @@ exports.getGoogleRoadDistance = async (lat1, lng1, lat2, lng2) => {
         const element = response.data?.rows?.[0]?.elements?.[0];
         if (status === 'OK' && element?.status === 'OK' && element.distance?.value != null) {
           const km = element.distance.value / 1000;
-          roadDistanceCache.set(cacheKey, km);
+          boundedSet(roadDistanceCache, cacheKey, km, ROAD_CACHE_MAX);
           return km;
         }
         if (status === 'REQUEST_DENIED' || status === 'OVER_QUERY_LIMIT' || status === 'OVER_DAILY_LIMIT') {
@@ -58,13 +68,13 @@ exports.getGoogleRoadDistance = async (lat1, lng1, lat2, lng2) => {
       const routeDistMeters = osrmRes.data?.routes?.[0]?.distance;
       if (typeof routeDistMeters === 'number' && routeDistMeters > 0) {
         const km = routeDistMeters / 1000;
-        roadDistanceCache.set(cacheKey, km);
+        boundedSet(roadDistanceCache, cacheKey, km, ROAD_CACHE_MAX);
         return km;
       }
     } catch (osrmErr) {
       // Cache temporary fallback for 5 min so concurrent/repeated requests don't re-timeout
       const straightKm = calculateDistance(numLat1, numLng1, numLat2, numLng2) / 1000;
-      roadDistanceCache.set(cacheKey, { km: straightKm, expiresAt: Date.now() + 5 * 60 * 1000 });
+      boundedSet(roadDistanceCache, cacheKey, { km: straightKm, expiresAt: Date.now() + 5 * 60 * 1000 }, ROAD_CACHE_MAX);
       return straightKm;
     }
 
@@ -148,6 +158,7 @@ const _legacyGetGoogleRoadDistance = async (lat1, lng1, lat2, lng2) => {
 
 // In-memory cache for reverse geocoding (~110m grid precision)
 const addressCache = new Map();
+let googleGeocodeCooldownUntil = 0;
 
 /**
  * Performs reverse geocoding for a latitude/longitude point
@@ -171,25 +182,34 @@ exports.reverseGeocodeLatLng = async (lat, lng) => {
 
   try {
     const apiKey = process.env.GOOGLE_MAPS_API_KEY;
-    if (apiKey) {
-      const response = await axios.get(
-        `https://maps.googleapis.com/maps/api/geocode/json?latlng=${numLat},${numLng}&key=${apiKey}`
-      );
+    if (apiKey && Date.now() > googleGeocodeCooldownUntil) {
+      try {
+        const response = await axios.get(
+          `https://maps.googleapis.com/maps/api/geocode/json?latlng=${numLat},${numLng}&key=${apiKey}`,
+          { timeout: 2500 }
+        );
 
-      if (response.data.status === 'OK' && response.data.results && response.data.results.length > 0) {
-        // Find best non-PlusCode address (prefer street/locality over plus code)
-        const nonPlus = response.data.results.find(r => r.formatted_address && !/^[A-Z0-9]{2,8}\+[A-Z0-9]{2,4}\b/i.test(r.formatted_address));
-        let cleanAddress = nonPlus ? nonPlus.formatted_address : response.data.results[0].formatted_address;
+        const status = response.data?.status;
+        if (status === 'OK' && response.data.results && response.data.results.length > 0) {
+          // Find best non-PlusCode address (prefer street/locality over plus code)
+          const nonPlus = response.data.results.find(r => r.formatted_address && !/^[A-Z0-9]{2,8}\+[A-Z0-9]{2,4}\b/i.test(r.formatted_address));
+          let cleanAddress = nonPlus ? nonPlus.formatted_address : response.data.results[0].formatted_address;
 
-        // If it still has a leading plus code (e.g. "R964+WJ Nipane, Maharashtra"), strip it
-        cleanAddress = cleanAddress.replace(/^[A-Z0-9]{2,8}\+[A-Z0-9]{2,4}\s*,?\s*/i, '').trim();
+          // If it still has a leading plus code (e.g. "R964+WJ Nipane, Maharashtra"), strip it
+          cleanAddress = cleanAddress.replace(/^[A-Z0-9]{2,8}\+[A-Z0-9]{2,4}\s*,?\s*/i, '').trim();
 
-        if (cleanAddress && cleanAddress.length > 3) {
-          addressCache.set(cacheKey, cleanAddress);
-          return cleanAddress;
+          if (cleanAddress && cleanAddress.length > 3) {
+            boundedSet(addressCache, cacheKey, cleanAddress, ADDRESS_CACHE_MAX);
+            return cleanAddress;
+          }
+        } else {
+          if (status === 'REQUEST_DENIED' || status === 'OVER_QUERY_LIMIT' || status === 'OVER_DAILY_LIMIT') {
+            googleGeocodeCooldownUntil = Date.now() + 10 * 60 * 1000;
+          }
+          console.warn('Google Geocoding status:', status);
         }
-      } else {
-        console.warn('Google Geocoding status:', response.data.status);
+      } catch (googleErr) {
+        // Fall through to Nominatim
       }
     }
 
@@ -207,12 +227,12 @@ exports.reverseGeocodeLatLng = async (lat, lng) => {
 
     if (response.data && response.data.display_name) {
       const nominatimAddr = response.data.display_name;
-      addressCache.set(cacheKey, nominatimAddr);
+      boundedSet(addressCache, cacheKey, nominatimAddr, ADDRESS_CACHE_MAX);
       return nominatimAddr;
     }
     
     const fallback = `Near Area (${numLat.toFixed(4)}, ${numLng.toFixed(4)})`;
-    addressCache.set(cacheKey, fallback);
+    boundedSet(addressCache, cacheKey, fallback, ADDRESS_CACHE_MAX);
     return fallback;
   } catch (err) {
     console.error('Geocoding Request Failed (both Google and Nominatim):', err.message);

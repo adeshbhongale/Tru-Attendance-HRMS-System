@@ -9,6 +9,20 @@
 const axios = require('axios');
 const geoService = require('./geoTrackingService');
 
+// Bounded LRU cache for reconstructed routes (prevents repeated slow OSRM calls when reopening maps)
+const routeReconCache = new Map();
+const ROUTE_CACHE_MAX = 100;
+const ROUTE_CACHE_TTL_MS = 5 * 60 * 1000;
+let googleRoadsCooldownUntil = 0;
+
+function makeRouteCacheKey(coords) {
+  const n = coords.length;
+  const first = coords[0];
+  const mid = coords[Math.floor(n / 2)];
+  const last = coords[n - 1];
+  return `${n}:${first.latitude.toFixed(4)},${first.longitude.toFixed(4)}|${mid.latitude.toFixed(4)},${mid.longitude.toFixed(4)}|${last.latitude.toFixed(4)},${last.longitude.toFixed(4)}`;
+}
+
 /**
  * Helper to deduplicate adjacent coordinates that are very close (within ~11cm)
  */
@@ -129,9 +143,16 @@ exports.reconstructRoute = async (points) => {
 
   const coords = rawCoords;
 
+  // Return cached reconstruction immediately if the same route was recently computed
+  const cacheKey = makeRouteCacheKey(coords);
+  const cached = routeReconCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.value;
+  }
+
   const googleApiKey = process.env.GOOGLE_MAPS_API_KEY;
   let provider = process.env.ROAD_SNAP_PROVIDER || (googleApiKey ? 'google' : 'osrm');
-  if (provider === 'google' && !googleApiKey) {
+  if (provider === 'google' && (!googleApiKey || Date.now() < googleRoadsCooldownUntil)) {
     provider = 'osrm';
   }
 
@@ -141,6 +162,10 @@ exports.reconstructRoute = async (points) => {
       try {
         result = await reconstructWithGoogle(coords);
       } catch (err) {
+        const status = err.response?.status;
+        if (status === 403 || status === 429) {
+          googleRoadsCooldownUntil = Date.now() + 10 * 60 * 1000;
+        }
         result = await reconstructWithOSRM(coords);
       }
     } else {
@@ -155,12 +180,20 @@ exports.reconstructRoute = async (points) => {
     // trace their own separate driving lane close to return GPS fixes instead of overlapping
     const finalGeom = applyDirectionalLaneOffset(rawGeom, 1.8);
 
-    return {
+    const output = {
       success: true,
       geometry: finalGeom,
       distanceKm: result?.distanceKm || calculateStraightLineDistance(coords),
       provider: result?.provider || 'osrm'
     };
+
+    if (routeReconCache.has(cacheKey)) routeReconCache.delete(cacheKey);
+    routeReconCache.set(cacheKey, { value: output, expiresAt: Date.now() + ROUTE_CACHE_TTL_MS });
+    if (routeReconCache.size > ROUTE_CACHE_MAX) {
+      routeReconCache.delete(routeReconCache.keys().next().value);
+    }
+
+    return output;
   } catch (err) {
     console.error('[RouteReconstruct] Route reconstruction failed, falling back to clean coordinates:', err.message);
     return {
@@ -327,7 +360,7 @@ async function reconstructWithOSRM(coords) {
         overview: 'full',
         radiuses: radiusesParam
       },
-      timeout: 10000
+      timeout: 4000
     });
 
     if (matchRes.data && matchRes.data.code === 'Ok' && matchRes.data.matchings && matchRes.data.matchings.length > 0) {
@@ -382,19 +415,24 @@ async function reconstructWithOSRM(coords) {
         bearings: bearingsParam,
         continue_straight: true
       },
-      timeout: 15000
+      timeout: 4000
     });
   } catch (bearingErr) {
-    response = await axios.get(routeUrl, {
-      params: {
-        geometries: 'geojson',
-        overview: 'full',
-        alternatives: false,
-        steps: false,
-        continue_straight: true
-      },
-      timeout: 15000
-    });
+    // Only retry without bearings on 400 (invalid bearings); don't stack timeouts if OSRM is slow/down
+    if (bearingErr.response && bearingErr.response.status === 400) {
+      response = await axios.get(routeUrl, {
+        params: {
+          geometries: 'geojson',
+          overview: 'full',
+          alternatives: false,
+          steps: false,
+          continue_straight: true
+        },
+        timeout: 4000
+      });
+    } else {
+      throw bearingErr;
+    }
   }
 
   if (response.data && response.data.code === 'Ok' && response.data.routes && response.data.routes.length > 0) {

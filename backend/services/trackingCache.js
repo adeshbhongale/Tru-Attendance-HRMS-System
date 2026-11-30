@@ -379,6 +379,8 @@ class LiveStatusStore {
       delete updatePayload._id;
       delete updatePayload.__v;
       delete updatePayload._isNew;
+      delete updatePayload._hasFirstLocationToday;
+      delete updatePayload.save;
 
       if (isNew) {
         // upsert to handle race conditions
@@ -419,6 +421,29 @@ class LiveStatusStore {
    */
   evict(userId, companyId) {
     this._store.delete(this._key(userId, companyId));
+  }
+
+  /**
+   * Drop clean entries with no GPS/heartbeat activity for maxIdleMs.
+   * They reload from MongoDB on next access, so nothing is lost.
+   * @returns {Array<string>} userIds that were evicted
+   */
+  evictIdle(maxIdleMs) {
+    const cutoff = Date.now() - maxIdleMs;
+    const evicted = [];
+    for (const [key, entry] of this._store.entries()) {
+      if (entry.dirty) continue;
+      const { doc } = entry;
+      const lastSeen = Math.max(
+        doc.lastUpdate ? new Date(doc.lastUpdate).getTime() : 0,
+        doc.lastHeartbeat ? new Date(doc.lastHeartbeat).getTime() : 0
+      );
+      if (lastSeen < cutoff) {
+        this._store.delete(key);
+        if (doc.userId) evicted.push(doc.userId.toString());
+      }
+    }
+    return evicted;
   }
 
   /**
@@ -712,8 +737,49 @@ const attendanceBuffer = new AttendanceUpdateBuffer();
 const trackingLogBuffer = new TrackingLogBuffer();
 const userOnline = new UserOnlineDebouncer();
 
+/**
+ * Last N saved points per user, so road validation does not re-query
+ * MongoDB on every batch. Falls back to the DB when empty (cold start).
+ */
+const RECENT_POINTS_MAX = 5;
+const recentPoints = {
+  _store: new Map(),
+  get(userId) {
+    return this._store.get(userId.toString()) || null;
+  },
+  set(userId, points) {
+    this._store.set(userId.toString(), points.slice(-RECENT_POINTS_MAX));
+  },
+  push(userId, points) {
+    const key = userId.toString();
+    const merged = [...(this._store.get(key) || []), ...points];
+    this._store.set(key, merged.slice(-RECENT_POINTS_MAX));
+  },
+  clear(userId) {
+    this._store.delete(userId.toString());
+  }
+};
+
 let _flushInterval = null;
 let _userOnlineInterval = null;
+let _evictInterval = null;
+
+const IDLE_EVICT_MS = 2 * 60 * 60 * 1000; // 2h without GPS or heartbeat
+
+/**
+ * Remove long-idle users from RAM so per-user state does not accumulate
+ * for the lifetime of the process (dirty state is flushed first).
+ */
+async function evictIdleUsers() {
+  await liveStatus.flush();
+  const evicted = liveStatus.evictIdle(IDLE_EVICT_MS);
+  for (const uid of evicted) {
+    dedup.clear(uid);
+    recentPoints.clear(uid);
+    userOnline._lastUpdate.delete(uid);
+  }
+  return evicted.length;
+}
 
 /**
  * Start all periodic flush timers. Call after DB connects.
@@ -743,6 +809,12 @@ function startFlushIntervals() {
   }, 60000);
   if (_userOnlineInterval.unref) _userOnlineInterval.unref();
 
+  // Evict long-idle users every 15 minutes
+  _evictInterval = setInterval(() => {
+    evictIdleUsers().catch(err => console.error('[TrackingCache] Idle eviction error:', err.message));
+  }, 15 * 60 * 1000);
+  if (_evictInterval.unref) _evictInterval.unref();
+
   // Start TTL cleanup for read caches
   userCache.startCleanup();
   configCache.startCleanup();
@@ -765,6 +837,10 @@ async function stopFlushIntervals() {
   if (_userOnlineInterval) {
     clearInterval(_userOnlineInterval);
     _userOnlineInterval = null;
+  }
+  if (_evictInterval) {
+    clearInterval(_evictInterval);
+    _evictInterval = null;
   }
 
   userCache.stopCleanup();
@@ -824,7 +900,10 @@ function invalidateAttendance(userId) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 function getStats() {
+  const mb = (n) => Math.round(n / 1024 / 1024);
+  const mem = process.memoryUsage();
   return {
+    memoryMB: { rss: mb(mem.rss), heapUsed: mb(mem.heapUsed), heapTotal: mb(mem.heapTotal), external: mb(mem.external) },
     caches: [
       userCache.stats,
       configCache.stats,
@@ -859,6 +938,9 @@ module.exports = {
 
   // Dedup
   dedup,
+
+  // Last few saved points per user (road validation context)
+  recentPoints,
 
   // Write buffers
   attendanceBuffer,

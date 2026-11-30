@@ -262,11 +262,7 @@ exports.punchIn = async (req, res, next) => {
           timestamp: now
         };
         if (req.tenant?.companyId) {
-          io.to(`company:${req.tenant.companyId}`).emit('employeeOutstationAlert', outAlert);
           io.to(`company:${req.tenant.companyId}:admin`).emit('employeeOutstationAlert', outAlert);
-        }
-        if (typeof io.emit === 'function') {
-          io.emit('employeeOutstationAlert', outAlert);
         }
       }
 
@@ -285,6 +281,8 @@ exports.punchIn = async (req, res, next) => {
                 lastRawLocation: { type: 'Point', coordinates: [Number(longitude), Number(latitude)] },
                 lastAddress: address || matchedOffice?.name || null,
                 lastUpdate: now,
+                totalDistanceToday: 0,
+                stops: 0,
                 movementState: isOutside ? 'Idle' : 'Inside Office'
               }
             }
@@ -300,6 +298,9 @@ exports.punchIn = async (req, res, next) => {
             lastRawLocation: { type: 'Point', coordinates: [Number(longitude), Number(latitude)] },
             lastAddress: address || matchedOffice?.name || null,
             lastUpdate: now,
+            totalDistanceToday: 0,
+            stops: 0,
+            _hasFirstLocationToday: false,
             movementState: isOutside ? 'Idle' : 'Inside Office',
           }).catch(() => { });
           if (false) trackingCache.liveStatus.update(user._id.toString(), req.tenant.companyId.toString(), {
@@ -483,11 +484,7 @@ exports.punchOut = async (req, res, next) => {
             timestamp: new Date()
           };
           if (req.tenant?.companyId) {
-            io.to(`company:${req.tenant.companyId}`).emit('employeeOutstationAlert', clearAlert);
             io.to(`company:${req.tenant.companyId}:admin`).emit('employeeOutstationAlert', clearAlert);
-          }
-          if (typeof io.emit === 'function') {
-            io.emit('employeeOutstationAlert', clearAlert);
           }
         }
       } catch (_) { }
@@ -1248,8 +1245,10 @@ exports.trackLocation = async (req, res, next) => {
     }
 
     const io = req.app.get('io');
-    if (io) {
-      io.to(`company:${req.tenant.companyId}:tracking`).emit('locationUpdated', {
+    const trackingRooms = require('../config/trackingRooms');
+    const viewRoom = trackingRooms.userRoom(req.tenant.companyId, userId);
+    if (io && trackingRooms.roomSize(io, viewRoom) > 0) {
+      io.to(viewRoom).emit('locationUpdated', {
         companyId: req.tenant.companyId,
         userId,
         userName: req.user.name,

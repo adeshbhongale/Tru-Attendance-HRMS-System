@@ -138,9 +138,6 @@ const runAutoPunchOutCycle = async (io = null) => {
     const closedCount = await closePriorDayAttendances();
     if (closedCount > 0) {
       console.log(`[AutoPunchOut] Automatically punched out ${closedCount} unclosed prior day attendance session(s).`);
-      if (io) {
-        io.emit('attendanceUpdated', { autoPunchOut: true, count: closedCount });
-      }
     }
   } catch (err) {
     console.error('[AutoPunchOut] Watchdog error:', err.message);

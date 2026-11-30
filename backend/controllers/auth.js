@@ -509,8 +509,10 @@ exports.updateDetails = async (req, res, next) => {
     // Broadcast live profile update via WebSockets to website and mobile apps
     try {
       const io = req.app.get('io') || global.io;
-      if (io) {
-        io.emit('employeeProfileUpdated', {
+      const compId = user?.companyId || user?.company || req.user?.companyId;
+      if (io && compId) {
+        // Company-scoped only: never send a user's profile to other tenants
+        io.to(`company:${compId}`).emit('employeeProfileUpdated', {
           userId: req.user.id,
           profileImage: user?.profileImage,
           user,

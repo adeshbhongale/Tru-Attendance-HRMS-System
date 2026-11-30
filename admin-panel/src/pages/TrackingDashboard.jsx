@@ -197,7 +197,14 @@ const TrackingDashboard = () => {
                 longitude: payload.longitude,
                 time: payload.timestamp || new Date().toISOString()
               } : emp.lastKnownLocation,
-              distance: payload.totalDistance !== undefined ? payload.totalDistance : (payload.distance !== undefined ? payload.distance : emp.distance),
+              distance: (() => {
+                const prevDist = payload.isCrossDayTransition ? 0 : (Number(emp.distance) || 0);
+                const batchDelta = Number(payload.batchDistanceKm) || 0;
+                const incoming = payload.totalDistance ?? payload.distance;
+                const incomingNum = incoming !== undefined && incoming !== null ? Number(incoming) : 0;
+                if (incoming === undefined && batchDelta === 0) return emp.distance;
+                return parseFloat(Math.max(prevDist + batchDelta, incomingNum).toFixed(2));
+              })(),
               batteryLevel: payload.batteryLevel !== undefined ? payload.batteryLevel : (payload.battery !== undefined ? payload.battery : emp.batteryLevel),
               signalQuality: payload.signalQuality || emp.signalQuality
             };

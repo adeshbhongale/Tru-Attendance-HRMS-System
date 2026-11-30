@@ -794,6 +794,7 @@ exports.processTrackingBatch = async (userId, batch, socketIo, companyId = null)
         speed: broadcastPoint?.speed,
         distance: liveStatus.totalDistanceToday,
         totalDistance: liveStatus.totalDistanceToday,
+        batchDistanceKm: parseFloat(batchDistanceKm.toFixed(6)),
         status: liveStatus.movementState,
         currentStatus: liveStatus.currentStatus,
         trackingStatus: 'active',

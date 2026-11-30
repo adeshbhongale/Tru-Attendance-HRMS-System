@@ -754,22 +754,9 @@ exports.getTrackingStats = async (req, res) => {
         .filter(ds => ds?.userId && ds.totalDistance > 0 && ds.route?.length >= 2)
         .map(ds => ds.userId.toString())
     );
-    // Only scan RawTrackingPoint for employees whose distance isn't already known
-    // from DailyRouteSummary, Attendance.totalDistance, or today's LiveEmployeeStatus
-    const usersNeedingRawPoints = [...presentUserIds].filter(id => {
-      if (summarizedUserIds.has(id)) return false;
-      const att = attendanceByUserEarly.get(id);
-      const live = liveStatusByUser.get(id);
-      const liveTimeMs = live?.lastUpdate ? new Date(live.lastUpdate).getTime() : 0;
-      const punchInMs = att?.punchIn?.time ? new Date(att.punchIn.time).getTime() : 0;
-      const liveValidToday = isToday && liveTimeMs >= targetDateStartIST.getTime() && liveTimeMs >= punchInMs;
-
-      if ((att?.totalDistance || 0) > 0) return false;
-      if (liveValidToday && (live?.totalDistanceToday || 0) > 0) return false;
-      // Stayed inside office geofence with 0 tracked points -> distance is guaranteed 0
-      if ((att?.trackingPointCount || 0) === 0 && !att?.isOutside && !(liveValidToday && live?.isOutside)) return false;
-      return true;
-    });
+    // Always compute distance from RawTrackingPoint when no DailyRouteSummary exists
+    // (protects against stale/partial Attendance.totalDistance; 20s trackingStatsCache keeps loads fast)
+    const usersNeedingRawPoints = [...presentUserIds].filter(id => !summarizedUserIds.has(id));
 
     const rawPointsForDate = usersNeedingRawPoints.length > 0
       ? await RawTrackingPoint.find({
@@ -1077,9 +1064,6 @@ exports.getTrackingStats = async (req, res) => {
           resolvedDistance = 0;
         } else if (dailySummary?.totalDistance && dailySummary.totalDistance > 0 && dailySummary.route?.length >= 2) {
           resolvedDistance = dailySummary.totalDistance;
-        } else if (!rawPointsByUser.has(userIdStr) && ((att?.totalDistance || 0) > 0 || (isLiveFromToday && (liveStatus?.totalDistanceToday || 0) > 0))) {
-          // Fast path: use pre-accumulated distance from Attendance / today's LiveEmployeeStatus
-          resolvedDistance = Math.max(att?.totalDistance || 0, isLiveFromToday ? (liveStatus?.totalDistanceToday || 0) : 0);
         } else {
           const userPoints = rawPointsByUser.get(userIdStr) || [];
           const userShiftPoints = userPoints.filter(p => {

@@ -157,9 +157,16 @@ const EmployeeTrackData = () => {
 
     const handleLiveUpdate = (payload) => {
       if (String(payload?.userId) !== String(userId)) return;
-      const total = payload.totalDistance ?? payload.distance;
-      if (total !== undefined) {
-        setData(prev => (prev ? { ...prev, summary: { ...prev.summary, totalDistance: total } } : prev));
+      const incoming = payload.totalDistance ?? payload.distance;
+      const batchDelta = Number(payload.batchDistanceKm) || 0;
+      if (incoming !== undefined || batchDelta > 0) {
+        setData(prev => {
+          if (!prev) return prev;
+          const prevDist = payload.isCrossDayTransition ? 0 : (Number(prev.summary?.totalDistance) || 0);
+          const incomingNum = incoming !== undefined && incoming !== null ? Number(incoming) : 0;
+          const nextDist = parseFloat(Math.max(prevDist + batchDelta, incomingNum).toFixed(2));
+          return { ...prev, summary: { ...prev.summary, totalDistance: nextDist } };
+        });
       }
       if ((Array.isArray(payload.path) && payload.path.length > 0) || payload.time) scheduleRefresh();
     };

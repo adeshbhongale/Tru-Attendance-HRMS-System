@@ -444,6 +444,8 @@ async function buildRowsForEmployees({ companyId, employees, month, year }) {
       totalHalfDays,
       leaveBreakdown: leaveBreakdowns.get(empKey) || {
         approvedLeaveDays: 0,
+        paidLeaveDays: 0,
+        paidHalfDays: 0,
         uninformedAbsentDays: 0,
         rejectedLeaveAbsentDays: 0,
       },

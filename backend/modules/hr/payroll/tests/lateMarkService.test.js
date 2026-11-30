@@ -30,7 +30,9 @@ require('../../../../models/Grade');
 require('../../../../models/Responsibility');
 const Leave = require('../../../../models/Leave');
 const PayrollEntry = require('../models/PayrollEntry');
-const { computeLateMarksForEmployees } = require('../services/lateMarkService');
+const { computeLateMarksForEmployees, summarizeAttendanceStatuses } = require('../services/lateMarkService');
+const { summarizeApprovedLeavesDetailed } = require('../services/leavePayrollService');
+const { getCountedPeriod } = require('../services/calendarService');
 const payrollRoutes = require('../routes');
 const employeesController = require('../../../../controllers/employees');
 const authController = require('../../../../controllers/auth');
@@ -639,8 +641,9 @@ it('Payroll late-mark settings API: persists to CompanySetting.payroll, recalcul
     rejectedLeaveAbsentMultiplier: 2.5,
   });
   const emp1After = afterRes.body.data.rows.find((r) => r.employeeId === 'EMP001');
-  assert.deepEqual(emp1After.lateCounts, { flatDays: 0, halfDays: 1 });
-  assert.equal(emp1After.lateDeductionComputed, 289);
+  assert.deepEqual(emp1After.lateCounts, { flatDays: 1, halfDays: 1 });
+  assert.equal(emp1After.lateDeductionComputed, 500);
+  assert.equal(emp1After.halfDayDeductionComputed, 288);
 });
 
 it('Leave & Absent rules: 1x Approved Leave, 2x Absent (no leave), 2.5x Absent (rejected leave), and editable multipliers', async () => {
@@ -708,6 +711,8 @@ it('Leave & Absent rules: 1x Approved Leave, 2x Absent (no leave), 2.5x Absent (
   const row1 = res1.body.data.rows.find((r) => r.employeeId === 'EMP050');
   assert.deepEqual(row1.leaveBreakdown, {
     approvedLeaveDays: 1,
+    paidLeaveDays: 0,
+    paidHalfDays: 0,
     uninformedAbsentDays: 1,
     rejectedLeaveAbsentDays: 1,
   });
@@ -732,4 +737,67 @@ it('Leave & Absent rules: 1x Approved Leave, 2x Absent (no leave), 2.5x Absent (
   const row2 = res2.body.data.rows.find((r) => r.employeeId === 'EMP050');
   assert.equal(row2.leavesComputed, 7);
   assert.equal(row2.leaves, 7);
+});
+
+test('Paid LeaveType (isPaid: true) deducts 0 and prevents Absent double-count; summarizeAttendanceStatuses uses backend status only', () => {
+  const leaveTypesByNameOrCode = new Map([
+    ['privilege leave', { name: 'Privilege Leave', code: 'PL', isPaid: true }],
+    ['casual leave', { name: 'Casual Leave', code: 'CL', isPaid: false }],
+  ]);
+
+  const detail = summarizeApprovedLeavesDetailed(
+    [
+      {
+        leaveType: 'Privilege Leave',
+        startDate: new Date('2026-11-10T00:00:00+05:30'),
+        endDate: new Date('2026-11-10T00:00:00+05:30'),
+        duration: 'Full Day',
+        status: 'Approved',
+      },
+      {
+        leaveType: 'Privilege Leave',
+        startDate: new Date('2026-11-11T00:00:00+05:30'),
+        endDate: new Date('2026-11-11T00:00:00+05:30'),
+        duration: 'Half Day',
+        status: 'Approved',
+      },
+      {
+        leaveType: 'Casual Leave',
+        startDate: new Date('2026-11-12T00:00:00+05:30'),
+        endDate: new Date('2026-11-12T00:00:00+05:30'),
+        duration: 'Full Day',
+        status: 'Approved',
+      },
+    ],
+    {
+      periodStart: new Date('2026-11-01T00:00:00+05:30'),
+      periodEnd: new Date('2026-11-30T23:59:59+05:30'),
+      absentDates: [new Date('2026-11-10T00:00:00+05:30')],
+      leaveTypesByNameOrCode,
+    }
+  );
+
+  assert.equal(detail.totalLeaves, 1);
+  assert.deepEqual(detail.leaveBreakdown, {
+    approvedLeaveDays: 1,
+    paidLeaveDays: 1,
+    paidHalfDays: 1,
+    uninformedAbsentDays: 0,
+    rejectedLeaveAbsentDays: 0,
+  });
+  assert.equal(detail.halfDayCounts.total, 0);
+
+  const novPeriod = getCountedPeriod({ year: 2026, month: 11 });
+  const lateSummary = summarizeAttendanceStatuses(
+    [
+      { date: new Date('2026-11-02T00:00:00+05:30'), status: 'Late', punchIn: { time: '09:00' } },
+      { date: new Date('2026-11-03T00:00:00+05:30'), status: 'Half Day', punchIn: { time: '09:00' } },
+      { date: new Date('2026-11-04T00:00:00+05:30'), status: 'Present', isLate: true },
+      { date: new Date('2026-11-05T00:00:00+05:30'), status: 'Present', isHalfDay: true },
+      { date: new Date('2026-11-06T00:00:00+05:30'), status: 'Leave(Half)', isHalfDay: true },
+      { date: new Date('2026-11-08T00:00:00+05:30'), status: 'Late' }, // Sunday ignored
+    ],
+    { periodStart: novPeriod.start, periodEnd: novPeriod.end }
+  );
+  assert.deepEqual(lateSummary, { flatDays: 2, halfDays: 2 });
 });

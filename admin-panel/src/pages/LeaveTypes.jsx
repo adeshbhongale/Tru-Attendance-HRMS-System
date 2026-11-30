@@ -73,6 +73,7 @@ const LeaveTypes = () => {
     limitType: 'Yearly',
     allowedDurations: ['Full Day', 'Half Day', 'Multiple Days'],
     allowedDays: [],
+    isPaid: false,
     status: 'active'
   });
 
@@ -166,6 +167,7 @@ const LeaveTypes = () => {
         limitType: type.limitType || 'Yearly',
         allowedDurations: type.allowedDurations && type.allowedDurations.length > 0 ? type.allowedDurations : ['Full Day', 'Half Day', 'Multiple Days'],
         allowedDays: effectiveAllowedDays,
+        isPaid: Boolean(type.isPaid),
         status: type.status || 'active'
       });
 
@@ -199,6 +201,7 @@ const LeaveTypes = () => {
         limitType: 'Yearly',
         allowedDurations: ['Full Day', 'Half Day', 'Multiple Days'],
         allowedDays: [],
+        isPaid: false,
         status: 'active'
       });
       setPolicyFormData({
@@ -224,6 +227,22 @@ const LeaveTypes = () => {
       toast.error('Failed to update leave sequence');
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handlePayTypeChange = async (lt, nextVal) => {
+    const nextIsPaid = nextVal === 'paid';
+    setLeaveTypes(prev =>
+      prev.map(item => (item._id === lt._id ? { ...item, isPaid: nextIsPaid } : item))
+    );
+    try {
+      await api.put(`/leave-types/${lt._id}`, { isPaid: nextIsPaid });
+      toast.success(`${lt.name} marked as ${nextIsPaid ? 'Paid' : 'Unpaid'}`);
+    } catch (err) {
+      setLeaveTypes(prev =>
+        prev.map(item => (item._id === lt._id ? { ...item, isPaid: !nextIsPaid } : item))
+      );
+      toast.error('Failed to update leave pay type');
     }
   };
 
@@ -614,12 +633,13 @@ const LeaveTypes = () => {
   const paginatedData = filteredLeaveTypes.slice((currentPage - 1) * itemsPerPage, currentPage * itemsPerPage);
 
   const exportToCSV = () => {
-    const headers = ['Name', 'Code', 'Limit', 'Period Type', 'Carry Forward', 'Max Carry Forward', 'Rules Count', 'Status'];
+    const headers = ['Name', 'Code', 'Pay Type', 'Limit', 'Period Type', 'Carry Forward', 'Max Carry Forward', 'Rules Count', 'Status'];
     const data = filteredLeaveTypes.map(lt => {
       const pol = policyByType(lt._id);
       return [
         lt.name,
         lt.code,
+        lt.isPaid ? 'Paid' : 'Unpaid',
         lt.hasLimit === false ? 'No Limit' : lt.limit,
         pol?.periodType || lt.limitType,
         pol?.carryForward ? 'Yes' : 'No',
@@ -695,6 +715,7 @@ const LeaveTypes = () => {
                   <th className="px-4 py-4 text-[10px] font-extrabold text-indigo-600 tracking-widest border border-slate-200 text-center">SEQUENCE (MOBILE)</th>
                   <th className="px-6 py-4 text-[10px] font-extrabold text-indigo-600 tracking-widest border border-slate-200 text-center">LEAVE NAME & CODE</th>
                   <th className="px-6 py-4 text-center text-[10px] font-extrabold text-indigo-600 tracking-widest border border-slate-200">STANDARD LIMIT</th>
+                  <th className="px-6 py-4 text-center text-[10px] font-extrabold text-indigo-600 tracking-widest border border-slate-200">PAY TYPE</th>
                   <th className="px-6 py-4 text-center text-[10px] font-extrabold text-indigo-600 tracking-widest border border-slate-200">PERIOD TYPE</th>
                   <th className="px-6 py-4 text-center text-[10px] font-extrabold text-indigo-600 tracking-widest border border-slate-200">CARRY FORWARD</th>
                   <th className="px-6 py-4 text-center text-[10px] font-extrabold text-indigo-600 tracking-widest border border-slate-200">POLICY RULES</th>
@@ -747,6 +768,22 @@ const LeaveTypes = () => {
                         <span className={`px-2.5 py-1 rounded-full text-xs font-bold border ${lt.hasLimit === false ? 'bg-emerald-50 text-emerald-700 border-emerald-200' : 'bg-slate-50 text-slate-700 border-slate-200'}`}>
                           {lt.hasLimit === false ? 'No Limit' : `${lt.limit} Days`}
                         </span>
+                      </td>
+                      <td className="px-4 py-5 text-center border border-slate-200">
+                        <select
+                          value={lt.isPaid ? 'paid' : 'unpaid'}
+                          disabled={saving}
+                          aria-label={`Pay type for ${lt.name}`}
+                          onChange={(e) => handlePayTypeChange(lt, e.target.value)}
+                          className={`px-3 py-1.5 rounded-xl text-xs font-bold border outline-none cursor-pointer transition-all ${
+                            lt.isPaid
+                              ? 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:border-emerald-300'
+                              : 'bg-amber-50 text-amber-800 border-amber-200 hover:border-amber-300'
+                          }`}
+                        >
+                          <option value="paid" className="bg-white text-slate-800 font-bold">Paid</option>
+                          <option value="unpaid" className="bg-white text-slate-800 font-bold">Unpaid</option>
+                        </select>
                       </td>
                       <td className="px-6 py-5 text-center border border-slate-200">
                         <span className={`px-2.5 py-1 rounded-lg text-[10px] font-bold tracking-widest ${lt.limitType === 'Monthly' ? 'bg-indigo-50 text-indigo-600' : 'bg-amber-50 text-amber-600'}`}>
@@ -809,7 +846,7 @@ const LeaveTypes = () => {
                 })}
                 {filteredLeaveTypes.length === 0 && (
                   <tr>
-                    <td colSpan={7} className="px-6 py-12 text-center text-slate-400 font-bold text-sm">
+                    <td colSpan={9} className="px-6 py-12 text-center text-slate-400 font-bold text-sm">
                       No leave types configured yet. Click "Add Leave Type" to get started.
                     </td>
                   </tr>
@@ -934,6 +971,34 @@ const LeaveTypes = () => {
                         }}
                         className="w-full bg-slate-50 border border-slate-200 px-4 py-3 rounded-2xl text-xs font-bold text-slate-800 outline-none focus:bg-white focus:border-indigo-400 transition-all shadow-sm"
                       />
+                    </div>
+                  </div>
+
+                  {/* Paid / Unpaid Leave Toggle */}
+                  <div className="p-3.5 bg-slate-50 rounded-2xl border border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-left">
+                    <div>
+                      <label className="text-[10px] font-bold text-slate-500 tracking-wider block">
+                        Payroll Pay Type *
+                      </label>
+                      <p className="text-[11px] text-slate-400 font-medium m-0">
+                        Paid leaves do not deduct salary in Payroll; Unpaid leaves deduct per payroll rules.
+                      </p>
+                    </div>
+                    <div className="flex bg-white p-1 rounded-xl border border-slate-200 shadow-xs self-start sm:self-auto shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => setFormData({ ...formData, isPaid: true })}
+                        className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${formData.isPaid ? 'bg-emerald-600 text-white shadow-sm' : 'text-slate-500 hover:text-slate-800'}`}
+                      >
+                        Paid
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setFormData({ ...formData, isPaid: false })}
+                        className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${!formData.isPaid ? 'bg-amber-500 text-white shadow-sm' : 'text-slate-500 hover:text-slate-800'}`}
+                      >
+                        Unpaid
+                      </button>
                     </div>
                   </div>
 

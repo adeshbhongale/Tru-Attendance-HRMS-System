@@ -590,9 +590,9 @@ const PayrollPage = () => {
           <div className="flex items-start sm:items-center gap-2.5 min-w-0 flex-1">
             <Clock size={15} className="text-amber-600 shrink-0 mt-0.5 sm:mt-0" />
             <span className="leading-relaxed">
-              <strong className="font-bold">Late-mark rule (IST):</strong> After{' '}
-              <strong className="font-bold">{lateSettings.lateStartTime}</strong> = ₹{formatRupees(lateSettings.lateFlatAmount)} flat · after{' '}
-              <strong className="font-bold">{lateSettings.halfDayTime}</strong> = Half-day pay (Sundays ignored)
+              <strong className="font-bold">Late-mark rule:</strong> Attendance status{' '}
+              <strong className="font-bold">Late</strong> = ₹{formatRupees(lateSettings.lateFlatAmount)} flat ·{' '}
+              <strong className="font-bold">Half Day</strong> = Half-day pay (Sundays ignored)
             </span>
           </div>
           <button

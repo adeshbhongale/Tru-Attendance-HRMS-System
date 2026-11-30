@@ -411,8 +411,9 @@ function calculateRow({
   // Final Pay = Net Pay - Statutory Total
   const finalPay = netPay - statutoryTotal;
 
-  // Retention (only applicable for Training / Probation employees: 5% of whole Total, editable)
-  const retentionComputed = isPermanent ? 0 : roundUpRupee(Math.max(0, total) * 0.05);
+  // Retention (only applicable for Training / Probation employees: 5% of Basic Pay, editable)
+  const retentionComputed =
+    isPermanent || workingDays <= 0 ? 0 : roundUpRupee(safeBasicPay * 0.05);
   const retentionOverridden =
     !isPermanent &&
     retentionOverride !== null &&

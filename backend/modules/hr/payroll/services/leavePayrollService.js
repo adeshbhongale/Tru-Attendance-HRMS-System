@@ -8,6 +8,7 @@
  */
 
 const Leave = require('../../../../models/Leave');
+const LeaveType = require('../../../../models/LeaveType');
 const Attendance = require('../../../../models/Attendance');
 const {
   getISTMonthBoundaries,
@@ -30,11 +31,28 @@ function resolveLeaveHalfDaySession(lv) {
 }
 
 /**
+ * Determine whether a leave record uses a Paid LeaveType.
+ */
+function isLeaveDocPaid(lv, leaveTypesByNameOrCode = null) {
+  if (lv?.leaveTypeRef && typeof lv.leaveTypeRef === 'object' && typeof lv.leaveTypeRef.isPaid === 'boolean') {
+    return lv.leaveTypeRef.isPaid;
+  }
+  if (lv?.leaveType && typeof lv.leaveType === 'object' && typeof lv.leaveType.isPaid === 'boolean') {
+    return lv.leaveType.isPaid;
+  }
+  if (leaveTypesByNameOrCode && typeof lv?.leaveType === 'string') {
+    const matched = leaveTypesByNameOrCode.get(lv.leaveType.trim().toLowerCase());
+    if (matched) return Boolean(matched.isPaid);
+  }
+  return false;
+}
+
+/**
  * Pure helper: calculate leave days & absent-with/without-rejected-leave days inside [periodStart, periodEnd] (IST).
  */
 function summarizeApprovedLeavesDetailed(
   leaveDocs = [],
-  { periodStart = null, periodEnd = null, absentDates = [], settings = {} } = {}
+  { periodStart = null, periodEnd = null, absentDates = [], settings = {}, leaveTypesByNameOrCode = null } = {}
 ) {
   const halfDaySessionsByDay = new Map();
   const halfDayCounts = { session1: 0, session2: 0, total: 0 };
@@ -46,15 +64,24 @@ function summarizeApprovedLeavesDetailed(
       totalLeaves: 0,
       halfDaySessionsByDay,
       halfDayCounts,
-      leaveBreakdown: { approvedLeaveDays: 0, uninformedAbsentDays: 0, rejectedLeaveAbsentDays: 0 },
+      leaveBreakdown: {
+        approvedLeaveDays: 0,
+        paidLeaveDays: 0,
+        paidHalfDays: 0,
+        uninformedAbsentDays: 0,
+        rejectedLeaveAbsentDays: 0,
+      },
     };
   }
 
   let approvedLeaveDays = 0;
+  let paidLeaveDays = 0;
+  let paidHalfDays = 0;
 
   for (const lv of Array.isArray(leaveDocs) ? leaveDocs : []) {
     if (!lv?.startDate) continue;
     const status = String(lv.status || '');
+    const isPaidLeave = isLeaveDocPaid(lv, leaveTypesByNameOrCode);
     const startIST = getISTDate(lv.startDate);
     const endIST = getISTDate(lv.endDate || lv.startDate);
     if (Number.isNaN(startIST.getTime()) || Number.isNaN(endIST.getTime())) continue;
@@ -85,6 +112,10 @@ function summarizeApprovedLeavesDetailed(
         const dayKey = getISTDateKey(startIST);
         if (sess && !halfDaySessionsByDay.has(dayKey)) {
           halfDaySessionsByDay.set(dayKey, sess);
+        }
+        if (isPaidLeave) {
+          paidHalfDays += 1;
+        } else {
           if (sess === 'Session 1') halfDayCounts.session1 += 1;
           else if (sess === 'Session 2') halfDayCounts.session2 += 1;
           halfDayCounts.total += 1;
@@ -102,7 +133,11 @@ function summarizeApprovedLeavesDetailed(
     for (let ts = clippedStart.getTime(); ts <= clippedEnd.getTime(); ts += ONE_DAY_MS) {
       const d = new Date(ts);
       if (!isSundayIST(d)) {
-        approvedLeaveDays += 1;
+        if (isPaidLeave) {
+          paidLeaveDays += 1;
+        } else {
+          approvedLeaveDays += 1;
+        }
         approvedFullDayKeys.add(getISTDateKey(d));
       }
     }
@@ -156,6 +191,8 @@ function summarizeApprovedLeavesDetailed(
     halfDayCounts,
     leaveBreakdown: {
       approvedLeaveDays: Math.round(approvedLeaveDays * 100) / 100,
+      paidLeaveDays: Math.round(paidLeaveDays * 100) / 100,
+      paidHalfDays,
       uninformedAbsentDays,
       rejectedLeaveAbsentDays,
     },
@@ -190,6 +227,8 @@ async function computeLeavesForEmployees({
     halfDayLeaveCounts.set(key, { session1: 0, session2: 0, total: 0 });
     leaveBreakdowns.set(key, {
       approvedLeaveDays: 0,
+      paidLeaveDays: 0,
+      paidHalfDays: 0,
       uninformedAbsentDays: 0,
       rejectedLeaveAbsentDays: 0,
     });
@@ -220,7 +259,7 @@ async function computeLeavesForEmployees({
   const queryStart = new Date(monthStart.getTime() - ONE_DAY_MS);
   const queryEnd = new Date(monthEnd.getTime() + ONE_DAY_MS);
 
-  const [leaveRecords, absentRecords] = await Promise.all([
+  const [leaveRecords, absentRecords, leaveTypes] = await Promise.all([
     Leave.find({
       companyId,
       user: { $in: uniqueUserIds },
@@ -228,7 +267,8 @@ async function computeLeavesForEmployees({
       startDate: { $lte: queryEnd },
       endDate: { $gte: queryStart },
     })
-      .select('user startDate endDate duration session startTime status')
+      .select('user leaveType leaveTypeRef startDate endDate duration session startTime status')
+      .populate('leaveTypeRef', 'name code isPaid')
       .lean(),
     Attendance.find({
       companyId,
@@ -239,7 +279,14 @@ async function computeLeavesForEmployees({
     })
       .select('user date')
       .lean(),
+    LeaveType.find({ companyId }).select('name code isPaid').lean(),
   ]);
+
+  const leaveTypesByNameOrCode = new Map();
+  for (const lt of leaveTypes) {
+    if (lt.name) leaveTypesByNameOrCode.set(String(lt.name).trim().toLowerCase(), lt);
+    if (lt.code) leaveTypesByNameOrCode.set(String(lt.code).trim().toLowerCase(), lt);
+  }
 
   const leavesByUser = new Map();
   for (const rec of leaveRecords) {
@@ -284,6 +331,7 @@ async function computeLeavesForEmployees({
       periodEnd: period.end,
       absentDates: userAbsents,
       settings,
+      leaveTypesByNameOrCode,
     });
     result.set(empKey, detail.totalLeaves);
     halfDayLeaveCounts.set(empKey, detail.halfDayCounts);

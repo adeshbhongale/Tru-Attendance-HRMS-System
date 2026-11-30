@@ -297,13 +297,17 @@ const LeavesCell = ({ row, payrollSettings, savedLeaves, savedOverridden, onPrev
       : computedLeaves;
   const bd = row.leaveBreakdown || {};
   const appDays = Number(bd.approvedLeaveDays) || 0;
+  const paidDays = Number(bd.paidLeaveDays) || 0;
+  const paidHalfDays = Number(bd.paidHalfDays) || 0;
   const uninfDays = Number(bd.uninformedAbsentDays) || 0;
   const rejDays = Number(bd.rejectedLeaveAbsentDays) || 0;
   const mApp = payrollSettings?.approvedLeaveMultiplier ?? 1;
   const mUninf = payrollSettings?.uninformedAbsentMultiplier ?? 2;
   const mRej = payrollSettings?.rejectedLeaveAbsentMultiplier ?? 2.5;
   const bdParts = [];
-  if (appDays > 0) bdParts.push(`Approved: ${appDays} × ${mApp}`);
+  if (paidDays > 0) bdParts.push(`Paid: ${paidDays} (0×)`);
+  if (paidHalfDays > 0) bdParts.push(`Paid Half-Day: ${paidHalfDays} (0×)`);
+  if (appDays > 0) bdParts.push(`Unpaid Approved: ${appDays} × ${mApp}`);
   if (uninfDays > 0) bdParts.push(`Absent (no leave): ${uninfDays} × ${mUninf}`);
   if (rejDays > 0) bdParts.push(`Absent (rejected): ${rejDays} × ${mRej}`);
   const breakdownStr = bdParts.length > 0 ? bdParts.join(' · ') : `Computed: ${computedExact}`;
@@ -348,11 +352,21 @@ const LeavesCell = ({ row, payrollSettings, savedLeaves, savedOverridden, onPrev
           </button>
         )}
       </div>
-      {(appDays > 0 || uninfDays > 0 || rejDays > 0) && (
+      {(paidDays > 0 || paidHalfDays > 0 || appDays > 0 || uninfDays > 0 || rejDays > 0) && (
         <div className="flex flex-col items-center gap-0.5 text-[9.5px] font-bold leading-tight whitespace-nowrap">
+          {paidDays > 0 && (
+            <span className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200/80">
+              {paidDays} Paid
+            </span>
+          )}
+          {paidHalfDays > 0 && (
+            <span className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200/80">
+              {paidHalfDays} Paid Half-Day
+            </span>
+          )}
           {appDays > 0 && (
             <span className="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200/70">
-              {appDays} Approved
+              {appDays} Unpaid
             </span>
           )}
           {uninfDays > 0 && (
@@ -1081,7 +1095,7 @@ const PayrollTable = ({
                         leavesOverridden: Boolean(row.leavesOverridden),
                       });
                       const extraHalf = row.extraLeaveHalfDays ?? computedHalf.extraLeaveHalfDays;
-                      const parts = [`Late (>${row.lateRuleWindow?.halfDayTime || lateSettings?.halfDayTime || '10:30'}): ${lateHalf}`];
+                      const parts = [`Late Half Day: ${lateHalf}`];
                       if (s1 > 0 || s2 > 0) {
                         parts.push(`Shift Half-Day Leaves: 1st Shift ${s1}, 2nd Shift ${s2}`);
                       }
@@ -1112,7 +1126,7 @@ const PayrollTable = ({
                             <div className="flex flex-wrap justify-center gap-1 text-[9.5px] font-bold leading-tight">
                               {lateHalf > 0 && (
                                 <span className="px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 border border-amber-200/80 whitespace-nowrap">
-                                  {lateHalf} Late (&gt;{row.lateRuleWindow?.halfDayTime || lateSettings?.halfDayTime || '10:30'})
+                                  {lateHalf} Late Half Day
                                 </span>
                               )}
                               {s1 > 0 && (
@@ -1137,29 +1151,25 @@ const PayrollTable = ({
                     })()}
                   </td>
 
-                  {/* 16. Late Marks (Flat late marks only; half-days are in Half Day column) */}
+                  {/* 16. Late Marks (Flat late marks only; from Attendance status) */}
                   <td
                     className="px-3 py-2 text-center text-slate-700 font-medium border-r border-slate-100 tabular-nums"
                     title={(() => {
                       const flatDays = row.lateCounts?.flatDays ?? 0;
-                      const lateStart = row.lateRuleWindow?.lateStartTime || lateSettings?.lateStartTime || '09:30';
-                      const halfCutoff = row.lateRuleWindow?.halfDayTime || lateSettings?.halfDayTime || '10:30';
                       const flatAmt = lateSettings?.lateFlatAmount ?? 300;
                       return flatDays > 0
-                        ? `${flatDays} Late (${lateStart}–${halfCutoff}) × ₹${flatAmt}`
-                        : `0 Late (${lateStart}–${halfCutoff})`;
+                        ? `${flatDays} Late (Attendance status) × ₹${flatAmt}`
+                        : '0 Late (from Attendance status)';
                     })()}
                   >
                     {(() => {
                       const flatDays = row.lateCounts?.flatDays ?? 0;
-                      const lateStart = row.lateRuleWindow?.lateStartTime || lateSettings?.lateStartTime || '09:30';
-                      const halfCutoff = row.lateRuleWindow?.halfDayTime || lateSettings?.halfDayTime || '10:30';
                       return (
                         <div className="flex flex-col items-center gap-0.5">
                           <span>{flatDays}</span>
                           {flatDays > 0 && (
                             <span className="px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200/80 text-[9.5px] font-bold leading-tight whitespace-nowrap">
-                              {flatDays} Late ({lateStart}–{halfCutoff})
+                              {flatDays} Late
                             </span>
                           )}
                         </div>
@@ -1320,7 +1330,7 @@ const PayrollTable = ({
                     {formatRupees(row.finalPay ?? 0)}
                   </td>
 
-                  {/* 25. Retention (Training / Probation only: 5% of Total, Editable) */}
+                  {/* 25. Retention (Training / Probation only: 5% of Basic Pay, Editable) */}
                   <td className="px-1.5 py-1.5 border-r border-slate-100">
                     <OverridableAmountCell
                       key={`ret-${id}-${revCount}`}
@@ -1331,7 +1341,7 @@ const PayrollTable = ({
                       savedOverridden={Boolean(saved.retentionOverridden)}
                       patchKey="retentionOverride"
                       ariaLabel={`Retention for ${row.name}`}
-                      tooltip={`5% of Total = ₹${formatRupees(row.retentionComputed ?? 0)} (${empStatus})`}
+                      tooltip={`5% of Basic Pay = ₹${formatRupees(row.retentionComputed ?? 0)} (${empStatus})`}
                       disabled={isPermanent}
                       disabledTitle="Not applicable for Permanent employees (only PF, ESIC, PT apply)"
                       onPreview={(patch) => onPreviewChange(id, patch)}

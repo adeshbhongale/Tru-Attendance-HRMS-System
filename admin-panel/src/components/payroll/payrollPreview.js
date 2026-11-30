@@ -241,7 +241,8 @@ export function recalculateRowPreview(row, patch = {}, settings = {}) {
 
   const finalPay = netPay - statutoryTotal;
 
-  const retentionComputed = isPermanent ? 0 : roundUpRupee(Math.max(0, total) * 0.05);
+  const retentionComputed =
+    isPermanent || workingDays <= 0 ? 0 : roundUpRupee(Math.max(0, basicPay) * 0.05);
   let retentionOverridden = !isPermanent && Boolean(row.retentionOverridden);
   let retention = isPermanent
     ? 0
@@ -390,8 +391,6 @@ export function formatJoiningDateIST(dateVal) {
  */
 export function buildLateTooltip(row, settings = {}) {
   const flatDays = Number(row.lateCounts?.flatDays) || 0;
-  const lateStartTime = row.lateRuleWindow?.lateStartTime || settings?.lateStartTime || '09:30';
-  const halfDayTime = row.lateRuleWindow?.halfDayTime || settings?.halfDayTime || '10:30';
   const flatAmount = Number.isFinite(Number(settings?.lateFlatAmount)) && Number(settings?.lateFlatAmount) >= 0
     ? Number(settings.lateFlatAmount)
     : LATE_FLAT_AMOUNT;
@@ -400,10 +399,10 @@ export function buildLateTooltip(row, settings = {}) {
   if (flatDays === 0) {
     return row.lateDeductionOverridden
       ? `Computed: ₹0 (0 late days) · Overridden to ₹${formatRupees(row.lateDeduction)}`
-      : `0 late days (${lateStartTime}–${halfDayTime} IST)`;
+      : '0 Late days (from Attendance status)';
   }
 
-  const base = `${flatDays} day${flatDays === 1 ? '' : 's'} (${lateStartTime}–${halfDayTime}) × ₹${formatRupees(flatAmount)} = ₹${computed}`;
+  const base = `${flatDays} Late day${flatDays === 1 ? '' : 's'} × ₹${formatRupees(flatAmount)} = ₹${computed}`;
   return row.lateDeductionOverridden
     ? `${base} (Overridden to ₹${formatRupees(row.lateDeduction)})`
     : base;

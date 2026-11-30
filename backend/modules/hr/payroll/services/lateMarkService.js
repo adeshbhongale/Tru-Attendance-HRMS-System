@@ -6,8 +6,7 @@
 
 const Attendance = require('../../../../models/Attendance');
 const User = require('../../../../models/User');
-const { getISTMonthBoundaries, getCountedPeriod } = require('./calendarService');
-const { summarizePunchIns } = require('./payrollCalculator');
+const { getISTMonthBoundaries, getCountedPeriod, getISTDate, getISTDateKey, isSundayIST } = require('./calendarService');
 
 /**
  * Resolve linked User info for a list of Employee docs in at most one DB query.
@@ -84,17 +83,61 @@ async function resolveEmployeeUsers(companyId, employees = []) {
 }
 
 /**
- * Compute { flatDays, halfDays } per employee (keyed by String(emp._id)) in ONE Attendance query.
- *
- * @param {Object} params
- * @param {string|Object} params.companyId
- * @param {Array<Object>} params.employees - Employee documents
- * @param {number} params.year
- * @param {number} params.month - 1-12
- * @param {Map<string, { start: Date|null, end: Date|null }>} [params.periodsByEmployee]
- * @param {Map<string, { userId: string, userDoc: Object|null }>} [params.resolvedUsers]
- * @param {Object} [params.settings]
- * @returns {Promise<Map<string, { flatDays: number, halfDays: number }>>}
+ * Aggregate backend Attendance statuses into { flatDays, halfDays } for payroll
+ * without using punch-in timing thresholds.
+ * - status === 'Half Day' or (isHalfDay && status !== 'Leave(Half)') -> halfDays
+ * - status === 'Late' or isLate -> flatDays
+ * - Sundays (IST) and dates outside [periodStart, periodEnd] are ignored.
+ */
+function summarizeAttendanceStatuses(
+  attendanceRecords = [],
+  { periodStart = null, periodEnd = null } = {}
+) {
+  let flatDays = 0;
+  let halfDays = 0;
+
+  if (!Array.isArray(attendanceRecords) || attendanceRecords.length === 0) {
+    return { flatDays, halfDays };
+  }
+  if (!periodStart || !periodEnd) {
+    return { flatDays, halfDays };
+  }
+
+  const byDay = new Map();
+  for (const rec of attendanceRecords) {
+    if (!rec) continue;
+    const rawDate = rec.date || rec?.punchIn?.time;
+    if (!rawDate) continue;
+    const d = rawDate instanceof Date ? rawDate : new Date(rawDate);
+    if (Number.isNaN(d.getTime())) continue;
+    if (isSundayIST(d)) continue;
+
+    const istDate = getISTDate(d);
+    if (istDate.getTime() < periodStart.getTime() || istDate.getTime() > periodEnd.getTime()) {
+      continue;
+    }
+
+    const dayKey = getISTDateKey(d);
+    if (!byDay.has(dayKey)) {
+      byDay.set(dayKey, rec);
+    }
+  }
+
+  for (const rec of byDay.values()) {
+    const st = String(rec.status || '').trim();
+    if (st === 'Half Day' || (rec.isHalfDay && st !== 'Leave(Half)')) {
+      halfDays += 1;
+    } else if (st === 'Late' || rec.isLate) {
+      flatDays += 1;
+    }
+  }
+
+  return { flatDays, halfDays };
+}
+
+/**
+ * Compute { flatDays, halfDays } per employee (keyed by String(emp._id)) in ONE Attendance query
+ * using the Attendance record's backend status (no timing-based classification in payroll).
  */
 async function computeLateMarksForEmployees({
   companyId,
@@ -103,8 +146,6 @@ async function computeLateMarksForEmployees({
   month,
   periodsByEmployee = null,
   resolvedUsers = null,
-  halfDaySessionsByUser = null,
-  settings = {},
 }) {
   const result = new Map();
   for (const emp of employees) {
@@ -123,29 +164,31 @@ async function computeLateMarksForEmployees({
   }
 
   const { monthStart, monthEnd } = getISTMonthBoundaries(year, month);
+  const queryStart = new Date(monthStart.getTime() - 24 * 60 * 60 * 1000);
+  const queryEnd = new Date(monthEnd.getTime() + 24 * 60 * 60 * 1000);
 
   // Single DB query across all linked users for the IST month window
   const attendanceRecords = await Attendance.find({
     companyId,
     user: { $in: uniqueUserIds },
-    'punchIn.time': { $gte: monthStart, $lt: monthEnd },
+    date: { $gte: queryStart, $lt: queryEnd },
+    $or: [
+      { status: { $in: ['Late', 'Half Day'] } },
+      { isLate: true },
+      { isHalfDay: true },
+    ],
   })
-    .select('user punchIn.time halfDaySession shiftInfo')
+    .select('user date punchIn.time status isLate isHalfDay')
     .lean();
 
-  const punchesByUser = new Map();
+  const recordsByUser = new Map();
   for (const rec of attendanceRecords) {
-    const punchTime = rec?.punchIn?.time;
-    if (!punchTime || !rec?.user) continue;
+    if (!rec?.user) continue;
     const uid = String(rec.user);
-    if (!punchesByUser.has(uid)) {
-      punchesByUser.set(uid, []);
+    if (!recordsByUser.has(uid)) {
+      recordsByUser.set(uid, []);
     }
-    punchesByUser.get(uid).push({
-      punchInTime: punchTime,
-      halfDaySession: rec.halfDaySession || null,
-      shiftInfo: rec.shiftInfo || null,
-    });
+    recordsByUser.get(uid).push(rec);
   }
 
   for (const emp of employees) {
@@ -153,8 +196,8 @@ async function computeLateMarksForEmployees({
     const link = userLinks.get(empKey);
     if (!link?.userId) continue;
 
-    const punches = punchesByUser.get(link.userId);
-    if (!punches || punches.length === 0) continue;
+    const recs = recordsByUser.get(link.userId);
+    if (!recs || recs.length === 0) continue;
 
     const period = periodsByEmployee?.get(empKey) || getCountedPeriod({
       year,
@@ -163,14 +206,9 @@ async function computeLateMarksForEmployees({
       leavingDate: emp.leavingDate,
     });
 
-    const userShift = link.userDoc?.shift && typeof link.userDoc.shift === 'object' ? link.userDoc.shift : null;
-
-    const counts = summarizePunchIns(punches, {
+    const counts = summarizeAttendanceStatuses(recs, {
       periodStart: period.start,
       periodEnd: period.end,
-      settings,
-      userShift,
-      halfDayLeaveSessionsByDay: halfDaySessionsByUser?.get(link.userId) || null,
     });
     result.set(empKey, counts);
   }
@@ -181,4 +219,5 @@ async function computeLateMarksForEmployees({
 module.exports = {
   resolveEmployeeUsers,
   computeLateMarksForEmployees,
+  summarizeAttendanceStatuses,
 };

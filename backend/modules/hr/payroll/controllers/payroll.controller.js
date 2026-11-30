@@ -525,39 +525,41 @@ exports.exportPayroll = async (req, res) => {
       // Leaves cell with UI breakdown details (full-day leaves & absents only; half-days are in Half Day column)
       const bd = row.leaveBreakdown || {};
       const appDays = Number(bd.approvedLeaveDays) || 0;
+      const paidDays = Number(bd.paidLeaveDays) || 0;
+      const paidHalfDays = Number(bd.paidHalfDays) || 0;
       const uninfDays = Number(bd.uninformedAbsentDays) || 0;
       const rejDays = Number(bd.rejectedLeaveAbsentDays) || 0;
       const s1 = row.halfDayLeaves?.session1 ?? 0;
       const s2 = row.halfDayLeaves?.session2 ?? 0;
       const leaveDetails = [];
-      if (appDays > 0) leaveDetails.push(`${appDays} Approved`);
+      if (paidDays > 0) leaveDetails.push(`${paidDays} Paid (No Deduction)`);
+      if (appDays > 0) leaveDetails.push(`${appDays} Unpaid Approved`);
       if (uninfDays > 0) leaveDetails.push(`${uninfDays} Absent (No Leave)`);
       if (rejDays > 0) leaveDetails.push(`${rejDays} Rejected (Still Absent)`);
       const leavesCellValue =
         leaveDetails.length > 0 ? `${row.leaves}\n${leaveDetails.join('\n')}` : row.leaves;
 
-      // Half Days cell with UI breakdown details (both approved half-day leaves and late half-days)
-      const rowLateStart = row.lateRuleWindow?.lateStartTime || lateStartTime;
-      const rowHalfDayTime = row.lateRuleWindow?.halfDayTime || halfDayTime;
+      // Half Days cell with UI breakdown details (unpaid approved half-day leaves + late half-days)
       const lateHalf = row.lateCounts?.halfDays ?? 0;
       const extraHalf = row.extraLeaveHalfDays ?? 0;
       const displayedHalfDays =
         row.totalHalfDays ??
         (lateHalf + (row.halfDayLeaves?.total ?? 0) + extraHalf);
       const halfDayDetails = [];
-      if (lateHalf > 0) halfDayDetails.push(`${lateHalf} Late (>${rowHalfDayTime})`);
+      if (lateHalf > 0) halfDayDetails.push(`${lateHalf} Late Half Day`);
       if (s1 > 0) halfDayDetails.push(`${s1} (1st Shift Leave)`);
       if (s2 > 0) halfDayDetails.push(`${s2} (2nd Shift Leave)`);
+      if (paidHalfDays > 0) halfDayDetails.push(`${paidHalfDays} Paid Half Day (No Deduction)`);
       if (extraHalf > 0) halfDayDetails.push(`${extraHalf} (0.5 Leave)`);
       const halfDaysCellValue =
         halfDayDetails.length > 0
           ? `${displayedHalfDays}\n${halfDayDetails.join('\n')}`
           : displayedHalfDays;
 
-      // Late Marks cell with UI breakdown details (flat late marks only; half-days are in Half Day column)
+      // Late Marks cell with UI breakdown details (backend Attendance status)
       const flatDays = row.lateCounts?.flatDays ?? 0;
       const lateMarkDetails = [];
-      if (flatDays > 0) lateMarkDetails.push(`${flatDays} Late (${rowLateStart}–${rowHalfDayTime})`);
+      if (flatDays > 0) lateMarkDetails.push(`${flatDays} Late`);
       const lateMarksCellValue =
         lateMarkDetails.length > 0
           ? `${flatDays}\n${lateMarkDetails.join('\n')}`

@@ -422,7 +422,7 @@ test('13. Half-day leave Session 1 (1st shift off -> works 2nd shift) & Session 
 });
 
 test('14. Employment status rule: Training/Probation -> Retention only (no PF/ESIC/PT); Permanent -> PF/ESIC/PT only (no Retention)', () => {
-  // Training or Probation -> retention auto-calculates to 5% of Total (19231 * 0.05 = 961.55 -> 962), PF/ESIC/PT/statutoryTotal are all 0
+  // Training or Probation -> retention auto-calculates to 5% of Basic Pay (20000 * 0.05 = 1000), PF/ESIC/PT/statutoryTotal are all 0
   for (const status of ['Training', 'Probation']) {
     const row = calculateRow({
       basicPay: 20000,
@@ -443,9 +443,9 @@ test('14. Employment status rule: Training/Probation -> Retention only (no PF/ES
     assert.equal(row.pt, 0);
     assert.equal(row.statutoryTotal, 0);
     assert.equal(row.finalPay, row.netPay);
-    assert.equal(row.retention, 962);
-    assert.equal(row.retentionComputed, 962);
-    assert.equal(row.bankPay, row.finalPay - 962 - 500 - 1000);
+    assert.equal(row.retention, 1000);
+    assert.equal(row.retentionComputed, 1000);
+    assert.equal(row.bankPay, row.finalPay - 1000 - 500 - 1000);
   }
 
   // Probation with manual retention override
@@ -596,13 +596,13 @@ test('16. Custom shift payroll thresholds (Imran 10:00-18:00: 10:00 on time, 10:
   assert.equal(classifyPunchIn(new Date('2026-11-02T10:35:00+05:30'), {}, { shift: { startTime: '10:00' } }), 'HALF_DAY');
 });
 
-test('17. Exact decimal payPerDay for Total & 5% of whole Total for Retention (Adesh Oct 2026 example)', () => {
+test('17. Exact decimal payPerDay for Total & 5% of Basic Pay for Retention (Adesh Oct 2026 example)', () => {
   // Basic 17000, Oct 2026 (31 days, 4 Sundays -> 27 working days), 1 flat late (300), Probation
   // payPerDay displayed = ceil(17000/26) = 654
   // total = ceil((17000/26) * 27) = ceil(17653.84615...) = 17654
   // netPay = 17654 - 300 = 17354
-  // retention = ceil(17654 * 0.05) = ceil(882.7) = 883
-  // bankPay = 17354 - 883 = 16471
+  // retention = ceil(17000 * 0.05) = 850
+  // bankPay = 17354 - 850 = 16504
   const row = calculateRow({
     basicPay: 17000,
     daysOfMonth: 31,
@@ -616,8 +616,8 @@ test('17. Exact decimal payPerDay for Total & 5% of whole Total for Retention (A
   assert.equal(row.total, 17654);
   assert.equal(row.lateDeduction, 300);
   assert.equal(row.netPay, 17354);
-  assert.equal(row.retention, 883);
-  assert.equal(row.bankPay, 16471);
+  assert.equal(row.retention, 850);
+  assert.equal(row.bankPay, 16504);
 });
 
 test('18. Separate Half Day deduction column combines approved half-day leaves + late half-days, excluding them from Leave & Late Marks', () => {

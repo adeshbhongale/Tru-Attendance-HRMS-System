@@ -1000,7 +1000,20 @@ async function upsertTravelEntitlementForLevel({
     expenseTypeCode: 'TRAVEL',
     travelModeCode: travelFields.travelModeCode,
   };
-  const existingDocs = await ExpenseEntitlement.find(matchKey).sort({ status: 1, updatedAt: -1, _id: -1 });
+  const lookupQuery = travelFields.travelModeId
+    ? {
+        companyId,
+        levelNumber,
+        gradeCode: gradeCode || '',
+        cityClass: cityClass || 'ALL',
+        expenseTypeCode: 'TRAVEL',
+        $or: [
+          { travelModeCode: travelFields.travelModeCode },
+          { travelModeId: travelFields.travelModeId },
+        ],
+      }
+    : matchKey;
+  const existingDocs = await ExpenseEntitlement.find(lookupQuery).sort({ status: 1, updatedAt: -1, _id: -1 });
   if (existingDocs.length > 0) {
     const primary = existingDocs[0];
     if (existingDocs.length > 1) {
@@ -1098,6 +1111,7 @@ async function expandZeroLevelTravelEntitlements(companyId, policyId) {
       ruleCode: ze.ruleCode || 'TRAVEL_ENTITLEMENT',
       formula: ze.formula || 'MIN(claimed, entitlement); not entitled -> excess',
     };
+    let allExpanded = true;
     for (const lvlNum of targetLevels) {
       const existingForLvl = await ExpenseEntitlement.exists({
         companyId,
@@ -1110,26 +1124,32 @@ async function expandZeroLevelTravelEntitlements(companyId, policyId) {
       });
       if (!existingForLvl) {
         const lvlDoc = levelByNum.get(lvlNum);
-        // eslint-disable-next-line no-await-in-loop
-        await upsertTravelEntitlementForLevel({
-          companyId,
-          policyId: ze.policyId || policyId || null,
-          policyVersionId: ze.policyVersionId || ze.policyId || policyId || null,
-          levelNumber: lvlNum,
-          levelRef: lvlDoc?._id || null,
-          levelName: lvlDoc?.name || `Level ${lvlNum}`,
-          gradeCode: ze.gradeCode || '',
-          gradeRef: ze.gradeRef || null,
-          cityClass: ze.cityClass || 'ALL',
-          expenseTypeRef: ze.expenseTypeRef || null,
-          status: 'active',
-          createdBy: ze.createdBy || null,
-          travelFields,
-        }).catch(() => {});
+        try {
+          // eslint-disable-next-line no-await-in-loop
+          await upsertTravelEntitlementForLevel({
+            companyId,
+            policyId: ze.policyId || policyId || null,
+            policyVersionId: ze.policyVersionId || ze.policyId || policyId || null,
+            levelNumber: lvlNum,
+            levelRef: lvlDoc?._id || null,
+            levelName: lvlDoc?.name || `Level ${lvlNum}`,
+            gradeCode: ze.gradeCode || '',
+            gradeRef: ze.gradeRef || null,
+            cityClass: ze.cityClass || 'ALL',
+            expenseTypeRef: ze.expenseTypeRef || null,
+            status: 'active',
+            createdBy: ze.createdBy || null,
+            travelFields,
+          });
+        } catch (_) {
+          allExpanded = false;
+        }
       }
     }
-    // eslint-disable-next-line no-await-in-loop
-    await ExpenseEntitlement.deleteMany({ _id: ze._id }).catch(() => {});
+    if (allExpanded) {
+      // eslint-disable-next-line no-await-in-loop
+      await ExpenseEntitlement.deleteMany({ _id: ze._id }).catch(() => {});
+    }
   }
 }
 
@@ -1701,7 +1721,6 @@ exports.listAllTravelModes = async (req, res) => {
   try {
     const companyId = await resolveTenantCompanyId(req);
     await ensureExpenseMasters(companyId);
-    await TravelMode.deleteMany({ companyId, status: 'inactive' }).catch(() => {});
     const modes = await TravelMode.find({ companyId, status: { $ne: 'inactive' } }).sort({ order: 1, name: 1 }).lean();
     res.json({ success: true, data: modes });
   } catch (err) {
@@ -1767,6 +1786,7 @@ exports.updateTravelMode = async (req, res) => {
   try {
     const mode = await TravelMode.findById(req.params.id);
     if (!mode || !(await ownsDoc(req, mode))) return res.status(404).json({ success: false, message: 'Travel mode not found' });
+    const previousCode = mode.code;
     const before = {
       subtypes: (mode.subtypes || []).map((s) => ({ _id: String(s._id), code: s.code, name: s.name, status: s.status, ratePerKm: s.ratePerKm })),
       ratePerKm: mode.ratePerKm,
@@ -1828,23 +1848,44 @@ exports.updateTravelMode = async (req, res) => {
     await mode.save();
 
     // Keep linked Level Entitlement rows synchronized with updated mode code/name and subtype list
-    const validSubtypeMap = new Map((mode.subtypes || []).map((s) => [String(s._id), s]));
-    const linkedEnts = await ExpenseEntitlement.find({ companyId: mode.companyId, travelModeId: mode._id });
+    const validSubtypeById = new Map((mode.subtypes || []).map((s) => [String(s._id), s]));
+    const validSubtypeByCode = new Map(
+      (mode.subtypes || [])
+        .filter((s) => s.code)
+        .map((s) => [String(s.code).trim().toUpperCase(), s])
+    );
+    const modeOrFilters = [{ travelModeId: mode._id }];
+    if (previousCode) modeOrFilters.push({ travelModeCode: previousCode });
+    if (mode.code && mode.code !== previousCode) modeOrFilters.push({ travelModeCode: mode.code });
+    const linkedEnts = await ExpenseEntitlement.find({
+      companyId: mode.companyId,
+      expenseTypeCode: 'TRAVEL',
+      $or: modeOrFilters,
+    });
     for (const entDoc of linkedEnts) {
+      entDoc.travelModeId = mode._id;
       entDoc.travelModeCode = mode.code;
       entDoc.travelModeName = mode.name;
       if (Array.isArray(entDoc.allowedSubtypes) && entDoc.allowedSubtypes.length > 0) {
-        entDoc.allowedSubtypes = entDoc.allowedSubtypes
-          .filter((as) => validSubtypeMap.has(String(as.subtypeId)))
-          .map((as) => {
-            const subObj = validSubtypeMap.get(String(as.subtypeId));
-            return {
-              subtypeId: subObj._id,
-              code: subObj.code,
-              name: subObj.name,
-              maxAmount: as.maxAmount === undefined ? null : as.maxAmount,
-            };
+        const seenSubIds = new Set();
+        const syncedSubs = [];
+        for (const as of entDoc.allowedSubtypes) {
+          const subObj =
+            validSubtypeById.get(String(as.subtypeId)) ||
+            validSubtypeByCode.get(String(as.code || as.subtypeCode || '').trim().toUpperCase());
+          if (!subObj) continue;
+          const sidStr = String(subObj._id);
+          if (seenSubIds.has(sidStr)) continue;
+          seenSubIds.add(sidStr);
+          syncedSubs.push({
+            subtypeId: subObj._id,
+            code: subObj.code,
+            name: subObj.name,
+            maxAmount: as.maxAmount === undefined ? null : as.maxAmount,
           });
+        }
+        entDoc.allowedSubtypes = syncedSubs;
+        entDoc.markModified('allowedSubtypes');
       }
       // eslint-disable-next-line no-await-in-loop
       await entDoc.save().catch(() => {});

@@ -310,53 +310,55 @@ const ExpenseManagement = () => {
   };
 
   const loadTravelModes = async (config) => {
-    try {
-      const res = await api.get('/expense/travel-modes/all', config);
-      const rawModes = Array.isArray(res.data?.data) ? res.data.data.filter(belongsToActiveCompany) : [];
-      const hasSplitVehicleModes = rawModes.some((m) =>
-        ['TWO_WHEELER_PETROL', 'TWO_WHEELER_EV', 'FOUR_WHEELER_PETROL', 'FOUR_WHEELER_EV'].includes(String(m?.code || '').toUpperCase())
-      );
-      const seenModeCodes = new Set();
-      const dedupedModes = [];
-      for (const m of rawModes) {
-        if (!m) continue;
-        const mCode = String(m.code || m._id || '').trim().toUpperCase();
-        if (!mCode || seenModeCodes.has(mCode)) continue;
-        if (mCode === 'OWN_VEHICLE' || mCode === 'COMPANY_VEHICLE') continue;
-        if (hasSplitVehicleModes && (mCode === 'TWO_WHEELER' || mCode === 'FOUR_WHEELER')) continue;
-        seenModeCodes.add(mCode);
-        const seenSubCodes = new Set();
-        const uniqueSubs = (Array.isArray(m.subtypes) ? m.subtypes : []).filter((s) => {
-          const sCode = String(s?.code || s?._id || '').trim().toUpperCase();
-          if (!sCode || seenSubCodes.has(sCode)) return false;
-          seenSubCodes.add(sCode);
-          return true;
-        });
-        dedupedModes.push({ ...m, subtypes: uniqueSubs });
-      }
-      setTravelModes(dedupedModes);
-    } catch (_) { }
+    const res = await api.get('/expense/travel-modes/all', config);
+    const rawModes = Array.isArray(res.data?.data) ? res.data.data.filter(belongsToActiveCompany) : [];
+    const hasSplitVehicleModes = rawModes.some((m) =>
+      ['TWO_WHEELER_PETROL', 'TWO_WHEELER_EV', 'FOUR_WHEELER_PETROL', 'FOUR_WHEELER_EV'].includes(String(m?.code || '').toUpperCase())
+    );
+    const seenModeCodes = new Set();
+    const dedupedModes = [];
+    for (const m of rawModes) {
+      if (!m) continue;
+      const mCode = String(m.code || m._id || '').trim().toUpperCase();
+      if (!mCode || seenModeCodes.has(mCode)) continue;
+      if (mCode === 'OWN_VEHICLE' || mCode === 'COMPANY_VEHICLE') continue;
+      if (hasSplitVehicleModes && (mCode === 'TWO_WHEELER' || mCode === 'FOUR_WHEELER')) continue;
+      seenModeCodes.add(mCode);
+      const seenSubCodes = new Set();
+      const uniqueSubs = (Array.isArray(m.subtypes) ? m.subtypes : []).filter((s) => {
+        const sCode = String(s?.code || s?._id || '').trim().toUpperCase();
+        if (!sCode || seenSubCodes.has(sCode)) return false;
+        seenSubCodes.add(sCode);
+        return true;
+      });
+      dedupedModes.push({ ...m, subtypes: uniqueSubs });
+    }
+    setTravelModes(dedupedModes);
   };
 
   const loadEntitlements = async (config) => {
-    try {
-      const [entRes, lvlRes, grdRes] = await Promise.all([
-        api.get('/expense/entitlements/all', config),
-        api.get('/expense/levels', config).catch(() => ({ data: { data: [], designations: [], employeeDesignations: [] } })),
-        api.get('/expense/grades', config).catch(() => ({ data: { data: [] } })),
-      ]);
-      setEntitlements(Array.isArray(entRes?.data?.data) ? entRes.data.data.filter(belongsToActiveCompany) : []);
-      setLevels(Array.isArray(lvlRes?.data?.data) ? lvlRes.data.data.filter(belongsToActiveCompany) : []);
-      setDesignations(Array.isArray(lvlRes?.data?.designations) ? lvlRes.data.designations.filter(belongsToActiveCompany) : []);
-      setEmployeeDesignations(Array.isArray(lvlRes?.data?.employeeDesignations) ? lvlRes.data.employeeDesignations : []);
-      setGrades(Array.isArray(grdRes?.data?.data) ? grdRes.data.data.filter(belongsToActiveCompany) : []);
-    } catch (_) { }
+    const [entRes, lvlRes, grdRes] = await Promise.all([
+      api.get('/expense/entitlements/all', config),
+      api.get('/expense/levels', config).catch(() => ({ data: { data: [], designations: [], employeeDesignations: [] } })),
+      api.get('/expense/grades', config).catch(() => ({ data: { data: [] } })),
+    ]);
+    setEntitlements(Array.isArray(entRes?.data?.data) ? entRes.data.data.filter(belongsToActiveCompany) : []);
+    setLevels(Array.isArray(lvlRes?.data?.data) ? lvlRes.data.data.filter(belongsToActiveCompany) : []);
+    setDesignations(Array.isArray(lvlRes?.data?.designations) ? lvlRes.data.designations.filter(belongsToActiveCompany) : []);
+    setEmployeeDesignations(Array.isArray(lvlRes?.data?.employeeDesignations) ? lvlRes.data.employeeDesignations : []);
+    setGrades(Array.isArray(grdRes?.data?.data) ? grdRes.data.data.filter(belongsToActiveCompany) : []);
   };
 
   const loadData = useCallback(async (targetCompId = effectiveCompanyId, tabToLoad = activeTab, force = true) => {
     const tabKey = `${targetCompId}_${tabToLoad}`;
     if (!force && loadedTabsRef.current.has(tabKey)) {
       return;
+    }
+
+    // Any forced reload on another tab (add/edit/delete in Policies, Types, Cities, Travel Modes, Pay Limits)
+    // invalidates the cached Level Entitlements tab so switching back always reflects fresh DB state.
+    if (force && tabToLoad !== 'entitlements') {
+      loadedTabsRef.current.delete(`${targetCompId}_entitlements`);
     }
 
     try {
@@ -383,11 +385,14 @@ const ExpenseManagement = () => {
 
       loadedTabsRef.current.add(tabKey);
     } catch (err) {
+      loadedTabsRef.current.delete(tabKey);
       toast.error(err?.response?.data?.message || 'Failed to load expense configuration');
     } finally {
       setLoading(false);
     }
   }, [effectiveCompanyId, activeTab, policies.length, types.length, cities.length, belongsToActiveCompany]);
+
+  const prevTabRef = useRef(activeTab);
 
   useEffect(() => {
     if (isSuperAdmin) {
@@ -403,10 +408,13 @@ const ExpenseManagement = () => {
     setDesignations([]);
     setEmployeeDesignations([]);
     setGrades([]);
+    prevTabRef.current = activeTab;
     loadData(effectiveCompanyId, activeTab, true);
   }, [effectiveCompanyId]);
 
   useEffect(() => {
+    if (prevTabRef.current === activeTab) return;
+    prevTabRef.current = activeTab;
     loadData(effectiveCompanyId, activeTab, false);
   }, [activeTab]);
 
@@ -785,6 +793,7 @@ const ExpenseManagement = () => {
       const ruleLabel = field === 'payLimitEnabled' ? 'Pay Limit Rule' : 'CFO 2nd Approval';
       toast.success(`${ruleLabel} turned ${nextVal ? 'ON' : 'OFF'} for ${t.name || t.code}`);
       const cfg = getReqConfig(effectiveCompanyId);
+      loadedTabsRef.current.delete(`${effectiveCompanyId}_entitlements`);
       await Promise.all([loadTypes(cfg), loadPolicies(cfg)]);
     } catch (err) {
       toast.error(err.response?.data?.message || 'Failed to update claim type rule');
@@ -1370,12 +1379,20 @@ const ExpenseManagement = () => {
       }
     }
 
+    let savedAny = false;
     try {
       setSaving(true);
       const lvlNum = Number(travelEntForm.levelNumber) || 0;
       const targetLevels = distinctLevelNumbers.filter(n => Number(n) > 0);
       const activePol = policies.find(p => p.status === 'active');
       const editingDoc = travelEntModal.editing;
+      const sameEditScope = Boolean(
+        editingDoc &&
+        lvlNum > 0 &&
+        Number(editingDoc.levelNumber) === lvlNum &&
+        String(editingDoc.cityClass || 'ALL').toUpperCase() === String(travelEntForm.cityClass || 'ALL').toUpperCase() &&
+        String(editingDoc.gradeCode || '').toLowerCase().trim() === String(travelEntForm.gradeCode || '').toLowerCase().trim()
+      );
       let updatedEditingDoc = false;
 
       for (let i = 0; i < chosenModes.length; i++) {
@@ -1386,7 +1403,11 @@ const ExpenseManagement = () => {
         const allowedSubtypes = hasSubtypes
           ? modeSubtypes
             .filter(s => travelEntForm.selected?.[String(s._id)]?.checked)
-            .map(s => ({ subtypeId: s._id, maxAmount: parseMax(travelEntForm.selected?.[String(s._id)]?.maxAmount) }))
+            .map(s => ({
+              subtypeId: s._id,
+              code: s.code,
+              maxAmount: parseMax(travelEntForm.selected?.[String(s._id)]?.maxAmount),
+            }))
           : [];
         const modeMaxRaw = travelEntForm.selectedModes?.[mKey]?.maxAmount !== undefined
           ? travelEntForm.selectedModes[mKey].maxAmount
@@ -1401,14 +1422,14 @@ const ExpenseManagement = () => {
           travelModeId: mode._id,
           allowedSubtypes,
           maxAmount: hasSubtypes ? null : parseMax(modeMaxRaw),
-          status: travelEntForm.status || 'active',
+          status: 'active',
           policyId: editingDoc?.policyId || activePol?._id || null,
         };
         const matchesEditingMode = editingDoc && (
           String(editingDoc.travelModeId) === mKey ||
           String(editingDoc.travelModeCode || '').toUpperCase() === String(mode.code || '').toUpperCase()
         );
-        if (editingDoc && lvlNum > 0 && (matchesEditingMode || (!updatedEditingDoc && i === 0 && !chosenModes.some(cm =>
+        if (sameEditScope && (matchesEditingMode || (!updatedEditingDoc && i === 0 && !chosenModes.some(cm =>
           String(cm._id) === String(editingDoc.travelModeId) ||
           String(cm.code || '').toUpperCase() === String(editingDoc.travelModeCode || '').toUpperCase()
         )))) {
@@ -1417,6 +1438,7 @@ const ExpenseManagement = () => {
         } else {
           await api.post('/expense/entitlements', payload, getReqConfig(effectiveCompanyId));
         }
+        savedAny = true;
       }
       toast.success(
         lvlNum === 0
@@ -1429,6 +1451,9 @@ const ExpenseManagement = () => {
       await loadData(effectiveCompanyId, 'entitlements', true);
     } catch (err) {
       toast.error(err.response?.data?.message || 'Failed to save travel entitlement');
+      if (savedAny) {
+        await loadData(effectiveCompanyId, 'entitlements', true);
+      }
     } finally {
       setSaving(false);
     }

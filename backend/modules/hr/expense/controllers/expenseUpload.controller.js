@@ -5,12 +5,12 @@ const { getActivePolicy } = require('../services/policyEngine');
 const { resolvePolicyConfig } = require('../services/claimRules');
 const access = require('../services/expenseAccess');
 
-// Hard ceiling; the per-company limit (receiptRules.maxFileSizeMb) is enforced below.
-const HARD_LIMIT_MB = 25;
+const MAX_FILE_SIZE_MB = 15;
+const MAX_FILE_SIZE_BYTES = MAX_FILE_SIZE_MB * 1024 * 1024;
 
 const upload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: HARD_LIMIT_MB * 1024 * 1024, files: 1 },
+  limits: { fileSize: MAX_FILE_SIZE_BYTES, files: 1 },
   fileFilter: (req, file, cb) => {
     // Allow images, PDFs, ODF, and all supporting document types
     cb(null, true);
@@ -26,7 +26,11 @@ exports.uploadMiddleware = (req, res, next) => {
   upload.single('file')(req, res, (err) => {
     if (!err) return next();
     if (err.code === 'LIMIT_FILE_SIZE') {
-      return res.status(413).json({ success: false, code: 'FILE_TOO_LARGE', message: `File is too large. Maximum allowed size is ${HARD_LIMIT_MB} MB.` });
+      return res.status(413).json({
+        success: false,
+        code: 'FILE_TOO_LARGE',
+        message: `File is too large. Maximum allowed size is ${MAX_FILE_SIZE_MB} MB.`,
+      });
     }
     if (req.body && (req.body.image || req.body.base64 || req.body.file)) {
       return next();
@@ -61,6 +65,50 @@ async function receiptRulesFor(req) {
 }
 
 /**
+ * Live-photo geo-tag sent by the mobile claim form ({ latitude, longitude, accuracy, address, capturedAt }).
+ * Accepts an object (JSON body) or a JSON string (multipart field). Returns null when invalid.
+ */
+function parseGeoTag(raw) {
+  let g = raw;
+  if (typeof g === 'string') {
+    try { g = JSON.parse(g); } catch (_) { return null; }
+  }
+  if (!g || typeof g !== 'object') return null;
+  const latitude = Number(g.latitude);
+  const longitude = Number(g.longitude);
+  if (!Number.isFinite(latitude) || !Number.isFinite(longitude) || Math.abs(latitude) > 90 || Math.abs(longitude) > 180) return null;
+  const capturedAt = g.capturedAt && !Number.isNaN(new Date(g.capturedAt).getTime()) ? new Date(g.capturedAt) : new Date();
+  const accuracy = Number.isFinite(Number(g.accuracy)) ? Math.round(Number(g.accuracy)) : null;
+  const address = String(g.address || '').replace(/[%$\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 160);
+  return { latitude, longitude, accuracy, address, capturedAt };
+}
+
+/** Cloudinary text overlay that burns the geo-tag (lat/long, address, date-time) onto the photo. */
+function geoTagOverlay(geo) {
+  const when = geo.capturedAt.toLocaleString('en-IN', {
+    timeZone: 'Asia/Kolkata', day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit', hour12: true,
+  });
+  const lines = [`Lat ${geo.latitude.toFixed(6)}  Long ${geo.longitude.toFixed(6)}${geo.accuracy !== null ? `  (Acc ${geo.accuracy}m)` : ''}`];
+  // Wrap the address into at most 2 short lines
+  const addrLines = [];
+  let cur = '';
+  for (const w of (geo.address ? geo.address.split(' ') : [])) {
+    if (cur && (cur.length + 1 + w.length) > 60) { addrLines.push(cur); cur = w; } else cur = cur ? `${cur} ${w}` : w;
+  }
+  if (cur) addrLines.push(cur);
+  lines.push(...addrLines.slice(0, 2).map((l) => l.slice(0, 64)));
+  lines.push(`${when} IST`);
+  return [{
+    overlay: { font_family: 'Arial', font_size: 26, font_weight: 'bold', text: lines.join('\n') },
+    color: '#FFFFFF',
+    background: 'rgb:00000099',
+    gravity: 'south_west',
+    x: 12,
+    y: 12,
+  }];
+}
+
+/**
  * POST /api/expense/uploads — multipart proof document upload (field: file)
  * Validates the company's allowed types / size and the real file signature.
  */
@@ -76,9 +124,12 @@ exports.uploadProofFile = async (req, res) => {
     }
 
     const rules = await receiptRulesFor(req);
-    const maxBytes = Math.min(HARD_LIMIT_MB, Number(rules.maxFileSizeMb) || 10) * 1024 * 1024;
-    if (req.file.size > maxBytes) {
-      return res.status(413).json({ success: false, code: 'FILE_TOO_LARGE', message: `"${req.file.originalname}" is too large. Maximum allowed size is ${Math.round(maxBytes / 1048576)} MB.` });
+    if (req.file.size > MAX_FILE_SIZE_BYTES) {
+      return res.status(413).json({
+        success: false,
+        code: 'FILE_TOO_LARGE',
+        message: `"${req.file.originalname}" is too large. Maximum allowed size is ${MAX_FILE_SIZE_MB} MB.`,
+      });
     }
 
     let realType = sniffMime(req.file.buffer);
@@ -99,11 +150,13 @@ exports.uploadProofFile = async (req, res) => {
     const originalName = path.extname(baseName) ? baseName : `${baseName}${ext}`;
     const isNonImage = !realType.startsWith('image/');
     const folder = `expense/${req.tenant?.companyId || 'company'}`;
+    const geoTag = isNonImage ? null : parseGeoTag(req.body?.geoTag);
     const result = await uploadToCloudinary(req.file.buffer, folder, {
       originalName,
       ext,
       forceCloudinary: true,
       resource_type: isNonImage ? 'raw' : 'image',
+      ...(geoTag ? { extraTransformations: geoTagOverlay(geoTag) } : {}),
     });
 
     const data = {
@@ -112,6 +165,7 @@ exports.uploadProofFile = async (req, res) => {
       size: req.file.size,
       name: originalName,
       type: realType,
+      ...(geoTag ? { geoTag } : {}),
     };
     access.audit({ req, action: 'RECEIPT_UPLOADED', claim: null, description: `Receipt uploaded: ${originalName}`, metadata: { ...data, purpose: req.body?.purpose || 'receipt' } }).catch(() => {});
     res.json({ success: true, data });
@@ -135,8 +189,22 @@ exports.uploadProofBase64 = async (req, res) => {
     if (!rawImage) {
       return res.status(400).json({ success: false, message: 'No image base64 data provided.' });
     }
+    const b64Payload = String(rawImage).replace(/^data:[^;]+;base64,/i, '').replace(/\s+/g, '');
+    const padding = b64Payload.endsWith('==') ? 2 : (b64Payload.endsWith('=') ? 1 : 0);
+    const decodedBytes = Math.floor((b64Payload.length * 3) / 4) - padding;
+    if (decodedBytes > MAX_FILE_SIZE_BYTES) {
+      return res.status(413).json({
+        success: false,
+        code: 'FILE_TOO_LARGE',
+        message: `"${name}" is too large. Maximum allowed size is ${MAX_FILE_SIZE_MB} MB.`,
+      });
+    }
     const folder = `expense/${req.tenant?.companyId || 'company'}`;
-    const result = await uploadToCloudinary(rawImage, folder, { forceCloudinary: true });
+    const geoTag = parseGeoTag(req.body?.geoTag);
+    const result = await uploadToCloudinary(rawImage, folder, {
+      forceCloudinary: true,
+      ...(geoTag ? { extraTransformations: geoTagOverlay(geoTag) } : {}),
+    });
     res.json({
       success: true,
       data: {
@@ -145,6 +213,7 @@ exports.uploadProofBase64 = async (req, res) => {
         size: null,
         name: (name || 'proof').replace(/\.[^/.]+$/, '') + '.webp',
         type: 'image/webp',
+        ...(geoTag ? { geoTag } : {}),
       },
     });
   } catch (error) {

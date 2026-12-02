@@ -5,8 +5,7 @@ const Notification = require('../../../models/Notification');
 const ActivityLog = require('../models/ActivityLog');
 const { createAuditLog } = require('../../../middleware/audit.middleware');
 const { emitToUser } = require('../../../config/socket');
-const ExcelJS = require('exceljs');
-const PDFDocument = require('pdfkit');
+
 
 // GET /api/receiving/internal
 const getInternalReceipts = async (req, res) => {
@@ -289,6 +288,7 @@ const exportReceiptToExcel = async (req, res) => {
       }
     }
 
+    const ExcelJS = require('exceljs'); // lazy: keep out of RAM until an export runs
     const workbook = new ExcelJS.Workbook();
     workbook.creator = 'Inventory Management System';
     workbook.created = new Date();
@@ -473,6 +473,7 @@ const exportReceiptToPDF = async (req, res) => {
       }
     }
 
+    const PDFDocument = require('pdfkit'); // lazy: keep out of RAM until an export runs
     const doc = new PDFDocument({ margin: 50 });
     res.setHeader('Content-Type', 'application/pdf');
     res.setHeader('Content-Disposition', `attachment; filename=Receipt_${isInternal ? receipt.transaction?.transactionId : receipt.receiptId}_${new Date().toISOString().slice(0, 10)}.pdf`);

@@ -14,7 +14,7 @@ const { ensureExpenseMasters, ensureEntitlementIndexes } = require('../services/
 const { getActivePolicy, resolveCityClass, getExpenseTypes } = require('../services/policyEngine');
 
 const access = require('../services/expenseAccess');
-const { parseRelativeStayPercent } = require('../services/claimRules');
+const { parseRelativeStayPercent, resolvePolicyConfig } = require('../services/claimRules');
 
 // Trusted company: tenant middleware value (only global users may pick another company).
 const resolveTenantCompanyId = async (req) => {
@@ -41,10 +41,23 @@ const num = (v, min, max, d) => {
 };
 
 /** Whitelisted + range-checked Super Admin claim settings. */
-function sanitizePolicyRules(body) {
+function sanitizePolicyRules(body, existingClaimRules = null, isSuperAdmin = false) {
   const out = {};
   if (body.claimRules && typeof body.claimRules === 'object') {
     const c = body.claimRules;
+    const prev = existingClaimRules || {};
+    let normalClaimMaxPastDays = prev.normalClaimMaxPastDays !== undefined ? prev.normalClaimMaxPastDays : 2;
+    if (c.normalClaimMaxPastDays === null || c.normalClaimMaxPastDays === '') {
+      normalClaimMaxPastDays = null;
+    } else if (c.normalClaimMaxPastDays !== undefined) {
+      const parsed = Number(c.normalClaimMaxPastDays);
+      if (Number.isInteger(parsed) && parsed >= 0 && parsed <= 365) {
+        normalClaimMaxPastDays = parsed;
+      }
+    }
+    const claimsEnabled = isSuperAdmin && c.claimsEnabled !== undefined
+      ? Boolean(c.claimsEnabled)
+      : (prev.claimsEnabled !== false);
     out.claimRules = {
       remarkMinLength: num(c.remarkMinLength, 0, 200, 5),
       remarkMaxLength: num(c.remarkMaxLength, 20, 2000, 500),
@@ -52,6 +65,8 @@ function sanitizePolicyRules(body) {
       allowFutureDates: !!c.allowFutureDates,
       maxLodgingNights: num(c.maxLodgingNights, 1, 365, 30),
       deadlineOverrideAllowed: c.deadlineOverrideAllowed !== false,
+      claimsEnabled,
+      normalClaimMaxPastDays,
     };
   }
   if (body.receiptRules && typeof body.receiptRules === 'object') {
@@ -60,8 +75,6 @@ function sanitizePolicyRules(body) {
     const mimes = Array.isArray(r.allowedMimeTypes) ? r.allowedMimeTypes.filter((m) => allowedTypes.includes(m)) : [];
     out.receiptRules = {
       required: r.required !== false,
-      maxFiles: num(r.maxFiles, 1, 30, 10),
-      maxFileSizeMb: num(r.maxFileSizeMb, 1, 25, 10),
       allowedMimeTypes: mimes.length ? mimes : allowedTypes,
     };
   }
@@ -358,6 +371,7 @@ exports.getActivePolicy = async (req, res) => {
     const policy = await getActivePolicy(companyId) || await ensureExpenseMasters(companyId);
     if (!policy) return res.status(404).json({ success: false, message: 'No active policy configured.' });
     const polObj = policy.toObject ? policy.toObject() : { ...policy };
+    polObj.claimRules = resolvePolicyConfig(polObj).claimRules;
     try {
       const uid = req.user?._id || req.user?.id;
       let effectiveUser = req.user;
@@ -376,6 +390,112 @@ exports.getActivePolicy = async (req, res) => {
       // Non-fatal
     }
     res.json({ success: true, data: polObj });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+/**
+ * GET /api/expense/claim-control
+ * Returns Super Admin claim application toggle (ON/OFF) and Normal Claim max past days limit.
+ */
+exports.getClaimControl = async (req, res) => {
+  try {
+    const companyId = await resolveTenantCompanyId(req);
+    if (!companyId) return res.status(400).json({ success: false, message: 'Company context missing.' });
+    const policy = (await getActivePolicy(companyId)) || (await ensureExpenseMasters(companyId));
+    const resolved = resolvePolicyConfig(policy).claimRules;
+    res.json({
+      success: true,
+      companyId: String(companyId),
+      data: {
+        claimsEnabled: resolved.claimsEnabled !== false,
+        normalClaimMaxPastDays: resolved.normalClaimMaxPastDays,
+      },
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+/**
+ * PUT /api/expense/claim-control (Super Admin ONLY)
+ * Body: { claimsEnabled?: boolean, normalClaimMaxPastDays?: number | null | '' }
+ */
+exports.updateClaimControl = async (req, res) => {
+  try {
+    if (!access.isSuperAdmin(req.user)) {
+      return res.status(403).json({ success: false, message: 'Only Super Admin can update claim controls.' });
+    }
+    const companyId = await resolveTenantCompanyId(req);
+    if (!companyId) return res.status(422).json({ success: false, message: 'Please select a company.' });
+    await ensureExpenseMasters(companyId);
+
+    const policy =
+      (await ExpensePolicy.findOne({ companyId, status: 'active' }).sort({ effectiveFrom: -1, createdAt: -1 })) ||
+      (await ExpensePolicy.findOne({ companyId }).sort({ createdAt: -1 }));
+    if (!policy) return res.status(404).json({ success: false, message: 'No expense policy found for this company.' });
+
+    const current = resolvePolicyConfig(policy).claimRules;
+    let nextEnabled = current.claimsEnabled !== false;
+    let nextMaxPastDays = current.normalClaimMaxPastDays;
+
+    if (req.body?.claimsEnabled !== undefined) {
+      if (typeof req.body.claimsEnabled !== 'boolean') {
+        return res.status(400).json({ success: false, message: 'claimsEnabled must be true or false.' });
+      }
+      nextEnabled = req.body.claimsEnabled;
+    }
+
+    if (req.body?.normalClaimMaxPastDays !== undefined) {
+      const raw = req.body.normalClaimMaxPastDays;
+      if (raw === null || raw === '') {
+        nextMaxPastDays = null;
+      } else {
+        const strVal = String(raw).trim();
+        if (!/^\d+$/.test(strVal)) {
+          return res.status(400).json({ success: false, message: 'Normal claim date limit must be a whole number of days (0 to 365) or left blank for no limit.' });
+        }
+        const parsed = Number(strVal);
+        if (!Number.isInteger(parsed) || parsed < 0 || parsed > 365) {
+          return res.status(400).json({ success: false, message: 'Normal claim date limit must be between 0 and 365 days.' });
+        }
+        nextMaxPastDays = parsed;
+      }
+    }
+
+    const before = {
+      claimsEnabled: current.claimsEnabled !== false,
+      normalClaimMaxPastDays: current.normalClaimMaxPastDays,
+    };
+
+    policy.claimRules = {
+      ...current,
+      claimsEnabled: nextEnabled,
+      normalClaimMaxPastDays: nextMaxPastDays,
+    };
+    policy.markModified('claimRules');
+    await policy.save();
+
+    await access.audit({
+      req,
+      action: 'CLAIM_CONTROL_UPDATED',
+      entity: 'ExpensePolicy',
+      entityId: String(policy._id),
+      claim: { companyId },
+      description: `Super Admin updated claim controls: Claims ${nextEnabled ? 'ON' : 'OFF'}, Normal claim date limit ${nextMaxPastDays === null ? 'No limit' : `${nextMaxPastDays} day(s)`}.`,
+      before,
+      after: { claimsEnabled: nextEnabled, normalClaimMaxPastDays: nextMaxPastDays },
+    });
+
+    res.json({
+      success: true,
+      companyId: String(companyId),
+      data: {
+        claimsEnabled: nextEnabled,
+        normalClaimMaxPastDays: nextMaxPastDays,
+      },
+    });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
   }
@@ -427,7 +547,7 @@ exports.createPolicy = async (req, res) => {
       localTravelFoodAllowed: body.localTravelFoodAllowed,
       deadlineRules: body.deadlineRules || [],
       sharedLodgingConfig: body.sharedLodgingConfig,
-      ...sanitizePolicyRules(body),
+      ...sanitizePolicyRules(body, null, access.isSuperAdmin(req.user)),
       createdBy: req.user?._id || null,
     });
     if (body.payLimitConfig || body.cfoApprovalConfig) {
@@ -455,7 +575,7 @@ exports.updatePolicy = async (req, res) => {
     allowed.forEach(k => {
       if (req.body[k] !== undefined) policy[k] = req.body[k];
     });
-    Object.assign(policy, sanitizePolicyRules(req.body || {}));
+    Object.assign(policy, sanitizePolicyRules(req.body || {}, policy.claimRules, access.isSuperAdmin(req.user)));
     // Lodging Policy — Stay with Relative (strictly validated, never clamped)
     let relativeStayChange = null;
     if (req.body.relativeStayPercent !== undefined) {
@@ -880,9 +1000,26 @@ async function upsertTravelEntitlementForLevel({
     expenseTypeCode: 'TRAVEL',
     travelModeCode: travelFields.travelModeCode,
   };
-  const existingDocs = await ExpenseEntitlement.find(matchKey).sort({ updatedAt: -1 });
+  const lookupQuery = travelFields.travelModeId
+    ? {
+        companyId,
+        levelNumber,
+        gradeCode: gradeCode || '',
+        cityClass: cityClass || 'ALL',
+        expenseTypeCode: 'TRAVEL',
+        $or: [
+          { travelModeCode: travelFields.travelModeCode },
+          { travelModeId: travelFields.travelModeId },
+        ],
+      }
+    : matchKey;
+  const existingDocs = await ExpenseEntitlement.find(lookupQuery).sort({ status: 1, updatedAt: -1, _id: -1 });
   if (existingDocs.length > 0) {
     const primary = existingDocs[0];
+    if (existingDocs.length > 1) {
+      const extraIds = existingDocs.slice(1).map((d) => d._id);
+      await ExpenseEntitlement.deleteMany({ _id: { $in: extraIds } }).catch(() => {});
+    }
     primary.company = companyId;
     if (policyId) primary.policyId = policyId;
     if (policyVersionId || policyId) primary.policyVersionId = policyVersionId || policyId;
@@ -896,10 +1033,17 @@ async function upsertTravelEntitlementForLevel({
     if (expenseTypeRef) primary.expenseTypeRef = expenseTypeRef;
     primary.status = status || 'active';
     Object.assign(primary, travelFields);
-    await primary.save();
-    if (existingDocs.length > 1) {
-      const extraIds = existingDocs.slice(1).map((d) => d._id);
-      await ExpenseEntitlement.deleteMany({ _id: { $in: extraIds } }).catch(() => {});
+    primary.markModified('allowedSubtypes');
+    try {
+      await primary.save();
+    } catch (saveErr) {
+      if (saveErr && (saveErr.code === 11000 || /E11000|uniq_entitlement_key/i.test(String(saveErr.message)))) {
+        await ensureEntitlementIndexes(true);
+        await ExpenseEntitlement.collection.dropIndex('uniq_entitlement_key').catch(() => {});
+        await primary.save();
+      } else {
+        throw saveErr;
+      }
     }
     return primary;
   }
@@ -967,6 +1111,7 @@ async function expandZeroLevelTravelEntitlements(companyId, policyId) {
       ruleCode: ze.ruleCode || 'TRAVEL_ENTITLEMENT',
       formula: ze.formula || 'MIN(claimed, entitlement); not entitled -> excess',
     };
+    let allExpanded = true;
     for (const lvlNum of targetLevels) {
       const existingForLvl = await ExpenseEntitlement.exists({
         companyId,
@@ -979,26 +1124,32 @@ async function expandZeroLevelTravelEntitlements(companyId, policyId) {
       });
       if (!existingForLvl) {
         const lvlDoc = levelByNum.get(lvlNum);
-        // eslint-disable-next-line no-await-in-loop
-        await upsertTravelEntitlementForLevel({
-          companyId,
-          policyId: ze.policyId || policyId || null,
-          policyVersionId: ze.policyVersionId || ze.policyId || policyId || null,
-          levelNumber: lvlNum,
-          levelRef: lvlDoc?._id || null,
-          levelName: lvlDoc?.name || `Level ${lvlNum}`,
-          gradeCode: ze.gradeCode || '',
-          gradeRef: ze.gradeRef || null,
-          cityClass: ze.cityClass || 'ALL',
-          expenseTypeRef: ze.expenseTypeRef || null,
-          status: 'active',
-          createdBy: ze.createdBy || null,
-          travelFields,
-        }).catch(() => {});
+        try {
+          // eslint-disable-next-line no-await-in-loop
+          await upsertTravelEntitlementForLevel({
+            companyId,
+            policyId: ze.policyId || policyId || null,
+            policyVersionId: ze.policyVersionId || ze.policyId || policyId || null,
+            levelNumber: lvlNum,
+            levelRef: lvlDoc?._id || null,
+            levelName: lvlDoc?.name || `Level ${lvlNum}`,
+            gradeCode: ze.gradeCode || '',
+            gradeRef: ze.gradeRef || null,
+            cityClass: ze.cityClass || 'ALL',
+            expenseTypeRef: ze.expenseTypeRef || null,
+            status: 'active',
+            createdBy: ze.createdBy || null,
+            travelFields,
+          });
+        } catch (_) {
+          allExpanded = false;
+        }
       }
     }
-    // eslint-disable-next-line no-await-in-loop
-    await ExpenseEntitlement.deleteMany({ _id: ze._id }).catch(() => {});
+    if (allExpanded) {
+      // eslint-disable-next-line no-await-in-loop
+      await ExpenseEntitlement.deleteMany({ _id: ze._id }).catch(() => {});
+    }
   }
 }
 
@@ -1111,8 +1262,13 @@ exports.createEntitlement = async (req, res) => {
       || (!isTravelRow && (body.amount === undefined || body.amount === null))) {
       return res.status(400).json({ success: false, message: 'levelNumber, expenseTypeCode, cityClass and amount are required.' });
     }
-    const policy = await getActivePolicy(companyId);
-    const policyId = body.policyId || (policy && policy._id) || null;
+    const policy = (await getActivePolicy(companyId)) || (await ensureExpenseMasters(companyId));
+    let policyId = null;
+    if (body.policyId && mongoose.Types.ObjectId.isValid(String(body.policyId))) {
+      const ownedPol = await ExpensePolicy.findOne({ _id: body.policyId, companyId }).select('_id').lean();
+      if (ownedPol) policyId = ownedPol._id;
+    }
+    if (!policyId && policy) policyId = policy._id;
     const levelNumber = Number(body.levelNumber);
     if (!Number.isInteger(levelNumber) || levelNumber < 0 || (levelNumber === 0 && !isTravelRow)) {
       return res.status(400).json({ success: false, message: 'Invalid level.' });
@@ -1146,22 +1302,6 @@ exports.createEntitlement = async (req, res) => {
         Array.isArray(body.targetLevels) ? body.targetLevels : []
       );
       const levelsToApply = levelNumber === 0 ? allCompanyLevels : [levelNumber];
-
-      if (Array.isArray(body.removeModeCodes) && body.removeModeCodes.length > 0) {
-        const cleanRemoveCodes = body.removeModeCodes
-          .map((c) => String(c || '').trim().toUpperCase())
-          .filter(Boolean);
-        if (cleanRemoveCodes.length > 0) {
-          await ExpenseEntitlement.deleteMany({
-            companyId,
-            levelNumber: { $in: [...levelsToApply, 0] },
-            gradeCode,
-            cityClass,
-            expenseTypeCode: 'TRAVEL',
-            travelModeCode: { $in: cleanRemoveCodes },
-          }).catch(() => {});
-        }
-      }
 
       // Remove any legacy levelNumber: 0 row for this travel mode so no separate "All Levels" section exists
       await ExpenseEntitlement.deleteMany({
@@ -1377,7 +1517,10 @@ exports.updateEntitlement = async (req, res) => {
         if (body.formula !== undefined) existing.formula = body.formula;
         if (body.ruleCode !== undefined) existing.ruleCode = body.ruleCode;
         if (body.status !== undefined) existing.status = body.status;
-        if (travel) Object.assign(existing, travel.fields);
+        if (travel) {
+          Object.assign(existing, travel.fields);
+          existing.markModified('allowedSubtypes');
+        }
         await existing.save();
         await ExpenseEntitlement.findByIdAndDelete(ent._id);
         return res.json({ success: true, data: existing });
@@ -1420,8 +1563,14 @@ exports.updateEntitlement = async (req, res) => {
     if (body.formula !== undefined) ent.formula = body.formula;
     if (body.ruleCode !== undefined) ent.ruleCode = body.ruleCode;
     if (body.status !== undefined) ent.status = body.status;
-    if (body.policyId !== undefined) ent.policyId = body.policyId;
-    if (travel) Object.assign(ent, travel.fields);
+    if (body.policyId && mongoose.Types.ObjectId.isValid(String(body.policyId))) {
+      const ownedPol = await ExpensePolicy.findOne({ _id: body.policyId, companyId }).select('_id').lean();
+      if (ownedPol) ent.policyId = ownedPol._id;
+    }
+    if (travel) {
+      Object.assign(ent, travel.fields);
+      ent.markModified('allowedSubtypes');
+    }
 
     try {
       await ent.save();
@@ -1511,7 +1660,16 @@ exports.employeeOptions = async (req, res) => {
       .limit(Math.min(1000, parseInt(req.query.limit) || 500))
       .lean();
 
-    const data = employees.map(e => ({
+    // Mobile claim form: hide Board of Directors (BOD level / designation) from the accompany picker.
+    // The requesting user is always kept so their own claim details still resolve.
+    const isMobile = String(req.headers['x-client-platform'] || '').toLowerCase() === 'mobile';
+    const BOD_RE = /^\s*bod\s*$|board\s+of\s+directors?/i;
+    const selfId = String(req.user?._id || req.user?.id || '');
+    const visible = isMobile
+      ? employees.filter(e => String(e._id) === selfId || !(BOD_RE.test(String(e.levelRef?.name || '')) || BOD_RE.test(String(e.designation?.name || e.designation || ''))))
+      : employees;
+
+    const data = visible.map(e => ({
       _id: e._id,
       name: e.name,
       employeeIdCode: e.employeeIdCode,
@@ -1563,7 +1721,6 @@ exports.listAllTravelModes = async (req, res) => {
   try {
     const companyId = await resolveTenantCompanyId(req);
     await ensureExpenseMasters(companyId);
-    await TravelMode.deleteMany({ companyId, status: 'inactive' }).catch(() => {});
     const modes = await TravelMode.find({ companyId, status: { $ne: 'inactive' } }).sort({ order: 1, name: 1 }).lean();
     res.json({ success: true, data: modes });
   } catch (err) {
@@ -1629,6 +1786,7 @@ exports.updateTravelMode = async (req, res) => {
   try {
     const mode = await TravelMode.findById(req.params.id);
     if (!mode || !(await ownsDoc(req, mode))) return res.status(404).json({ success: false, message: 'Travel mode not found' });
+    const previousCode = mode.code;
     const before = {
       subtypes: (mode.subtypes || []).map((s) => ({ _id: String(s._id), code: s.code, name: s.name, status: s.status, ratePerKm: s.ratePerKm })),
       ratePerKm: mode.ratePerKm,
@@ -1690,23 +1848,44 @@ exports.updateTravelMode = async (req, res) => {
     await mode.save();
 
     // Keep linked Level Entitlement rows synchronized with updated mode code/name and subtype list
-    const validSubtypeMap = new Map((mode.subtypes || []).map((s) => [String(s._id), s]));
-    const linkedEnts = await ExpenseEntitlement.find({ companyId: mode.companyId, travelModeId: mode._id });
+    const validSubtypeById = new Map((mode.subtypes || []).map((s) => [String(s._id), s]));
+    const validSubtypeByCode = new Map(
+      (mode.subtypes || [])
+        .filter((s) => s.code)
+        .map((s) => [String(s.code).trim().toUpperCase(), s])
+    );
+    const modeOrFilters = [{ travelModeId: mode._id }];
+    if (previousCode) modeOrFilters.push({ travelModeCode: previousCode });
+    if (mode.code && mode.code !== previousCode) modeOrFilters.push({ travelModeCode: mode.code });
+    const linkedEnts = await ExpenseEntitlement.find({
+      companyId: mode.companyId,
+      expenseTypeCode: 'TRAVEL',
+      $or: modeOrFilters,
+    });
     for (const entDoc of linkedEnts) {
+      entDoc.travelModeId = mode._id;
       entDoc.travelModeCode = mode.code;
       entDoc.travelModeName = mode.name;
       if (Array.isArray(entDoc.allowedSubtypes) && entDoc.allowedSubtypes.length > 0) {
-        entDoc.allowedSubtypes = entDoc.allowedSubtypes
-          .filter((as) => validSubtypeMap.has(String(as.subtypeId)))
-          .map((as) => {
-            const subObj = validSubtypeMap.get(String(as.subtypeId));
-            return {
-              subtypeId: subObj._id,
-              code: subObj.code,
-              name: subObj.name,
-              maxAmount: as.maxAmount === undefined ? null : as.maxAmount,
-            };
+        const seenSubIds = new Set();
+        const syncedSubs = [];
+        for (const as of entDoc.allowedSubtypes) {
+          const subObj =
+            validSubtypeById.get(String(as.subtypeId)) ||
+            validSubtypeByCode.get(String(as.code || as.subtypeCode || '').trim().toUpperCase());
+          if (!subObj) continue;
+          const sidStr = String(subObj._id);
+          if (seenSubIds.has(sidStr)) continue;
+          seenSubIds.add(sidStr);
+          syncedSubs.push({
+            subtypeId: subObj._id,
+            code: subObj.code,
+            name: subObj.name,
+            maxAmount: as.maxAmount === undefined ? null : as.maxAmount,
           });
+        }
+        entDoc.allowedSubtypes = syncedSubs;
+        entDoc.markModified('allowedSubtypes');
       }
       // eslint-disable-next-line no-await-in-loop
       await entDoc.save().catch(() => {});

@@ -22,7 +22,7 @@ import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import api from '../api/axios';
 import CalendarPicker from '../components/CalendarPicker';
 
-import socket from '../socket';
+import socket, { subscribeTracking } from '../socket';
 
 const EmployeeTrackData = () => {
 
@@ -140,34 +140,52 @@ const EmployeeTrackData = () => {
     fetchLogs();
   }, [userId, date, currentPage, debouncedSearch, sortOrder]);
 
-  // Real-time updates
+  // Real-time updates (opt-in room, only while viewing today)
   useEffect(() => {
     const isToday = date === new Date().toISOString().split('T')[0];
+    if (!isToday || !userId) return undefined;
 
-    const handleLocationUpdate = (payload) => {
-      if (payload.userId === userId && isToday) {
+    // Refresh the table at most once per 30s instead of on every GPS batch
+    let refreshTimer = null;
+    const scheduleRefresh = () => {
+      if (refreshTimer) return;
+      refreshTimer = setTimeout(() => {
+        refreshTimer = null;
         fetchLogs();
-        setData(prev => {
-          if (!prev) return prev;
-          return {
-            ...prev,
-            summary: {
-              ...prev.summary,
-              totalDistance: payload.totalDistance
-            }
-          };
-        });
-      }
+      }, 30000);
     };
 
-    socket.on('locationUpdated', handleLocationUpdate);
-    return () => socket.off('locationUpdated', handleLocationUpdate);
-  }, [userId, date, currentPage, debouncedSearch]);
+    const handleLiveUpdate = (payload) => {
+      if (String(payload?.userId) !== String(userId)) return;
+      const incoming = payload.totalDistance ?? payload.distance;
+      const batchDelta = Number(payload.batchDistanceKm) || 0;
+      if (incoming !== undefined || batchDelta > 0) {
+        setData(prev => {
+          if (!prev) return prev;
+          const prevDist = payload.isCrossDayTransition ? 0 : (Number(prev.summary?.totalDistance) || 0);
+          const incomingNum = incoming !== undefined && incoming !== null ? Number(incoming) : 0;
+          const nextDist = parseFloat(Math.max(prevDist + batchDelta, incomingNum).toFixed(2));
+          return { ...prev, summary: { ...prev.summary, totalDistance: nextDist } };
+        });
+      }
+      if ((Array.isArray(payload.path) && payload.path.length > 0) || payload.time) scheduleRefresh();
+    };
+
+    socket.on('liveTrackingUpdate', handleLiveUpdate);
+    socket.on('locationUpdated', handleLiveUpdate);
+    const unsubscribe = subscribeTracking('user', userId);
+    return () => {
+      unsubscribe();
+      if (refreshTimer) clearTimeout(refreshTimer);
+      socket.off('liveTrackingUpdate', handleLiveUpdate);
+      socket.off('locationUpdated', handleLiveUpdate);
+    };
+  }, [userId, date, currentPage, debouncedSearch, sortOrder]);
 
   const fetchSummaryDetails = async () => {
     try {
       setLoading(true);
-      const res = await api.get(`/reports/track-details/${userId}?date=${date}&excludeLogs=true`);
+      const res = await api.get(`/reports/track-details/${userId}?date=${date}&excludeLogs=true&summaryOnly=true`);
       setData(res.data.data);
       setCurrentPage(1);
     } catch (err) {

@@ -422,7 +422,7 @@ exports.getStats = async (req, res) => {
     const Holiday = require('../models/Holiday');
     const targetDateStart = new Date(targetDate); targetDateStart.setUTCHours(0, 0, 0, 0);
     const targetDateEnd = new Date(targetDate); targetDateEnd.setUTCHours(23, 59, 59, 999);
-    const isHoliday = await Holiday.findOne({ holiday_date: { $gte: targetDateStart, $lte: targetDateEnd }, status: 'active' });
+    const isHoliday = await Holiday.findOne({ ...(req.tenant?.companyId ? { companyId: req.tenant.companyId } : {}), holiday_date: { $gte: targetDateStart, $lte: targetDateEnd }, status: 'active' });
 
     let presentToday = 0;
     let onLeaveToday = 0;
@@ -608,52 +608,74 @@ exports.getAdminEmployeeStats = async (req, res) => {
 // ─────────────────────────────────────────────────────────────
 // GET /api/reports/tracking
 // ─────────────────────────────────────────────────────────────
+const inFlightTrackingStats = new Map();
+const lastStaleUserCleanupByCompany = new Map();
+const trackingStatsCache = new Map(); // short-lived response cache (20s TTL, max 20 keys)
+const TRACKING_STATS_CACHE_TTL_MS = 20 * 1000;
+const TRACKING_STATS_CACHE_MAX = 20;
+
 exports.getTrackingStats = async (req, res) => {
   try {
     const targetDate = (req.query.date ? parseUTCDate(req.query.date) : null) || todayUTC();
     const companyId = req.tenant?.companyId || req.user?.companyId || req.user?.company || req.headers['x-company-id'] || null;
     const companyFilter = companyId ? { companyId } : {};
+    const dedupKey = `${companyId || 'ALL'}:${targetDate.toISOString().split('T')[0]}`;
 
-    // Auto-cleanup stale online users safely
-    try {
-      const nowTime = Date.now();
-      const poorSignalCutoff = new Date(nowTime - 120000); // 2 minutes
-      const offlineCutoff = new Date(nowTime - 300000); // 5 minutes
+    const cachedResp = trackingStatsCache.get(dedupKey);
+    if (cachedResp && cachedResp.expiresAt > Date.now()) {
+      return res.json(cachedResp.payload);
+    }
 
-      // 1) Mark users who haven't updated in 5 minutes as 'offline'
-      const staleOfflineUsers = await LiveEmployeeStatus.find({
-        ...companyFilter,
-        currentStatus: { $ne: 'offline' },
-        lastUpdate: { $lt: offlineCutoff }
-      });
-      if (staleOfflineUsers.length > 0) {
-        const offlineUserIds = staleOfflineUsers.map(u => u.userId).filter(Boolean);
-        if (offlineUserIds.length > 0) {
-          await User.updateMany({ ...companyFilter, _id: { $in: offlineUserIds } }, { isOnline: false });
-          await LiveEmployeeStatus.updateMany(
-            { ...companyFilter, userId: { $in: offlineUserIds } },
-            { $set: { currentStatus: 'offline', trackingStatus: 'offline', signalQuality: 'lost' } }
-          );
+    if (inFlightTrackingStats.has(dedupKey)) {
+      const sharedPayload = await inFlightTrackingStats.get(dedupKey);
+      return res.json(sharedPayload);
+    }
+
+    const computePromise = (async () => {
+    // Auto-cleanup stale online users safely (throttled to once per 60s per company)
+    const cleanupKey = String(companyId || 'ALL');
+    if (Date.now() - (lastStaleUserCleanupByCompany.get(cleanupKey) || 0) > 60000) {
+      lastStaleUserCleanupByCompany.set(cleanupKey, Date.now());
+      try {
+        const nowTime = Date.now();
+        const poorSignalCutoff = new Date(nowTime - 120000); // 2 minutes
+        const offlineCutoff = new Date(nowTime - 300000); // 5 minutes
+
+        const staleOfflineUsers = await LiveEmployeeStatus.find({
+          ...companyFilter,
+          currentStatus: { $ne: 'offline' },
+          lastUpdate: { $lt: offlineCutoff }
+        }).select('userId').lean();
+        if (staleOfflineUsers.length > 0) {
+          const offlineUserIds = staleOfflineUsers.map(u => u.userId).filter(Boolean);
+          if (offlineUserIds.length > 0) {
+            await Promise.all([
+              User.updateMany({ ...companyFilter, _id: { $in: offlineUserIds } }, { isOnline: false }),
+              LiveEmployeeStatus.updateMany(
+                { ...companyFilter, userId: { $in: offlineUserIds } },
+                { $set: { currentStatus: 'offline', trackingStatus: 'offline', signalQuality: 'lost' } }
+              )
+            ]);
+          }
         }
-      }
 
-      // 2) Mark users who haven't updated in 2 minutes (but less than 5 minutes) as 'poor signal'
-      const stalePoorSignalUsers = await LiveEmployeeStatus.find({
-        ...companyFilter,
-        currentStatus: { $ne: 'poor signal' },
-        lastUpdate: { $gte: offlineCutoff, $lt: poorSignalCutoff }
-      });
-      if (stalePoorSignalUsers.length > 0) {
-        const poorSignalUserIds = stalePoorSignalUsers.map(u => u.userId).filter(Boolean);
-        if (poorSignalUserIds.length > 0) {
-          await LiveEmployeeStatus.updateMany(
-            { ...companyFilter, userId: { $in: poorSignalUserIds } },
-            { $set: { currentStatus: 'poor signal', signalQuality: 'weak' } }
-          );
+        const stalePoorSignalUsers = await LiveEmployeeStatus.find({
+          ...companyFilter,
+          currentStatus: { $ne: 'poor signal' },
+          lastUpdate: { $gte: offlineCutoff, $lt: poorSignalCutoff }
+        }).select('userId').lean();
+        if (stalePoorSignalUsers.length > 0) {
+          const poorSignalUserIds = stalePoorSignalUsers.map(u => u.userId).filter(Boolean);
+          if (poorSignalUserIds.length > 0) {
+            await LiveEmployeeStatus.updateMany(
+              { ...companyFilter, userId: { $in: poorSignalUserIds } },
+              { $set: { currentStatus: 'poor signal', signalQuality: 'weak' } }
+            );
+          }
         }
+      } catch (cleanupErr) {
+        console.warn('Warning: Stale user cleanup in getTrackingStats failed:', cleanupErr.message);
       }
-    } catch (cleanupErr) {
-      console.warn('Warning: Stale user cleanup in getTrackingStats failed:', cleanupErr.message);
     }
 
     const DailyRouteSummary = require('../models/DailyRouteSummary');
@@ -661,7 +683,9 @@ exports.getTrackingStats = async (req, res) => {
     const targetDateStartIST = getStartOfDayIST(targetDate);
     const targetDateEndIST = getEndOfDayIST(targetDate);
 
-    const [allEmployeesRaw, attendanceRaw, onLeaveUsers, settings, liveStatuses, allLocations, mobileConfig, dailyRouteSummaries, rawPointsForDate] = await Promise.all([
+    const [allEmployeesRaw, attendanceRaw, onLeaveUsers, settings, liveStatuses, allLocations, mobileConfig, dailyRouteSummaries] = await Promise.all([
+      // Not lean: `user` is returned to the client as-is and relies on the schema's
+      // toJSON (virtuals / field hiding), so these must stay Mongoose documents.
       User.find({
         ...companyFilter,
         status: { $in: ['ACTIVE', 'active'] },
@@ -683,16 +707,15 @@ exports.getTrackingStats = async (req, res) => {
         startDate: { $lte: targetDate },
         endDate: { $gte: targetDate }
       }).distinct('user'),
-      CompanySetting.findOne(companyFilter),
-      LiveEmployeeStatus.find(companyFilter),
-      Location.find(companyFilter),
-      MobileAppConfig.findOne(companyFilter),
-      DailyRouteSummary.find({ ...companyFilter, date: { $gte: targetDateStartIST, $lte: targetDateEndIST } }),
-      RawTrackingPoint.find({
-        ...companyFilter,
-        timestamp: { $gte: targetDateStartIST, $lte: targetDateEndIST },
-        status: { $ne: 'suspicious' }
-      }).select('userId rawLatitude rawLongitude snappedLatitude snappedLongitude location timestamp status isSuspicious speed').sort('timestamp').lean()
+      CompanySetting.findOne(companyFilter).lean(),
+      LiveEmployeeStatus.find(companyFilter).lean(),
+      Location.find(companyFilter).lean(),
+      MobileAppConfig.findOne(companyFilter).lean(),
+      DailyRouteSummary.find({ ...companyFilter, date: { $gte: targetDateStartIST, $lte: targetDateEndIST } })
+        .select('userId firstCheckIn lastCheckOut totalDistance workingHours')
+        // Only `route.length >= 2` is checked here, so load 2 points instead of the whole day's route
+        .slice('route', 2)
+        .lean()
     ]);
 
     const attendance = (attendanceRaw || []).map(a => {
@@ -710,6 +733,39 @@ exports.getTrackingStats = async (req, res) => {
         .map(a => a.user?._id?.toString())
         .filter(Boolean)
     );
+
+    const now = new Date();
+    const istNow = getISTDateComponents(now);
+    const todayStr = `${istNow.year}-${String(istNow.month + 1).padStart(2, '0')}-${String(istNow.date).padStart(2, '0')}`;
+    const targetDateStr = targetDate.toISOString().split('T')[0];
+    const isToday = targetDateStr === todayStr;
+
+    const attendanceByUserEarly = new Map();
+    attendance.forEach(a => {
+      if (a && a.user && a.user._id) attendanceByUserEarly.set(a.user._id.toString(), a);
+    });
+    const liveStatusByUser = new Map();
+    (liveStatuses || []).forEach(s => {
+      if (s && s.userId) liveStatusByUser.set(s.userId.toString(), s);
+    });
+
+    const summarizedUserIds = new Set(
+      (dailyRouteSummaries || [])
+        .filter(ds => ds?.userId && ds.totalDistance > 0 && ds.route?.length >= 2)
+        .map(ds => ds.userId.toString())
+    );
+    // Always compute distance from RawTrackingPoint when no DailyRouteSummary exists
+    // (protects against stale/partial Attendance.totalDistance; 20s trackingStatsCache keeps loads fast)
+    const usersNeedingRawPoints = [...presentUserIds].filter(id => !summarizedUserIds.has(id));
+
+    const rawPointsForDate = usersNeedingRawPoints.length > 0
+      ? await RawTrackingPoint.find({
+          ...companyFilter,
+          userId: { $in: usersNeedingRawPoints },
+          timestamp: { $gte: targetDateStartIST, $lte: targetDateEndIST },
+          status: { $ne: 'suspicious' }
+        }).select('userId rawLatitude rawLongitude location.coordinates timestamp speed').sort('timestamp').lean()
+      : [];
     const absentUserIds = new Set(
       attendance
         .filter(a => a.status === 'Absent')
@@ -741,15 +797,10 @@ exports.getTrackingStats = async (req, res) => {
 
     const onLeaveUserIdsSet = new Set((onLeaveUsers || []).map(id => id ? id.toString() : '').filter(Boolean));
 
-    const now = new Date();
-    const istNow = getISTDateComponents(now);
-    const todayStr = `${istNow.year}-${String(istNow.month + 1).padStart(2, '0')}-${String(istNow.date).padStart(2, '0')}`;
-    const targetDateStr = targetDate.toISOString().split('T')[0];
-    const isToday = targetDateStr === todayStr;
     const Holiday = require('../models/Holiday');
     const targetDateStart = new Date(targetDate); targetDateStart.setUTCHours(0, 0, 0, 0);
     const targetDateEnd = new Date(targetDate); targetDateEnd.setUTCHours(23, 59, 59, 999);
-    const isHoliday = await Holiday.findOne({ ...companyFilter, holiday_date: { $gte: targetDateStart, $lte: targetDateEnd }, status: 'active' });
+    const isHoliday = await Holiday.findOne({ ...companyFilter, holiday_date: { $gte: targetDateStart, $lte: targetDateEnd }, status: 'active' }).select('_id').lean();
 
     let presentCount = 0;
     let onLeaveCount = 0;
@@ -810,8 +861,6 @@ exports.getTrackingStats = async (req, res) => {
     });
 
     const totalActiveCount = presentCount + onLeaveCount + absentCount + neutralCount;
-    const onlineCount = await User.countDocuments({ ...companyFilter, role: 'employee', isOnline: true });
-    const offlineCount = Math.max(0, totalActiveCount - onlineCount);
 
     const outsideCount = attendance.filter(a => a.isOutside || a.punchIn?.isOutside || a.punchOut?.isOutside).length;
     const insideCount = Math.max(0, presentCount - outsideCount);
@@ -852,30 +901,31 @@ exports.getTrackingStats = async (req, res) => {
     });
 
     const { resolveOutstationDistanceMeters, getCachedOutstationDistanceMeters } = require('../utils/googleMaps');
-    await Promise.all((allEmployees || []).map(async (u) => {
-      if (!u || !u._id) return;
-      const uIdStr = u._id.toString();
-      const attRec = attendanceByUser.get(uIdStr);
-      const liveRec = (liveStatuses || []).find(s => s && s.userId && s.userId.toString() === uIdStr);
-      const liveTimeMs = liveRec?.lastUpdate ? new Date(liveRec.lastUpdate).getTime() : 0;
-      const punchInTimeMs = attRec?.punchIn?.time ? new Date(attRec.punchIn.time).getTime() : 0;
-      const isLiveValidToday = isToday && liveTimeMs >= targetDateStartIST.getTime() && liveTimeMs >= punchInTimeMs;
-      const lat = isToday
-        ? ((isLiveValidToday ? liveRec?.lastLocation?.coordinates?.[1] : null) ?? attRec?.lastTrackedLocation?.latitude ?? attRec?.punchIn?.location?.latitude ?? attRec?.punchOut?.location?.latitude)
-        : (attRec?.punchOut?.location?.latitude ?? attRec?.lastTrackedLocation?.latitude ?? attRec?.punchIn?.location?.latitude);
-      const lng = isToday
-        ? ((isLiveValidToday ? liveRec?.lastLocation?.coordinates?.[0] : null) ?? attRec?.lastTrackedLocation?.longitude ?? attRec?.punchIn?.location?.longitude ?? attRec?.punchOut?.location?.longitude)
-        : (attRec?.punchOut?.location?.longitude ?? attRec?.lastTrackedLocation?.longitude ?? attRec?.punchIn?.location?.longitude);
-      let wp = null;
-      if (u.workingPlace) {
-        wp = (typeof u.workingPlace === 'object' && u.workingPlace.latitude != null)
-          ? u.workingPlace
-          : (allLocations || []).find(l => l._id?.toString() === (u.workingPlace._id || u.workingPlace).toString() || l.name === u.workingPlace);
-      }
-      if (lat != null && lng != null && wp && wp.latitude != null && wp.longitude != null) {
-        await resolveOutstationDistanceMeters(Number(lat), Number(lng), Number(wp.latitude), Number(wp.longitude));
-      }
-    }));
+    if (isToday) {
+      // Warm outstation road-distance cache asynchronously instead of blocking dashboard load up to 2.5s;
+      // below we read already-stored liveStatus.isOutstation / cached road distance instantly.
+      const outstationTasks = (allEmployees || []).map(async (u) => {
+        if (!u || !u._id) return;
+        const uIdStr = u._id.toString();
+        const attRec = attendanceByUser.get(uIdStr);
+        const liveRec = liveStatusByUser.get(uIdStr);
+        const liveTimeMs = liveRec?.lastUpdate ? new Date(liveRec.lastUpdate).getTime() : 0;
+        const punchInTimeMs = attRec?.punchIn?.time ? new Date(attRec.punchIn.time).getTime() : 0;
+        const isLiveValidToday = liveTimeMs >= targetDateStartIST.getTime() && liveTimeMs >= punchInTimeMs;
+        const lat = (isLiveValidToday ? liveRec?.lastLocation?.coordinates?.[1] : null) ?? attRec?.lastTrackedLocation?.latitude ?? attRec?.punchIn?.location?.latitude ?? attRec?.punchOut?.location?.latitude;
+        const lng = (isLiveValidToday ? liveRec?.lastLocation?.coordinates?.[0] : null) ?? attRec?.lastTrackedLocation?.longitude ?? attRec?.punchIn?.location?.longitude ?? attRec?.punchOut?.location?.longitude;
+        let wp = null;
+        if (u.workingPlace) {
+          wp = (typeof u.workingPlace === 'object' && u.workingPlace.latitude != null)
+            ? u.workingPlace
+            : (allLocations || []).find(l => l._id?.toString() === (u.workingPlace._id || u.workingPlace).toString() || l.name === u.workingPlace);
+        }
+        if (lat != null && lng != null && wp && wp.latitude != null && wp.longitude != null) {
+          await resolveOutstationDistanceMeters(Number(lat), Number(lng), Number(wp.latitude), Number(wp.longitude));
+        }
+      });
+      Promise.allSettled(outstationTasks).catch(() => {});
+    }
 
     const employeesData = (allEmployees || [])
       .filter(user => {
@@ -887,7 +937,7 @@ exports.getTrackingStats = async (req, res) => {
       .map(user => {
         const userIdStr = user._id.toString();
         const att = attendanceByUser.get(userIdStr);
-        const liveStatus = (liveStatuses || []).find(s => s && s.userId && s.userId.toString() === userIdStr);
+        const liveStatus = liveStatusByUser.get(userIdStr);
         const dailySummary = dailySummaryByUser.get(userIdStr);
 
         // ── Resolve Coordinates ──
@@ -1159,7 +1209,7 @@ exports.getTrackingStats = async (req, res) => {
         return (a.user?.name || '').localeCompare(b.user?.name || '');
       });
 
-    res.json({
+    return {
       success: true,
       data: {
         stats: {
@@ -1176,7 +1226,21 @@ exports.getTrackingStats = async (req, res) => {
         locations: allLocations || [],
         weeklyOffs: settings?.weeklyOffs || ['Sunday']
       }
-    });
+    };
+    })();
+
+    inFlightTrackingStats.set(dedupKey, computePromise);
+    try {
+      const payload = await computePromise;
+      if (trackingStatsCache.has(dedupKey)) trackingStatsCache.delete(dedupKey);
+      trackingStatsCache.set(dedupKey, { payload, expiresAt: Date.now() + TRACKING_STATS_CACHE_TTL_MS });
+      if (trackingStatsCache.size > TRACKING_STATS_CACHE_MAX) {
+        trackingStatsCache.delete(trackingStatsCache.keys().next().value);
+      }
+      res.json(payload);
+    } finally {
+      inFlightTrackingStats.delete(dedupKey);
+    }
   } catch (err) {
     console.error('Error in getTrackingStats:', err);
     res.status(500).json({ success: false, message: err.message });
@@ -1704,7 +1768,8 @@ exports.getEmployeePersonalDetails = async (req, res) => {
       const dateStr = getISTDateString(d);
       const record = recordsRaw.find(r => getISTDateString(r.date) === dateStr);
 
-      if (record) {
+      // An unpunched 'Absent' placeholder on a holiday is shown as Holiday, never Absent
+      if (record && (record.punchIn?.time || record.isManualOverride || record.status !== 'Absent' || !isHolidayOnDate(dateStr))) {
         const recordObj = record.toObject();
         const hrs = statsService.calculateWorkingHours(recordObj);
         const dist = parseFloat((recordObj.distance || recordObj.totalDistance || 0).toFixed(2));
@@ -1800,7 +1865,7 @@ exports.getEmployeePersonalDetails = async (req, res) => {
 // ─────────────────────────────────────────────────────────────
 // Helper for unified track details calculation (#13 fix)
 const _getTrackDetailsInternal = async (userId, query, reqUser) => {
-  const { date, excludeLogs, onlyLogs, page, limit, search, sortOrder } = query;
+  const { date, excludeLogs, onlyLogs, summaryOnly, page, limit, search, sortOrder } = query;
   const targetDate = date ? parseUTCDate(date) : todayUTC();
   const companyId = (reqUser?.companyId || reqUser?.company || null);
   let dailySummaryDoc = null;
@@ -1839,7 +1904,7 @@ const _getTrackDetailsInternal = async (userId, query, reqUser) => {
     });
   }
 
-  const liveStatus = await LiveEmployeeStatus.findOne({ userId, ...(companyId ? { companyId } : {}) }) || await LiveEmployeeStatus.findOne({ userId });
+  const liveStatus = await LiveEmployeeStatus.findOne({ userId, ...(companyId ? { companyId } : {}) }).lean() || await LiveEmployeeStatus.findOne({ userId }).lean();
 
   let employeeUser = attendance?.user;
   if (!employeeUser) {
@@ -1902,19 +1967,20 @@ const _getTrackDetailsInternal = async (userId, query, reqUser) => {
     windowEnd = now;
   }
 
-  // Fetch RawTrackingPoints strictly within the employee's active work shift window
+  // Fetch RawTrackingPoints strictly within the employee's active work shift window (lean + projected)
   const rawPointsQuery = {
     userId,
     timestamp: { $gte: windowStart, $lte: windowEnd }
   };
   if (companyId) rawPointsQuery.companyId = companyId;
+  const rawPointFields = 'companyId userId location.coordinates rawLatitude rawLongitude snappedLatitude snappedLongitude timestamp speed accuracy status isSuspicious routeStatus provider isMock address';
 
-  let rawPoints = await RawTrackingPoint.find(rawPointsQuery).sort({ timestamp: 1 });
+  let rawPoints = await RawTrackingPoint.find(rawPointsQuery).select(rawPointFields).sort({ timestamp: 1 }).lean();
   if (rawPoints.length === 0 && companyId && windowStart < windowEnd) {
     rawPoints = await RawTrackingPoint.find({
       userId,
       timestamp: { $gte: windowStart, $lte: windowEnd }
-    }).sort({ timestamp: 1 });
+    }).select(rawPointFields).sort({ timestamp: 1 }).lean();
   }
 
   // If raw points were deleted by daily cleanup, load from ultra-compact DailyRouteSummary
@@ -1923,9 +1989,9 @@ const _getTrackDetailsInternal = async (userId, query, reqUser) => {
       const DailyRouteSummary = require('../models/DailyRouteSummary');
       const summaryQuery = { userId, date: { $gte: istStartOfDay, $lte: istEndOfDay } };
       if (companyId) summaryQuery.companyId = companyId;
-      dailySummaryDoc = await DailyRouteSummary.findOne(summaryQuery).sort({ date: -1 });
+      dailySummaryDoc = await DailyRouteSummary.findOne(summaryQuery).sort({ date: -1 }).lean();
       if (!dailySummaryDoc && companyId) {
-        dailySummaryDoc = await DailyRouteSummary.findOne({ userId, date: { $gte: istStartOfDay, $lte: istEndOfDay } }).sort({ date: -1 });
+        dailySummaryDoc = await DailyRouteSummary.findOne({ userId, date: { $gte: istStartOfDay, $lte: istEndOfDay } }).sort({ date: -1 }).lean();
       }
     }
     if (dailySummaryDoc && dailySummaryDoc.route && dailySummaryDoc.route.length > 0) {
@@ -2301,13 +2367,12 @@ const _getTrackDetailsInternal = async (userId, query, reqUser) => {
     }))
     .filter(p => p.latitude !== undefined && p.longitude !== undefined && p.latitude !== null && p.longitude !== null && p.status !== 'suspicious');
 
-  // ONLY reconstruct road geometry from ACTUAL raw GPS tracking points (cleanRawPoints >= 2)
-  // NEVER reconstruct routes from static punchIn/punchOut check-ins!
+  // ONLY reconstruct road geometry when the caller actually needs the map (skip on summaryOnly table header loads)
   const routeReconstructService = require('../services/routeReconstructionService');
   let roadGeometry = [];
   let reconstructionSuccess = true;
 
-  if (cleanRawPoints.length >= 2) {
+  if (summaryOnly !== 'true' && cleanRawPoints.length >= 2) {
     const pointsToReconstruct = (snappedRoute.length >= 2 ? snappedRoute : cleanRawPoints).map(p => ({
       latitude: p.snappedLatitude || p.latitude || p.rawLatitude || (p.location?.coordinates ? p.location.coordinates[1] : p.lat),
       longitude: p.snappedLongitude || p.longitude || p.rawLongitude || (p.location?.coordinates ? p.location.coordinates[0] : p.lng),
@@ -2505,9 +2570,9 @@ const _getTrackDetailsInternal = async (userId, query, reqUser) => {
       } : null)) : null
     },
     logs: excludeLogs === 'true' ? [] : resolveMissingAddresses(allLogs),
-    rawPath,
-    snappedRoute,
-    roadGeometry,
+    rawPath: summaryOnly === 'true' ? [] : rawPath,
+    snappedRoute: summaryOnly === 'true' ? [] : snappedRoute,
+    roadGeometry: summaryOnly === 'true' ? [] : roadGeometry,
     reconstructionSuccess,
     punchIn: resolvedPunchIn,
     punchOut: resolvedPunchOut

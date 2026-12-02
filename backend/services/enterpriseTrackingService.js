@@ -6,6 +6,7 @@ const { reverseGeocodeLatLng, resolveOutstationDistanceMeters } = require('../ut
 const Attendance = require('../models/Attendance');
 const geofenceService = require('./geofenceService');
 const cache = require('./trackingCache');
+const trackingRooms = require('../config/trackingRooms');
 
 /**
  * Enterprise Tracking Service
@@ -250,16 +251,20 @@ exports.processTrackingBatch = async (userId, batch, socketIo, companyId = null)
         snappedPoints = rawSnapFallback();
       }
 
-      // Retrieve previous raw tracking points for road transition consensus context
-      let historyPoints = [];
-      try {
-        historyPoints = await RawTrackingPoint.find({ userId: resolvedUserId })
-          .sort({ timestamp: -1 })
-          .limit(5)
-          .lean();
-        historyPoints.reverse();
-      } catch (histErr) {
-        console.error('[EnterpriseTracking] Failed to retrieve history for transition validator:', histErr.message);
+      // Previous points for road transition consensus context (RAM first, DB on cold start)
+      let historyPoints = cache.recentPoints.get(resolvedUserId);
+      if (!historyPoints) {
+        try {
+          historyPoints = await RawTrackingPoint.find({ userId: resolvedUserId })
+            .sort({ timestamp: -1 })
+            .limit(5)
+            .lean();
+          historyPoints.reverse();
+          cache.recentPoints.set(resolvedUserId, historyPoints);
+        } catch (histErr) {
+          historyPoints = [];
+          console.error('[EnterpriseTracking] Failed to retrieve history for transition validator:', histErr.message);
+        }
       }
 
       // Apply the Road Snap Continuity, Heading & U-Turn consensus engine
@@ -390,6 +395,7 @@ exports.processTrackingBatch = async (userId, batch, socketIo, companyId = null)
       lastPoint = insertedPoints[insertedPoints.length - 1];
       // Record inserted timestamps in dedup cache
       cache.dedup.recordInserted(resolvedUserId, uniqueRawPoints.map(p => p.timestamp));
+      cache.recentPoints.push(resolvedUserId, uniqueRawPoints);
       console.log(`[EnterpriseTracking] Saved ${insertedPoints.length} raw tracking points`);
     } else {
       const validRawOriginals = rawOriginals.filter(p => p.status !== 'suspicious' && !p.isSuspicious);
@@ -472,17 +478,23 @@ exports.processTrackingBatch = async (userId, batch, socketIo, companyId = null)
       const firstLat = firstValidRawPoint.snappedLatitude || firstValidRawPoint.rawLatitude || firstValidRawPoint.location.coordinates[1];
       const firstLng = firstValidRawPoint.snappedLongitude || firstValidRawPoint.rawLongitude || firstValidRawPoint.location.coordinates[0];
 
-      const currentTotal = attendance.totalDistance || 0;
-      const newTotal = currentTotal + parseFloat(batchDistanceKm.toFixed(6));
+      // Accumulate incrementally via atomic $inc (never overwrite Attendance.totalDistance with a single batch)
+      const batchDistRounded = parseFloat(batchDistanceKm.toFixed(6));
+      const prevLiveTotal = isCrossDayTransition ? 0 : (liveStatus.totalDistanceToday || 0);
+      const newTotal = parseFloat((prevLiveTotal + batchDistRounded).toFixed(6));
+
+      const incFields = {
+        trackingPointCount: uniqueRawPoints.length,
+      };
+      if (batchDistRounded > 0) {
+        incFields.totalDistance = batchDistRounded;
+        incFields.currentDistance = batchDistRounded;
+        incFields.distance = batchDistRounded;
+      }
 
       const atomicUpdate = {
-        $inc: {
-          trackingPointCount: uniqueRawPoints.length,
-        },
+        $inc: incFields,
         $set: {
-          totalDistance: parseFloat(newTotal.toFixed(6)),
-          currentDistance: parseFloat(newTotal.toFixed(6)),
-          distance: parseFloat(newTotal.toFixed(6)),
           lastTrackedLocation: {
             latitude: lastLat,
             longitude: lastLng,
@@ -495,13 +507,14 @@ exports.processTrackingBatch = async (userId, batch, socketIo, companyId = null)
         }
       };
 
-      if (!attendance.firstTrackedLocation || !attendance.firstTrackedLocation.latitude) {
+      if (!liveStatus._hasFirstLocationToday || isCrossDayTransition) {
         atomicUpdate.$set.firstTrackedLocation = {
           latitude: firstLat,
           longitude: firstLng,
           time: firstValidRawPoint.timestamp,
           address: null
         };
+        liveStatus._hasFirstLocationToday = true;
       }
 
       // Geofence check using centralized geofenceService
@@ -563,14 +576,8 @@ exports.processTrackingBatch = async (userId, batch, socketIo, companyId = null)
               distanceKm: distKm,
               timestamp: new Date()
             };
-            if (socketIo) {
-              if (resolvedCompanyId) {
-                socketIo.to(`company:${resolvedCompanyId}`).emit('employeeOutstationAlert', outAlert);
-                socketIo.to(`company:${resolvedCompanyId}:admin`).emit('employeeOutstationAlert', outAlert);
-              }
-              if (typeof socketIo.emit === 'function') {
-                socketIo.emit('employeeOutstationAlert', outAlert);
-              }
+            if (socketIo && resolvedCompanyId) {
+              socketIo.to(`company:${resolvedCompanyId}:admin`).emit('employeeOutstationAlert', outAlert);
             }
           } else if (!isOutstationNow && currentlyOutstation) {
             // Employee returned to working location (< 150 km) - automatically clear outstation
@@ -597,14 +604,8 @@ exports.processTrackingBatch = async (userId, batch, socketIo, companyId = null)
               distanceKm: 0,
               timestamp: new Date()
             };
-            if (socketIo) {
-              if (resolvedCompanyId) {
-                socketIo.to(`company:${resolvedCompanyId}`).emit('employeeOutstationAlert', clearAlert);
-                socketIo.to(`company:${resolvedCompanyId}:admin`).emit('employeeOutstationAlert', clearAlert);
-              }
-              if (typeof socketIo.emit === 'function') {
-                socketIo.emit('employeeOutstationAlert', clearAlert);
-              }
+            if (socketIo && resolvedCompanyId) {
+              socketIo.to(`company:${resolvedCompanyId}:admin`).emit('employeeOutstationAlert', clearAlert);
             }
           }
         }
@@ -644,7 +645,7 @@ exports.processTrackingBatch = async (userId, batch, socketIo, companyId = null)
       
       liveStatus.currentSpeed = targetLivePoint.speed || 0;
       liveStatus.lastUpdate = targetLivePoint.timestamp;
-      liveStatus.totalDistanceToday = attendance ? (attendance.totalDistance || 0) : (liveStatus.totalDistanceToday + batchDistanceKm);
+      liveStatus.totalDistanceToday = parseFloat(((isCrossDayTransition ? 0 : (liveStatus.totalDistanceToday || 0)) + batchDistanceKm).toFixed(6));
       liveStatus.movementState = liveGeofenceCheck.isInside ? 'Inside Office' : detectMovementState(targetLivePoint.speed || 0);
       liveStatus.tripId = targetLivePoint.tripId;
       liveStatus.lastGpsTime = targetLivePoint.timestamp;
@@ -749,46 +750,60 @@ exports.processTrackingBatch = async (userId, batch, socketIo, companyId = null)
     // CACHE: User.isOnline (was: User.findByIdAndUpdate → 1 query every batch, now: debounced to once per 5 min)
     cache.userOnline.markOnline(resolvedUserId);
 
-    // 10. Real-time broadcast — reduced payload (#25), room-targeted (#21)
-    if (socketIo) {
+    // 10. Real-time broadcast — demand-driven: only to admin pages that are open.
+    // Data is already saved above, so skipping the broadcast loses nothing.
+    const dashRoom = resolvedCompanyId ? trackingRooms.dashboardRoom(resolvedCompanyId) : null;
+    const empRoom = resolvedCompanyId ? trackingRooms.userRoom(resolvedCompanyId, resolvedUserId) : null;
+    const hasDashboardViewers = !!dashRoom && trackingRooms.roomSize(socketIo, dashRoom) > 0;
+    const hasUserViewers = !!empRoom && trackingRooms.roomSize(socketIo, empRoom) > 0;
+
+    if (socketIo && (hasDashboardViewers || hasUserViewers)) {
       const broadcastPoint = targetLivePoint || lastPoint;
       const snappedLat = broadcastPoint?.snappedLatitude ?? broadcastPoint?.rawLatitude ?? broadcastPoint?.latitude ?? broadcastPoint?.location?.coordinates?.[1];
       const snappedLng = broadcastPoint?.snappedLongitude ?? broadcastPoint?.rawLongitude ?? broadcastPoint?.longitude ?? broadcastPoint?.location?.coordinates?.[0];
 
+      // Road-curve reconstruction is only needed by someone watching this employee's route
       let batchRoadGeometry = [];
-      try {
-        const routeReconstructService = require('./routeReconstructionService');
-        const pointsForRecon = [];
-        if (lastGeocodedCoords && typeof lastGeocodedCoords[1] === 'number' && typeof lastGeocodedCoords[0] === 'number') {
-          pointsForRecon.push({ latitude: lastGeocodedCoords[1], longitude: lastGeocodedCoords[0] });
-        }
-        pointsForRecon.push(...uniqueRawPoints.filter(p => !p.isSuspicious && p.status !== 'suspicious').map(p => ({
-          latitude: p.snappedLatitude || p.rawLatitude || p.latitude || p.location?.coordinates?.[1],
-          longitude: p.snappedLongitude || p.rawLongitude || p.longitude || p.location?.coordinates?.[0]
-        })));
-        if (pointsForRecon.length >= 2) {
-          const recon = await routeReconstructService.reconstructRoute(pointsForRecon);
-          if (recon && recon.geometry && recon.geometry.length >= 2) {
-            batchRoadGeometry = recon.geometry;
+      if (hasUserViewers) {
+        try {
+          const routeReconstructService = require('./routeReconstructionService');
+          const pointsForRecon = [];
+          if (lastGeocodedCoords && typeof lastGeocodedCoords[1] === 'number' && typeof lastGeocodedCoords[0] === 'number') {
+            pointsForRecon.push({ latitude: lastGeocodedCoords[1], longitude: lastGeocodedCoords[0] });
           }
+          pointsForRecon.push(...uniqueRawPoints.filter(p => !p.isSuspicious && p.status !== 'suspicious').map(p => ({
+            latitude: p.snappedLatitude || p.rawLatitude || p.latitude || p.location?.coordinates?.[1],
+            longitude: p.snappedLongitude || p.rawLongitude || p.longitude || p.location?.coordinates?.[0]
+          })));
+          if (pointsForRecon.length >= 2) {
+            const recon = await routeReconstructService.reconstructRoute(pointsForRecon);
+            if (recon && recon.geometry && recon.geometry.length >= 2) {
+              batchRoadGeometry = recon.geometry;
+            }
+          }
+        } catch (err) {
+          // Fall back gracefully to discrete points
         }
-      } catch (err) {
-        // Fall back gracefully to discrete points
       }
-      
-      const updatePayload = {
+
+      // Dashboard needs only the latest state (~300 bytes)
+      const summaryPayload = {
         userId: resolvedUserId ? resolvedUserId.toString() : userId,
         latitude: snappedLat,
         longitude: snappedLng,
-        rawLatitude: broadcastPoint?.rawLatitude ?? broadcastPoint?.latitude ?? broadcastPoint?.location?.coordinates?.[1],
-        rawLongitude: broadcastPoint?.rawLongitude ?? broadcastPoint?.longitude ?? broadcastPoint?.location?.coordinates?.[0],
         speed: broadcastPoint?.speed,
         distance: liveStatus.totalDistanceToday,
+        totalDistance: liveStatus.totalDistanceToday,
+        batchDistanceKm: parseFloat(batchDistanceKm.toFixed(6)),
         status: liveStatus.movementState,
+        currentStatus: liveStatus.currentStatus,
         trackingStatus: 'active',
+        trackingHealth: liveStatus.trackingHealth,
+        trackingHealthReason: liveStatus.trackingHealthReason,
         timestamp: broadcastPoint?.timestamp,
         address: liveStatus.lastAddress || 'Live Tracking...',
         battery: liveStatus.batteryLevel,
+        batteryLevel: liveStatus.batteryLevel,
         accuracy: broadcastPoint?.accuracy,
         signalQuality: liveStatus.signalQuality,
         provider: snapProvider,
@@ -797,46 +812,34 @@ exports.processTrackingBatch = async (userId, batch, socketIo, companyId = null)
         stops: liveStatus.stops || 0,
         isOutstation: liveStatus?.isOutstation || false,
         outstationDistanceKm: liveStatus?.outstationDistanceKm || 0,
-        isCrossDayTransition,
-        roadGeometry: batchRoadGeometry.length > 0 ? batchRoadGeometry : uniqueRawPoints.map(p => ({
-          latitude: p.snappedLatitude || p.rawLatitude || p.latitude || p.location?.coordinates?.[1],
-          longitude: p.snappedLongitude || p.rawLongitude || p.longitude || p.location?.coordinates?.[0]
-        })),
-        path: uniqueRawPoints.map(p => ({
-          lat: p.snappedLatitude || p.rawLatitude || p.latitude || p.location?.coordinates?.[1],
-          lng: p.snappedLongitude || p.rawLongitude || p.longitude || p.location?.coordinates?.[0],
-          rawLat: p.rawLatitude || p.latitude || p.location?.coordinates?.[1],
-          rawLng: p.rawLongitude || p.longitude || p.location?.coordinates?.[0],
-          snappedLat: p.status === 'suspicious' || p.isSuspicious ? null : (p.snappedLatitude || null),
-          snappedLng: p.status === 'suspicious' || p.isSuspicious ? null : (p.snappedLongitude || null),
-          status: p.status,
-          isSuspicious: p.status === 'suspicious' || p.isSuspicious === true,
-          speed: p.speed,
-          timestamp: p.timestamp
-        })),
-        segments: buildSegments(uniqueRawPoints)
+        isCrossDayTransition
       };
 
-      // Emit to company admin + tracking rooms, as well as specific user rooms
-      if (socketIo.to) {
-        if (resolvedCompanyId) {
-          socketIo.to(`company:${resolvedCompanyId}:admin`).emit('liveTrackingUpdate', updatePayload);
-          socketIo.to(`company:${resolvedCompanyId}:tracking`).emit('liveTrackingUpdate', updatePayload);
-        }
-        socketIo.to(`user:${resolvedUserId}`).emit('liveTrackingUpdate', updatePayload);
-        socketIo.to(resolvedUserId.toString()).emit('liveTrackingUpdate', updatePayload);
+      if (hasDashboardViewers) {
+        socketIo.to(dashRoom).emit('liveTrackingUpdate', summaryPayload);
       }
-      if (typeof socketIo.emit === 'function') {
-        socketIo.emit('liveTrackingUpdate', updatePayload);
-        socketIo.emit('locationUpdated', {
-          userId: resolvedUserId ? resolvedUserId.toString() : userId,
-          latitude: snappedLat,
-          longitude: snappedLng,
-          time: broadcastPoint?.timestamp,
-          address: liveStatus.lastAddress || 'Live Tracking...',
-          distanceFromPrevious: 0,
-          totalDistance: liveStatus.totalDistanceToday,
-          isSuspicious: broadcastPoint?.status === 'suspicious' || broadcastPoint?.isSuspicious === true
+
+      // Route viewers get the summary plus only this batch's new points (once, no duplicates)
+      if (hasUserViewers) {
+        const path = uniqueRawPoints.map(p => {
+          const suspicious = p.status === 'suspicious' || p.isSuspicious === true;
+          return {
+            lat: p.snappedLatitude || p.rawLatitude || p.latitude || p.location?.coordinates?.[1],
+            lng: p.snappedLongitude || p.rawLongitude || p.longitude || p.location?.coordinates?.[0],
+            rawLat: p.rawLatitude || p.latitude || p.location?.coordinates?.[1],
+            rawLng: p.rawLongitude || p.longitude || p.location?.coordinates?.[0],
+            status: p.status,
+            isSuspicious: suspicious,
+            speed: p.speed,
+            timestamp: p.timestamp
+          };
+        });
+        socketIo.to(empRoom).emit('liveTrackingUpdate', {
+          ...summaryPayload,
+          rawLatitude: broadcastPoint?.rawLatitude ?? broadcastPoint?.latitude ?? broadcastPoint?.location?.coordinates?.[1],
+          rawLongitude: broadcastPoint?.rawLongitude ?? broadcastPoint?.longitude ?? broadcastPoint?.location?.coordinates?.[0],
+          roadGeometry: batchRoadGeometry.length > 0 ? batchRoadGeometry.map(g => ({ latitude: g.latitude, longitude: g.longitude })) : undefined,
+          path
         });
       }
     }
@@ -959,30 +962,22 @@ async function reverseGeocodeAsync(userId, points, lastPoint = null, socketIo = 
             lastGeocodeTime: new Date()
           });
 
-          if (socketIo) {
+          // Push the resolved address only to admin pages that are currently open
+          const dashRoom = resolvedCompanyId ? trackingRooms.dashboardRoom(resolvedCompanyId) : null;
+          const empRoom = resolvedCompanyId ? trackingRooms.userRoom(resolvedCompanyId, userId) : null;
+          const rooms = [dashRoom, empRoom].filter(r => r && trackingRooms.roomSize(socketIo, r) > 0);
+          if (socketIo && rooms.length > 0) {
+            // No `path` key: clients treat this as a stats/address-only update
             const updatePayload = {
               userId: userId ? userId.toString() : userId,
               latitude: point.snappedLatitude ?? point.rawLatitude ?? point.latitude ?? point.location?.coordinates?.[1],
               longitude: point.snappedLongitude ?? point.rawLongitude ?? point.longitude ?? point.location?.coordinates?.[0],
-              rawLatitude: point.rawLatitude ?? point.latitude ?? point.location?.coordinates?.[1],
-              rawLongitude: point.rawLongitude ?? point.longitude ?? point.location?.coordinates?.[0],
               speed: point.speed,
               address: address,
               timestamp: point.timestamp,
-              provider: point.provider || 'none',
-              path: []
+              provider: point.provider || 'none'
             };
-            if (socketIo.to) {
-              if (resolvedCompanyId) {
-                socketIo.to(`company:${resolvedCompanyId}:admin`).emit('liveTrackingUpdate', updatePayload);
-                socketIo.to(`company:${resolvedCompanyId}:tracking`).emit('liveTrackingUpdate', updatePayload);
-              }
-              socketIo.to(`user:${userId}`).emit('liveTrackingUpdate', updatePayload);
-              socketIo.to(userId.toString()).emit('liveTrackingUpdate', updatePayload);
-            }
-            if (typeof socketIo.emit === 'function') {
-              socketIo.emit('liveTrackingUpdate', updatePayload);
-            }
+            socketIo.to(rooms).emit('liveTrackingUpdate', updatePayload);
           }
         }
       }
@@ -1009,13 +1004,19 @@ async function writeTrackingLog(userId, points, distanceKm, companyId = null) {
     const avgSpeed = points.reduce((acc, p) => acc + (p.speed || 0), 0) / points.length;
     const maxSpeed = Math.max(...points.map(p => p.speed || 0));
     
-    const rawPath = points.map(p => p.location?.coordinates || [p.rawLongitude || p.longitude, p.rawLatitude || p.latitude]);
+    const round6 = (n) => Math.round(Number(n) * 1e6) / 1e6;
+    const rawPath = points
+      .map(p => p.location?.coordinates || [p.rawLongitude ?? p.longitude, p.rawLatitude ?? p.latitude])
+      .filter(p => p && p[0] != null && p[1] != null)
+      .map(p => [round6(p[0]), round6(p[1])]);
     const snappedPath = points
       .map(p => [
-        p.snappedLongitude || p.rawLongitude || p.location?.coordinates[0] || p.longitude,
-        p.snappedLatitude || p.rawLatitude || p.location?.coordinates[1] || p.latitude
+        p.snappedLongitude ?? p.rawLongitude ?? p.location?.coordinates?.[0] ?? p.longitude,
+        p.snappedLatitude ?? p.rawLatitude ?? p.location?.coordinates?.[1] ?? p.latitude
       ])
-      .filter(p => p[0] != null && p[1] != null);
+      .filter(p => p[0] != null && p[1] != null)
+      .map(p => [round6(p[0]), round6(p[1])]);
+    const bestPath = snappedPath.length > 0 ? snappedPath : rawPath;
 
     // BUFFER: Push to cache buffer instead of immediate save
     cache.trackingLogBuffer.push({
@@ -1023,16 +1024,16 @@ async function writeTrackingLog(userId, points, distanceKm, companyId = null) {
       userId,
       startTime,
       endTime,
-      startLocation: points[0].location || { type: 'Point', coordinates: rawPath[0] },
-      endLocation: points[points.length - 1].location || { type: 'Point', coordinates: rawPath[rawPath.length - 1] },
+      startLocation: points[0].location || { type: 'Point', coordinates: bestPath[0] },
+      endLocation: points[points.length - 1].location || { type: 'Point', coordinates: bestPath[bestPath.length - 1] },
       distance: parseFloat(distanceKm.toFixed(3)),
       rawDistance: parseFloat(distanceKm.toFixed(3)),
       avgSpeed: parseFloat(avgSpeed.toFixed(2)),
       maxSpeed: parseFloat(maxSpeed.toFixed(2)),
       movementStatus: detectMovementState(avgSpeed),
-      path: rawPath,
+      path: snappedPath.length > 0 ? undefined : rawPath,
       snappedPath: snappedPath.length > 0 ? snappedPath : undefined,
-      avgAccuracy: points.reduce((acc, p) => acc + (p.accuracy || 0), 0) / points.length
+      avgAccuracy: Math.round(points.reduce((acc, p) => acc + (p.accuracy || 0), 0) / points.length)
     });
   } catch (err) {
     console.error('[EnterpriseTracking] TrackingLog buffer error:', err.message);
@@ -1046,36 +1047,4 @@ function detectMovementState(speedMs) {
   if (speedKmh < 25) return 'Bike';
   if (speedKmh < 100) return 'Vehicle';
   return 'Suspicious';
-}
-
-/**
- * Split a set of saved tracking points into drawable segments.
- * A new segment starts at any gap > 15 minutes or a cross-day boundary, so the
- * client never draws a straight line across a GPS gap.
- * @param {Array} points - Saved RawTrackingPoint-like docs (with timestamp)
- * @returns {Array<Array>} Array of path-point segments
- */
-function buildSegments(points) {
-  const segments = [];
-  let current = [];
-  let prevTime = null;
-  for (const pt of points) {
-    const t = new Date(pt.timestamp).getTime();
-    if (prevTime !== null) {
-      const dtMs = t - prevTime;
-      const prevDate = new Date(prevTime);
-      const currDate = new Date(t);
-      const dayChanged = prevDate.getUTCFullYear() !== currDate.getUTCFullYear() ||
-        prevDate.getUTCMonth() !== currDate.getUTCMonth() ||
-        prevDate.getUTCDate() !== currDate.getUTCDate();
-      if (dtMs > 15 * 60 * 1000 || dayChanged) {
-        if (current.length > 0) segments.push(current);
-        current = [];
-      }
-    }
-    current.push(pt);
-    prevTime = t;
-  }
-  if (current.length > 0) segments.push(current);
-  return segments;
 }

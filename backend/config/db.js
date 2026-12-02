@@ -20,8 +20,8 @@ const connectDB = async (retries = 5, delay = 2000) => {
     serverSelectionTimeoutMS: 30000, // 30 seconds for cloud / cold-start lookups
     connectTimeoutMS: 30000,
     socketTimeoutMS: 60000,
-    maxPoolSize: 50,
-    minPoolSize: 2,
+    maxPoolSize: 10, // ample for this workload; each idle connection costs RAM
+    minPoolSize: 1,
     maxIdleTimeMS: 60000,
     waitQueueTimeoutMS: 30000,
     family: 4, // Force IPv4 to prevent Windows dual-stack IPv6 DNS lookup delays

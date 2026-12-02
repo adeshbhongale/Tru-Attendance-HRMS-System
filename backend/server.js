@@ -22,33 +22,13 @@ connectDB().then(async () => {
   trackingCache.startFlushIntervals();
   console.log('[Server] Tracking cache initialized.');
 
-  // Safe deduplication migration: clean older duplicate ExpenseEntitlements so unique index creates safely
+  // Safe deduplication & v2 index migration (preserves per-mode TRAVEL Level Entitlements)
   try {
-    const ExpenseEntitlement = require('./modules/hr/expense/models/ExpenseEntitlement');
-    const duplicates = await ExpenseEntitlement.aggregate([
-      {
-        $group: {
-          _id: {
-            companyId: "$companyId",
-            policyId: "$policyId",
-            levelNumber: "$levelNumber",
-            gradeCode: "$gradeCode",
-            cityClass: "$cityClass",
-            expenseTypeCode: "$expenseTypeCode"
-          },
-          ids: { $push: "$_id" },
-          count: { $sum: 1 }
-        }
-      },
-      { $match: { count: { $gt: 1 } } }
-    ]);
-
-    for (const group of duplicates) {
-      const [keepId, ...deleteIds] = group.ids.reverse();
-      await ExpenseEntitlement.deleteMany({ _id: { $in: deleteIds } });
-    }
-    if (duplicates.length > 0) {
-      console.log(`[DB Migration] Cleaned up ${duplicates.length} duplicate entitlement groups.`);
+    const { deduplicateEntitlements, ensureEntitlementIndexes } = require('./modules/hr/expense/services/seedExpenseMasters');
+    const { groups } = await deduplicateEntitlements();
+    await ensureEntitlementIndexes(true);
+    if (groups > 0) {
+      console.log(`[DB Migration] Cleaned up ${groups} duplicate entitlement groups.`);
     }
   } catch (cleanErr) {
     console.warn('[DB Migration] Notice during entitlement deduplication:', cleanErr.message);
@@ -95,6 +75,10 @@ app.use((req, res, next) => {
   res.set('Expires', '0');
   next();
 });
+
+// Gzip compression for JSON payloads
+const compression = require('compression');
+app.use(compression());
 
 // Body parser
 app.use(express.json({ limit: '50mb' }));
@@ -171,20 +155,6 @@ app.use('/api/notifications', require('./routes/notifications'));
 app.use('/api/customers', require('./routes/customers'));
 app.use('/api/vendors', require('./routes/vendors'));
 app.use('/api/products', require('./routes/products'));
-app.use('/api/attendance', require('./routes/attendance'));
-app.use('/api/leaves', require('./routes/leaves'));
-app.use('/api/shifts', require('./routes/shifts'));
-app.use('/api/reports', require('./routes/reports'));
-app.use('/api/settings', require('./routes/settings'));
-app.use('/api/ai', require('./routes/ai'));
-app.use('/api/departments', require('./routes/departments'));
-app.use('/api/designations', require('./routes/designations'));
-app.use('/api/holidays', require('./routes/holidays'));
-app.use('/api/leave-types', require('./routes/leaveTypes'));
-app.use('/api/notifications', require('./routes/notifications'));
-app.use('/api/customers', require('./routes/customers'));
-app.use('/api/vendors', require('./routes/vendors'));
-app.use('/api/products', require('./routes/products'));
 app.use('/api/materials', require('./routes/materials'));
 app.use('/api/visits', require('./routes/customerVisits'));
 app.use('/api/permissions', require('./routes/permissions'));
@@ -238,6 +208,14 @@ const io = socketio(server, {
 
 // ─── Socket.IO JWT Authentication Middleware ───
 const jwt = require('jsonwebtoken');
+const mongoose = require('mongoose');
+const isGlobalSocketUser = (u) => {
+  if (!u) return false;
+  const role = (u.role || '').toLowerCase();
+  const roleCode = (u.roleCode || '').toUpperCase();
+  return u.scope === 'GLOBAL' || role === 'superadmin' || role === 'super_admin' || roleCode === 'TCSA1';
+};
+
 io.use(async (socket, next) => {
   try {
     let token = socket.handshake.auth?.token;
@@ -247,9 +225,13 @@ io.use(async (socket, next) => {
     if (token) {
       const decoded = jwt.verify(token, process.env.JWT_SECRET);
       const User = require('./models/User');
-      const user = await User.findById(decoded.id || decoded.userId).select('_id name email role roleCode companyId company scope');
+      const user = await User.findById(decoded.id || decoded.userId).select('_id name email role roleCode companyId company scope').lean();
       if (user) {
-        const compId = user.companyId || user.company || decoded.companyId || null;
+        const requestedCompId = socket.handshake.auth?.companyId;
+        const validRequestedCompId = isGlobalSocketUser(user) && requestedCompId && mongoose.Types.ObjectId.isValid(requestedCompId)
+          ? requestedCompId.toString()
+          : null;
+        const compId = validRequestedCompId || user.companyId || user.company || decoded.companyId || null;
         socket.user = {
           id: user._id.toString(),
           name: user.name,
@@ -277,6 +259,10 @@ const { startScheduler } = require('./services/notificationSchedulerService');
 startScheduler(io);
 
 const User = require('./models/User');
+const trackingRooms = require('./config/trackingRooms');
+
+// Only non-employee (admin/manager) sockets may watch live tracking
+const isTrackingViewer = (sock) => !!sock.user && (sock.user.role || '').toLowerCase() !== 'employee';
 
 // Socket.io integration
 io.on('connection', (socket) => {
@@ -288,23 +274,20 @@ io.on('connection', (socket) => {
       sock.join(resolvedUserId);
       sock.join(`user:${resolvedUserId}`);
 
+      // Live tracking rooms are opt-in (see tracking:subscribe_* below), so
+      // phones and idle admin tabs never receive GPS traffic.
       const compId = sock.user?.companyId;
       if (compId) {
         sock.join(`company:${compId}`);
         sock.join(`company:${compId}:notifications`);
-        sock.join(`company:${compId}:tracking`);
-      }
-
-      const role = (sock.user?.role || '').toLowerCase();
-      if (role !== 'employee') {
-        sock.join(`company:${compId}:admin`);
+        if (isTrackingViewer(sock)) {
+          sock.join(`company:${compId}:admin`);
+        }
       }
 
       await User.findByIdAndUpdate(resolvedUserId, { isOnline: true });
       if (compId) {
         io.to(`company:${compId}`).emit('userStatusChanged', { userId: resolvedUserId, status: 'online' });
-      } else {
-        io.emit('userStatusChanged', { userId: resolvedUserId, status: 'online' });
       }
     } catch (err) { }
   };
@@ -335,13 +318,43 @@ io.on('connection', (socket) => {
     if (socket.user?.companyId) socket.to(`company:${socket.user.companyId}:txn:${transactionId}`).emit('user_stop_typing', { userId: socket.userId });
   });
 
+  // Resolve company scope for tracking subscriptions:
+  // Global/SuperAdmin users may target the company they selected in the portal;
+  // all company-scoped users are strictly locked to their own companyId.
+  const resolveTrackingCompanyId = (data) => {
+    const reqComp = data?.companyId;
+    if (isGlobalSocketUser(socket.user) && reqComp && mongoose.Types.ObjectId.isValid(reqComp)) {
+      return String(reqComp);
+    }
+    return socket.user?.companyId || null;
+  };
+
+  // Opt-in live tracking subscriptions (admin pages join while open, leave on unmount)
+  socket.on('tracking:subscribe_dashboard', (data) => {
+    const compId = resolveTrackingCompanyId(data);
+    if (compId && isTrackingViewer(socket)) socket.join(trackingRooms.dashboardRoom(compId));
+  });
+  socket.on('tracking:unsubscribe_dashboard', (data) => {
+    const compId = resolveTrackingCompanyId(data);
+    if (compId) socket.leave(trackingRooms.dashboardRoom(compId));
+  });
+  socket.on('tracking:subscribe_user', (data) => {
+    const compId = resolveTrackingCompanyId(data);
+    const targetUserId = data?.userId ? String(data.userId) : null;
+    if (compId && targetUserId && isTrackingViewer(socket)) socket.join(trackingRooms.userRoom(compId, targetUserId));
+  });
+  socket.on('tracking:unsubscribe_user', (data) => {
+    const compId = resolveTrackingCompanyId(data);
+    const targetUserId = data?.userId ? String(data.userId) : null;
+    if (compId && targetUserId) socket.leave(trackingRooms.userRoom(compId, targetUserId));
+  });
+
   socket.on('updateLocation', (data) => {
-    // Company-isolated live geo-location tracking stream
+    // Legacy client stream: forward only to admins actively viewing this employee
     const compId = socket.user?.companyId;
-    if (compId) {
-      io.to(`company:${compId}:tracking`).emit('locationUpdated', data);
-    } else {
-      io.emit('locationUpdated', data);
+    const uid = socket.user?.id;
+    if (compId && uid && trackingRooms.roomSize(io, trackingRooms.userRoom(compId, uid)) > 0) {
+      io.to(trackingRooms.userRoom(compId, uid)).emit('locationUpdated', { ...data, userId: uid });
     }
   });
 
@@ -412,12 +425,13 @@ setInterval(async () => {
   await trackingHealthService.runWatchdogCycle(io);
 }, 30000);
 
-// Auto Punch-Out Watchdog Cycle: automatically punches out past day unclosed sessions (runs on startup and every 60 seconds)
+// Auto Punch-Out Watchdog Cycle: closes past-day unclosed sessions (on startup, then every 15 minutes).
+// Punch-in also closes the employee's own prior-day session immediately, so 15 min is ample.
 const autoPunchOutService = require('./services/autoPunchOutService');
 autoPunchOutService.runAutoPunchOutCycle(io);
 setInterval(async () => {
   await autoPunchOutService.runAutoPunchOutCycle(io);
-}, 60000);
+}, 15 * 60 * 1000);
 
 // Daily Tracking Cleanup: summarize old GPS points into a compact daily summary and delete raw data after retention.
 const trackingCleanupService = require('./services/trackingCleanupService');

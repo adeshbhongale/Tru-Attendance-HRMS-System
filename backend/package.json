@@ -7,7 +7,7 @@
   "main": "server.js",
   "packageManager": "npm@10.8.2",
   "scripts": {
-    "start": "node server.js",
+    "start": "node --max-old-space-size=300 server.js",
     "dev": "nodemon server.js",
     "seed": "node scripts/seedData.js",
     "seedmore": "node scripts/seed_comprehensive.js",

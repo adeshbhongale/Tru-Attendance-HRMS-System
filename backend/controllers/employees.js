@@ -17,7 +17,7 @@ const Notification = require('../models/Notification');
 const EmployeeNotification = require('../models/EmployeeNotification');
 const { RawTrackingPoint, LiveEmployeeStatus, TrackingSession } = require('../models/Tracking');
 const CustomerVisit = require('../models/CustomerVisit');
-const xlsx = require('xlsx');
+
 const { uploadProfileImage, uploadToCloudinary } = require('../config/cloudinary');
 const { getStartOfDayIST } = require('../utils/timezone');
 const CompanySetting = require('../models/CompanySetting');
@@ -699,6 +699,7 @@ exports.bulkUpload = async (req, res, next) => {
             return res.status(400).json({ success: false, message: 'Please upload an excel file' });
         }
 
+        const xlsx = require('xlsx'); // lazy: keep out of RAM until an import runs
         const workbook = xlsx.read(req.file.buffer, { type: 'buffer' });
         const sheetName = workbook.SheetNames[0];
         const rawData = xlsx.utils.sheet_to_json(workbook.Sheets[sheetName]);
@@ -865,6 +866,7 @@ exports.exportEmployees = async (req, res, next) => {
             'Joining Date': new Date(emp.createdAt).toLocaleDateString()
         }));
 
+        const xlsx = require('xlsx'); // lazy: keep out of RAM until an export runs
         const workbook = xlsx.utils.book_new();
         const worksheet = xlsx.utils.json_to_sheet(data);
         xlsx.utils.book_append_sheet(workbook, worksheet, 'Employees');

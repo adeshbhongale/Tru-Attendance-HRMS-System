@@ -94,13 +94,42 @@ export const initDatabase = async () => {
   return dbPromise;
 };
 
+// Stationary throttle: while the device is standing still, store one point every
+// STATIONARY_KEEPALIVE_MS instead of one every 5s. Moving points are always stored.
+// (Heartbeat GPS freshness is tracked separately via setLastPoint, so the
+// server watchdog still sees GPS as active.)
+const STATIONARY_RADIUS_M = 10;
+const STATIONARY_MAX_SPEED_MS = 1; // < 3.6 km/h
+const STATIONARY_KEEPALIVE_MS = 45000;
+let lastStoredPoint = null;
+
+const metersBetween = (lat1, lon1, lat2, lon2) => {
+  const R = 6371e3;
+  const dLat = ((lat2 - lat1) * Math.PI) / 180;
+  const dLon = ((lon2 - lon1) * Math.PI) / 180;
+  const a = Math.sin(dLat / 2) ** 2 +
+    Math.cos((lat1 * Math.PI) / 180) * Math.cos((lat2 * Math.PI) / 180) * Math.sin(dLon / 2) ** 2;
+  return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+};
+
+const isRedundantStationaryPoint = (point) => {
+  const prev = lastStoredPoint;
+  if (!prev || prev.tripId !== (point.tripId || null)) return false;
+  const ts = point.timestamp || Date.now();
+  if (ts - prev.timestamp >= STATIONARY_KEEPALIVE_MS) return false;
+  if ((point.speed || 0) >= STATIONARY_MAX_SPEED_MS) return false;
+  return metersBetween(prev.latitude, prev.longitude, point.latitude, point.longitude) < STATIONARY_RADIUS_M;
+};
+
 /**
  * Insert a GPS tracking point into SQLite
  * @param {Object} point - GPS point with lat, lng, speed, etc.
- * @returns {Promise<number>} Inserted row ID
+ * @returns {Promise<number|null>} Inserted row ID (null if skipped as a redundant stationary point)
  */
 export const insertTrackingPoint = async (point) => {
   try {
+    if (isRedundantStationaryPoint(point)) return null;
+
     const database = await initDatabase();
 
     const result = await database.runAsync(
@@ -122,6 +151,13 @@ export const insertTrackingPoint = async (point) => {
         point.isMock ? 1 : 0
       ]
     );
+
+    lastStoredPoint = {
+      tripId: point.tripId || null,
+      latitude: point.latitude,
+      longitude: point.longitude,
+      timestamp: point.timestamp || Date.now()
+    };
 
     return result.lastInsertRowId;
   } catch (err) {
@@ -242,5 +278,17 @@ export const getPointsByTrip = async (tripId) => {
   } catch (err) {
     console.error('[DatabaseService] Get by trip failed:', err);
     return [];
+  }
+};
+
+/**
+ * Purge all local tracking points (called on logout / forceLogout to prevent multi-user data leakage)
+ */
+export const clearAllPoints = async () => {
+  try {
+    const database = await initDatabase();
+    await database.runAsync(`DELETE FROM tracking_points`);
+  } catch (err) {
+    console.warn('[DatabaseService] Clear all points notice:', err?.message);
   }
 };

@@ -1,4 +1,4 @@
-const PDFDocument = require('pdfkit');
+
 const axios = require('axios');
 const { isManagementUser } = require('./expenseAccess');
 
@@ -614,6 +614,7 @@ async function generateClaimPdf(claim, res) {
       return { ...proof, ...imgRes };
     })
   );
+  const PDFDocument = require('pdfkit'); // lazy: keep out of RAM until a PDF is generated
   const doc = new PDFDocument({
     size: 'A4',
     margin: 36,
@@ -788,9 +789,9 @@ async function generateClaimPdf(claim, res) {
   const grandAllow = claim.grandAllowed !== undefined ? claim.grandAllowed : (claim.allowedAmount !== undefined ? claim.allowedAmount : grandReq);
   const grandPolicyLim = Number(claim.grandPolicyLimit || claim.policyLimit || grandAllow);
   const grandExc = claim.grandExcess !== undefined ? claim.grandExcess : (claim.excessAmount || 0);
-  const payAmt = claim.payableAmount !== undefined ? claim.payableAmount : grandAllow;
+  const payAmt = Math.floor(Math.max(0, Number(claim.payableAmount !== undefined ? claim.payableAmount : grandAllow) || 0) + 0.5 + 1e-9);
   const isPaid = ['PAID', 'DISBURSED', 'SETTLED'].includes(String(claim.status || '').toUpperCase()) || ['PAID', 'DISBURSED'].includes(String(claim.paymentStatus || '').toUpperCase());
-  const paidAmt = claim.paidAmount || claim.disbursement?.amount || (isPaid ? payAmt : 0);
+  const paidAmt = Math.floor(Math.max(0, Number(claim.paidAmount || claim.disbursement?.amount || (isPaid ? payAmt : 0)) || 0) + 0.5 + 1e-9);
 
   const boxes = [
     { label: 'TOTAL CLAIMED', value: formatINR(grandReq), color: '#0f172a', bg: '#f8fafc', border: '#e2e8f0' },
@@ -1246,6 +1247,29 @@ async function generateClaimPdf(claim, res) {
         excess,
       };
     });
+
+    // Progressive remaining Policy Limit across multiple Food entries in the same claim
+    const pdfFoodRows = tableRows.filter((r) => ['FOOD', 'FOOD_DA', 'FOOD_EXPENSE'].includes(r.type));
+    if (pdfFoodRows.length > 0) {
+      const baseFoodLim = Math.max(0, ...pdfFoodRows.map((r) => Number(r.policyLimit) || 0));
+      const fSumObj = claim.foodSummary || {};
+      const initialFoodLim =
+        Number(fSumObj.priorConsumed) > 0 && fSumObj.remainingBefore !== undefined && fSumObj.remainingBefore !== null
+          ? Math.max(0, Number(fSumObj.remainingBefore) || 0)
+          : baseFoodLim;
+
+      if (baseFoodLim > 0 || (fSumObj.remainingBefore !== undefined && fSumObj.remainingBefore !== null)) {
+        let remainingFoodPool = initialFoodLim;
+        pdfFoodRows.forEach((fr) => {
+          fr.policyLimit = Math.round(remainingFoodPool * 100) / 100;
+          const usedAllow = Math.max(0, Number(fr.allowed) || 0);
+          remainingFoodPool = Math.max(
+            0,
+            Math.round((remainingFoodPool - Math.min(remainingFoodPool, usedAllow)) * 100) / 100
+          );
+        });
+      }
+    }
   } else if (ecList.length > 0) {
     ecList.forEach((ec, ecIdx) => {
       const eName = ec.employee?.name || `Employee #${ecIdx + 1}`;

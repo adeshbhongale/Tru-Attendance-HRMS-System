@@ -193,11 +193,76 @@ test('TC10c valid claim without receipts passes when proofRequired is false', ()
   assert.deepEqual(validate(normalBody({ expenseType: 'FOOD', receipts: [] })), []);
 });
 
-test('TC10b too many / unsupported / not-uploaded receipts are rejected', () => {
-  const many = Array.from({ length: 11 }, (_, i) => receipt(`Bill_${i}.jpg`));
-  assert.ok(codes(validate(normalBody({ receipts: many }))).includes('TOO_MANY_FILES'));
+test('TC10b max 7 images per entry (no whole-claim limit), while unsupported / not-uploaded receipts are rejected', () => {
+  // Single entry with 7 receipts passes; 8 receipts fails
+  const seven = Array.from({ length: 7 }, (_, i) => receipt(`Bill_${i}.jpg`));
+  const eight = Array.from({ length: 8 }, (_, i) => receipt(`Bill_${i}.jpg`));
+  assert.deepEqual(validate(normalBody({ receipts: seven })), []);
+  assert.ok(codes(validate(normalBody({ receipts: eight }))).includes('TOO_MANY_FILES'));
+
+  // Whole claim with 3 entries x 7 receipts each = 21 total receipts passes (no whole-claim limit)
+  const threeEntries = [0, 1, 2].map((eIdx) => ({
+    expenseType: 'TRAVEL',
+    requestedAmount: 200,
+    remark: `Travel leg ${eIdx + 1} for client visit`,
+    receipts: Array.from({ length: 7 }, (_, i) => receipt(`E${eIdx}_Bill_${i}.jpg`)),
+  }));
+  assert.deepEqual(
+    validate(normalBody({ entries: threeEntries, receipts: threeEntries.flatMap((e) => e.receipts) })),
+    []
+  );
+
+  // One entry with 8 receipts among multiple entries fails
+  const badEntries = [
+    threeEntries[0],
+    { ...threeEntries[1], receipts: eight },
+  ];
+  assert.ok(
+    codes(validate(normalBody({ entries: badEntries, receipts: badEntries.flatMap((e) => e.receipts) }))).includes('TOO_MANY_FILES')
+  );
+
+  // Lodging claim with 7 hotel receipts + 2 food entries x 7 bills each = 21 total passes; 8 on a food entry fails
+  assert.deepEqual(
+    validate(lodgingBody({
+      receipts: seven,
+      includeFood: true,
+      foodEntries: [
+        { requestedAmount: 200, remark: 'Lunch', receipts: seven },
+        { requestedAmount: 250, remark: 'Dinner', receipts: seven },
+      ],
+    })),
+    []
+  );
+  assert.ok(
+    codes(validate(lodgingBody({
+      receipts: seven,
+      includeFood: true,
+      foodEntries: [{ requestedAmount: 200, remark: 'Lunch', receipts: eight }],
+    }))).includes('TOO_MANY_FILES')
+  );
+
   assert.ok(codes(validate(normalBody({ receipts: [receipt('a.gif', 'image/gif')] }))).includes('UNSUPPORTED_FILE'));
   assert.ok(codes(validate(normalBody({ receipts: [{ name: 'x.jpg', url: 'file:///data/x.jpg', type: 'image/jpeg' }] }))).includes('UPLOAD_INCOMPLETE'));
+});
+
+test('TC10d upload rejects images larger than 15 MB with FILE_TOO_LARGE', async () => {
+  const uploadCtrl = require('../controllers/expenseUpload.controller');
+  const makeRes = () => {
+    const out = { statusCode: 200, body: null };
+    out.status = (c) => { out.statusCode = c; return out; };
+    out.json = (b) => { out.body = b; return out; };
+    return out;
+  };
+  const oversizedB64 = Buffer.alloc(15 * 1024 * 1024 + 1024).toString('base64');
+  const resB64 = makeRes();
+  await uploadCtrl.uploadProofBase64({ body: { image: `data:image/jpeg;base64,${oversizedB64}`, name: 'big.jpg' }, tenant: {} }, resB64);
+  assert.equal(resB64.statusCode, 413);
+  assert.equal(resB64.body?.code, 'FILE_TOO_LARGE');
+
+  const resMp = makeRes();
+  await uploadCtrl.uploadProofFile({ file: { originalname: 'big.jpg', size: 15 * 1024 * 1024 + 1, buffer: Buffer.alloc(16), mimetype: 'image/jpeg' }, body: {}, tenant: {} }, resMp);
+  assert.equal(resMp.statusCode, 413);
+  assert.equal(resMp.body?.code, 'FILE_TOO_LARGE');
 });
 
 test('TC11 zero and negative amounts are rejected', () => {
@@ -440,8 +505,52 @@ test('drafts skip required-field errors but keep format errors', () => {
   assert.deepEqual(codes(draft), ['AMOUNT_NEGATIVE']);
 });
 
-test('type defaults: Food one per day, Travel/Conveyance/Other/StockPurchase have no same-date limit, Lodging is a lodging type', () => {
-  assert.equal(types.FOOD.sameDateLimit, 1);
+test('drafts allow saving without required fields, upload, or typing restrictions while submit enforces all', () => {
+  const partialNormal = {
+    claimMode: 'NORMAL',
+    claimDate: '2026-09-01', // older than maxPastDaysNormal
+    customerName: '',
+    destinationCity: '',
+    expenseType: 'STOCK_PURCHASE',
+    requestedAmount: 0,
+    remark: 'hi', // shorter than 5 chars
+    receipts: [],
+    visitType: 'VISIT',
+    serviceReports: [],
+  };
+  assert.deepEqual(validate(partialNormal, { isDraft: true, maxPastDaysNormal: 2 }), []);
+  const submitNormalErrs = codes(validate(partialNormal, { isDraft: false, maxPastDaysNormal: 2 }));
+  assert.ok(submitNormalErrs.includes('PAST_DATE_LIMIT_EXCEEDED'));
+  assert.ok(submitNormalErrs.includes('CUSTOMER_REQUIRED'));
+  assert.ok(submitNormalErrs.includes('DESTINATION_REQUIRED'));
+  assert.ok(submitNormalErrs.includes('REMARK_TOO_SHORT'));
+  assert.ok(submitNormalErrs.includes('RECEIPT_REQUIRED'));
+  assert.ok(submitNormalErrs.includes('SERVICE_REPORT_REQUIRED'));
+  assert.ok(submitNormalErrs.includes('BARCODE_REQUIRED'));
+
+  const partialLodging = {
+    claimMode: 'LODGING',
+    fromDate: '2026-10-08',
+    toDate: '2026-10-08', // same day
+    stayType: '',
+    customerName: '',
+    destinationCity: '',
+    expenseType: 'LODGING',
+    requestedAmount: '',
+    remark: 'a',
+    receipts: [],
+    serviceReports: [],
+  };
+  assert.deepEqual(validate(partialLodging, { isDraft: true }), []);
+  const submitLodgingErrs = codes(validate(partialLodging, { isDraft: false }));
+  assert.ok(submitLodgingErrs.includes('INVALID_DATE_RANGE'));
+  assert.ok(submitLodgingErrs.includes('STAY_TYPE_REQUIRED'));
+  assert.ok(submitLodgingErrs.includes('REMARK_TOO_SHORT'));
+  assert.ok(submitLodgingErrs.includes('SERVICE_REPORT_REQUIRED'));
+});
+
+test('type defaults: Food/Travel/Conveyance/Other/StockPurchase have no same-date limit, Lodging is a lodging type', () => {
+  assert.equal(types.FOOD.sameDateLimit, 0);
   assert.equal(types.TRAVEL.sameDateLimit, 0);
   assert.equal(types.CONVEYANCE.sameDateLimit, 0);
   assert.equal(types.OTHER.sameDateLimit, 0);
@@ -449,7 +558,7 @@ test('type defaults: Food one per day, Travel/Conveyance/Other/StockPurchase hav
   assert.equal(types.LODGING.claimMode, 'LODGING');
   assert.equal(rules.resolveTypeConfig({ code: 'OTHER', sameDateLimit: 2 }).sameDateLimit, 0);
   assert.equal(rules.resolveTypeConfig({ code: 'STOCK_PURCHASE', sameDateLimit: 2 }).sameDateLimit, 0);
-  assert.equal(rules.resolveTypeConfig({ code: 'FOOD', sameDateLimit: 2 }).sameDateLimit, 2);
+  assert.equal(rules.resolveTypeConfig({ code: 'FOOD', sameDateLimit: 2 }).sameDateLimit, 0);
 });
 
 test('Other, Stock Purchase, and Local Conveyance directly show all payment is allowed with no limit caps', async () => {
@@ -2977,6 +3086,112 @@ test('Reporting Manager Resolution: escalates to above Reporting Manager when di
     User.distinct = origDistinct;
     Level.find = origLevelFind;
   }
+});
+
+test('Normal claim 2-day past limit allows previous 2 days only; Lodging claim allows any past date', () => {
+  // TODAY is 2026-10-08 -> allowed normal dates: 2026-10-06, 2026-10-07, 2026-10-08
+  assert.deepEqual(validate(normalBody({ claimDate: '2026-10-08' }), { maxPastDaysNormal: 2 }), []);
+  assert.deepEqual(validate(normalBody({ claimDate: '2026-10-06' }), { maxPastDaysNormal: 2 }), []);
+  const tooOldNormal = validate(normalBody({ claimDate: '2026-10-05' }), { maxPastDaysNormal: 2 });
+  assert.ok(codes(tooOldNormal).includes('PAST_DATE_LIMIT_EXCEEDED'));
+
+  // Lodging form is never restricted by the 2-day past limit
+  assert.deepEqual(validate(lodgingBody({ fromDate: '2026-01-10', toDate: '2026-01-13' }), { maxPastDaysNormal: 2 }), []);
+
+  // Configurable limits: 0 = today only, 5 = previous 5 days, null = unlimited
+  assert.deepEqual(validate(normalBody({ claimDate: '2026-10-08' }), { maxPastDaysNormal: 0 }), []);
+  assert.ok(codes(validate(normalBody({ claimDate: '2026-10-07' }), { maxPastDaysNormal: 0 })).includes('PAST_DATE_LIMIT_EXCEEDED'));
+  assert.deepEqual(validate(normalBody({ claimDate: '2026-10-03' }), { maxPastDaysNormal: 5 }), []);
+  assert.ok(codes(validate(normalBody({ claimDate: '2026-10-02' }), { maxPastDaysNormal: 5 })).includes('PAST_DATE_LIMIT_EXCEEDED'));
+  assert.deepEqual(validate(normalBody({ claimDate: '2026-01-10' }), { maxPastDaysNormal: null }), []);
+
+  // resolvePolicyConfig defaults & overrides for claimsEnabled + normalClaimMaxPastDays
+  const defCfg = rules.resolvePolicyConfig({});
+  assert.equal(defCfg.claimRules.claimsEnabled, true);
+  assert.equal(defCfg.claimRules.normalClaimMaxPastDays, 2);
+  const offCfg = rules.resolvePolicyConfig({ claimRules: { claimsEnabled: false, normalClaimMaxPastDays: null } });
+  assert.equal(offCfg.claimRules.claimsEnabled, false);
+  assert.equal(offCfg.claimRules.normalClaimMaxPastDays, null);
+  const zeroCfg = rules.resolvePolicyConfig({ claimRules: { normalClaimMaxPastDays: 0 } });
+  assert.equal(zeroCfg.claimRules.normalClaimMaxPastDays, 0);
+});
+
+test('Shared daily Food entitlement across separate same-day claims: 3 engineers (₹1500 combined) claim ₹300, then 1 engineer claims ₹100 separately', async () => {
+  const EMP3 = '64b000000000000000000003';
+  const emp1 = { _id: EMP1, name: 'Eng 1', levelRef: { levelNumber: 8, name: 'L8' } };
+  const emp2 = { _id: EMP2, name: 'Eng 2', levelRef: { levelNumber: 8, name: 'L8' } };
+  const emp3 = { _id: EMP3, name: 'Eng 3', levelRef: { levelNumber: 8, name: 'L8' } };
+  const foodEnts = [{ levelNumber: 8, cityClass: 'A', expenseTypeCode: 'FOOD', amount: 500, gradeCode: '' }];
+
+  // Claim 1: 3 engineers claim ₹300 together (combined limit ₹1500) -> all ₹300 allowed (₹100 each)
+  const claim1Input = rules.normalizeInput(normalBody({
+    claimDate: '2026-10-08',
+    numberOfEmployees: 3,
+    employeeIds: [EMP1, EMP2, EMP3],
+    expenseType: 'FOOD',
+    requestedAmount: 300,
+    entries: [{ expenseType: 'FOOD', requestedAmount: 300, remark: 'Team lunch', receipts: [receipt('f1.jpg')] }],
+  }));
+  const calc1 = await rules.calculateAmounts({
+    input: claim1Input,
+    typeConfig: types.FOOD,
+    employees: [emp1, emp2, emp3],
+    policy: {},
+    entitlements: foodEnts,
+    destinationClass: 'A',
+    actor: EMP1,
+  });
+  assert.equal(calc1.grandAllowed, 300);
+  assert.equal(calc1.grandExcess, 0);
+  assert.deepEqual(calc1.employeeClaims.map((ec) => ec.allowedTotal), [100, 100, 100]);
+
+  // Claim 2: Eng 1 submits a separate ₹100 Food claim on the same day -> ₹400 remaining, all ₹100 allowed
+  const claim2Input = rules.normalizeInput(normalBody({
+    claimDate: '2026-10-08',
+    numberOfEmployees: 1,
+    employeeIds: [EMP1],
+    expenseType: 'FOOD',
+    requestedAmount: 100,
+    entries: [{ expenseType: 'FOOD', requestedAmount: 100, remark: 'Evening tea/snacks', receipts: [receipt('f2.jpg')] }],
+  }));
+  const calc2 = await rules.calculateAmounts({
+    input: claim2Input,
+    typeConfig: types.FOOD,
+    employees: [emp1],
+    policy: {},
+    entitlements: foodEnts,
+    destinationClass: 'A',
+    actor: EMP1,
+    foodContext: { normalPrior: { [EMP1]: 100 } },
+  });
+  assert.equal(calc2.grandAllowed, 100);
+  assert.equal(calc2.grandExcess, 0);
+  assert.equal(calc2.foodSummary.entitlement, 500);
+  assert.equal(calc2.foodSummary.priorConsumed, 100);
+  assert.equal(calc2.foodSummary.remainingBefore, 400);
+  assert.equal(calc2.foodSummary.remainingAfter, 300);
+
+  // If Eng 1 instead claims ₹450 on Claim 2 -> ₹400 allowed, ₹50 excess
+  const claim2OverInput = rules.normalizeInput(normalBody({
+    claimDate: '2026-10-08',
+    numberOfEmployees: 1,
+    employeeIds: [EMP1],
+    expenseType: 'FOOD',
+    requestedAmount: 450,
+    entries: [{ expenseType: 'FOOD', requestedAmount: 450, remark: 'Dinner bill', receipts: [receipt('f3.jpg')] }],
+  }));
+  const calc2Over = await rules.calculateAmounts({
+    input: claim2OverInput,
+    typeConfig: types.FOOD,
+    employees: [emp1],
+    policy: {},
+    entitlements: foodEnts,
+    destinationClass: 'A',
+    actor: EMP1,
+    foodContext: { normalPrior: { [EMP1]: 100 } },
+  });
+  assert.equal(calc2Over.grandAllowed, 400);
+  assert.equal(calc2Over.grandExcess, 50);
 });
 
 }

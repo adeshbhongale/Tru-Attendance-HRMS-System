@@ -1,3 +1,4 @@
+import * as DocumentPicker from "expo-document-picker";
 import * as ImagePicker from "expo-image-picker";
 import { Camera, CircleAlert, CircleCheck, CloudUpload, FileText, Image as ImageIcon, RefreshCw, X } from "lucide-react-native";
 import { useCallback, useState } from "react";
@@ -31,8 +32,8 @@ export const fromAttachments = (list = []) =>
 const ReceiptUploader = ({
   files,
   setFiles,
-  maxFiles = 10,
-  maxSizeMb = 10,
+  maxFiles = 7,
+  maxSizeMb = 15,
   allowedTypes = ["image/jpeg", "image/png", "image/webp", "image/heic", "image/heif", "application/pdf"],
   purpose = "receipt",
   title = "Add Photos or PDF",
@@ -66,7 +67,7 @@ const ReceiptUploader = ({
       const size = a.fileSize || a.size || 0;
       if (!allowedTypes.includes(type)) { rejected.push(`${name}: unsupported file type`); continue; }
       if (size && size > maxSizeMb * 1048576) { rejected.push(`${name}: larger than ${maxSizeMb} MB`); continue; }
-      if (files.length + accepted.length >= maxFiles) { rejected.push(`${name}: maximum ${maxFiles} files`); continue; }
+      if (files.length + accepted.length >= maxFiles) { rejected.push(`${name}: maximum ${maxFiles} images per entry`); continue; }
       accepted.push({ localId: `loc_${Date.now()}_${++seq}`, uri: a.uri, name, type, size, status: "uploading", progress: 0 });
     }
     if (accepted.length) {
@@ -78,7 +79,7 @@ const ReceiptUploader = ({
 
   const pick = async (source) => {
     setSheet(false);
-    if (remaining <= 0) { Alert.alert("Limit reached", `You can attach a maximum of ${maxFiles} files.`); return; }
+    if (remaining <= 0) { Alert.alert("Limit reached", `You can attach a maximum of ${maxFiles} images per entry.`); return; }
     try {
       if (source === "camera") {
         const perm = await ImagePicker.requestCameraPermissionsAsync();
@@ -89,12 +90,15 @@ const ReceiptUploader = ({
         const r = await ImagePicker.launchCameraAsync({ mediaTypes: ["images"], quality: 0.6 });
         if (!r.canceled) addAssets(r.assets || []);
       } else if (source === "gallery") {
-        const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
-        if (!perm.granted) {
-          Alert.alert("Photos permission needed", "Allow photo access to attach bills.", [{ text: "Cancel" }, { text: "Open Settings", onPress: () => Linking.openSettings() }]);
-          return;
-        }
-        const r = await ImagePicker.launchImageLibraryAsync({ mediaTypes: ["images"], quality: 0.6, allowsMultipleSelection: true, selectionLimit: remaining, base64: true });
+        // Uses Android system Photo Picker (zero runtime permissions required)
+        const r = await ImagePicker.launchImageLibraryAsync({ mediaTypes: ["images"], quality: 0.6, allowsMultipleSelection: true, selectionLimit: remaining });
+        if (!r.canceled) addAssets(r.assets || []);
+      } else if (source === "pdf") {
+        const r = await DocumentPicker.getDocumentAsync({
+          type: ["application/pdf", "image/*"],
+          multiple: true,
+          copyToCacheDirectory: true,
+        });
         if (!r.canceled) addAssets(r.assets || []);
       }
     } catch (e) {
@@ -168,6 +172,7 @@ const ReceiptUploader = ({
           {[
             { key: "camera", label: "Take Photo", sub: "Use the camera to capture a bill", icon: Camera },
             { key: "gallery", label: "Choose From Gallery", sub: "Select one or more images", icon: ImageIcon },
+            { key: "pdf", label: "Choose PDF Document", sub: "Select a PDF invoice or receipt", icon: FileText },
           ].map((o) => {
             const Icon = o.icon;
             return (

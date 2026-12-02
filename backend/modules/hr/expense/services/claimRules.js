@@ -5,7 +5,7 @@ const ExpenseClaim = require('../models/ExpenseClaim');
 const ExpensePolicy = require('../models/ExpensePolicy');
 const ExpenseEntitlement = require('../models/ExpenseEntitlement');
 const { getActivePolicy, findEntitlement, getEmployeeLevelNumber, getEmployeeGradeCode } = require('./policyEngine');
-const { calculateItem, round2 } = require('./calculationEngine');
+const { calculateItem, round2, roundRupee } = require('./calculationEngine');
 const { getISTDateComponents, createDateFromIST } = require('../../../../utils/timezone');
 const food = require('./foodEntitlementService');
 const travelPolicy = require('./travelPolicyService');
@@ -37,11 +37,15 @@ const DEFAULT_CLAIM_RULES = {
   allowFutureDates: false,
   maxLodgingNights: 30,
   deadlineOverrideAllowed: true,
+  claimsEnabled: true,
+  normalClaimMaxPastDays: 2,
 };
+const MAX_FILES_PER_ENTRY = 7;
+const MAX_FILE_SIZE_MB = 15;
 const DEFAULT_RECEIPT_RULES = {
   required: true,
-  maxFiles: 10,
-  maxFileSizeMb: 10,
+  maxFilesPerEntry: MAX_FILES_PER_ENTRY,
+  maxFileSizeMb: MAX_FILE_SIZE_MB,
   allowedMimeTypes: ['image/jpeg', 'image/png', 'image/webp', 'image/heic', 'image/heif', 'application/pdf'],
 };
 // Full payment is approved in-app by a selected Management user (no proof upload).
@@ -301,12 +305,24 @@ const clean = (obj) => {
 function resolvePolicyConfig(policy) {
   const p = policy || {};
   const receiptRules = { ...DEFAULT_RECEIPT_RULES, ...clean(p.receiptRules) };
+  delete receiptRules.maxFiles;
+  receiptRules.maxFilesPerEntry = MAX_FILES_PER_ENTRY;
+  receiptRules.maxFileSizeMb = MAX_FILE_SIZE_MB;
   if (!Array.isArray(receiptRules.allowedMimeTypes) || receiptRules.allowedMimeTypes.length === 0) {
     receiptRules.allowedMimeTypes = DEFAULT_RECEIPT_RULES.allowedMimeTypes;
   }
   const claimRules = { ...DEFAULT_CLAIM_RULES, ...clean(p.claimRules) };
   if (!claimRules.remarkMaxLength || claimRules.remarkMaxLength < 500) {
     claimRules.remarkMaxLength = 500;
+  }
+  claimRules.claimsEnabled = p.claimRules?.claimsEnabled !== false;
+  const rawMaxPast = p.claimRules?.normalClaimMaxPastDays;
+  if (rawMaxPast === null) {
+    claimRules.normalClaimMaxPastDays = null;
+  } else if (rawMaxPast !== undefined && rawMaxPast !== '' && Number.isInteger(Number(rawMaxPast)) && Number(rawMaxPast) >= 0) {
+    claimRules.normalClaimMaxPastDays = Math.min(365, Number(rawMaxPast));
+  } else {
+    claimRules.normalClaimMaxPastDays = DEFAULT_CLAIM_RULES.normalClaimMaxPastDays;
   }
   return {
     claimRules,
@@ -326,15 +342,15 @@ function resolveTypeConfig(type, fallbackCode = '') {
   const rawCode = String(type?.code || fallbackCode || '').toUpperCase();
   const code = rawCode;
   const pick = (v, d) => (v === undefined || v === null ? d : v);
-  // Same-date / date-based duplicate submission limits apply only to FOOD and LODGING,
-  // never to TRAVEL, CONVEYANCE (Local Conveyance), or OTHER claim types.
-  const isDateLimitedType = code === 'FOOD' || code === 'LODGING' || type?.category === 'FOOD' || type?.category === 'LODGING';
+  // Same-date duplicate submission limits are disabled for NORMAL claim types (FOOD uses shared
+  // daily remaining entitlement across multiple claims; TRAVEL, CONVEYANCE, OTHER, STOCK_PURCHASE have no date limit).
+  const isDateLimitedType = code === 'LODGING' || type?.category === 'LODGING';
   return {
     code,
     name: type?.name || (code === 'FOOD' ? 'Food' : code === 'TRAVEL' ? 'Travel' : code === 'LODGING' ? 'Lodging' : code === 'CONVEYANCE' ? 'Local Conveyance' : code === 'STOCK_PURCHASE' ? 'Stock Purchase' : code),
     category: type?.category || code,
     claimMode: pick(type?.claimMode, code === 'LODGING' || type?.category === 'LODGING' ? 'LODGING' : 'NORMAL'),
-    sameDateLimit: isDateLimitedType ? Number(pick(type?.sameDateLimit, code === 'FOOD' ? 1 : 0)) : 0,
+    sameDateLimit: isDateLimitedType ? Number(pick(type?.sameDateLimit, 0)) : 0,
     allowOverlap: !!pick(type?.allowOverlap, false),
     maxClaimAmount: Number(pick(type?.maxClaimAmount, 0)),
     requiresOutstation: !!pick(type?.requiresOutstation, false),
@@ -691,7 +707,7 @@ const isValidFileUrl = (url) => /^https?:\/\/\S+$/i.test(url) || /^\/uploads\/\S
  * Field-level validation. Returns [{ field, code, message, required? }].
  * `required` errors are skipped for drafts so a half-filled form can be saved.
  */
-function validateClaimInput(input, { policyConfig, typeConfig, foodTypeConfig = null, today = todayDateOnly(), isDraft = false, user = null, isManagement = false }) {
+function validateClaimInput(input, { policyConfig, typeConfig, foodTypeConfig = null, today = todayDateOnly(), isDraft = false, user = null, isManagement = false, maxPastDaysNormal = null }) {
   const errors = [];
   const add = (field, code, message, required = false) => errors.push({ field, code, message, required });
   const { claimRules, receiptRules, fullPaymentRules } = policyConfig;
@@ -707,6 +723,11 @@ function validateClaimInput(input, { policyConfig, typeConfig, foodTypeConfig = 
       else add('claimDate', 'CLAIM_DATE_REQUIRED', 'Please select the claim date.', true);
     } else if (!claimRules.allowFutureDates && input.claimDate > today) {
       add('claimDate', 'FUTURE_DATE', 'Claim date cannot be in the future.');
+    } else if (Number.isInteger(maxPastDaysNormal) && maxPastDaysNormal >= 0 && input.claimDate < addDays(today, -maxPastDaysNormal)) {
+      const msg = maxPastDaysNormal === 0
+        ? "For a normal claim, you can only select today's date."
+        : `For a normal claim, you can only select a date within the previous ${maxPastDaysNormal} day${maxPastDaysNormal === 1 ? '' : 's'}.`;
+      add('claimDate', 'PAST_DATE_LIMIT_EXCEEDED', msg);
     }
   }
   if (input.claimMode === 'LODGING') {
@@ -805,9 +826,9 @@ function validateClaimInput(input, { policyConfig, typeConfig, foodTypeConfig = 
   else if (input.remark.length < minR) add('remark', 'REMARK_TOO_SHORT', `Remark must be at least ${minR} characters.`);
   else if (input.remark.length > maxR) add('remark', 'REMARK_TOO_LONG', `Remark can be at most ${maxR} characters.`);
 
-  // Receipts
+  // Receipts (no whole-claim image count limit; max 7 images per individual entry)
   const allowed = receiptRules.allowedMimeTypes.map((t) => String(t).toLowerCase());
-  const maxFiles = Number(receiptRules.maxFiles) || 10;
+  const maxPerEntry = MAX_FILES_PER_ENTRY;
   const svcEntries = input.entries || [];
   const isConveyanceEntry = (e) => String(e.expenseType || '').toUpperCase() === 'CONVEYANCE';
   // Own Vehicle travel (KM_RATE) uses the Local Conveyance proofs (photos) instead of bills
@@ -824,8 +845,29 @@ function validateClaimInput(input, { policyConfig, typeConfig, foodTypeConfig = 
   if (receiptsRequired && input.receipts.length === 0) {
     add('receipts', 'RECEIPT_REQUIRED', 'Please attach at least one bill or receipt.', true);
   }
-  if (input.receipts.length > maxFiles) add('receipts', 'TOO_MANY_FILES', `You can attach a maximum of ${maxFiles} receipts.`);
-  checkFiles(input.receipts, 'receipts');
+  if (svcEntries.length > 0) {
+    svcEntries.forEach((e, idx) => {
+      const p = svcEntries.length > 1 ? `entries[${idx}].` : '';
+      const entryLabel = svcEntries.length > 1 ? `Entry #${idx + 1}: ` : '';
+      const entryImageCount =
+        (e.receipts || []).length +
+        (e.numberPlatePhotos || []).length +
+        (e.startKmPhotos || []).length +
+        (e.endKmPhotos || []).length;
+      if (entryImageCount > maxPerEntry) {
+        add(`${p}receipts`, 'TOO_MANY_FILES', `${entryLabel}You can attach a maximum of ${maxPerEntry} images per entry.`);
+      }
+      checkFiles(e.receipts || [], `${p}receipts`);
+    });
+    if (svcEntries.every((e) => !(e.receipts || []).length)) {
+      checkFiles(input.receipts, 'receipts');
+    }
+  } else {
+    if (input.receipts.length > maxPerEntry) {
+      add('receipts', 'TOO_MANY_FILES', `You can attach a maximum of ${maxPerEntry} images per entry.`);
+    }
+    checkFiles(input.receipts, 'receipts');
+  }
 
   // Lodging form — Food section (one or more food bills over the same date range)
   if (input.claimMode === 'LODGING' && input.includeFood) {
@@ -839,7 +881,7 @@ function validateClaimInput(input, { policyConfig, typeConfig, foodTypeConfig = 
       else if (f.requestedAmount < 0) add(`${p}requestedAmount`, 'AMOUNT_NEGATIVE', `${label}: amount cannot be negative.`);
       else if (f.requestedAmount === 0) add(`${p}requestedAmount`, 'AMOUNT_ZERO', `${label}: amount must be greater than zero.`, true);
       else if (f.requestedAmount > MAX_AMOUNT) add(`${p}requestedAmount`, 'AMOUNT_TOO_HIGH', `${label}: amount cannot exceed ${formatINR(MAX_AMOUNT)}.`);
-      if ((f.receipts || []).length > maxFiles) add(`${p}receipts`, 'TOO_MANY_FILES', `${label}: you can attach a maximum of ${maxFiles} bills.`);
+      if ((f.receipts || []).length > maxPerEntry) add(`${p}receipts`, 'TOO_MANY_FILES', `${label}: you can attach a maximum of ${maxPerEntry} images per entry.`);
       checkFiles(f.receipts || [], `${p}receipts`);
     });
     if (foodTypeConfig && foodTypeConfig.proofRequired === true && foodEntries.length && foodEntries.every((f) => !(f.receipts || []).length)) {
@@ -930,7 +972,9 @@ function validateClaimInput(input, { policyConfig, typeConfig, foodTypeConfig = 
     }
   }
 
-  return isDraft ? errors.filter((e) => !e.required) : errors;
+  // Drafts skip all * required fields, upload, and typing restrictions; all rules apply on submit.
+  const DRAFT_BLOCKING_CODES = new Set(['INVALID_MODE', 'AMOUNT_NEGATIVE', 'STAY_TYPE_INVALID', 'INVALID_DATE']);
+  return isDraft ? errors.filter((e) => !e.required && DRAFT_BLOCKING_CODES.has(e.code)) : errors;
 }
 
 // ─── Amounts (pure) ─────────────────────────────────────────────────────────
@@ -942,11 +986,11 @@ function splitAmount(total, n) {
   return Array.from({ length: n }, (_, i) => (i === n - 1 ? paise - base * (n - 1) : base) / 100);
 }
 
-/** Payable = policy-allowed amount, or the approved full-payment amount. */
+/** Payable = policy-allowed amount, or the approved full-payment amount (rounded to whole rupees). */
 function computePayable(claim) {
   const fp = claim.fullPayment || {};
-  if (fp.requested && fp.status === 'APPROVED') return round2(fp.approvedAmount || claim.grandRequested || 0);
-  return round2(claim.grandAllowed || 0);
+  if (fp.requested && fp.status === 'APPROVED') return roundRupee(fp.approvedAmount || claim.grandRequested || 0);
+  return roundRupee(claim.grandAllowed || 0);
 }
 
 /**
@@ -1124,11 +1168,11 @@ async function evaluateBusinessRules({ companyId, input, typeConfig, employees, 
 
   for (const emp of employees) {
     const who = singleEmp ? '' : ` for ${empLabel(emp)}`;
-    const isFoodOrLodging = code === 'FOOD' || code === 'LODGING' || typeConfig.category === 'FOOD' || typeConfig.category === 'LODGING';
+    const isLodgingType = code === 'LODGING' || typeConfig.category === 'LODGING';
 
-    // Date-based already-claimed submission check applies ONLY to Food and Lodging claims,
-    // never to Travel, Local Conveyance, or Other claim types.
-    if (isNormal && isFoodOrLodging && typeConfig.sameDateLimit > 0) {
+    // Normal claims (including FOOD) allow multiple submissions on the same date; FOOD is capped by
+    // each employee's remaining daily food entitlement via getFoodConsumption().
+    if (isNormal && isLodgingType && typeConfig.sameDateLimit > 0) {
       const count = await ExpenseClaim.countDocuments({
         ...base,
         $or: [
@@ -1154,7 +1198,7 @@ async function evaluateBusinessRules({ companyId, input, typeConfig, employees, 
 
     // Lodging overlap is about nights: a same-day (0-night, food-only) claim never overlaps a stay,
     // and checkout day = next check-in day is not an overlap.
-    if (!isNormal && isFoodOrLodging && !typeConfig.allowOverlap && nightsBetween(start, end) > 0) {
+    if (!isNormal && isLodgingType && !typeConfig.allowOverlap && nightsBetween(start, end) > 0) {
       const existing = await ExpenseClaim.findOne({
         ...base,
         claimMode: 'LODGING',
@@ -2041,6 +2085,46 @@ async function calculateAmounts({ input, typeConfig, employees, policy, entitlem
       employeeClaims[0].items[0].plainExplanation = plainExplanation;
     }
 
+    let normalFoodSummary;
+    if ((typeCounts.FOOD || 0) > 0) {
+      const foodEntTotal = round2(ordered.reduce((s, emp) => {
+        const ln = getEmployeeLevelNumber(emp);
+        const gc = getEmployeeGradeCode(emp);
+        const ent = findEntitlement(entitlements, ln, gc, destinationClass, 'FOOD');
+        return s + ((ent && ent.amount > 0) ? ent.amount : 0);
+      }, 0));
+      const foodPriorTotal = round2(otherClaimsFood.reduce((s, v) => s + v, 0));
+      const foodRemBefore = Math.max(0, round2(foodEntTotal - foodPriorTotal));
+      const foodReqTotal = round2(
+        input.entries
+          .filter((e) => String(e.expenseType || '').toUpperCase() === 'FOOD')
+          .reduce((s, e) => s + (Number(e.requestedAmount) || 0), 0)
+      );
+      const foodAllowTotal = round2(
+        employeeClaims.reduce(
+          (s, ec) =>
+            s +
+            (ec.items || [])
+              .filter((it) => it.expenseType === 'FOOD')
+              .reduce((is, it) => is + (Number(it.allowedAmount) || 0), 0),
+          0
+        )
+      );
+      const foodExcTotal = round2(Math.max(0, foodReqTotal - foodAllowTotal));
+      if (foodEntTotal > 0) {
+        normalFoodSummary = {
+          foodDays: 1,
+          entitlement: foodEntTotal,
+          priorConsumed: foodPriorTotal,
+          remainingBefore: foodRemBefore,
+          remainingAfter: Math.max(0, round2(foodRemBefore - foodAllowTotal)),
+          requested: foodReqTotal,
+          allowed: foodAllowTotal,
+          excess: foodExcTotal,
+        };
+      }
+    }
+
     return {
       employeeClaims,
       grandRequested,
@@ -2050,6 +2134,7 @@ async function calculateAmounts({ input, typeConfig, employees, policy, entitlem
       perDayLimit: ordered.length > 1 ? grandPolicyLimit : (firstEmpItems[0]?.policyLimit || grandPolicyLimit),
       payableAmount: grandAllowed,
       plainExplanation,
+      foodSummary: normalFoodSummary,
     };
   }
 

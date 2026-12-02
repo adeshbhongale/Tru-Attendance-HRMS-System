@@ -9,7 +9,7 @@ const CityClassification = require('../models/CityClassification');
 const { ensureExpenseMasters } = require('../services/seedExpenseMasters');
 const access = require('../services/expenseAccess');
 const { computePayable, formatINR, approvalKindFor } = require('../services/claimRules');
-const { round2 } = require('../services/calculationEngine');
+const { round2, roundRupee } = require('../services/calculationEngine');
 const pettyCash = require('../services/pettyCashService');
 
 /**
@@ -87,6 +87,10 @@ exports.pendingQueue = async (req, res) => {
       'financeApproval.status': { $nin: ['PENDING', 'REJECTED'] },
     };
     if (companyId && companyId !== 'ALL') filter.companyId = companyId;
+    if (req.query.countOnly === 'true') {
+      const count = await ExpenseClaim.countDocuments(filter);
+      return res.json({ success: true, count });
+    }
     const claims = await ExpenseClaim.find(filter).populate(POPULATE_QUEUE).sort({ submittedAt: 1, createdAt: 1 }).lean();
     res.json({ success: true, data: claims.map((c) => withPermissions(req, c)) });
   } catch (err) {
@@ -167,7 +171,7 @@ exports.accountsApproveClaim = async (req, res) => {
     const approvedByName = req.user.name || '';
     const isApprovalPending = claim.status === 'APPROVAL_PENDING';
 
-    const payable = round2(
+    const payable = roundRupee(
       claim.payableAmount > 0
         ? claim.payableAmount
         : (computePayable(claim) || claim.grandAllowed || claim.grandRequested || 0)
@@ -177,6 +181,7 @@ exports.accountsApproveClaim = async (req, res) => {
       status: 'ACCOUNTS_APPROVED',
       approvalStatus: 'APPROVED',
       paymentStatus: 'AWAITING_DISBURSEMENT',
+      payableAmount: payable,
       accountsRemarks: remarks,
       accountsApproval: {
         status: 'APPROVED',
@@ -202,7 +207,7 @@ exports.accountsApproveClaim = async (req, res) => {
         delete updateSet['managerApproval.remarks'];
       }
       if (claim.fullPayment?.requested) {
-        const fullPayable = round2(claim.grandRequested || payable);
+        const fullPayable = roundRupee(claim.grandRequested || payable);
         updateSet['fullPayment.status'] = 'APPROVED';
         updateSet['fullPayment.approvedAmount'] = fullPayable;
         updateSet['fullPayment.decidedBy'] = req.user._id;
@@ -274,20 +279,20 @@ exports.markPaid = async (req, res) => {
     const paymentDate = parsePaymentDate(body.paymentDate);
     if (!paymentDate) return fail(res, 422, 'Please select a valid payment date (cannot be in the future).');
 
-    const payable = round2(claim.payableAmount > 0 ? claim.payableAmount : (computePayable(claim) || claim.grandAllowed || claim.grandRequested || 0));
-    let paidAmount = payable > 0 ? payable : round2(claim.grandRequested || claim.grandAllowed || 0);
+    const payable = roundRupee(claim.payableAmount > 0 ? claim.payableAmount : (computePayable(claim) || claim.grandAllowed || claim.grandRequested || 0));
+    let paidAmount = payable > 0 ? payable : roundRupee(claim.grandRequested || claim.grandAllowed || 0);
     if (body.paidAmount !== undefined && body.paidAmount !== null && body.paidAmount !== '') {
-      const parsed = round2(Number(body.paidAmount));
+      const parsed = roundRupee(Number(body.paidAmount));
       if (Number.isFinite(parsed) && parsed > 0) {
         paidAmount = parsed;
       }
     }
     if (!Number.isFinite(paidAmount) || paidAmount <= 0) {
-      paidAmount = round2(claim.grandRequested || claim.payableAmount || claim.grandAllowed || 0);
+      paidAmount = roundRupee(claim.grandRequested || claim.payableAmount || claim.grandAllowed || 0);
     }
     if (paidAmount <= 0) return fail(res, 422, 'Paid amount must be greater than zero.');
-    if (claim.grandRequested > 0 && paidAmount > round2(claim.grandRequested) + 0.01 && paidAmount > round2(payable) + 0.01) {
-      return fail(res, 422, `Paid amount cannot exceed the claimed amount (${formatINR(claim.grandRequested)}).`);
+    if (claim.grandRequested > 0 && paidAmount > roundRupee(claim.grandRequested) && paidAmount > payable) {
+      return fail(res, 422, `Paid amount cannot exceed the claimed amount (${formatINR(roundRupee(claim.grandRequested))}).`);
     }
     const paymentMethod = str(body.paymentMethod || 'Bank Transfer', 60);
     const reference = str(body.paymentReference || body.utr, 100);
@@ -665,7 +670,6 @@ exports.getExpenseDashboardAnalytics = async (req, res) => {
 
     const claims = await ExpenseClaim.find({ $and: andConditions })
       .populate('submittedBy', 'name employeeIdCode department designation')
-      .populate('employeeClaims.employee.employeeId', 'name employeeIdCode department designation')
       .sort({ createdAt: -1 })
       .lean();
 
@@ -686,8 +690,8 @@ exports.getExpenseDashboardAnalytics = async (req, res) => {
       const bs = access.businessStatus(claim);
       const reqAmt = claim.grandRequested || 0;
       const allowedAmt = claim.grandAllowed || 0;
-      const payable = claim.payableAmount || allowedAmt;
-      const paidAmt = bs === 'PAID' ? (claim.paidAmount || claim.disbursement?.amount || payable) : 0;
+      const payable = roundRupee(claim.payableAmount || allowedAmt);
+      const paidAmt = bs === 'PAID' ? roundRupee(claim.paidAmount || claim.disbursement?.amount || payable) : 0;
       const excessAmt = bs === 'PAID' ? Math.max(0, reqAmt - paidAmt) : (claim.grandExcess || Math.max(0, reqAmt - allowedAmt));
 
       totals.submitted.amount += reqAmt; totals.submitted.count += 1;
@@ -696,46 +700,24 @@ exports.getExpenseDashboardAnalytics = async (req, res) => {
       if (bs === 'PAID') { totals.paid.amount += paidAmt; totals.paid.count += 1; }
       if (bs === 'REJECTED') { totals.rejected.amount += reqAmt; totals.rejected.count += 1; }
 
-      // Employee-wise: lodging is attributed to the submitter; tagged co-occupants get only their own non-lodging items.
-      const submitterId = String(claim.submittedBy?._id || claim.submittedBy || 'unknown');
-      const empClaimList = claim.employeeClaims?.length
-        ? claim.employeeClaims
-        : [{ employee: { employeeId: claim.submittedBy, name: claim.submittedByName }, items: [] }];
-
-      empClaimList.forEach((ec) => {
-        const emp = ec.employee || {};
-        const empUser = emp.employeeId && typeof emp.employeeId === 'object' && emp.employeeId._id ? emp.employeeId : null;
-        const empId = String(empUser?._id || emp.employeeId || submitterId);
-        const isSubmitter = empId === submitterId;
-        let ecReq = 0; let ecAllowed = 0; let ecExcess = 0;
-        if (Array.isArray(ec.items) && ec.items.length) {
-          ec.items.forEach((it) => {
-            if (String(it.expenseType || '').toUpperCase() === 'LODGING' && !isSubmitter) return;
-            ecReq += Number(it.requestedAmount || it.amount || 0);
-            ecAllowed += Number(it.allowedAmount || it.requestedAmount || 0);
-            ecExcess += Number(it.excessAmount || 0);
-          });
-        } else if (isSubmitter) {
-          ecReq = ec.requestedTotal > 0 ? ec.requestedTotal : reqAmt;
-          ecAllowed = ec.allowedTotal > 0 ? ec.allowedTotal : allowedAmt;
-          ecExcess = ec.excessTotal >= 0 && ec.excessTotal !== undefined ? ec.excessTotal : excessAmt;
-        }
-        if (!(ecReq > 0 || isSubmitter)) return;
-        if (!employeeMap[empId]) {
-          const src = empUser || emp;
-          const sub = isSubmitter && typeof claim.submittedBy === 'object' ? claim.submittedBy : {};
-          employeeMap[empId] = {
-            id: empId,
-            employeeName: src.name || sub.name || claim.submittedByName || 'Unknown Employee',
-            employeeCode: src.employeeIdCode || sub.employeeIdCode || '',
-            department: src.department || sub.department || '',
-            designation: src.designation || sub.designation || '',
-            ...emptyRow(),
-          };
-        }
-        const share = allowedAmt > 0 ? ecAllowed / allowedAmt : (isSubmitter ? 1 : 0);
-        addTo(employeeMap[empId], bs, { req: ecReq, pendingAmt: ecAllowed, paidAmt: round2(paidAmt * share), excess: ecExcess });
-      });
+      // Employee-wise: attribute the full claim (including accommodations / shared claims) to the submitter.
+      const submitter = claim.submittedBy && typeof claim.submittedBy === 'object' ? claim.submittedBy : null;
+      const submitterId = String(submitter?._id || claim.submittedBy || 'unknown');
+      if (!employeeMap[submitterId]) {
+        const subEc = (claim.employeeClaims || []).find((ec) => {
+          const eid = ec?.employee?.employeeId?._id || ec?.employee?.employeeId;
+          return eid && String(eid) === submitterId;
+        })?.employee || {};
+        employeeMap[submitterId] = {
+          id: submitterId,
+          employeeName: submitter?.name || subEc.name || claim.submittedByName || 'Unknown Employee',
+          employeeCode: submitter?.employeeIdCode || subEc.employeeIdCode || '',
+          department: submitter?.department || subEc.department || '',
+          designation: submitter?.designation || subEc.designation || '',
+          ...emptyRow(),
+        };
+      }
+      addTo(employeeMap[submitterId], bs, { req: reqAmt, pendingAmt: payable, paidAmt, excess: excessAmt });
 
       const projectName = claim.trip?.purpose || claim.trip?.customerName || claim.claimType || 'General Expenses';
       if (!projectMap[projectName]) projectMap[projectName] = { projectName, destination: claim.trip?.destination || '', ...emptyRow() };
@@ -746,20 +728,21 @@ exports.getExpenseDashboardAnalytics = async (req, res) => {
       ...r,
       totalSubmitted: round2(r.totalSubmitted),
       advanceAmount: round2(r.advanceAmount),
-      pending: round2(r.pending),
-      paid: round2(r.paid),
+      pending: roundRupee(r.pending),
+      paid: roundRupee(r.paid),
       rejected: round2(r.rejected),
       excessAmount: round2(r.excessAmount),
     });
     const money = (o) => ({ amount: round2(o.amount), count: o.count });
+    const moneyRupee = (o) => ({ amount: roundRupee(o.amount), count: o.count });
 
     res.json({
       success: true,
       data: {
         summary: {
           totalSubmitted: money(totals.submitted),
-          pending: money(totals.pending),
-          paid: money(totals.paid),
+          pending: moneyRupee(totals.pending),
+          paid: moneyRupee(totals.paid),
           rejected: money(totals.rejected),
           excess: { amount: round2(totals.excess) },
         },
@@ -1193,7 +1176,7 @@ function normalizeClaimForReport(c) {
   const claimed = c.grandRequested || 0;
   const allowed = c.grandAllowed !== undefined && c.grandAllowed !== null ? c.grandAllowed : 0;
   const excess = c.grandExcess !== undefined && c.grandExcess !== null ? c.grandExcess : Math.max(0, claimed - allowed);
-  const payable = c.payableAmount || computePayable(c) || allowed;
+  const payable = roundRupee(c.payableAmount || computePayable(c) || allowed);
   const breakdown = computeCategoryBreakdown(c);
   const resolvedType = resolveClaimTypeInfo(c);
   const lastRejection = [...(c.approvalHistory || [])].reverse().find((h) => h.action === 'rejected');
@@ -1236,7 +1219,7 @@ function normalizeClaimForReport(c) {
     allowedAmount: allowed,
     excessAmount: excess,
     payableAmount: payable,
-    paidAmount: bs === 'PAID' ? (c.paidAmount || c.disbursement?.amount || 0) : 0,
+    paidAmount: bs === 'PAID' ? roundRupee(c.paidAmount || c.disbursement?.amount || 0) : 0,
     paymentDate: bs === 'PAID' ? (c.disbursedAt || c.disbursement?.paymentDate || null) : null,
     paymentMethod: bs === 'PAID' ? (c.disbursement?.paymentMethod || c.paymentMethod || '') : '',
     paymentReference: bs === 'PAID' ? (c.disbursement?.paymentReference || c.utr || '') : '',
@@ -1343,7 +1326,7 @@ async function summarize(filter) {
     totalPendingApprovalAmount: round2(s.totalPendingApprovalAmount || 0),
     totalApprovedAmount: round2(s.totalApprovedAmount || 0),
     paidClaims: s.paidClaims || 0,
-    totalPaidAmount: round2(s.totalPaidAmount || 0),
+    totalPaidAmount: roundRupee(s.totalPaidAmount || 0),
     totalPaidClaimedAmount: round2(s.totalPaidClaimedAmount || 0),
     rejectedClaims: s.rejectedClaims || 0,
     totalRejectedAmount: round2(s.totalRejectedAmount || 0),
@@ -1523,7 +1506,7 @@ const CSV_COLUMNS = [
   ['Claimed', (c) => c.claimedAmount ?? 0],
   ['Allowed', (c) => c.allowedAmount ?? 0],
   ['Excess', (c) => c.excessAmount ?? 0],
-  ['Paid Amount', (c) => (c.status === 'PAID' ? (c.paidAmount ?? 0) : 0)],
+  ['Paid Amount', (c) => (c.status === 'PAID' ? roundRupee(c.paidAmount ?? 0) : 0)],
   ['Status', (c) => c.statusLabel || c.status || ''],
   ['Lodging', (c) => c.lodging ?? 0],
   ['Food', (c) => c.food ?? 0],

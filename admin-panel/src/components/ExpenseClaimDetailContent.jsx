@@ -23,6 +23,12 @@ const VEHICLE_LABELS = {
   PUBLIC_TRANSPORT: 'Public Transport',
 };
 
+const roundRupee = (n) => {
+  const num = Number(n);
+  if (!Number.isFinite(num) || num <= 0) return 0;
+  return Math.floor(num + 0.5 + 1e-9);
+};
+
 const fmtINR = (val) => {
   const n = Number(val);
   if (!Number.isFinite(n)) return '₹0';
@@ -285,9 +291,32 @@ export default function ExpenseClaimDetailContent({ claim }) {
           : allowAmt;
 
     const item0 = ecItems0[idx] || {};
+    const isSingleEntry = (rawEntries.length > 0 ? rawEntries.length : ecItems0.length) <= 1;
+    const pickNonEmpty = (...lists) => lists.find((arr) => Array.isArray(arr) && arr.length > 0) || [];
     return {
       ...item0,
       ...entry,
+      numberPlatePhotos: pickNonEmpty(
+        entry.numberPlatePhotos,
+        item0.numberPlatePhotos,
+        isSingleEntry ? claim.numberPlatePhotos : null
+      ),
+      startKmPhotos: pickNonEmpty(
+        entry.startKmPhotos,
+        item0.startKmPhotos,
+        isSingleEntry ? claim.startKmPhotos : null
+      ),
+      endKmPhotos: pickNonEmpty(
+        entry.endKmPhotos,
+        item0.endKmPhotos,
+        isSingleEntry ? claim.endKmPhotos : null
+      ),
+      serviceReports: pickNonEmpty(
+        entry.serviceReports,
+        item0.serviceReports,
+        item0.conveyanceKm?.serviceReports,
+        isSingleEntry ? claim.serviceReports : null
+      ),
       requestedAmount: reqAmt,
       allowedAmount: allowAmt,
       excessAmount: excAmt,
@@ -295,6 +324,35 @@ export default function ExpenseClaimDetailContent({ claim }) {
       numEmps,
     };
   });
+
+  // Progressive remaining Policy Limit across multiple Food entries in the same claim:
+  // Entry 1 shows full available Food policy limit (e.g. ₹500), then deducts Entry 1's allowed amount
+  // (e.g. 500 - 290 = ₹210 for Entry 2, then 210 - 210 = ₹0 for Entry 3, ₹0 for Entry 4, etc.).
+  const isFoodCode = (v) => ['FOOD', 'FOOD_DA', 'FOOD_EXPENSE'].includes(String(v || '').trim().toUpperCase());
+  const foodEntriesInClaim = combinedEntries.filter((e) =>
+    isFoodCode(e.expenseType || claim.expenseType || claim.claimType)
+  );
+  if (foodEntriesInClaim.length > 0) {
+    const baseFoodLim = Math.max(0, ...foodEntriesInClaim.map((e) => Number(e.policyLimit) || 0));
+    const fSumObj = claim.foodSummary || {};
+    const initialFoodLim =
+      Number(fSumObj.priorConsumed) > 0 && fSumObj.remainingBefore !== undefined && fSumObj.remainingBefore !== null
+        ? Math.max(0, Number(fSumObj.remainingBefore) || 0)
+        : baseFoodLim;
+
+    if (baseFoodLim > 0 || (fSumObj.remainingBefore !== undefined && fSumObj.remainingBefore !== null)) {
+      let remainingFoodPool = initialFoodLim;
+      foodEntriesInClaim.forEach((fe) => {
+        fe.displayPolicyLimit = Math.round(remainingFoodPool * 100) / 100;
+        fe.hasDisplayPolicyLimit = true;
+        const usedAllow = Math.max(0, Number(fe.standardAllowedAmount ?? fe.allowedAmount ?? 0));
+        remainingFoodPool = Math.max(
+          0,
+          Math.round((remainingFoodPool - Math.min(remainingFoodPool, usedAllow)) * 100) / 100
+        );
+      });
+    }
+  }
 
   // Shared Food Allowance summary for Lodging claims
   const rawFoodEntries = Array.isArray(claim.foodEntries) ? claim.foodEntries : [];
@@ -540,7 +598,7 @@ export default function ExpenseClaimDetailContent({ claim }) {
   const isAccountsRejected =
     acc.status === 'REJECTED' || (isRejected && !isMgrRejected && !isFinRejected);
 
-  const paidAmount = Number(claim.paidAmount ?? disb.amount ?? (isPaid ? claim.payableAmount || allowed : 0));
+  const paidAmount = roundRupee(claim.paidAmount ?? disb.amount ?? (isPaid ? claim.payableAmount || allowed : 0));
   const paidAt = claim.paymentDate || claim.disbursedAt || disb.paymentDate || null;
   const paymentMethod = claim.paymentMethod || disb.paymentMethod || '';
   const paymentRef = claim.paymentReference || claim.utr || disb.paymentReference || '';
@@ -558,7 +616,7 @@ export default function ExpenseClaimDetailContent({ claim }) {
           ? [disb.paymentProof]
           : [];
 
-  const payable = Number(
+  const payable = roundRupee(
     claim.payableAmount ??
     (isFullPayment && (fp.status === 'APPROVED' || isFinApproved || isClaimantManagement) ? requested : allowed)
   );
@@ -865,7 +923,11 @@ export default function ExpenseClaimDetailContent({ claim }) {
           </div>
           {claim.trip?.travelMode ? <DetailRow label="Travel Mode" value={claim.trip.travelMode} /> : null}
           {claim.remark || claim.trip?.purpose || claim.purpose ? (
-            <DetailRow label="Remark / Purpose" value={claim.remark || claim.trip?.purpose || claim.purpose} />
+            <DetailRow
+              label="Remark / Purpose"
+              value={claim.remark || claim.trip?.purpose || claim.purpose}
+              valueClass="text-sm text-slate-900 font-semibold"
+            />
           ) : null}
         </div>
       </div>
@@ -1028,7 +1090,10 @@ export default function ExpenseClaimDetailContent({ claim }) {
                       const entryReq = Number(entry.requestedAmount) || 0;
                       const entryAllow = Number(entry.allowedAmount ?? entryReq) || 0;
                       const entryExc = Number(entry.excessAmount ?? Math.max(0, entryReq - entryAllow)) || 0;
-                      const entryLim = Number(entry.policyLimit ?? entryAllow) || 0;
+                      const hasDisplayLimit = entry.hasDisplayPolicyLimit === true;
+                      const entryLim = hasDisplayLimit
+                        ? Number(entry.displayPolicyLimit ?? 0)
+                        : (Number(entry.policyLimit ?? entryAllow) || 0);
 
                       const entryReceipts = Array.isArray(entry.receipts) ? entry.receipts : [];
                       const vehiclePhotos = Array.isArray(entry.numberPlatePhotos) ? entry.numberPlatePhotos : [];
@@ -1179,7 +1244,7 @@ export default function ExpenseClaimDetailContent({ claim }) {
                               {entry.distanceKm ? (
                                 <DetailRow
                                   label="Distance"
-                                  value={`${entry.distanceKm} km${entry.startKm !== undefined && entry.endKm !== undefined
+                                  value={`${entry.distanceKm} km${entry.startKm != null && entry.startKm !== '' && entry.endKm != null && entry.endKm !== ''
                                       ? ` (Odometer: ${entry.startKm} → ${entry.endKm} km)`
                                       : ''
                                     }`}
@@ -1217,7 +1282,7 @@ export default function ExpenseClaimDetailContent({ claim }) {
                             <div className="rounded-lg bg-indigo-50/60 border border-indigo-100 p-2 text-center">
                               <p className="text-[10px] font-bold text-indigo-500">Policy Limit</p>
                               <p className="text-xs font-extrabold text-indigo-700 mt-0.5">
-                                {entryLim > 0 ? fmtINR(entryLim) : 'Actual'}
+                                {hasDisplayLimit || entryLim > 0 ? fmtINR(entryLim) : 'Actual'}
                               </p>
                             </div>
                             <div className="rounded-lg bg-emerald-50/60 border border-emerald-100 p-2 text-center">
@@ -1231,7 +1296,11 @@ export default function ExpenseClaimDetailContent({ claim }) {
                           </div>
 
                           {entry.description || entry.remark ? (
-                            <DetailRow label="Remark" value={entry.description || entry.remark} />
+                            <DetailRow
+                              label="Remark"
+                              value={entry.description || entry.remark}
+                              valueClass="text-sm text-slate-900 font-semibold"
+                            />
                           ) : null}
 
                           {entryReceipts.length > 0 && (
@@ -1243,7 +1312,7 @@ export default function ExpenseClaimDetailContent({ claim }) {
                             </div>
                           )}
 
-                          {isConveyance && vehiclePhotos.length > 0 && (
+                          {vehiclePhotos.length > 0 && (
                             <div className="pt-1">
                               <p className="text-xs font-bold text-slate-600">
                                 🚗 Vehicle Number Plate Photo ({vehiclePhotos.length})
@@ -1252,7 +1321,7 @@ export default function ExpenseClaimDetailContent({ claim }) {
                             </div>
                           )}
 
-                          {isConveyance && startKmPhotos.length > 0 && (
+                          {startKmPhotos.length > 0 && (
                             <div className="pt-1">
                               <p className="text-xs font-bold text-slate-600">
                                 🔢 Start KM Odometer Photo ({startKmPhotos.length})
@@ -1261,7 +1330,7 @@ export default function ExpenseClaimDetailContent({ claim }) {
                             </div>
                           )}
 
-                          {isConveyance && endKmPhotos.length > 0 && (
+                          {endKmPhotos.length > 0 && (
                             <div className="pt-1">
                               <p className="text-xs font-bold text-slate-600">
                                 🏁 End KM Odometer Photo ({endKmPhotos.length})
@@ -1270,7 +1339,7 @@ export default function ExpenseClaimDetailContent({ claim }) {
                             </div>
                           )}
 
-                          {isConveyance && entryServiceReports.length > 0 && (
+                          {entryServiceReports.length > 0 && (
                             <div className="pt-1">
                               <p className="text-xs font-bold text-slate-600">
                                 📑 Service Call Report ({entryServiceReports.length})
@@ -1362,7 +1431,11 @@ export default function ExpenseClaimDetailContent({ claim }) {
                           />
                         ) : null}
                         {group.foodSummaryCard.remark ? (
-                          <DetailRow label="Food Remark" value={group.foodSummaryCard.remark} />
+                          <DetailRow
+                            label="Food Remark"
+                            value={group.foodSummaryCard.remark}
+                            valueClass="text-sm text-slate-900 font-semibold"
+                          />
                         ) : null}
                         {Array.isArray(group.foodSummaryCard.receipts) &&
                           group.foodSummaryCard.receipts.length > 0 && (
@@ -1399,7 +1472,7 @@ export default function ExpenseClaimDetailContent({ claim }) {
               <span className="font-bold text-blue-700">Payable: {fmtINR(payable)}</span>
             </div>
           </div>
-          <p className="text-lg font-extrabold text-slate-900">{fmtINR(requested)}</p>
+          <p className="text-lg font-extrabold text-slate-900">{fmtINR(roundRupee(requested))}</p>
         </div>
       </div>
 
@@ -1498,7 +1571,7 @@ export default function ExpenseClaimDetailContent({ claim }) {
           />
           {mgr.requestedAt ? <DetailRow label="Requested On" value={formatDateTime(mgr.requestedAt)} /> : null}
           {mgrDecidedAt ? <DetailRow label="Decided On" value={formatDateTime(mgrDecidedAt)} /> : null}
-          {mgrRemarks ? <DetailRow label="Decision Remarks" value={mgrRemarks} /> : null}
+          {mgrRemarks ? <DetailRow label="Decision Remarks" value={mgrRemarks} valueClass="text-sm text-slate-900 font-semibold" /> : null}
         </div>
       )}
 
@@ -1565,7 +1638,7 @@ export default function ExpenseClaimDetailContent({ claim }) {
           />
           {fin.requestedAt ? <DetailRow label="Requested On" value={formatDateTime(fin.requestedAt)} /> : null}
           {fin.decidedAt ? <DetailRow label="Decided On" value={formatDateTime(fin.decidedAt)} /> : null}
-          {fin.remarks ? <DetailRow label="Decision Remarks" value={fin.remarks} /> : null}
+          {fin.remarks ? <DetailRow label="Decision Remarks" value={fin.remarks} valueClass="text-sm text-slate-900 font-semibold" /> : null}
         </div>
       )}
 
@@ -1631,7 +1704,7 @@ export default function ExpenseClaimDetailContent({ claim }) {
           {isAccountsStep1Approved && accApprovedAt ? (
             <DetailRow label="Approved On" value={formatDateTime(accApprovedAt)} />
           ) : null}
-          {accStep1Remarks ? <DetailRow label="Approval Remark (Step 1)" value={accStep1Remarks} /> : null}
+          {accStep1Remarks ? <DetailRow label="Approval Remark (Step 1)" value={accStep1Remarks} valueClass="text-sm text-slate-900 font-semibold" /> : null}
 
           {isPaid && (
             <>
@@ -1657,19 +1730,7 @@ export default function ExpenseClaimDetailContent({ claim }) {
             </>
           )}
 
-          {(Number(claim.pettyCashSummary?.debitedAmount) > 0 ||
-            Number(claim.pettyCashSummary?.creditedAmount) > 0) && (
-              <DetailRow
-                label="Petty Cash Wallet"
-                value={
-                  isPaid && Number(claim.pettyCashSummary?.creditedAmount) > 0
-                    ? `Settled (+${fmtINR(claim.pettyCashSummary.creditedAmount)} credited on payment)`
-                    : `Debited ${fmtINR(claim.pettyCashSummary?.debitedAmount || 0)} against advance`
-                }
-              />
-            )}
-
-          {paymentRemarks ? <DetailRow label="Payment Remark (Step 2)" value={paymentRemarks} /> : null}
+          {paymentRemarks ? <DetailRow label="Payment Remark (Step 2)" value={paymentRemarks} valueClass="text-sm text-slate-900 font-semibold" /> : null}
 
           {paymentProofsList.length > 0 && (
             <div className="pt-2 border-t border-slate-100">

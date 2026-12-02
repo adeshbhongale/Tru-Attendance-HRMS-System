@@ -22,7 +22,7 @@ import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import api from '../api/axios';
 import CalendarPicker from '../components/CalendarPicker';
 
-import socket from '../socket';
+import socket, { subscribeTracking } from '../socket';
 
 const getDistanceBetween = (lat1, lon1, lat2, lon2) => {
   const R = 6371e3; // metres
@@ -238,7 +238,14 @@ const EmployeeTrackRoute = () => {
               ...prev,
               summary: {
                 ...prev.summary,
-                totalDistance: payload.distance !== undefined ? payload.distance : prev.summary?.totalDistance,
+                totalDistance: (() => {
+                  const prevDist = payload.isCrossDayTransition ? 0 : (Number(prev.summary?.totalDistance) || 0);
+                  const batchDelta = Number(payload.batchDistanceKm) || 0;
+                  const incoming = payload.totalDistance ?? payload.distance;
+                  const incomingNum = incoming !== undefined && incoming !== null ? Number(incoming) : 0;
+                  if (incoming === undefined && batchDelta === 0) return prev.summary?.totalDistance;
+                  return parseFloat(Math.max(prevDist + batchDelta, incomingNum).toFixed(2));
+                })(),
                 lastKnownLocation: payload.address ? {
                   address: payload.address || 'Live Tracking...',
                   time: payload.timestamp || new Date().toISOString(),
@@ -318,7 +325,14 @@ const EmployeeTrackRoute = () => {
             roadGeometry: nextRoadGeometry,
             summary: {
               ...prev.summary,
-              totalDistance: payload.distance !== undefined ? payload.distance : prev.summary?.totalDistance,
+              totalDistance: (() => {
+                const prevDist = payload.isCrossDayTransition ? 0 : (Number(prev.summary?.totalDistance) || 0);
+                const batchDelta = Number(payload.batchDistanceKm) || 0;
+                const incoming = payload.totalDistance ?? payload.distance;
+                const incomingNum = incoming !== undefined && incoming !== null ? Number(incoming) : 0;
+                if (incoming === undefined && batchDelta === 0) return prev.summary?.totalDistance;
+                return parseFloat(Math.max(prevDist + batchDelta, incomingNum).toFixed(2));
+              })(),
               lastKnownLocation: {
                 address: payload.address || 'Live Tracking...',
                 time: payload.timestamp,
@@ -341,7 +355,10 @@ const EmployeeTrackRoute = () => {
 
     socket.on('locationUpdated', handleLocationUpdate);
     socket.on('liveTrackingUpdate', handleLiveUpdate);
+    // Live points for this employee are only streamed while this page shows today
+    const unsubscribe = isToday && userId ? subscribeTracking('user', userId) : null;
     return () => {
+      unsubscribe?.();
       socket.off('locationUpdated', handleLocationUpdate);
       socket.off('liveTrackingUpdate', handleLiveUpdate);
     };

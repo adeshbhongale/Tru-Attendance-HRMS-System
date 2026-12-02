@@ -96,6 +96,16 @@ async function upgradeTravelModes(companyId) {
     }
 
     const byCode = new Map(existing.map((m) => [String(m.code || '').toUpperCase(), m]));
+    const hasLegacyVehicleModes = existing.some((m) => LEGACY_VEHICLE_MODE_CODES.includes(String(m.code || '').toUpperCase()));
+    const hasSplitVehicleModes = VEHICLE_SPLIT_MODE_DEFS.some((def) => byCode.has(def.code));
+    const hasMissingSubtypesField = existing.some((m) => !Array.isArray(m.subtypes));
+
+    // If this company is already on the split-vehicle schema with no legacy modes, never
+    // overwrite admin-customized subtypes or re-create deleted/inactive travel modes.
+    if (hasSplitVehicleModes && !hasLegacyVehicleModes && !hasMissingSubtypesField) {
+      upgradedVehicleOptionsCompanies.add(companyKey);
+      return;
+    }
 
     // 1. Ensure public modes (Train, Bus, Flight, Taxi/Auto) have subtypes array
     for (const def of DEFAULT_TRAVEL_MODES.slice(0, 4)) {
@@ -107,7 +117,7 @@ async function upgradeTravelModes(companyId) {
           // eslint-disable-next-line no-await-in-loop
           await TravelMode.updateOne({ _id: cur._id }, { $set: set });
         }
-      } else {
+      } else if (!hasSplitVehicleModes) {
         // eslint-disable-next-line no-await-in-loop
         await TravelMode.create({
           ...def,
@@ -119,7 +129,7 @@ async function upgradeTravelModes(companyId) {
       }
     }
 
-    // 2. Ensure the 4 separate Vehicle Travel Modes exist with Company Vehicle & Own Vehicle subtypes
+    // 2. Ensure the 4 separate Vehicle Travel Modes exist (preserving any admin-customized subtypes)
     const ensuredVehicleModes = {};
     for (const def of VEHICLE_SPLIT_MODE_DEFS) {
       // eslint-disable-next-line no-await-in-loop
@@ -139,56 +149,35 @@ async function upgradeTravelModes(companyId) {
         }
       } else {
         let changed = false;
-        if (modeDoc.status === 'inactive') {
-          modeDoc.status = 'active';
-          changed = true;
-        }
-        if (modeDoc.conveyanceRateKey !== def.conveyanceRateKey) {
+        if (!modeDoc.conveyanceRateKey && def.conveyanceRateKey) {
           modeDoc.conveyanceRateKey = def.conveyanceRateKey;
           changed = true;
         }
         const existingSubs = Array.isArray(modeDoc.subtypes) ? modeDoc.subtypes : [];
-        const compPrev = existingSubs.find((s) => String(s.code || '').toUpperCase() === 'COMPANY_VEHICLE');
-        const ownPrev = existingSubs.find((s) => String(s.code || '').toUpperCase() === 'OWN_VEHICLE');
-        const preservedOwnRate =
-          (Number(ownPrev?.ratePerKm) > 0 ? Number(ownPrev.ratePerKm) : null) ??
-          (Number(modeDoc.ratePerKm) > 0 ? Number(modeDoc.ratePerKm) : null);
-        if (preservedOwnRate !== null && modeDoc.ratePerKm !== preservedOwnRate) {
-          modeDoc.ratePerKm = preservedOwnRate;
+        if (existingSubs.length === 0) {
+          modeDoc.subtypes = def.subtypes.map((s) => ({ ...s }));
           changed = true;
+        } else {
+          const ownPrev = existingSubs.find((s) => String(s.code || '').toUpperCase() === 'OWN_VEHICLE');
+          if (ownPrev) {
+            if (ownPrev.workflow !== 'KM_RATE') {
+              ownPrev.workflow = 'KM_RATE';
+              changed = true;
+            }
+            if (!ownPrev.conveyanceRateKey && def.conveyanceRateKey) {
+              ownPrev.conveyanceRateKey = def.conveyanceRateKey;
+              changed = true;
+            }
+            const preservedOwnRate =
+              (Number(ownPrev.ratePerKm) > 0 ? Number(ownPrev.ratePerKm) : null) ??
+              (Number(modeDoc.ratePerKm) > 0 ? Number(modeDoc.ratePerKm) : null);
+            if (preservedOwnRate !== null && modeDoc.ratePerKm !== preservedOwnRate) {
+              modeDoc.ratePerKm = preservedOwnRate;
+              changed = true;
+            }
+          }
         }
-        const targetSubs = [
-          {
-            ...(compPrev && compPrev._id ? { _id: compPrev._id } : {}),
-            code: 'COMPANY_VEHICLE',
-            name: compPrev?.name || 'Company Vehicle',
-            order: 1,
-            workflow: 'STANDARD',
-            photosRequired: false,
-            conveyanceRateKey: '',
-            ratePerKm: null,
-            status: compPrev?.status === 'inactive' ? 'inactive' : 'active',
-          },
-          {
-            ...(ownPrev && ownPrev._id ? { _id: ownPrev._id } : {}),
-            code: 'OWN_VEHICLE',
-            name: ownPrev?.name || 'Own Vehicle',
-            order: 2,
-            workflow: 'KM_RATE',
-            photosRequired: ownPrev?.photosRequired !== false,
-            conveyanceRateKey: def.conveyanceRateKey,
-            ratePerKm: preservedOwnRate,
-            status: ownPrev?.status === 'inactive' ? 'inactive' : 'active',
-          },
-        ];
-        const needsSubReset =
-          existingSubs.length !== 2 ||
-          String(existingSubs[0]?.code || '').toUpperCase() !== 'COMPANY_VEHICLE' ||
-          String(existingSubs[1]?.code || '').toUpperCase() !== 'OWN_VEHICLE' ||
-          existingSubs[1]?.workflow !== 'KM_RATE' ||
-          existingSubs[1]?.conveyanceRateKey !== def.conveyanceRateKey;
-        if (needsSubReset || changed) {
-          modeDoc.subtypes = targetSubs;
+        if (changed) {
           // eslint-disable-next-line no-await-in-loop
           await modeDoc.save().catch(() => {});
         }
@@ -314,6 +303,46 @@ async function upgradeTravelModes(companyId) {
   }
 }
 
+// Safe v2 deduplication: includes travelModeCode so multiple TRAVEL modes per level are never deleted.
+async function deduplicateEntitlements() {
+  const duplicates = await ExpenseEntitlement.aggregate([
+    { $sort: { status: 1, updatedAt: -1, _id: -1 } },
+    {
+      $group: {
+        _id: {
+          companyId: '$companyId',
+          policyId: { $cond: [{ $eq: ['$expenseTypeCode', 'TRAVEL'] }, null, '$policyId'] },
+          levelNumber: '$levelNumber',
+          gradeCode: { $ifNull: ['$gradeCode', ''] },
+          cityClass: { $ifNull: ['$cityClass', 'ALL'] },
+          expenseTypeCode: '$expenseTypeCode',
+          travelModeCode: {
+            $cond: [
+              { $ne: [{ $ifNull: ['$travelModeCode', ''] }, ''] },
+              '$travelModeCode',
+              { $toString: { $ifNull: ['$travelModeId', ''] } },
+            ],
+          },
+        },
+        ids: { $push: '$_id' },
+        count: { $sum: 1 },
+      },
+    },
+    { $match: { count: { $gt: 1 } } },
+  ]);
+
+  let deleted = 0;
+  for (const group of duplicates) {
+    const [, ...deleteIds] = group.ids;
+    if (deleteIds.length > 0) {
+      // eslint-disable-next-line no-await-in-loop
+      const res = await ExpenseEntitlement.deleteMany({ _id: { $in: deleteIds } });
+      deleted += res.deletedCount || 0;
+    }
+  }
+  return { groups: duplicates.length, deleted };
+}
+
 // Level Entitlements v2 index adds travelModeCode; drop the legacy unique key once per process.
 let entitlementIndexesChecked = false;
 async function ensureEntitlementIndexes(force = false) {
@@ -325,12 +354,18 @@ async function ensureEntitlementIndexes(force = false) {
       const isLegacyKey = idx.unique && idx.key && idx.key.expenseTypeCode && !idx.key.travelModeCode;
       if (isLegacyName || isLegacyKey) {
         // eslint-disable-next-line no-await-in-loop
-        await ExpenseEntitlement.collection.dropIndex(idx.name).catch(() => {});
+        await ExpenseEntitlement.collection.dropIndex(idx.name);
       }
     }
-    await ExpenseEntitlement.collection.dropIndex('uniq_entitlement_key').catch(() => {});
-    await ExpenseEntitlement.syncIndexes().catch(() => {});
-    entitlementIndexesChecked = true;
+    await deduplicateEntitlements();
+    await ExpenseEntitlement.syncIndexes();
+    const after = await ExpenseEntitlement.collection.indexes();
+    const stillHasLegacy = after.some(
+      (idx) => idx.name === 'uniq_entitlement_key' || (idx.unique && idx.key && idx.key.expenseTypeCode && !idx.key.travelModeCode)
+    );
+    if (!stillHasLegacy) {
+      entitlementIndexesChecked = true;
+    }
   } catch (err) {
     await ExpenseEntitlement.collection.dropIndex('uniq_entitlement_key').catch(() => {});
     if (!/ns does not exist|NamespaceNotFound|buffering timed out|not connected/i.test(String(err && err.message))) {
@@ -365,10 +400,17 @@ async function migrateOtherPurchaseClaims(companyId, { force = false } = {}) {
       let entriesChanged = false;
       for (const e of claim.entries) {
         if (String(e.otherSubType || '').toUpperCase() === 'PURCHASE') {
-          e.expenseType = 'STOCK_PURCHASE';
-          e.otherSubType = '';
-          entriesChanged = true;
-          changed = true;
+          const eType = String(e.expenseType || '').toUpperCase();
+          if (eType === 'OTHER' || eType === 'OTHER_EXPENSE') {
+            e.expenseType = 'STOCK_PURCHASE';
+            e.otherSubType = '';
+            entriesChanged = true;
+            changed = true;
+          } else if (eType && eType !== 'STOCK_PURCHASE') {
+            e.otherSubType = '';
+            entriesChanged = true;
+            changed = true;
+          }
         }
       }
       if (entriesChanged) claim.markModified('entries');
@@ -378,10 +420,16 @@ async function migrateOtherPurchaseClaims(companyId, { force = false } = {}) {
         if (Array.isArray(ec.items)) {
           for (const it of ec.items) {
             if (String(it.otherSubType || '').toUpperCase() === 'PURCHASE') {
-              it.expenseType = 'STOCK_PURCHASE';
-              it.expenseTypeName = 'Stock Purchase';
-              it.otherSubType = '';
-              changed = true;
+              const itType = String(it.expenseType || '').toUpperCase();
+              if (itType === 'OTHER' || itType === 'OTHER_EXPENSE') {
+                it.expenseType = 'STOCK_PURCHASE';
+                it.expenseTypeName = 'Stock Purchase';
+                it.otherSubType = '';
+                changed = true;
+              } else if (itType && itType !== 'STOCK_PURCHASE') {
+                it.otherSubType = '';
+                changed = true;
+              }
             }
           }
         }
@@ -434,16 +482,16 @@ async function ensureExpenseMasters(companyId) {
 
   const typesData = [
     { code: 'LODGING', name: 'Lodging', category: 'LODGING', calculationMethod: 'ENTITLEMENT_CAP', proofRequired: false, selfAttestationAllowed: true, order: 1, claimMode: 'LODGING', sameDateLimit: 0, allowOverlap: false, payLimitEnabled: false, cfoApprovalRequired: false },
-    { code: 'FOOD', name: 'Food', category: 'FOOD', calculationMethod: 'RULE_BASED', proofRequired: false, selfAttestationAllowed: true, order: 2, claimMode: 'NORMAL', sameDateLimit: 1, payLimitEnabled: false, cfoApprovalRequired: false },
+    { code: 'FOOD', name: 'Food', category: 'FOOD', calculationMethod: 'RULE_BASED', proofRequired: false, selfAttestationAllowed: true, order: 2, claimMode: 'NORMAL', sameDateLimit: 0, payLimitEnabled: false, cfoApprovalRequired: false },
     { code: 'CONVEYANCE', name: 'Local Conveyance', category: 'CONVEYANCE', calculationMethod: 'KM_RATE', proofRequired: false, selfAttestationAllowed: true, order: 3, claimMode: 'NORMAL', sameDateLimit: 0, payLimitEnabled: false, cfoApprovalRequired: false },
     { code: 'TRAVEL', name: 'Travel', category: 'TRAVEL', calculationMethod: 'ACTUAL', proofRequired: false, selfAttestationAllowed: false, order: 4, claimMode: 'NORMAL', sameDateLimit: 0, payLimitEnabled: false, cfoApprovalRequired: false },
     { code: 'OTHER', name: 'Other Official Expense', category: 'OTHER', calculationMethod: 'ACTUAL', proofRequired: false, selfAttestationAllowed: true, order: 5, claimMode: 'NORMAL', sameDateLimit: 0, payLimitEnabled: true, cfoApprovalRequired: false },
     { code: 'STOCK_PURCHASE', name: 'Stock Purchase', category: 'STOCK_PURCHASE', calculationMethod: 'ACTUAL', proofRequired: false, selfAttestationAllowed: true, order: 6, claimMode: 'NORMAL', sameDateLimit: 0, payLimitEnabled: false, cfoApprovalRequired: true },
   ];
 
-  // Ensure existing TRAVEL, CONVEYANCE, OTHER, and STOCK_PURCHASE types do not enforce sameDateLimit > 0
+  // Ensure existing FOOD, TRAVEL, CONVEYANCE, OTHER, and STOCK_PURCHASE types do not enforce sameDateLimit > 0
   await ExpenseType.updateMany(
-    { companyId, code: { $in: ['TRAVEL', 'CONVEYANCE', 'OTHER', 'STOCK_PURCHASE'] }, sameDateLimit: { $gt: 0 } },
+    { companyId, code: { $in: ['FOOD', 'TRAVEL', 'CONVEYANCE', 'OTHER', 'STOCK_PURCHASE'] }, sameDateLimit: { $gt: 0 } },
     { $set: { sameDateLimit: 0 } }
   );
 
@@ -506,8 +554,8 @@ async function ensureExpenseMasters(companyId) {
     await CityClassification.insertMany(citiesToInsert, { ordered: false }).catch(() => { });
   }
 
-  // Seed entitlements for the default policy
-  if (policyDoc && (await ExpenseEntitlement.countDocuments({ companyId, policyId: policyDoc._id })) === 0) {
+  // Seed LODGING & FOOD entitlements for the default policy (independent of TRAVEL rows)
+  if (policyDoc && (await ExpenseEntitlement.countDocuments({ companyId, policyId: policyDoc._id, expenseTypeCode: { $in: ['LODGING', 'FOOD'] } })) === 0) {
     const entitlements = [];
     const levels = await Level.find({ companyId }).lean();
     const levelMap = {};
@@ -554,4 +602,4 @@ async function ensureExpenseMasters(companyId) {
   return policyDoc;
 }
 
-module.exports = { ensureExpenseMasters, upgradeTravelModes, ensureEntitlementIndexes, migrateOtherPurchaseClaims, SOURCE_ENTITLEMENT_ROWS, CITY_CLASSES, CONVEYANCE_RATES, DEFAULT_TRAVEL_MODES };
+module.exports = { ensureExpenseMasters, upgradeTravelModes, ensureEntitlementIndexes, deduplicateEntitlements, migrateOtherPurchaseClaims, SOURCE_ENTITLEMENT_ROWS, CITY_CLASSES, CONVEYANCE_RATES, DEFAULT_TRAVEL_MODES };

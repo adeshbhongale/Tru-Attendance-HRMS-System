@@ -5,7 +5,7 @@ const ExpenseClaim = require('../models/ExpenseClaim');
 const ExpenseEntitlement = require('../models/ExpenseEntitlement');
 const TravelMode = require('../models/TravelMode');
 const { ensureExpenseMasters } = require('../services/seedExpenseMasters');
-const { getExpenseTypes, resolveCityClass, getEntitlements, findEntitlement, getEmployeeLevelNumber, getEmployeeGradeCode } = require('../services/policyEngine');
+const { getActivePolicy, getExpenseTypes, resolveCityClass, getEntitlements, findEntitlement, getEmployeeLevelNumber, getEmployeeGradeCode } = require('../services/policyEngine');
 const { round2 } = require('../services/calculationEngine');
 const rules = require('../services/claimRules');
 const food = require('../services/foodEntitlementService');
@@ -36,6 +36,16 @@ const { generateClaimPdf } = require('../services/claimPdfGenerator');
  */
 
 const LEGACY_MESSAGE = 'This app version uses the old expense form. Please update the app to submit expense claims.';
+const CLAIMS_DISABLED_MESSAGE = 'Expense claim applications are currently turned off by Super Admin. Please try again later.';
+
+async function assertClaimsEnabled(companyId) {
+  if (!companyId) return null;
+  const active = await getActivePolicy(companyId);
+  if (active?.claimRules?.claimsEnabled === false) {
+    return CLAIMS_DISABLED_MESSAGE;
+  }
+  return null;
+}
 
 const fail = (res, status, message, errors = [], extra = {}) =>
   res.status(status).json({ success: false, message, errors, ...extra });
@@ -84,15 +94,21 @@ async function withFoodLock(req, companyId, input, enabled, fn) {
   return withEmployeeLocks({ companyId, employeeIds: ids, scope: 'FOOD' }, fn);
 }
 
-/** Active Level Entitlement rows for TRAVEL under a policy (with company-wide fallback). */
+/** Active Level Entitlement rows for TRAVEL under a policy (with company-wide fallback across policy versions). */
 async function loadTravelEntitlements(companyId, policyId) {
-  let rows = policyId
-    ? await ExpenseEntitlement.find({ companyId, policyId, expenseTypeCode: 'TRAVEL', status: 'active' }).lean()
-    : [];
-  if (!rows.length) {
-    rows = await ExpenseEntitlement.find({ companyId, expenseTypeCode: 'TRAVEL', status: 'active' }).lean();
+  const allRows = await ExpenseEntitlement.find({ companyId, expenseTypeCode: 'TRAVEL', status: 'active' })
+    .sort({ updatedAt: -1 })
+    .lean();
+  if (!policyId || allRows.length <= 1) return allRows;
+  const byKey = new Map();
+  for (const r of allRows) {
+    const k = `${r.levelNumber ?? ''}|${r.gradeCode || ''}|${r.cityClass || 'ALL'}|${r.travelModeCode || r.travelModeId || ''}`;
+    const prev = byKey.get(k);
+    if (!prev || (String(r.policyId || '') === String(policyId) && String(prev.policyId || '') !== String(policyId))) {
+      byKey.set(k, r);
+    }
   }
-  return rows;
+  return Array.from(byKey.values());
 }
 
 /**
@@ -137,7 +153,7 @@ async function buildFoodRows({ companyId, employees, dates, destinationClass, ba
  * Validate + calculate a claim payload. Never writes to the database.
  * Returns { errors, warnings, data, policy, policyConfig }.
  */
-async function evaluateClaim(req, input, { submit, companyId, excludeClaimId }) {
+async function evaluateClaim(req, input, { submit, companyId, excludeClaimId, existingClaimDate = null }) {
   const actor = access.userId(req);
   if (actor) {
     input.employeeIds = (input.employeeIds || []).map((id) => (id === 'self' || id === 'me' ? String(actor) : String(id)));
@@ -216,11 +232,28 @@ async function evaluateClaim(req, input, { submit, companyId, excludeClaimId }) 
     }
   }
 
-  const errors = rules.validateClaimInput(input, { policyConfig, typeConfig, foodTypeConfig, isDraft: !submit, isManagement: isMgmt, user: effectiveActorUser });
-  errors.push(...(submit ? travelErrors : travelErrors.filter((e) => !e.required)));
+  const currentActivePolicy = await getActivePolicy(companyId);
+  const currentActiveConfig = rules.resolvePolicyConfig(currentActivePolicy || policy);
+  const configuredMaxPastDaysNormal = currentActiveConfig.claimRules.normalClaimMaxPastDays;
+  const parsedExistingDate = existingClaimDate ? rules.parseDateOnly(existingClaimDate) : null;
+  const skipNormalPastLimit = Boolean(
+    parsedExistingDate &&
+    input.claimDate &&
+    input.claimDate.getTime() === parsedExistingDate.getTime()
+  );
+  const errors = rules.validateClaimInput(input, {
+    policyConfig,
+    typeConfig,
+    foodTypeConfig,
+    isDraft: !submit,
+    isManagement: isMgmt,
+    user: effectiveActorUser,
+    maxPastDaysNormal: skipNormalPastLimit ? null : configuredMaxPastDaysNormal,
+  });
+  if (submit) errors.push(...travelErrors);
 
   // Stay with relative needs a valid configured percentage (never silently defaulted here)
-  if (input.claimMode === 'LODGING' && input.stayType === 'WITH_RELATIVE' && rules.resolveRelativeStayPercent(policy) === null) {
+  if (submit && input.claimMode === 'LODGING' && input.stayType === 'WITH_RELATIVE' && rules.resolveRelativeStayPercent(policy) === null) {
     errors.push({ field: 'stayType', code: 'RELATIVE_STAY_CONFIG_MISSING', message: 'Relative stay allowance percentage is not configured. Please contact HR / Admin.' });
   }
 
@@ -391,6 +424,33 @@ async function evaluateClaim(req, input, { submit, companyId, excludeClaimId }) 
   const amounts = await rules.calculateAmounts({
     input, typeConfig, employees, policy, entitlements, destinationClass, actor, allTypes: types, foodContext, travelEntitlements,
   });
+  // Full payment is only applicable when the claim has an excess amount (> 0)
+  if ((amounts.grandExcess || 0) <= 0 && base.fullPayment?.requested) {
+    base.fullPayment = {
+      requested: false,
+      reason: '',
+      proofs: [],
+      status: 'NOT_REQUESTED',
+      approvedAmount: 0,
+    };
+    input.fullPayment = { requested: false, reason: '' };
+    if (!isMgmt && base.managerApproval?.kind === 'FULL_PAYMENT') {
+      const fallbackKind = rules.approvalKindFor(
+        { ...input, fullPayment: { requested: false, reason: '' } },
+        { policy, policyConfig, types, user: effectiveActorUser, directLimit: directAccountLimit }
+      );
+      base.managerApproval = {
+        kind: fallbackKind,
+        approver: fallbackKind !== 'NONE' && approver ? approver._id : null,
+        approverName: fallbackKind !== 'NONE' && approver ? approver.name || '' : '',
+        approverRole: fallbackKind === 'OTHER_EXPENSE' ? 'REPORTING_MANAGER' : '',
+        status: 'NOT_REQUIRED',
+        requestedAt: null,
+        decidedAt: null,
+        remarks: '',
+      };
+    }
+  }
   // Stay with relative: the claimed lodging amount is the calculated entitlement
   const isRelativeStay = input.claimMode === 'LODGING' && input.stayType === 'WITH_RELATIVE';
   const lodgingRequested = amounts.lodgingSummary ? amounts.lodgingSummary.requested : amounts.grandRequested;
@@ -507,7 +567,11 @@ async function auditSubmission(req, claim, { deadlineOverridden }) {
       description: `${approvalTypeLabel} approval requested from ${ma.approverName || 'approver'}.`,
       metadata: { kind: ma.kind, approver: ma.approver, approverRole: ma.approverRole },
     });
+    // Notify the Reporting Manager (Full Payment / Stock Purchase / Other expense approval request)
+    await require('../services/claimNotifications').notifyApprovalRequested(req, claim);
   }
+  // Notify employees added as accommodation partners on a Lodging claim
+  await require('../services/claimNotifications').notifyAccommodationAdded(req, claim);
   if (deadlineOverridden) {
     await access.audit({ req, action: 'DEADLINE_OVERRIDDEN', claim, description: 'Submission deadline overridden by Super Admin.' });
   }
@@ -1055,12 +1119,17 @@ exports.previewClaim = async (req, res) => {
     const companyId = await companyFor(req);
     const input = rules.normalizeInput(req.body);
     const excludeClaimId = mongoose.Types.ObjectId.isValid(req.body.claimId) ? req.body.claimId : undefined;
+    let existingClaimDate = null;
+    if (excludeClaimId) {
+      const existingDoc = await ExpenseClaim.findById(excludeClaimId).select('claimDate').lean();
+      if (existingDoc?.claimDate) existingClaimDate = existingDoc.claimDate;
+    }
 
     // First calculate amounts & policy entitlements with submit: false so draft claims and claims with pending receipts can preview calculation
-    const calcResult = await evaluateClaim(req, input, { submit: false, companyId, excludeClaimId });
+    const calcResult = await evaluateClaim(req, input, { submit: false, companyId, excludeClaimId, existingClaimDate });
 
     // Also evaluate full submission requirements to detect any submission-blocking errors
-    const submitResult = await evaluateClaim(req, input, { submit: true, companyId, excludeClaimId });
+    const submitResult = await evaluateClaim(req, input, { submit: true, companyId, excludeClaimId, existingClaimDate });
 
     const errors = (submitResult.errors && submitResult.errors.length)
       ? submitResult.errors
@@ -1205,6 +1274,8 @@ exports.createClaim = async (req, res) => {
     if (isLegacyPayload(req.body)) return fail(res, 426, LEGACY_MESSAGE);
     const companyId = await companyFor(req);
     if (!companyId) return fail(res, 400, 'Company context missing.');
+    const claimsDisabledMsg = await assertClaimsEnabled(companyId);
+    if (claimsDisabledMsg) return fail(res, 403, claimsDisabledMsg, [{ field: 'claimsEnabled', code: 'CLAIMS_DISABLED', message: claimsDisabledMsg }]);
     const input = rules.normalizeInput(req.body);
     const submit = req.body.submit === true || req.body.submit === 'true';
 
@@ -1303,12 +1374,14 @@ exports.updateClaim = async (req, res) => {
     }
 
     const companyId = String(claim.companyId);
+    const claimsDisabledMsg = await assertClaimsEnabled(companyId);
+    if (claimsDisabledMsg) return fail(res, 403, claimsDisabledMsg, [{ field: 'claimsEnabled', code: 'CLAIMS_DISABLED', message: claimsDisabledMsg }]);
     const input = rules.normalizeInput(req.body);
     const wasAlreadySubmitted = access.businessStatus(claim) === 'PENDING';
     const wasRejected = access.businessStatus(claim) === 'REJECTED';
     const submit = req.body.submit === true || req.body.submit === 'true' || wasAlreadySubmitted;
     const outcome = await withFoodLock(req, companyId, input, submit, async () => {
-      const result = await evaluateClaim(req, input, { submit, companyId, excludeClaimId: claim._id });
+      const result = await evaluateClaim(req, input, { submit, companyId, excludeClaimId: claim._id, existingClaimDate: claim.claimDate || null });
       if (result.errors.length) return { result };
 
       const before = access.snapshot(claim);
@@ -1391,9 +1464,11 @@ exports.submitClaim = async (req, res) => {
     const bs = access.businessStatus(claim);
     if (bs === 'PENDING') return res.json({ success: true, duplicate: true, data: withComputed(req, claim) });
     if (bs !== 'DRAFT' && bs !== 'REJECTED') return fail(res, 409, `Claim is already ${bs === 'PAID' ? 'Paid' : 'Processed'}.`);
+    const claimsDisabledMsg = await assertClaimsEnabled(String(claim.companyId));
+    if (claimsDisabledMsg) return fail(res, 403, claimsDisabledMsg, [{ field: 'claimsEnabled', code: 'CLAIMS_DISABLED', message: claimsDisabledMsg }]);
 
     const wasRejected = bs === 'REJECTED';
-    const isLegacyClaim = !claim.claimDate && !claim.fromDate;
+    const isLegacyClaim = !claim.claimDate && !claim.fromDate && Number(claim.calcVersion || 1) < 2;
     if (isLegacyClaim) {
       // Claims created by the old multi-step form keep their stored calculation.
       const itemCount = (claim.employeeClaims || []).reduce((s, ec) => s + (ec.items?.length || 0), 0);

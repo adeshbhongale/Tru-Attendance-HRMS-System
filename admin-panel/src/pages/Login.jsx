@@ -4,6 +4,7 @@ import toast from 'react-hot-toast';
 import { useDispatch } from 'react-redux';
 import { useNavigate } from 'react-router-dom';
 import api from '../api/axios';
+import { ensureSocketAuth } from '../socket';
 import { setCredentials } from '../store/authSlice';
 
 const Login = () => {
@@ -48,6 +49,8 @@ const Login = () => {
 
       localStorage.setItem('token', token);
       localStorage.setItem('user', JSON.stringify(user));
+      // Re-authenticate the already-open socket so admin rooms, badges and live tracking work without a reload
+      ensureSocketAuth();
 
       dispatch(setCredentials({
         user: user,

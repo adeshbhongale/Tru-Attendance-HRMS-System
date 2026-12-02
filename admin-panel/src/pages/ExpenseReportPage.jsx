@@ -29,6 +29,8 @@ import {
   Loader2,
   Mail,
   MapPin,
+  Maximize2,
+  Minimize2,
   Package,
   Phone,
   Plane,
@@ -54,9 +56,20 @@ import api from '../api/axios';
 import ExpenseClaimDetailContent from '../components/ExpenseClaimDetailContent';
 import SearchableDropdown from '../components/SearchableDropdown';
 
+// Round claim payment rupee values to whole integers (>= .5 rounds up, < .5 rounds down)
+const roundRupee = (val) => {
+  const num = Number(val);
+  if (!Number.isFinite(num) || num <= 0) return 0;
+  return Math.floor(num + 0.5 + 1e-9);
+};
+
 // Format INR currency
 const formatINR = (val) => {
   return Number(val || 0).toLocaleString('en-IN', { maximumFractionDigits: 2 });
+};
+
+const formatRupeeINR = (val) => {
+  return roundRupee(val).toLocaleString('en-IN', { maximumFractionDigits: 0 });
 };
 
 // Format Date for Display (e.g. 13-9-2026, 13-10-2026)
@@ -555,8 +568,13 @@ const ExpenseReportPage = ({ embedded = false, initialFilters = {} }) => {
 
   // Claim detail modal
   const [detailClaim, setDetailClaim] = useState(null);
+  const [isDetailFullScreen, setIsDetailFullScreen] = useState(false);
   const [activeDownloadBtn, setActiveDownloadBtn] = useState(null); // 'header' | 'bottom' | null
   const downloadingClaimPdf = Boolean(activeDownloadBtn);
+
+  useEffect(() => {
+    if (!detailClaim) setIsDetailFullScreen(false);
+  }, [detailClaim]);
 
   // Export dropdown
   const [showExportOptions, setShowExportOptions] = useState(false);
@@ -723,7 +741,7 @@ const ExpenseReportPage = ({ embedded = false, initialFilters = {} }) => {
         'Claimed': Number(c.claimedAmount || 0),
         'Allowed': Number(c.allowedAmount || 0),
         'Excess': Number(c.excessAmount || 0),
-        'Paid Amount': c.status === 'PAID' ? Number(c.paidAmount || 0) : 0,
+        'Paid Amount': c.status === 'PAID' ? roundRupee(c.paidAmount || 0) : 0,
         'Status': c.statusLabel || c.status || '',
         'Lodging': Number(c.lodging || 0),
         'Food': Number(c.food || 0),
@@ -779,7 +797,7 @@ const ExpenseReportPage = ({ embedded = false, initialFilters = {} }) => {
       doc.setFontSize(7.5);
       doc.setTextColor(100, 116, 139);
       doc.text(
-        `Generated: ${new Date().toLocaleString()} | Claims: ${summary.totalClaims || 0} | Paid: Rs ${formatINR(summary.totalPaidAmount)} | Rejected: Rs ${formatINR(summary.totalRejectedAmount)}`,
+        `Generated: ${new Date().toLocaleString()} | Claims: ${summary.totalClaims || 0} | Paid: Rs ${formatRupeeINR(summary.totalPaidAmount)} | Rejected: Rs ${formatINR(summary.totalRejectedAmount)}`,
         14,
         18
       );
@@ -815,7 +833,7 @@ const ExpenseReportPage = ({ embedded = false, initialFilters = {} }) => {
           formatINR(c.claimedAmount),
           formatINR(c.allowedAmount),
           formatINR(c.excessAmount),
-          c.status === 'PAID' ? formatINR(c.paidAmount) : '0',
+          c.status === 'PAID' ? formatRupeeINR(c.paidAmount) : '0',
           c.statusLabel || c.status || '-',
           formatINR(c.lodging || 0),
           formatINR(c.food || 0),
@@ -1172,7 +1190,7 @@ const ExpenseReportPage = ({ embedded = false, initialFilters = {} }) => {
         />
         <StatCard title="Paid Claims" value={summary.paidClaims || 0} icon={<CheckCircle2 />} iconBg="#f0fdf4" iconColor="#15803d" loading={summaryLoading} />
         <StatCard title="Rejected Claims" value={summary.rejectedClaims || 0} icon={<XCircle />} iconBg="#fff1f2" iconColor="#e11d48" loading={summaryLoading} />
-        <StatCard title="Total Paid Amount" value={`₹ ${formatINR(summary.totalPaidAmount)}`} icon={<IndianRupee />} iconBg="#ecfdf5" iconColor="#047857" loading={summaryLoading} />
+        <StatCard title="Total Paid Amount" value={`₹ ${formatRupeeINR(summary.totalPaidAmount)}`} icon={<IndianRupee />} iconBg="#ecfdf5" iconColor="#047857" loading={summaryLoading} />
         <StatCard title="Total Rejected Amount" value={`₹ ${formatINR(summary.totalRejectedAmount)}`} icon={<IndianRupee />} iconBg="#fff1f2" iconColor="#be123c" loading={summaryLoading} />
       </div>
 
@@ -1268,7 +1286,7 @@ const ExpenseReportPage = ({ embedded = false, initialFilters = {} }) => {
                       <td className="px-2.5 py-2.5 text-left font-extrabold border-r border-slate-200 whitespace-nowrap text-xs">
                         {claim.status === 'PAID' ? (
                           <>
-                            <div className="text-emerald-700">₹ {formatINR(claim.paidAmount)}</div>
+                            <div className="text-emerald-700">₹ {formatRupeeINR(claim.paidAmount)}</div>
                             {claim.paymentDate && (
                               <div className="text-[10px] text-slate-400 font-medium mt-0.5">
                                 {formatDateDisplay(claim.paymentDate)}
@@ -1784,12 +1802,12 @@ const ExpenseReportPage = ({ embedded = false, initialFilters = {} }) => {
             }[effectiveApprovalStatus] || { label: 'Pending', color: 'text-amber-800', bg: 'bg-amber-100', border: 'border-amber-300' };
 
             return (
-              <div className="fixed inset-0 z-[9999] flex items-center justify-center bg-slate-900/60 backdrop-blur-sm p-4 overflow-y-auto">
+              <div className={`fixed inset-0 z-[9999] flex items-center justify-center bg-slate-900/60 backdrop-blur-sm ${isDetailFullScreen ? 'p-0' : 'p-4'} overflow-y-auto`}>
                 <motion.div
                   initial={{ opacity: 0, scale: 0.95, y: 15 }}
                   animate={{ opacity: 1, scale: 1, y: 0 }}
                   exit={{ opacity: 0, scale: 0.95, y: 15 }}
-                  className="bg-white w-full max-w-2xl rounded-[2.5rem] shadow-2xl overflow-hidden my-auto border border-slate-100 flex flex-col max-h-[90vh]"
+                  className={`bg-white shadow-2xl overflow-hidden border border-slate-100 flex flex-col transition-all duration-200 ${isDetailFullScreen ? 'w-screen h-screen max-w-none max-h-none rounded-none my-0' : 'w-full max-w-2xl rounded-[2.5rem] my-auto max-h-[90vh]'}`}
                 >
                   {/* Modal Header */}
                   <div className="p-6 md:p-8 bg-gradient-to-r from-slate-900 via-indigo-950 to-slate-900 text-white relative flex-shrink-0">
@@ -1807,6 +1825,19 @@ const ExpenseReportPage = ({ embedded = false, initialFilters = {} }) => {
                           <Download size={14} className="text-white" />
                         )}
                         <span>Download PDF</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setIsDetailFullScreen((prev) => !prev)}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white/10 hover:bg-white/20 text-white text-xs font-bold transition-all active:scale-95 cursor-pointer border border-white/10"
+                        title={isDetailFullScreen ? 'Exit Full Screen' : 'Full Screen'}
+                      >
+                        {isDetailFullScreen ? (
+                          <Minimize2 size={14} className="text-white" />
+                        ) : (
+                          <Maximize2 size={14} className="text-white" />
+                        )}
+                        <span className="hidden sm:inline">{isDetailFullScreen ? 'Exit Full Screen' : 'Full Screen'}</span>
                       </button>
                       <button
                         onClick={() => setDetailClaim(null)}

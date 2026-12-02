@@ -1,6 +1,6 @@
 const Transaction = require('../models/Transaction');
 const Barcode = require('../models/Barcode');
-const ExcelJS = require('exceljs');
+
 
 // Helper function to build transaction filter based on query parameters and user role permissions
 const buildReportFilter = async (req) => {
@@ -436,6 +436,7 @@ exports.getTransactionReport = async (req, res) => {
 exports.exportTransactionReport = async (req, res) => {
   try {
     const { reportType = 'transaction' } = req.query;
+    const ExcelJS = require('exceljs'); // lazy: keep out of RAM until an export runs
     const workbook = new ExcelJS.Workbook();
 
     if (reportType === 'exchange') {
@@ -809,6 +810,7 @@ exports.exportDcEmployeeReport = async (req, res) => {
       documentType: { $in: ['DC Internal', 'DC FOC'] }
     }).populate('requester').populate('approvedBy');
 
+    const ExcelJS = require('exceljs'); // lazy: keep out of RAM until an export runs
     const workbook = new ExcelJS.Workbook();
     const sheet = workbook.addWorksheet('DC Report');
 

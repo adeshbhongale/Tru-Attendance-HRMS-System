@@ -23,7 +23,7 @@ import {
 } from 'recharts';
 import api from '../api/axios';
 import CalendarPicker from '../components/CalendarPicker';
-import socket from '../socket';
+import socket, { subscribeTracking } from '../socket';
 
 const calculateDistanceMeters = (lat1, lon1, lat2, lon2) => {
   const R = 6371e3;
@@ -131,25 +131,28 @@ const TrackingDashboard = () => {
     setSelectedDate(newDateStr);
   };
 
-  const fetchTrackingData = useCallback(async () => {
+  const fetchTrackingData = useCallback(async (signal) => {
     if (!selectedDate) return;
     try {
       setLoading(true);
-      const res = await api.get(`/reports/tracking?date=${selectedDate}`);
-      if (res.data?.success && res.data?.data) {
+      const res = await api.get(`/reports/tracking?date=${selectedDate}`, signal ? { signal } : undefined);
+      if (!signal?.aborted && res.data?.success && res.data?.data) {
         setData(res.data.data);
       }
     } catch (err) {
+      if (err?.code === 'ERR_CANCELED' || err?.name === 'CanceledError' || signal?.aborted) return;
       console.error('Failed to load tracking data:', err);
       const msg = err?.response?.data?.message || 'Failed to load tracking data';
       toast.error(msg);
     } finally {
-      setLoading(false);
+      if (!signal?.aborted) setLoading(false);
     }
   }, [selectedDate]);
 
   useEffect(() => {
-    fetchTrackingData();
+    const controller = new AbortController();
+    fetchTrackingData(controller.signal);
+    return () => controller.abort();
   }, [fetchTrackingData]);
 
   useEffect(() => {
@@ -194,8 +197,15 @@ const TrackingDashboard = () => {
                 longitude: payload.longitude,
                 time: payload.timestamp || new Date().toISOString()
               } : emp.lastKnownLocation,
-              distance: payload.totalDistance !== undefined ? payload.totalDistance : emp.distance,
-              batteryLevel: payload.batteryLevel !== undefined ? payload.batteryLevel : emp.batteryLevel,
+              distance: (() => {
+                const prevDist = payload.isCrossDayTransition ? 0 : (Number(emp.distance) || 0);
+                const batchDelta = Number(payload.batchDistanceKm) || 0;
+                const incoming = payload.totalDistance ?? payload.distance;
+                const incomingNum = incoming !== undefined && incoming !== null ? Number(incoming) : 0;
+                if (incoming === undefined && batchDelta === 0) return emp.distance;
+                return parseFloat(Math.max(prevDist + batchDelta, incomingNum).toFixed(2));
+              })(),
+              batteryLevel: payload.batteryLevel !== undefined ? payload.batteryLevel : (payload.battery !== undefined ? payload.battery : emp.batteryLevel),
               signalQuality: payload.signalQuality || emp.signalQuality
             };
           }
@@ -231,7 +241,10 @@ const TrackingDashboard = () => {
 
     socket.on('liveTrackingUpdate', handleLiveTrackingUpdate);
     socket.on('employeeOutstationAlert', handleOutstationAlert);
+    // Live GPS is only streamed while this page is open and showing today
+    const unsubscribe = selectedDate === getTodayStr() ? subscribeTracking('dashboard') : null;
     return () => {
+      unsubscribe?.();
       socket.off('liveTrackingUpdate', handleLiveTrackingUpdate);
       socket.off('employeeOutstationAlert', handleOutstationAlert);
     };

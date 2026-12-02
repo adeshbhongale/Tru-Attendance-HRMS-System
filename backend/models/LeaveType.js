@@ -64,6 +64,10 @@ const LeaveTypeSchema = new mongoose.Schema({
     type: Number,
     default: 1,
   },
+  isPaid: {
+    type: Boolean,
+    default: false,
+  },
   status: {
     type: String,
     enum: ['active', 'inactive'],

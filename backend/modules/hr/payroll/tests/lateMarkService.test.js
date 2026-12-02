@@ -689,7 +689,7 @@ it('Leave & Absent rules: 1x Approved Leave, 2x Absent (no leave), 2.5x Absent (
     },
   ]);
 
-  await Attendance.insertMany([
+  const novAttendance = [
     {
       companyId: companyA,
       user: u50._id,
@@ -702,7 +702,14 @@ it('Leave & Absent rules: 1x Approved Leave, 2x Absent (no leave), 2.5x Absent (
       date: new Date('2026-11-12T00:00:00+05:30'),
       status: 'Absent',
     },
-  ]);
+  ];
+  for (let day = 1; day <= 30; day += 1) {
+    if ([10, 11, 12].includes(day)) continue;
+    const d = new Date(`2026-11-${String(day).padStart(2, '0')}T09:30:00+05:30`);
+    if (d.getDay() === 0) continue;
+    novAttendance.push({ companyId: companyA, user: u50._id, date: d, status: 'Present' });
+  }
+  await Attendance.insertMany(novAttendance);
 
   const res1 = await request(app)
     .get('/api/payroll?month=11&year=2026')
@@ -796,8 +803,55 @@ test('Paid LeaveType (isPaid: true) deducts 0 and prevents Absent double-count; 
       { date: new Date('2026-11-05T00:00:00+05:30'), status: 'Present', isHalfDay: true },
       { date: new Date('2026-11-06T00:00:00+05:30'), status: 'Leave(Half)', isHalfDay: true },
       { date: new Date('2026-11-08T00:00:00+05:30'), status: 'Late' }, // Sunday ignored
+      { date: new Date('2026-11-20T00:00:00+05:30'), status: 'Half Day', isHalfDay: true }, // Covered by approved Half-Day Leave
     ],
-    { periodStart: novPeriod.start, periodEnd: novPeriod.end }
+    {
+      periodStart: novPeriod.start,
+      periodEnd: novPeriod.end,
+      halfDaySessions: new Map([['2026-11-20', 'Session 1']]),
+    }
   );
   assert.deepEqual(lateSummary, { flatDays: 2, halfDays: 2 });
+
+  // Missing Attendance records on past working days count as Absent (2x) or Rejected-Leave Absent (2.5x),
+  // while Sundays, Holidays, Approved Leaves, and today/future dates are excluded.
+  const missingAttRecords = [];
+  for (let day = 1; day <= 30; day += 1) {
+    if ([8, 10, 11, 12, 13, 25, 26].includes(day)) continue; // 8=Sun, 10=Holiday, 11=Rej, 12=Uninf, 13=Appr, 25/26=Today/Future
+    const dStr = `2026-11-${String(day).padStart(2, '0')}T09:30:00+05:30`;
+    missingAttRecords.push({ date: new Date(dStr), status: 'Present' });
+  }
+  const missingAbsentDetail = summarizeApprovedLeavesDetailed(
+    [
+      {
+        leaveType: 'Casual Leave',
+        startDate: new Date('2026-11-11T00:00:00+05:30'),
+        endDate: new Date('2026-11-11T00:00:00+05:30'),
+        duration: 'Full Day',
+        status: 'Rejected',
+      },
+      {
+        leaveType: 'Casual Leave',
+        startDate: new Date('2026-11-13T00:00:00+05:30'),
+        endDate: new Date('2026-11-13T00:00:00+05:30'),
+        duration: 'Full Day',
+        status: 'Approved',
+      },
+    ],
+    {
+      periodStart: novPeriod.start,
+      periodEnd: novPeriod.end,
+      attendanceRecords: missingAttRecords,
+      holidayDayKeys: new Set(['2026-11-10']),
+      todayISTKey: '2026-11-25',
+    }
+  );
+  assert.deepEqual(missingAbsentDetail.leaveBreakdown, {
+    approvedLeaveDays: 1,
+    paidLeaveDays: 0,
+    paidHalfDays: 0,
+    uninformedAbsentDays: 1,
+    rejectedLeaveAbsentDays: 1,
+  });
+  assert.equal(missingAbsentDetail.totalLeaves, 5.5);
 });

@@ -216,12 +216,19 @@ exports.updatePayrollEntry = async (req, res) => {
     const employee = await Employee.findOne({
       _id: employeeObjectId,
       companyId,
-    }).populate('userId', 'employmentStatus');
+    }).populate('userId', 'employmentStatus payrollEnabled');
 
     if (!employee) {
       return res.status(404).json({
         success: false,
         message: 'Employee not found in this company.',
+      });
+    }
+
+    if (employee.payrollEnabled === false || employee.userId?.payrollEnabled === false) {
+      return res.status(400).json({
+        success: false,
+        message: 'Payroll calculation is turned OFF for this employee.',
       });
     }
 

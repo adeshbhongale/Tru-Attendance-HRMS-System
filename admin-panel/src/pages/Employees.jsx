@@ -80,6 +80,7 @@ const Employees = () => {
   const [editingEmployee, setEditingEmployee] = useState(null);
   const [saving, setSaving] = useState(false);
   const [updatingEmploymentStatusIds, setUpdatingEmploymentStatusIds] = useState({});
+  const [updatingPayrollIds, setUpdatingPayrollIds] = useState({});
   const [confirmData, setConfirmData] = useState({ show: false, type: '', action: null, message: '' });
   const [showPassword, setShowPassword] = useState(false);
   const [resetPasswordEnabled, setResetPasswordEnabled] = useState(false);
@@ -805,6 +806,36 @@ const Employees = () => {
     }
   };
 
+  const handleTogglePayrollEnabled = async (emp) => {
+    const prevVal = emp.payrollEnabled !== false;
+    const nextVal = !prevVal;
+
+    setEmployees(prev =>
+      prev.map(item =>
+        item._id === emp._id ? { ...item, payrollEnabled: nextVal } : item
+      )
+    );
+    setUpdatingPayrollIds(prev => ({ ...prev, [emp._id]: true }));
+
+    try {
+      await api.put(`/employees/${emp._id}`, { payrollEnabled: nextVal });
+      toast.success(`Payroll calculation turned ${nextVal ? 'ON' : 'OFF'} for ${emp.name}`);
+    } catch (err) {
+      setEmployees(prev =>
+        prev.map(item =>
+          item._id === emp._id ? { ...item, payrollEnabled: prevVal } : item
+        )
+      );
+      toast.error(err.response?.data?.message || 'Failed to update payroll setting');
+    } finally {
+      setUpdatingPayrollIds(prev => {
+        const next = { ...prev };
+        delete next[emp._id];
+        return next;
+      });
+    }
+  };
+
   const handleDeleteConfirm = async (id) => {
     try {
       await api.delete(`/employees/${id}`);
@@ -992,7 +1023,7 @@ const Employees = () => {
                 <th className="px-4 py-4 text-[10px] font-extrabold text-indigo-600 tracking-widest text-center border border-slate-200">Contacts</th>
                 <th className="px-4 py-4 text-[10px] font-extrabold text-indigo-600 tracking-widest text-center border border-slate-200">Location</th>
                 <th className="px-4 py-4 text-[10px] font-extrabold text-indigo-600 tracking-widest text-center border border-slate-200">Joined</th>
-                <th className="px-4 py-4 text-[10px] font-extrabold text-indigo-600 tracking-widest text-center border border-slate-200">Employment Status</th>
+                <th className="px-4 py-4 text-[10px] font-extrabold text-indigo-600 tracking-widest text-center border border-slate-200">Employment Status / Payroll</th>
                 <th className="px-4 py-4 text-[10px] font-extrabold text-indigo-600 tracking-widest text-center border border-slate-200">Status</th>
                 <th className="px-2 py-4 text-[10px] font-extrabold text-indigo-600 tracking-widest text-center border border-slate-200">Actions</th>
               </tr>
@@ -1125,18 +1156,52 @@ const Employees = () => {
                               : currentEmpStatus === 'Probation'
                               ? 'bg-amber-50 text-amber-800 border-amber-200 focus:border-amber-400'
                               : 'bg-sky-50 text-sky-700 border-sky-200 focus:border-sky-400';
+                          const isPayrollEnabled = emp.payrollEnabled !== false;
                           return (
-                            <select
-                              value={currentEmpStatus}
-                              disabled={Boolean(updatingEmploymentStatusIds[emp._id])}
-                              aria-label={`Employment status for ${emp.name}`}
-                              onChange={(e) => handleInlineEmploymentStatusChange(emp, e.target.value)}
-                              className={`px-2.5 py-1.5 rounded-xl text-[11px] font-bold border outline-none cursor-pointer transition-all disabled:opacity-60 ${statusStyle}`}
-                            >
-                              <option value="Training">Training</option>
-                              <option value="Probation">Probation</option>
-                              <option value="Permanent">Permanent</option>
-                            </select>
+                            <div className="flex flex-col items-center gap-1.5">
+                              <select
+                                value={currentEmpStatus}
+                                disabled={Boolean(updatingEmploymentStatusIds[emp._id])}
+                                aria-label={`Employment status for ${emp.name}`}
+                                onChange={(e) => handleInlineEmploymentStatusChange(emp, e.target.value)}
+                                className={`w-full px-2.5 py-1 rounded-xl text-[11px] font-bold border outline-none cursor-pointer transition-all disabled:opacity-60 ${statusStyle}`}
+                              >
+                                <option value="Training">Training</option>
+                                <option value="Probation">Probation</option>
+                                <option value="Permanent">Permanent</option>
+                              </select>
+                              <button
+                                type="button"
+                                role="switch"
+                                aria-checked={isPayrollEnabled}
+                                aria-label={`Payroll calculation for ${emp.name}`}
+                                disabled={Boolean(updatingPayrollIds[emp._id])}
+                                onClick={() => handleTogglePayrollEnabled(emp)}
+                                title={
+                                  isPayrollEnabled
+                                    ? 'Payroll ON — click to exclude from payroll'
+                                    : 'Payroll OFF — click to include in payroll'
+                                }
+                                className={`inline-flex items-center justify-between gap-1.5 w-full px-2 py-1 rounded-lg text-[10px] font-bold border transition-all cursor-pointer disabled:opacity-60 ${
+                                  isPayrollEnabled
+                                    ? 'bg-emerald-50/80 text-emerald-700 border-emerald-200 hover:border-emerald-300'
+                                    : 'bg-slate-100 text-slate-500 border-slate-200 hover:border-slate-300'
+                                }`}
+                              >
+                                <span>Payroll {isPayrollEnabled ? 'ON' : 'OFF'}</span>
+                                <span
+                                  className={`relative inline-flex h-3.5 w-6 shrink-0 items-center rounded-full transition-colors ${
+                                    isPayrollEnabled ? 'bg-emerald-500' : 'bg-slate-300'
+                                  }`}
+                                >
+                                  <span
+                                    className={`inline-block h-2.5 w-2.5 transform rounded-full bg-white shadow-xs transition-transform ${
+                                      isPayrollEnabled ? 'translate-x-3' : 'translate-x-0.5'
+                                    }`}
+                                  />
+                                </span>
+                              </button>
+                            </div>
                           );
                         })()}
                       </td>

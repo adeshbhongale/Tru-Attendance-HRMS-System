@@ -104,11 +104,11 @@ async function syncCompanyEmployeesFromUsers(companyId) {
       roleCode: { $nin: SYSTEM_CONSOLE_ROLE_CODES },
     })
       .select(
-        '_id name email mobile employeeIdCode department designation gender joiningDate status employmentStatus createdAt updatedAt'
+        '_id name email mobile employeeIdCode department designation gender joiningDate status employmentStatus payrollEnabled createdAt updatedAt'
       )
       .lean(),
     Employee.find({ companyId })
-      .select('_id userId employeeId name email phone gender departmentId designationId joiningDate status employmentStatus updatedAt')
+      .select('_id userId employeeId name email phone gender departmentId designationId joiningDate status employmentStatus payrollEnabled updatedAt')
       .lean(),
     Department.find({ companyId }).select('_id name').lean(),
     Designation.find({ companyId }).select('_id name').lean(),
@@ -169,6 +169,7 @@ async function syncCompanyEmployeesFromUsers(companyId) {
               gender: u.gender || '',
               status: mappedStatus,
               employmentStatus: u.employmentStatus || 'Training',
+              payrollEnabled: u.payrollEnabled !== false,
             },
             $setOnInsert: {
               companyId,
@@ -199,6 +200,12 @@ async function syncCompanyEmployeesFromUsers(companyId) {
         }
         if (u.employmentStatus && u.employmentStatus !== existing.employmentStatus) {
           updates.employmentStatus = u.employmentStatus;
+        }
+        if (
+          u.payrollEnabled !== undefined &&
+          (existing.payrollEnabled !== false) !== (u.payrollEnabled !== false)
+        ) {
+          updates.payrollEnabled = u.payrollEnabled !== false;
         }
         if (u.gender && u.gender !== existing.gender) {
           updates.gender = u.gender;
@@ -511,7 +518,7 @@ async function getPayrollData({ companyId, month, year }) {
     .populate('designationId', 'name')
     .populate({
       path: 'userId',
-      select: '_id name employeeIdCode role roleCode scope department designation gender joiningDate employmentStatus shift',
+      select: '_id name employeeIdCode role roleCode scope department designation gender joiningDate employmentStatus payrollEnabled shift',
       populate: {
         path: 'shift',
         select: 'name startTime endTime firstSession secondSession halfDayAfter payrollLateStartTime payrollHalfDayTime',
@@ -522,6 +529,14 @@ async function getPayrollData({ companyId, month, year }) {
   const eligibleEmployees = candidates.filter((emp) => {
     // Exclude dedicated system console login accounts (ADM001, HR001, STR001, ACC001, etc.)
     if (emp.userId && typeof emp.userId === 'object' && isSystemConsoleUser(emp.userId)) {
+      return false;
+    }
+
+    // Exclude employees whose Payroll Calculation toggle is OFF
+    if (
+      emp.payrollEnabled === false ||
+      (emp.userId && typeof emp.userId === 'object' && emp.userId.payrollEnabled === false)
+    ) {
       return false;
     }
 
@@ -563,7 +578,7 @@ async function recalculateSingleRow({ companyId, employeeId, month, year }) {
     .populate('designationId', 'name')
     .populate({
       path: 'userId',
-      select: '_id name employeeIdCode role roleCode scope department designation gender joiningDate employmentStatus shift',
+      select: '_id name employeeIdCode role roleCode scope department designation gender joiningDate employmentStatus payrollEnabled shift',
       populate: {
         path: 'shift',
         select: 'name startTime endTime firstSession secondSession halfDayAfter payrollLateStartTime payrollHalfDayTime',

@@ -91,7 +91,7 @@ async function resolveEmployeeUsers(companyId, employees = []) {
  */
 function summarizeAttendanceStatuses(
   attendanceRecords = [],
-  { periodStart = null, periodEnd = null } = {}
+  { periodStart = null, periodEnd = null, halfDaySessions = null } = {}
 ) {
   let flatDays = 0;
   let halfDays = 0;
@@ -123,9 +123,11 @@ function summarizeAttendanceStatuses(
     }
   }
 
-  for (const rec of byDay.values()) {
+  for (const [dayKey, rec] of byDay.entries()) {
     const st = String(rec.status || '').trim();
-    if (st === 'Half Day' || (rec.isHalfDay && st !== 'Leave(Half)')) {
+    const hasHalfDayLeave =
+      st === 'Leave(Half)' || Boolean(halfDaySessions && halfDaySessions.has(dayKey));
+    if (!hasHalfDayLeave && (st === 'Half Day' || rec.isHalfDay)) {
       halfDays += 1;
     } else if (st === 'Late' || rec.isLate) {
       flatDays += 1;
@@ -146,6 +148,7 @@ async function computeLateMarksForEmployees({
   month,
   periodsByEmployee = null,
   resolvedUsers = null,
+  halfDaySessionsByUser = null,
 }) {
   const result = new Map();
   for (const emp of employees) {
@@ -209,6 +212,10 @@ async function computeLateMarksForEmployees({
     const counts = summarizeAttendanceStatuses(recs, {
       periodStart: period.start,
       periodEnd: period.end,
+      halfDaySessions:
+        halfDaySessionsByUser?.get(link.userId) ||
+        halfDaySessionsByUser?.get(empKey) ||
+        null,
     });
     result.set(empKey, counts);
   }

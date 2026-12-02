@@ -81,6 +81,10 @@ const EmployeeSchema = new mongoose.Schema({
     enum: ['Training', 'Probation', 'Permanent'],
     default: 'Training',
   },
+  payrollEnabled: {
+    type: Boolean,
+    default: true,
+  },
   profileImage: {
     type: String,
     default: '',

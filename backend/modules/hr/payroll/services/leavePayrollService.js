@@ -10,6 +10,7 @@
 const Leave = require('../../../../models/Leave');
 const LeaveType = require('../../../../models/LeaveType');
 const Attendance = require('../../../../models/Attendance');
+const Holiday = require('../../../../models/Holiday');
 const {
   getISTMonthBoundaries,
   getCountedPeriod,
@@ -52,7 +53,16 @@ function isLeaveDocPaid(lv, leaveTypesByNameOrCode = null) {
  */
 function summarizeApprovedLeavesDetailed(
   leaveDocs = [],
-  { periodStart = null, periodEnd = null, absentDates = [], settings = {}, leaveTypesByNameOrCode = null } = {}
+  {
+    periodStart = null,
+    periodEnd = null,
+    absentDates = [],
+    attendanceRecords = null,
+    holidayDayKeys = null,
+    todayISTKey = null,
+    settings = {},
+    leaveTypesByNameOrCode = null,
+  } = {}
 ) {
   const halfDaySessionsByDay = new Map();
   const halfDayCounts = { session1: 0, session2: 0, total: 0 };
@@ -143,8 +153,10 @@ function summarizeApprovedLeavesDetailed(
     }
   }
 
-  // Deduplicate Absent days by IST date key
-  const seenAbsentKeys = new Set();
+  // Collect Absent days by IST date key:
+  // 1) Explicit absentDates / Attendance status === 'Absent' (without punchIn.time)
+  // 2) Past working days (dayKey < todayISTKey) with no Attendance record, not Sunday/Holiday/Approved Leave
+  const absentDayKeys = new Set();
   let uninformedAbsentDays = 0;
   let rejectedLeaveAbsentDays = 0;
 
@@ -158,9 +170,53 @@ function summarizeApprovedLeavesDetailed(
     }
 
     const dayKey = getISTDateKey(absIST);
-    if (seenAbsentKeys.has(dayKey)) continue;
-    seenAbsentKeys.add(dayKey);
+    if (!approvedFullDayKeys.has(dayKey) && !(holidayDayKeys && holidayDayKeys.has(dayKey))) {
+      absentDayKeys.add(dayKey);
+    }
+  }
 
+  if (Array.isArray(attendanceRecords)) {
+    const attendanceByDay = new Map();
+    for (const rec of attendanceRecords) {
+      if (!rec?.date) continue;
+      const attIST = getISTDate(rec.date);
+      if (
+        Number.isNaN(attIST.getTime()) ||
+        attIST.getTime() < periodStart.getTime() ||
+        attIST.getTime() > periodEnd.getTime()
+      ) {
+        continue;
+      }
+      const dayKey = getISTDateKey(attIST);
+      if (!attendanceByDay.has(dayKey)) {
+        attendanceByDay.set(dayKey, rec);
+      }
+      if (
+        rec.status === 'Absent' &&
+        !rec.punchIn?.time &&
+        !isSundayIST(attIST) &&
+        !(holidayDayKeys && holidayDayKeys.has(dayKey)) &&
+        !approvedFullDayKeys.has(dayKey)
+      ) {
+        absentDayKeys.add(dayKey);
+      }
+    }
+
+    if (attendanceByDay.size > 0 || rejectedDayKeys.size > 0) {
+      for (let ts = periodStart.getTime(); ts <= periodEnd.getTime(); ts += ONE_DAY_MS) {
+        const d = new Date(ts);
+        const dayKey = getISTDateKey(d);
+        if (todayISTKey && dayKey >= todayISTKey) continue;
+        if (isSundayIST(d)) continue;
+        if (holidayDayKeys && holidayDayKeys.has(dayKey)) continue;
+        if (approvedFullDayKeys.has(dayKey) || halfDaySessionsByDay.has(dayKey)) continue;
+        if (attendanceByDay.has(dayKey)) continue;
+        absentDayKeys.add(dayKey);
+      }
+    }
+  }
+
+  for (const dayKey of absentDayKeys) {
     // If covered by an Approved full-day leave, do not double-count as Absent
     if (approvedFullDayKeys.has(dayKey)) continue;
 
@@ -259,7 +315,7 @@ async function computeLeavesForEmployees({
   const queryStart = new Date(monthStart.getTime() - ONE_DAY_MS);
   const queryEnd = new Date(monthEnd.getTime() + ONE_DAY_MS);
 
-  const [leaveRecords, absentRecords, leaveTypes] = await Promise.all([
+  const [leaveRecords, attendanceRecords, leaveTypes, holidays] = await Promise.all([
     Leave.find({
       companyId,
       user: { $in: uniqueUserIds },
@@ -273,13 +329,18 @@ async function computeLeavesForEmployees({
     Attendance.find({
       companyId,
       user: { $in: uniqueUserIds },
-      status: 'Absent',
-      $or: [{ 'punchIn.time': { $exists: false } }, { 'punchIn.time': null }],
       date: { $gte: queryStart, $lte: queryEnd },
     })
-      .select('user date')
+      .select('user date status punchIn.time')
       .lean(),
     LeaveType.find({ companyId }).select('name code isPaid').lean(),
+    Holiday.find({
+      companyId,
+      status: 'active',
+      holiday_date: { $gte: queryStart, $lte: queryEnd },
+    })
+      .select('holiday_date')
+      .lean(),
   ]);
 
   const leaveTypesByNameOrCode = new Map();
@@ -287,6 +348,14 @@ async function computeLeavesForEmployees({
     if (lt.name) leaveTypesByNameOrCode.set(String(lt.name).trim().toLowerCase(), lt);
     if (lt.code) leaveTypesByNameOrCode.set(String(lt.code).trim().toLowerCase(), lt);
   }
+
+  const holidayDayKeys = new Set();
+  for (const h of holidays) {
+    if (h?.holiday_date) {
+      holidayDayKeys.add(getISTDateKey(getISTDate(h.holiday_date)));
+    }
+  }
+  const todayISTKey = getISTDateKey(getISTDate(new Date()));
 
   const leavesByUser = new Map();
   for (const rec of leaveRecords) {
@@ -298,14 +367,14 @@ async function computeLeavesForEmployees({
     leavesByUser.get(uid).push(rec);
   }
 
-  const absentsByUser = new Map();
-  for (const rec of absentRecords) {
+  const attendanceByUser = new Map();
+  for (const rec of attendanceRecords) {
     if (!rec?.user || !rec?.date) continue;
     const uid = String(rec.user);
-    if (!absentsByUser.has(uid)) {
-      absentsByUser.set(uid, []);
+    if (!attendanceByUser.has(uid)) {
+      attendanceByUser.set(uid, []);
     }
-    absentsByUser.get(uid).push(rec.date);
+    attendanceByUser.get(uid).push(rec);
   }
 
   for (const emp of employees) {
@@ -314,8 +383,7 @@ async function computeLeavesForEmployees({
     if (!link?.userId) continue;
 
     const userLeaves = leavesByUser.get(link.userId) || [];
-    const userAbsents = absentsByUser.get(link.userId) || [];
-    if (userLeaves.length === 0 && userAbsents.length === 0) continue;
+    const userAttendance = attendanceByUser.get(link.userId) || [];
 
     const period =
       periodsByEmployee?.get(empKey) ||
@@ -329,7 +397,9 @@ async function computeLeavesForEmployees({
     const detail = summarizeApprovedLeavesDetailed(userLeaves, {
       periodStart: period.start,
       periodEnd: period.end,
-      absentDates: userAbsents,
+      attendanceRecords: userAttendance,
+      holidayDayKeys,
+      todayISTKey,
       settings,
       leaveTypesByNameOrCode,
     });

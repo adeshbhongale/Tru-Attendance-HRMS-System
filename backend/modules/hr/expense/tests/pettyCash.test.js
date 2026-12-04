@@ -962,4 +962,129 @@ it('27. Full payment claim debits full requested amount on submit and restores f
   assert.equal(await balance(U.emp), start - 200000, 'Normal claim still debits only allowed ₹2,000');
 });
 
+test('28. Employee can edit & delete PENDING enhancement and return requests, and is blocked after approve/reject', async () => {
+  // ── A. Enhancement Request: edit & delete while PENDING, blocked after approve / reject ──
+  let r = await request(app).post('/api/expense/petty-cash/requests').set(as('emp'))
+    .send({ amount: 1500, reason: 'Initial tour enhancement reason' });
+  assert.equal(r.status, 201, JSON.stringify(r.body));
+  const enhId = r.body.data._id;
+
+  // Another employee cannot edit or delete it (403)
+  r = await request(app).put(`/api/expense/petty-cash/requests/${enhId}`).set(as('tagged'))
+    .send({ amount: 1800, reason: 'Unauthorized edit attempt' });
+  assert.equal(r.status, 403);
+  r = await request(app).delete(`/api/expense/petty-cash/requests/${enhId}`).set(as('tagged'));
+  assert.equal(r.status, 403);
+
+  // Owning employee can edit while PENDING
+  r = await request(app).put(`/api/expense/petty-cash/requests/${enhId}`).set(as('emp'))
+    .send({ amount: 2200, reason: 'Updated tour enhancement reason', providerType: 'COMPANY' });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal(r.body.data.requestedAmount, 2200);
+  assert.equal(r.body.data.reason, 'Updated tour enhancement reason');
+
+  // Owning employee can delete while PENDING
+  r = await request(app).delete(`/api/expense/petty-cash/requests/${enhId}`).set(as('emp'));
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  const afterDel = await PettyCashRequest.findById(enhId).lean();
+  assert.equal(afterDel, null);
+
+  // Create another enhancement request, Accounts approves/fulfils it -> edit & delete blocked (409)
+  r = await request(app).post('/api/expense/petty-cash/requests').set(as('emp'))
+    .send({ amount: 3000, reason: 'Approved enhancement test' });
+  assert.equal(r.status, 201, JSON.stringify(r.body));
+  const enhApprovedId = r.body.data._id;
+  r = await request(app).post(`/api/expense/petty-cash/admin/requests/${enhApprovedId}/approve`).set(as('accounts'))
+    .send({ approvedAmount: 3000, remarks: 'Approved for tour' });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  r = await request(app).put(`/api/expense/petty-cash/requests/${enhApprovedId}`).set(as('emp'))
+    .send({ amount: 3500, reason: 'Try edit after approval' });
+  assert.equal(r.status, 409);
+  r = await request(app).delete(`/api/expense/petty-cash/requests/${enhApprovedId}`).set(as('emp'));
+  assert.equal(r.status, 409);
+
+  // Create another enhancement request, Accounts rejects it -> edit & delete blocked (409)
+  r = await request(app).post('/api/expense/petty-cash/requests').set(as('emp'))
+    .send({ amount: 500, reason: 'Rejected enhancement test' });
+  assert.equal(r.status, 201, JSON.stringify(r.body));
+  const enhRejectedId = r.body.data._id;
+  r = await request(app).post(`/api/expense/petty-cash/admin/requests/${enhRejectedId}/reject`).set(as('accounts'))
+    .send({ remarks: 'Not required now' });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  r = await request(app).put(`/api/expense/petty-cash/requests/${enhRejectedId}`).set(as('emp'))
+    .send({ amount: 600, reason: 'Try edit after rejection' });
+  assert.equal(r.status, 409);
+  r = await request(app).delete(`/api/expense/petty-cash/requests/${enhRejectedId}`).set(as('emp'));
+  assert.equal(r.status, 409);
+
+  // ── B. Return Request: edit (with reservation exclusion) & delete while PENDING, blocked after approve / reject ──
+  // Ensure emp has at least ₹2,000 excess balance above Base Limit so return requests are allowed
+  const wCheck = await request(app).get('/api/expense/petty-cash/wallet').set(as('emp'));
+  assert.equal(wCheck.status, 200);
+  if ((wCheck.body.data.availableForReturn || 0) < 2000) {
+    const need = Math.max(2000, Math.ceil((wCheck.body.data.baseLimit - wCheck.body.data.balance) + 2500));
+    const adj = await request(app).post(`/api/expense/petty-cash/admin/wallets/${U.emp._id}/adjust`).set(as('accounts'))
+      .send({ direction: 'CR', amount: need, reason: 'Excess credit for return edit/delete test', idempotencyKey: key() });
+    assert.equal(adj.status, 201, JSON.stringify(adj.body));
+  }
+  const wBefore = await request(app).get('/api/expense/petty-cash/wallet').set(as('emp'));
+  assert.equal(wBefore.status, 200);
+  const availStart = Number(wBefore.body.data.availableForReturn || 0);
+  assert.ok(availStart >= 1000, `Expected at least ₹1,000 excess above base limit, got ${availStart}`);
+
+  r = await request(app).post('/api/expense/petty-cash/return-requests').set(as('emp'))
+    .send({ amount: 600, remarks: 'Initial return remark', attachments: ['https://example.com/ret1.jpg'] });
+  assert.equal(r.status, 201, JSON.stringify(r.body));
+  const retId = r.body.data._id;
+
+  // Another employee cannot edit or delete return request (403)
+  r = await request(app).put(`/api/expense/petty-cash/return-requests/${retId}`).set(as('tagged'))
+    .send({ amount: 700, remarks: 'Other employee edit', attachments: ['https://example.com/ret1.jpg'] });
+  assert.equal(r.status, 403);
+  r = await request(app).delete(`/api/expense/petty-cash/return-requests/${retId}`).set(as('tagged'));
+  assert.equal(r.status, 403);
+
+  // Owning employee can edit up to full available excess (excluding this request's own ₹600 reservation)
+  r = await request(app).put(`/api/expense/petty-cash/return-requests/${retId}`).set(as('emp'))
+    .send({ amount: availStart, remarks: 'Updated return full excess', attachments: ['https://example.com/ret1.jpg', 'https://example.com/ret2.jpg'] });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal(r.body.data.requestedAmount, availStart);
+  assert.equal(r.body.data.remarks, 'Updated return full excess');
+  assert.equal(r.body.data.attachments.length, 2);
+
+  // Owning employee deletes pending return request -> frees full reserved amount
+  r = await request(app).delete(`/api/expense/petty-cash/return-requests/${retId}`).set(as('emp'));
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  const wAfterDel = await request(app).get('/api/expense/petty-cash/wallet').set(as('emp'));
+  assert.equal(wAfterDel.body.data.availableForReturn, availStart);
+
+  // Create return request, Accounts rejects it -> edit & delete blocked (409)
+  r = await request(app).post('/api/expense/petty-cash/return-requests').set(as('emp'))
+    .send({ amount: 400, remarks: 'Return to be rejected', attachments: ['https://example.com/ret3.jpg'] });
+  assert.equal(r.status, 201, JSON.stringify(r.body));
+  const retRejId = r.body.data._id;
+  r = await request(app).post(`/api/expense/petty-cash/admin/return-requests/${retRejId}/reject`).set(as('accounts'))
+    .send({ reviewRemarks: 'Wrong proof attached' });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  r = await request(app).put(`/api/expense/petty-cash/return-requests/${retRejId}`).set(as('emp'))
+    .send({ amount: 450, remarks: 'Edit after reject', attachments: ['https://example.com/ret3.jpg'] });
+  assert.equal(r.status, 409);
+  r = await request(app).delete(`/api/expense/petty-cash/return-requests/${retRejId}`).set(as('emp'));
+  assert.equal(r.status, 409);
+
+  // Create return request, Accounts approves it -> edit & delete blocked (409)
+  r = await request(app).post('/api/expense/petty-cash/return-requests').set(as('emp'))
+    .send({ amount: 400, remarks: 'Return to be approved', attachments: ['https://example.com/ret4.jpg'] });
+  assert.equal(r.status, 201, JSON.stringify(r.body));
+  const retAppId = r.body.data._id;
+  r = await request(app).post(`/api/expense/petty-cash/admin/return-requests/${retAppId}/approve`).set(as('accounts'))
+    .send({ approvedAmount: 400, reviewRemarks: 'Verified receipt' });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  r = await request(app).put(`/api/expense/petty-cash/return-requests/${retAppId}`).set(as('emp'))
+    .send({ amount: 300, remarks: 'Edit after approve', attachments: ['https://example.com/ret4.jpg'] });
+  assert.equal(r.status, 409);
+  r = await request(app).delete(`/api/expense/petty-cash/return-requests/${retAppId}`).set(as('emp'));
+  assert.equal(r.status, 409);
+});
+
 

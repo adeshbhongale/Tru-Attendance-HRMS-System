@@ -19,6 +19,11 @@ const formatINR = (val) => {
  * Check if the claimant is an authorized Management user (approval not applicable).
  */
 function isClaimantManagement(claim) {
+  const mgrRemarks = String(claim?.managerApproval?.remarks || '').toLowerCase();
+  const fpRemarks = String(claim?.fullPayment?.decisionRemarks || '').toLowerCase();
+  if (mgrRemarks.includes('not applicable for management') || fpRemarks.includes('not applicable for management')) {
+    return true;
+  }
   const applicant = claim.submittedBy || {};
   const userObj = {
     role: applicant.role || claim.applicantRole,
@@ -1490,8 +1495,12 @@ async function generateClaimPdf(claim, res) {
   const fin = claim.financeApproval || {};
   const acc = claim.accountsApproval || {};
   const rej = claim.rejection || {};
-  const isMgmt = isClaimantManagement(claim);
   const statusUpper = String(claim.status || '').toUpperCase();
+  const hasActualExecutiveApproval = Boolean(
+    ['DEPARTMENTAL_VP', 'CEO'].includes(String(mgr.approverRole || '').toUpperCase()) ||
+    statusUpper === 'APPROVAL_PENDING'
+  );
+  const isMgmt = !hasActualExecutiveApproval && isClaimantManagement(claim);
 
   // 1. Full Payment claim: applied, approved, or rejected
   const isFpRequested = Boolean(
@@ -1519,6 +1528,8 @@ async function generateClaimPdf(claim, res) {
   const claimTypeCodes = Array.from(
     new Set(
       [
+        String(claim.claimMode || '').toUpperCase() === 'LODGING' ? 'LODGING' : '',
+        String(claim.claimMode || '').toUpperCase() === 'LODGING' && (claim.includeFood || (Array.isArray(claim.foodEntries) && claim.foodEntries.length > 0)) ? 'FOOD' : '',
         normalizeTypeCode(claim.claimType),
         normalizeTypeCode(claim.expenseType),
         ...(Array.isArray(claim.entries)
@@ -1535,18 +1546,24 @@ async function generateClaimPdf(claim, res) {
               : normalizeTypeCode(it?.expenseType)
           )
         ),
-      ].filter(Boolean)
+      ].filter((c) => Boolean(c) && c !== 'COMBINE' && c !== 'COMBINED')
     )
   );
+  const VP_ONLY_FP_TYPES = new Set(['FOOD', 'TRAVEL', 'CONVEYANCE']);
   const snapCfoCfg = claim.policySnapshot?.cfoApprovalConfig;
   const cfoCfgEnabled = snapCfoCfg ? snapCfoCfg.enabled !== false : true;
   const cfoCfgFullPayment = snapCfoCfg ? snapCfoCfg.applyOnFullPayment !== false : true;
   const cfoCfgTypes = Array.isArray(snapCfoCfg?.applicableClaimTypes)
     ? snapCfoCfg.applicableClaimTypes.map(normalizeTypeCode).filter(Boolean)
     : ['STOCK_PURCHASE'];
+  const isVpOnlyFullPayment = Boolean(
+    isFpRequested &&
+    claimTypeCodes.length > 0 &&
+    claimTypeCodes.every((code) => VP_ONLY_FP_TYPES.has(code))
+  );
   const isCfoApplicableByRule = Boolean(
     cfoCfgEnabled &&
-      ((isFpRequested && cfoCfgFullPayment) ||
+      ((isFpRequested && !isVpOnlyFullPayment && cfoCfgFullPayment) ||
         claimTypeCodes.some((code) => cfoCfgTypes.includes(code)))
   );
 
@@ -1688,9 +1705,14 @@ async function generateClaimPdf(claim, res) {
       const codeStr = mgrCodeRaw ? ` [${mgrCodeRaw}]` : '';
       approverName = `${mgrBaseName}${codeStr}`;
 
-      const baseRole = isFpRequested
+      const mgrRoleUpper = String(mgr.approverRole || '').toUpperCase();
+      const baseRole = mgrRoleUpper === 'DEPARTMENTAL_VP'
+        ? (isFpRequested ? 'Departmental VP (Full Payment)' : 'Departmental VP')
+        : mgrRoleUpper === 'CEO'
+        ? (isFpRequested ? 'CEO (Full Payment)' : 'CEO')
+        : isFpRequested
         ? 'Management Approver (Full Payment)'
-        : (mgr.approverRole === 'MANAGEMENT' ? 'Management Approver' : 'Reporting Manager');
+        : (mgrRoleUpper === 'MANAGEMENT' ? 'Management Approver' : 'Reporting Manager');
       const roleDesig = [approverObj?.designation, approverObj?.department].filter(Boolean).join(' • ');
       appRole = roleDesig ? `${baseRole} (${roleDesig})` : baseRole;
 
@@ -1802,10 +1824,16 @@ async function generateClaimPdf(claim, res) {
       });
     }
 
-    // 1st Approval Card: Reporting Manager Approval
+    // 1st Approval Card: Departmental VP / CEO / Reporting Manager Approval
+    const stage1RoleUpper = String(mgr.approverRole || '').toUpperCase();
+    const stage1RoleTitle = stage1RoleUpper === 'DEPARTMENTAL_VP'
+      ? 'DEPARTMENTAL VP APPROVAL'
+      : stage1RoleUpper === 'CEO'
+      ? 'CEO APPROVAL'
+      : 'REPORTING MANAGER APPROVAL';
     const stage1Title = isMgmt
       ? '1ST & 2ND APPROVAL: MANAGEMENT EXEMPTION'
-      : `1ST APPROVAL: REPORTING MANAGER APPROVAL${isFpRequested ? ' (FULL PAYMENT)' : ''}`;
+      : `${showFinSection ? '1ST APPROVAL: ' : ''}${stage1RoleTitle}${isFpRequested ? ' (FULL PAYMENT)' : ''}`;
     const stage1Badge = isMgmt
       ? { text: 'NOT APPLICABLE', bg: '#dcfce7', border: '#86efac', color: '#15803d' }
       : isStep1Approved

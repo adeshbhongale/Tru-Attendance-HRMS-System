@@ -175,6 +175,39 @@ const ExpenseManagement = () => {
     fourPlusEmployees: { ruleType: 'SPLIT_IN_PAIRS_75', percent: 75, description: 'Split allowance in 2s (75% combined per pair)' },
   };
 
+  const DEFAULT_CONVEYANCE_OPTIONS = [
+    { key: 'twoWheeler', label: '2-Wheeler', ratePerKm: '3.5', maxKmPerDay: '150' },
+    { key: 'car', label: 'Car (4W)', ratePerKm: '5', maxKmPerDay: '' },
+    { key: 'eBike', label: 'E-Bike', ratePerKm: '1', maxKmPerDay: '150' },
+    { key: 'eCar', label: 'E-Car', ratePerKm: '1.75', maxKmPerDay: '' },
+  ];
+
+  const getPolicyConveyanceOptions = (pol) => {
+    if (Array.isArray(pol?.conveyanceOptions) && pol.conveyanceOptions.length > 0) {
+      return pol.conveyanceOptions.map((o) => ({
+        key: o.key || '',
+        label: o.label || o.key || '',
+        ratePerKm: o.ratePerKm !== undefined && o.ratePerKm !== null ? String(o.ratePerKm) : '0',
+        maxKmPerDay: o.maxKmPerDay !== undefined && o.maxKmPerDay !== null && Number(o.maxKmPerDay) > 0 ? String(o.maxKmPerDay) : '',
+      }));
+    }
+    const rates = pol?.conveyanceRates || {};
+    const limits = pol?.conveyanceDailyKmLimits;
+    const capVal = (k, fallback) => {
+      if (limits && Object.prototype.hasOwnProperty.call(limits, k)) {
+        const v = limits[k];
+        return v !== null && v !== undefined && v !== '' && Number(v) > 0 ? String(v) : '';
+      }
+      return fallback;
+    };
+    return [
+      { key: 'twoWheeler', label: '2-Wheeler', ratePerKm: rates.twoWheeler !== undefined && rates.twoWheeler !== null ? String(rates.twoWheeler) : '3.5', maxKmPerDay: capVal('twoWheeler', '150') },
+      { key: 'car', label: 'Car (4W)', ratePerKm: rates.car !== undefined && rates.car !== null ? String(rates.car) : '5', maxKmPerDay: capVal('car', '') },
+      { key: 'eBike', label: 'E-Bike', ratePerKm: rates.eBike !== undefined && rates.eBike !== null ? String(rates.eBike) : '1', maxKmPerDay: capVal('eBike', '150') },
+      { key: 'eCar', label: 'E-Car', ratePerKm: rates.eCar !== undefined && rates.eCar !== null ? String(rates.eCar) : '1.75', maxKmPerDay: capVal('eCar', '') },
+    ];
+  };
+
   // Empty policy form with all fields clear for Add Policy mode
   const EMPTY_POLICY_FORM = {
     name: '', code: '', description: '', version: '', status: 'draft',
@@ -182,6 +215,7 @@ const ExpenseManagement = () => {
     sharedLodgingRule: 'HIGHER_PLUS_LOWER',
     sharedLodgingPercent: '',
     relativeStayPercent: 50,
+    dayAllowancePercent: 50,
     lodgingRules: {
       singleEmployee: { ruleType: 'INDIVIDUAL_100', percent: '', description: '' },
       twoEmployees: { ruleType: 'COMBINED_PERCENT', percent: '', description: '' },
@@ -190,6 +224,8 @@ const ExpenseManagement = () => {
     },
     approvalEngine: 'NONE',
     conveyanceRates: { twoWheeler: '', car: '', eBike: '', eCar: '' },
+    conveyanceDailyKmLimits: { twoWheeler: '150', car: '', eBike: '150', eCar: '' },
+    conveyanceOptions: DEFAULT_CONVEYANCE_OPTIONS.map((o) => ({ ...o })),
     localTravelFoodAllowed: false,
     deadlineRules: [],
     approvalLimitRules: [],
@@ -226,7 +262,7 @@ const ExpenseManagement = () => {
 
   // Travel mode modal state
   const [tmModal, setTmModal] = useState({ open: false, editing: null });
-  const [tmForm, setTmForm] = useState({ name: '', code: '', description: '', status: 'active', order: 0, conveyanceRateKey: '', ratePerKm: '', subtypes: [] });
+  const [tmForm, setTmForm] = useState({ name: '', code: '', description: '', status: 'active', order: 0, conveyanceRateKey: '', ratePerKm: '', maxKmPerDay: '', subtypes: [] });
   const [editingRateModeId, setEditingRateModeId] = useState(null);
   const [editingRateVal, setEditingRateVal] = useState('');
 
@@ -447,6 +483,7 @@ const ExpenseManagement = () => {
         sharedLodgingRule: pol.sharedLodgingRule || 'HIGHER_PLUS_LOWER',
         sharedLodgingPercent: pol.sharedLodgingPercent !== undefined ? pol.sharedLodgingPercent : 75,
         relativeStayPercent: pol.relativeStayPercent !== undefined ? pol.relativeStayPercent : 50,
+        dayAllowancePercent: pol.dayAllowancePercent !== undefined && pol.dayAllowancePercent !== null ? pol.dayAllowancePercent : 50,
         lodgingRules: {
           singleEmployee: { ...DEFAULT_LODGING_RULES.singleEmployee, ...(pol.lodgingRules?.singleEmployee || {}) },
           twoEmployees: {
@@ -464,6 +501,13 @@ const ExpenseManagement = () => {
           eBike: pol.conveyanceRates?.eBike ?? '',
           eCar: pol.conveyanceRates?.eCar ?? '',
         },
+        conveyanceDailyKmLimits: {
+          twoWheeler: pol.conveyanceDailyKmLimits?.twoWheeler ?? (pol.conveyanceDailyKmLimits ? '' : 150),
+          car: pol.conveyanceDailyKmLimits?.car ?? '',
+          eBike: pol.conveyanceDailyKmLimits?.eBike ?? (pol.conveyanceDailyKmLimits ? '' : 150),
+          eCar: pol.conveyanceDailyKmLimits?.eCar ?? '',
+        },
+        conveyanceOptions: getPolicyConveyanceOptions(pol),
         localTravelFoodAllowed: !!pol.localTravelFoodAllowed,
         deadlineRules: Array.isArray(pol.deadlineRules) ? pol.deadlineRules.map(r => ({
           ruleName: r.ruleName || '',
@@ -494,6 +538,8 @@ const ExpenseManagement = () => {
           fourPlusEmployees: { ruleType: 'SPLIT_IN_PAIRS_75', percent: '', description: '' },
         },
         conveyanceRates: { twoWheeler: '', car: '', eBike: '', eCar: '' },
+        conveyanceDailyKmLimits: { twoWheeler: '150', car: '', eBike: '150', eCar: '' },
+        conveyanceOptions: DEFAULT_CONVEYANCE_OPTIONS.map((o) => ({ ...o })),
         deadlineRules: [],
         approvalLimitRules: [],
       });
@@ -509,11 +555,58 @@ const ExpenseManagement = () => {
       toast.error('Relative Stay Allowance Percentage must be a number from 0 to 100.');
       return;
     }
+    const dayAllowRaw = String(policyForm.dayAllowancePercent ?? '').trim();
+    const dayAllowVal = Number(dayAllowRaw);
+    if (dayAllowRaw === '' || !Number.isFinite(dayAllowVal) || dayAllowVal < 0 || dayAllowVal > 100) {
+      toast.error('Day Allowance Percentage must be a number from 0 to 100.');
+      return;
+    }
+    const rawConvOpts = Array.isArray(policyForm.conveyanceOptions) ? policyForm.conveyanceOptions : [];
+    const cleanedConvOpts = [];
+    for (let i = 0; i < rawConvOpts.length; i++) {
+      const opt = rawConvOpts[i] || {};
+      const label = String(opt.label || '').trim();
+      if (!label) {
+        toast.error(`Local Conveyance option #${i + 1}: please enter a vehicle / option name.`);
+        return;
+      }
+      const rVal = opt.ratePerKm === '' || opt.ratePerKm === undefined || opt.ratePerKm === null ? 0 : Number(opt.ratePerKm);
+      if (!Number.isFinite(rVal) || rVal < 0) {
+        toast.error(`Local Conveyance "${label}": rate (₹/km) must be 0 or greater.`);
+        return;
+      }
+      const capRaw = String(opt.maxKmPerDay ?? '').trim();
+      const capVal = capRaw === '' ? null : Number(capRaw);
+      if (capVal !== null && (!Number.isFinite(capVal) || capVal <= 0)) {
+        toast.error(`Local Conveyance "${label}": daily cap (km/day) must be greater than 0 or left blank.`);
+        return;
+      }
+      cleanedConvOpts.push({
+        key: String(opt.key || '').trim(),
+        label,
+        ratePerKm: rVal,
+        maxKmPerDay: capVal,
+      });
+    }
+    if (cleanedConvOpts.length === 0) {
+      toast.error('Please keep at least one Local Conveyance option.');
+      return;
+    }
+    const syncedRates = { ...(policyForm.conveyanceRates || {}) };
+    const syncedCaps = { ...(policyForm.conveyanceDailyKmLimits || {}) };
+    cleanedConvOpts.forEach((o) => {
+      if (['twoWheeler', 'car', 'eBike', 'eCar'].includes(o.key)) {
+        syncedRates[o.key] = o.ratePerKm;
+        syncedCaps[o.key] = o.maxKmPerDay;
+      }
+    });
     try {
       setSaving(true);
       const payload = {
         ...policyForm,
+        conveyanceOptions: cleanedConvOpts,
         relativeStayPercent: relVal,
+        dayAllowancePercent: dayAllowVal,
         version: policyForm.version || '1.0',
         sharedLodgingRule: policyForm.lodgingRules?.twoEmployees?.ruleType === 'HIGHER_ONLY' ? 'HIGHER_ONLY' : 'HIGHER_PLUS_LOWER',
         sharedLodgingPercent: policyForm.lodgingRules?.twoEmployees?.percent !== '' && policyForm.lodgingRules?.twoEmployees?.percent !== undefined
@@ -555,10 +648,16 @@ const ExpenseManagement = () => {
         effectiveFrom: policyForm.effectiveFrom || null,
         effectiveTo: policyForm.effectiveTo || null,
         conveyanceRates: {
-          twoWheeler: policyForm.conveyanceRates?.twoWheeler !== '' && policyForm.conveyanceRates?.twoWheeler !== undefined ? Number(policyForm.conveyanceRates.twoWheeler) : 0,
-          car: policyForm.conveyanceRates?.car !== '' && policyForm.conveyanceRates?.car !== undefined ? Number(policyForm.conveyanceRates.car) : 0,
-          eBike: policyForm.conveyanceRates?.eBike !== '' && policyForm.conveyanceRates?.eBike !== undefined ? Number(policyForm.conveyanceRates.eBike) : 0,
-          eCar: policyForm.conveyanceRates?.eCar !== '' && policyForm.conveyanceRates?.eCar !== undefined ? Number(policyForm.conveyanceRates.eCar) : 0,
+          twoWheeler: syncedRates.twoWheeler !== '' && syncedRates.twoWheeler !== undefined ? Number(syncedRates.twoWheeler) : 0,
+          car: syncedRates.car !== '' && syncedRates.car !== undefined ? Number(syncedRates.car) : 0,
+          eBike: syncedRates.eBike !== '' && syncedRates.eBike !== undefined ? Number(syncedRates.eBike) : 0,
+          eCar: syncedRates.eCar !== '' && syncedRates.eCar !== undefined ? Number(syncedRates.eCar) : 0,
+        },
+        conveyanceDailyKmLimits: {
+          twoWheeler: syncedCaps.twoWheeler !== '' && syncedCaps.twoWheeler !== null && syncedCaps.twoWheeler !== undefined && Number(syncedCaps.twoWheeler) > 0 ? Number(syncedCaps.twoWheeler) : null,
+          car: syncedCaps.car !== '' && syncedCaps.car !== null && syncedCaps.car !== undefined && Number(syncedCaps.car) > 0 ? Number(syncedCaps.car) : null,
+          eBike: syncedCaps.eBike !== '' && syncedCaps.eBike !== null && syncedCaps.eBike !== undefined && Number(syncedCaps.eBike) > 0 ? Number(syncedCaps.eBike) : null,
+          eCar: syncedCaps.eCar !== '' && syncedCaps.eCar !== null && syncedCaps.eCar !== undefined && Number(syncedCaps.eCar) > 0 ? Number(syncedCaps.eCar) : null,
         },
         deadlineRules: (policyForm.deadlineRules || [])
           .filter(r => r && (r.ruleName?.trim() || r.days !== ''))
@@ -984,28 +1083,40 @@ const ExpenseManagement = () => {
   const openTmModal = (tm = null) => {
     if (tm) {
       const resolvedOwnRate = resolveModeOwnVehicleRate(tm);
+      const isTwoWheelerMode = ['TWO_WHEELER_PETROL', 'TWO_WHEELER_EV'].includes(String(tm.code || '').toUpperCase())
+        || ['twoWheeler', 'eBike'].includes(tm.conveyanceRateKey);
+      const resolvedModeCap = tm.maxKmPerDay !== undefined
+        ? (tm.maxKmPerDay !== null && Number(tm.maxKmPerDay) > 0 ? String(tm.maxKmPerDay) : '')
+        : (isTwoWheelerMode ? '150' : '');
       setTmForm({
         name: tm.name, code: tm.code, description: tm.description || '',
         status: tm.status || 'active', order: tm.order || 0,
         conveyanceRateKey: tm.conveyanceRateKey || '',
         ratePerKm: resolvedOwnRate !== null ? String(resolvedOwnRate) : (tm.ratePerKm ?? ''),
+        maxKmPerDay: resolvedModeCap,
         subtypes: (Array.isArray(tm.subtypes) ? [...tm.subtypes] : [])
           .sort((a, b) => (Number(a.order) || 0) - (Number(b.order) || 0))
           .map(s => {
             const isKm = s.workflow === 'KM_RATE' || String(s.code || '').toUpperCase() === 'OWN_VEHICLE';
             const subRate = Number(s.ratePerKm) > 0 ? s.ratePerKm : (isKm && resolvedOwnRate !== null ? resolvedOwnRate : '');
+            const subCap = isKm
+              ? (s.maxKmPerDay !== undefined
+                ? (s.maxKmPerDay !== null && Number(s.maxKmPerDay) > 0 ? String(s.maxKmPerDay) : '')
+                : resolvedModeCap)
+              : '';
             return {
               _id: s._id, code: s.code || '', name: s.name || '',
               workflow: isKm ? 'KM_RATE' : 'STANDARD',
               conveyanceRateKey: s.conveyanceRateKey || '',
               ratePerKm: subRate ?? '',
+              maxKmPerDay: subCap,
               photosRequired: isKm ? s.photosRequired !== false : false,
               status: s.status === 'inactive' ? 'inactive' : 'active',
             };
           }),
       });
     } else {
-      setTmForm({ name: '', code: '', description: '', status: 'active', order: 0, conveyanceRateKey: '', ratePerKm: '', subtypes: [] });
+      setTmForm({ name: '', code: '', description: '', status: 'active', order: 0, conveyanceRateKey: '', ratePerKm: '', maxKmPerDay: '', subtypes: [] });
     }
     setTmModal({ open: true, editing: tm });
   };
@@ -1016,9 +1127,12 @@ const ExpenseManagement = () => {
     const nextModeRate = patch.ratePerKm !== undefined && patch.ratePerKm !== ''
       ? patch.ratePerKm
       : f.ratePerKm;
-    return { ...f, ratePerKm: nextModeRate, subtypes: nextSubtypes };
+    const nextModeCap = patch.maxKmPerDay !== undefined
+      ? patch.maxKmPerDay
+      : f.maxKmPerDay;
+    return { ...f, ratePerKm: nextModeRate, maxKmPerDay: nextModeCap, subtypes: nextSubtypes };
   });
-  const addSubtype = () => setTmForm(f => ({ ...f, subtypes: [...f.subtypes, { code: '', name: '', workflow: 'STANDARD', conveyanceRateKey: f.conveyanceRateKey || '', ratePerKm: f.ratePerKm || '', photosRequired: false, status: 'active' }] }));
+  const addSubtype = () => setTmForm(f => ({ ...f, subtypes: [...f.subtypes, { code: '', name: '', workflow: 'STANDARD', conveyanceRateKey: f.conveyanceRateKey || '', ratePerKm: f.ratePerKm || '', maxKmPerDay: f.maxKmPerDay || '', photosRequired: false, status: 'active' }] }));
   const removeSubtype = (idx) => setTmForm(f => ({ ...f, subtypes: f.subtypes.filter((_, i) => i !== idx) }));
   const moveSubtype = (idx, dir) => setTmForm(f => {
     const list = [...f.subtypes];
@@ -1041,6 +1155,7 @@ const ExpenseManagement = () => {
           workflow: s.workflow === 'KM_RATE' ? 'KM_RATE' : 'STANDARD',
           conveyanceRateKey: s.conveyanceRateKey || '',
           ratePerKm: s.ratePerKm ?? null,
+          maxKmPerDay: s.maxKmPerDay ?? null,
           photosRequired: s.workflow === 'KM_RATE' ? s.photosRequired !== false : false,
           status: s.status || 'active',
           order: i + 1,
@@ -1078,11 +1193,17 @@ const ExpenseManagement = () => {
     const parsedFormRate = tmForm.ratePerKm !== '' && tmForm.ratePerKm !== null && tmForm.ratePerKm !== undefined && Number(tmForm.ratePerKm) > 0
       ? Number(tmForm.ratePerKm)
       : null;
+    const parsedFormCap = tmForm.maxKmPerDay !== '' && tmForm.maxKmPerDay !== null && tmForm.maxKmPerDay !== undefined && Number(tmForm.maxKmPerDay) > 0
+      ? Number(tmForm.maxKmPerDay)
+      : null;
     const subtypes = (tmForm.subtypes || []).map((s, i) => {
       const isKm = s.workflow === 'KM_RATE';
       const parsedSubRate = isKm && s.ratePerKm !== '' && s.ratePerKm !== null && s.ratePerKm !== undefined && Number(s.ratePerKm) > 0
         ? Number(s.ratePerKm)
         : (isKm ? parsedFormRate : null);
+      const parsedSubCap = isKm && s.maxKmPerDay !== '' && s.maxKmPerDay !== null && s.maxKmPerDay !== undefined && Number(s.maxKmPerDay) > 0
+        ? Number(s.maxKmPerDay)
+        : null;
       return {
         ...(s._id ? { _id: s._id } : {}),
         name: String(s.name || '').trim(),
@@ -1090,6 +1211,7 @@ const ExpenseManagement = () => {
         workflow: isKm ? 'KM_RATE' : 'STANDARD',
         conveyanceRateKey: isKm ? (s.conveyanceRateKey || tmForm.conveyanceRateKey || '') : '',
         ratePerKm: parsedSubRate,
+        maxKmPerDay: isKm ? parsedSubCap : null,
         photosRequired: isKm ? s.photosRequired !== false : false,
         status: s.status === 'inactive' ? 'inactive' : 'active',
         order: i + 1,
@@ -1106,6 +1228,7 @@ const ExpenseManagement = () => {
       return;
     }
     const kmSubRate = subtypes.find(s => s.workflow === 'KM_RATE' && Number(s.ratePerKm) > 0)?.ratePerKm ?? parsedFormRate;
+    const kmSubCap = subtypes.find(s => s.workflow === 'KM_RATE' && Number(s.maxKmPerDay) > 0)?.maxKmPerDay ?? parsedFormCap;
     let resolvedRateKey = tmForm.conveyanceRateKey || '';
     if (subtypes.some(s => s.workflow === 'KM_RATE' && s.status === 'active') && !resolvedRateKey) {
       const firstKmSub = subtypes.find(s => s.workflow === 'KM_RATE' && s.conveyanceRateKey);
@@ -1118,6 +1241,7 @@ const ExpenseManagement = () => {
         code: toSubtypeCode(tmForm.code || tmForm.name),
         conveyanceRateKey: resolvedRateKey,
         ratePerKm: kmSubRate,
+        maxKmPerDay: kmSubCap,
         subtypes,
         companyId: effectiveCompanyId,
         order: Number(tmForm.order) || 0,
@@ -1805,7 +1929,7 @@ const ExpenseManagement = () => {
                 <div className="flex items-center gap-1.5 text-xs font-extrabold text-indigo-200">
                   <span>🏨 All Lodging Stay Rules:</span>
                 </div>
-                <div className="grid grid-cols-2 sm:grid-cols-5 gap-1.5 text-[11px]">
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5 text-[11px]">
                   <div className="bg-black/25 p-2 rounded-lg text-center">
                     <span className="text-indigo-300 block text-[9px] font-bold">1 EMP</span>
                     <span className="font-extrabold text-white text-xs">100% Indiv</span>
@@ -1832,31 +1956,28 @@ const ExpenseManagement = () => {
                     <span className="text-indigo-300 block text-[9px] font-bold">RELATIVE</span>
                     <span className="font-extrabold text-white text-xs">{activePolicy.relativeStayPercent ?? 50}%</span>
                   </div>
+                  <div className="bg-black/25 p-2 rounded-lg text-center">
+                    <span className="text-indigo-300 block text-[9px] font-bold">DAY ALLOW.</span>
+                    <span className="font-extrabold text-white text-xs">{activePolicy.dayAllowancePercent ?? 50}%</span>
+                  </div>
                 </div>
               </div>
 
-              {/* Petrol & Vehicle Conveyance Rates (All 4 Types) */}
+              {/* Local Conveyance Options (Dynamic) */}
               <div className="p-3 rounded-xl bg-white/10 backdrop-blur-xs space-y-1.5">
                 <div className="flex items-center gap-1.5 text-xs font-extrabold text-indigo-200">
-                  <span>⛽ All Petrol &amp; Vehicle Rates:</span>
+                  <span>⛽ Local Conveyance Rates &amp; Caps:</span>
                 </div>
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 text-[11px]">
-                  <div className="bg-black/25 p-2 rounded-lg text-center">
-                    <span className="text-indigo-300 block text-[9px] font-bold">2-WHEELER</span>
-                    <span className="font-extrabold text-white text-xs">₹{activePolicy.conveyanceRates?.twoWheeler ?? 0}/km</span>
-                  </div>
-                  <div className="bg-black/25 p-2 rounded-lg text-center">
-                    <span className="text-indigo-300 block text-[9px] font-bold">CAR (4W)</span>
-                    <span className="font-extrabold text-white text-xs">₹{activePolicy.conveyanceRates?.car ?? 0}/km</span>
-                  </div>
-                  <div className="bg-black/25 p-2 rounded-lg text-center">
-                    <span className="text-indigo-300 block text-[9px] font-bold">E-BIKE</span>
-                    <span className="font-extrabold text-white text-xs">₹{activePolicy.conveyanceRates?.eBike ?? 0}/km</span>
-                  </div>
-                  <div className="bg-black/25 p-2 rounded-lg text-center">
-                    <span className="text-indigo-300 block text-[9px] font-bold">E-CAR</span>
-                    <span className="font-extrabold text-white text-xs">₹{activePolicy.conveyanceRates?.eCar ?? 0}/km</span>
-                  </div>
+                  {getPolicyConveyanceOptions(activePolicy).map((opt, oIdx) => (
+                    <div key={`${opt.key || opt.label}_${oIdx}`} className="bg-black/25 p-2 rounded-lg text-center">
+                      <span className="text-indigo-300 block text-[9px] font-bold uppercase truncate" title={opt.label}>{opt.label}</span>
+                      <span className="font-extrabold text-white text-xs">₹{opt.ratePerKm || 0}/km</span>
+                      {Number(opt.maxKmPerDay) > 0 && (
+                        <span className="block text-[9px] font-bold text-amber-300">{opt.maxKmPerDay} km/d</span>
+                      )}
+                    </div>
+                  ))}
                 </div>
               </div>
 
@@ -2922,27 +3043,24 @@ const ExpenseManagement = () => {
                             <span className="w-14 px-1.5 py-0.5 rounded bg-teal-50 text-teal-700 font-extrabold text-[10px] text-center border border-teal-100 shrink-0">Relative</span>
                             <span className="font-bold text-slate-700 text-[11px]">{p.relativeStayPercent ?? 50}% Allowance</span>
                           </div>
+                          <div className="flex items-center gap-2 text-xs">
+                            <span className="w-14 px-1.5 py-0.5 rounded bg-sky-50 text-sky-700 font-extrabold text-[10px] text-center border border-sky-100 shrink-0">Day Allow</span>
+                            <span className="font-bold text-slate-700 text-[11px]">{p.dayAllowancePercent ?? 50}% of 1-Day</span>
+                          </div>
                         </div>
                       </td>
-                      {/* ALL 4 TYPES OF PETROL / CONVEYANCE RATES IN ROWS */}
+                      {/* LOCAL CONVEYANCE OPTIONS (DYNAMIC RATES & DAILY KM CAPS) */}
                       <td className="px-6 py-5 border border-slate-200">
-                        <div className="grid grid-cols-2 gap-1.5 min-w-[190px] text-left">
-                          <div className="px-2 py-1 rounded-lg bg-slate-50 border border-slate-100">
-                            <span className="text-slate-400 font-bold block text-[9px]">2-Wheeler</span>
-                            <span className="font-extrabold text-slate-800 text-[11px]">₹{p.conveyanceRates?.twoWheeler ?? 0}/km</span>
-                          </div>
-                          <div className="px-2 py-1 rounded-lg bg-slate-50 border border-slate-100">
-                            <span className="text-slate-400 font-bold block text-[9px]">Car (4W)</span>
-                            <span className="font-extrabold text-slate-800 text-[11px]">₹{p.conveyanceRates?.car ?? 0}/km</span>
-                          </div>
-                          <div className="px-2 py-1 rounded-lg bg-slate-50 border border-slate-100">
-                            <span className="text-slate-400 font-bold block text-[9px]">E-Bike</span>
-                            <span className="font-extrabold text-slate-800 text-[11px]">₹{p.conveyanceRates?.eBike ?? 0}/km</span>
-                          </div>
-                          <div className="px-2 py-1 rounded-lg bg-slate-50 border border-slate-100">
-                            <span className="text-slate-400 font-bold block text-[9px]">E-Car</span>
-                            <span className="font-extrabold text-slate-800 text-[11px]">₹{p.conveyanceRates?.eCar ?? 0}/km</span>
-                          </div>
+                        <div className="grid grid-cols-2 gap-1.5 min-w-[210px] text-left">
+                          {getPolicyConveyanceOptions(p).map((opt, oIdx) => (
+                            <div key={`${opt.key || opt.label}_${oIdx}`} className="px-2 py-1 rounded-lg bg-slate-50 border border-slate-100">
+                              <span className="text-slate-400 font-bold block text-[9px] truncate" title={opt.label}>{opt.label}</span>
+                              <span className="font-extrabold text-slate-800 text-[11px]">₹{opt.ratePerKm || 0}/km</span>
+                              {Number(opt.maxKmPerDay) > 0 && (
+                                <span className="block text-[9px] font-bold text-amber-700">Cap: {opt.maxKmPerDay} km/day</span>
+                              )}
+                            </div>
+                          ))}
                         </div>
                       </td>
                       <td className="px-6 py-5 border border-slate-200">
@@ -3087,9 +3205,16 @@ const ExpenseManagement = () => {
                                   {getTravelModeIcon(s.code || s.name || m.code || m.name, 12)}
                                   <span>{s.name}</span>
                                   {isKmSub && (
-                                    <span className="px-1 py-0.2 rounded bg-amber-200/70 text-[9px] font-extrabold text-amber-900">
-                                      {subRateVal !== null && subRateVal !== undefined ? `₹${subRateVal}/km` : 'KM × Rate'}
-                                    </span>
+                                    <>
+                                      <span className="px-1 py-0.2 rounded bg-amber-200/70 text-[9px] font-extrabold text-amber-900">
+                                        {subRateVal !== null && subRateVal !== undefined ? `₹${subRateVal}/km` : 'KM × Rate'}
+                                      </span>
+                                      {Number(s.maxKmPerDay ?? m.maxKmPerDay) > 0 && (
+                                        <span className="px-1 py-0.2 rounded bg-rose-100 text-[9px] font-extrabold text-rose-700">
+                                          Max {Number(s.maxKmPerDay ?? m.maxKmPerDay)} km/day
+                                        </span>
+                                      )}
+                                    </>
                                   )}
                                   <button
                                     type="button"
@@ -3111,6 +3236,14 @@ const ExpenseManagement = () => {
                               );
                             })}
                           </div>
+                        ) : Number(m.ratePerKm) > 0 ? (
+                          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[10px] font-bold border bg-amber-50 text-amber-800 border-amber-200">
+                            {getTravelModeIcon(m.code || m.name, 12)}
+                            <span>Direct KM × Rate</span>
+                            <span className="px-1 py-0.2 rounded bg-amber-200/70 text-[9px] font-extrabold text-amber-900">
+                              ₹{Number(m.ratePerKm)}/km
+                            </span>
+                          </span>
                         ) : (
                           <span className="text-xs font-semibold text-slate-400">Direct entry (no subtype dropdown)</span>
                         )}
@@ -3697,30 +3830,130 @@ const ExpenseManagement = () => {
             </div>
           </div>
 
-          {/* Conveyance rates */}
+          {/* Lodging Policy — Day Allowance */}
           <div className="p-4 bg-slate-50 rounded-2xl border border-slate-200 space-y-3">
-            <p className="text-xs font-extrabold text-slate-800 m-0 tracking-wider">Default Own-Vehicle Conveyance Rates (₹/km)</p>
-            <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-              <div className="space-y-1">
-                <label className={labelCls}>2-Wheeler (₹/km)</label>
-                <input type="number" step="0.1" placeholder="e.g. 3.5" value={policyForm.conveyanceRates?.twoWheeler ?? ''}
-                  onChange={(e) => setPolicyForm({ ...policyForm, conveyanceRates: { ...policyForm.conveyanceRates, twoWheeler: e.target.value } })} className={inputCls} />
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="space-y-1 text-left">
+                <p className="text-xs font-extrabold text-slate-800 m-0 tracking-wider">Lodging Policy — Day Allowance</p>
+                <label htmlFor="dayAllowancePercent" className="block text-[11px] font-bold text-slate-700">
+                  Day Allowance Limit Percentage (of 1-Day Lodging Limit)
+                </label>
+                <p className="text-[10px] font-medium text-slate-500 m-0">
+                  Percentage of the employee's 1-day lodging entitlement allowed when submitting a single-day Day Allowance claim (default 50%).
+                </p>
               </div>
-              <div className="space-y-1">
-                <label className={labelCls}>Car (₹/km)</label>
-                <input type="number" step="0.1" placeholder="e.g. 5.0" value={policyForm.conveyanceRates?.car ?? ''}
-                  onChange={(e) => setPolicyForm({ ...policyForm, conveyanceRates: { ...policyForm.conveyanceRates, car: e.target.value } })} className={inputCls} />
+              <div className="relative shrink-0">
+                <input
+                  id="dayAllowancePercent"
+                  type="number"
+                  min="0"
+                  max="100"
+                  step="0.01"
+                  required
+                  value={policyForm.dayAllowancePercent ?? 50}
+                  onChange={(e) => setPolicyForm({ ...policyForm, dayAllowancePercent: e.target.value })}
+                  className="w-28 bg-white border border-slate-200 pl-3.5 pr-8 py-2.5 rounded-xl text-xs font-extrabold text-slate-800 outline-none focus:border-indigo-400 transition-all shadow-sm"
+                />
+                <span className="absolute right-3 top-1/2 -translate-y-1/2 text-xs font-bold text-slate-400">%</span>
               </div>
-              <div className="space-y-1">
-                <label className={labelCls}>E-Bike (₹/km)</label>
-                <input type="number" step="0.1" placeholder="e.g. 1.0" value={policyForm.conveyanceRates?.eBike ?? ''}
-                  onChange={(e) => setPolicyForm({ ...policyForm, conveyanceRates: { ...policyForm.conveyanceRates, eBike: e.target.value } })} className={inputCls} />
+            </div>
+          </div>
+
+          {/* Dynamic Local Conveyance Options: Rate (₹/km) & Daily Distance Cap (km/day) */}
+          <div className="p-4 bg-slate-50 rounded-2xl border border-slate-200 space-y-3">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div className="text-left">
+                <p className="text-xs font-extrabold text-slate-800 m-0 tracking-wider">
+                  Local Conveyance Options — Rate (₹/km) &amp; Daily Distance Cap (km/day)
+                </p>
+                <p className="text-[10px] font-medium text-slate-500 m-0 mt-0.5">
+                  Add, edit, or remove local conveyance vehicle options. Leave Daily Cap blank for no limit; distance above the cap (e.g. 150 km/day) is charged as excess.
+                </p>
               </div>
-              <div className="space-y-1">
-                <label className={labelCls}>E-Car (₹/km)</label>
-                <input type="number" step="0.1" placeholder="e.g. 1.75" value={policyForm.conveyanceRates?.eCar ?? ''}
-                  onChange={(e) => setPolicyForm({ ...policyForm, conveyanceRates: { ...policyForm.conveyanceRates, eCar: e.target.value } })} className={inputCls} />
-              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  const list = Array.isArray(policyForm.conveyanceOptions) ? policyForm.conveyanceOptions : [];
+                  setPolicyForm({
+                    ...policyForm,
+                    conveyanceOptions: [...list, { key: '', label: '', ratePerKm: '', maxKmPerDay: '' }],
+                  });
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-extrabold shadow-sm transition-all cursor-pointer shrink-0 self-start sm:self-auto"
+              >
+                <Plus size={13} />
+                <span>Add Option</span>
+              </button>
+            </div>
+
+            <div className="space-y-2">
+              {(Array.isArray(policyForm.conveyanceOptions) && policyForm.conveyanceOptions.length > 0
+                ? policyForm.conveyanceOptions
+                : DEFAULT_CONVEYANCE_OPTIONS
+              ).map((opt, idx) => (
+                <div key={idx} className="grid grid-cols-12 gap-2 items-end bg-white p-2.5 rounded-xl border border-slate-200">
+                  <div className="col-span-12 sm:col-span-5 space-y-1">
+                    <label className={labelCls}>Vehicle / Option Name *</label>
+                    <input
+                      type="text"
+                      placeholder="e.g. 2-Wheeler, Car, CNG Car, Auto"
+                      value={opt.label ?? ''}
+                      onChange={(e) => {
+                        const next = [...(policyForm.conveyanceOptions || DEFAULT_CONVEYANCE_OPTIONS)];
+                        next[idx] = { ...next[idx], label: e.target.value };
+                        setPolicyForm({ ...policyForm, conveyanceOptions: next });
+                      }}
+                      className={inputCls}
+                    />
+                  </div>
+                  <div className="col-span-5 sm:col-span-3 space-y-1">
+                    <label className={labelCls}>Rate (₹/km) *</label>
+                    <input
+                      type="number"
+                      step="0.01"
+                      min="0"
+                      placeholder="e.g. 3.5"
+                      value={opt.ratePerKm ?? ''}
+                      onChange={(e) => {
+                        const next = [...(policyForm.conveyanceOptions || DEFAULT_CONVEYANCE_OPTIONS)];
+                        next[idx] = { ...next[idx], ratePerKm: e.target.value };
+                        setPolicyForm({ ...policyForm, conveyanceOptions: next });
+                      }}
+                      className={inputCls}
+                    />
+                  </div>
+                  <div className="col-span-5 sm:col-span-3 space-y-1">
+                    <label className={labelCls}>Daily Cap (km/day)</label>
+                    <input
+                      type="number"
+                      step="1"
+                      min="0"
+                      placeholder="No limit"
+                      value={opt.maxKmPerDay ?? ''}
+                      onChange={(e) => {
+                        const next = [...(policyForm.conveyanceOptions || DEFAULT_CONVEYANCE_OPTIONS)];
+                        next[idx] = { ...next[idx], maxKmPerDay: e.target.value };
+                        setPolicyForm({ ...policyForm, conveyanceOptions: next });
+                      }}
+                      className={inputCls}
+                    />
+                  </div>
+                  <div className="col-span-2 sm:col-span-1 flex justify-end">
+                    <button
+                      type="button"
+                      disabled={(policyForm.conveyanceOptions || []).length <= 1}
+                      onClick={() => {
+                        const next = (policyForm.conveyanceOptions || []).filter((_, i) => i !== idx);
+                        setPolicyForm({ ...policyForm, conveyanceOptions: next });
+                      }}
+                      title="Remove option"
+                      className="p-2 rounded-xl bg-rose-50 text-rose-600 hover:bg-rose-600 hover:text-white disabled:opacity-30 transition-all cursor-pointer"
+                    >
+                      <Trash2 size={14} />
+                    </button>
+                  </div>
+                </div>
+              ))}
             </div>
           </div>
 
@@ -4027,7 +4260,7 @@ const ExpenseManagement = () => {
                 onChange={(e) => setTmForm({ ...tmForm, code: e.target.value.toUpperCase() })} className={`${inputCls} uppercase`} />
             </div>
           </div>
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+          <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
             <div className="space-y-1 text-left">
               <label className={labelCls}>Description</label>
               <input type="text" placeholder="Short description" value={tmForm.description}
@@ -4040,7 +4273,7 @@ const ExpenseManagement = () => {
                   type="number"
                   step="0.01"
                   min="0"
-                  placeholder="e.g. 3.5, 5, 8 (Company Price)"
+                  placeholder="e.g. 3.5, 5, 8"
                   value={tmForm.ratePerKm}
                   onChange={(e) => {
                     const val = e.target.value;
@@ -4049,6 +4282,29 @@ const ExpenseManagement = () => {
                       ratePerKm: val,
                       subtypes: (f.subtypes || []).map(s =>
                         s.workflow === 'KM_RATE' ? { ...s, ratePerKm: val } : s
+                      ),
+                    }));
+                  }}
+                  className={inputCls}
+                />
+              </div>
+            </div>
+            <div className="space-y-1 text-left">
+              <label className={labelCls}>Daily Cap (km/day)</label>
+              <div className="relative">
+                <input
+                  type="number"
+                  step="1"
+                  min="0"
+                  placeholder="e.g. 150 (blank = no cap)"
+                  value={tmForm.maxKmPerDay}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setTmForm(f => ({
+                      ...f,
+                      maxKmPerDay: val,
+                      subtypes: (f.subtypes || []).map(s =>
+                        s.workflow === 'KM_RATE' ? { ...s, maxKmPerDay: val } : s
                       ),
                     }));
                   }}
@@ -4095,7 +4351,7 @@ const ExpenseManagement = () => {
               <div className="space-y-2">
                 {tmForm.subtypes.map((sub, idx) => (
                   <div key={sub._id || idx} className="p-3 bg-white rounded-xl border border-slate-200 grid grid-cols-1 md:grid-cols-12 gap-2 items-center">
-                    <div className={sub.workflow === 'KM_RATE' ? 'md:col-span-3' : 'md:col-span-4'}>
+                    <div className={sub.workflow === 'KM_RATE' ? 'md:col-span-2' : 'md:col-span-4'}>
                       <input
                         type="text"
                         placeholder="Subtype name (e.g. Own Vehicle)"
@@ -4113,13 +4369,14 @@ const ExpenseManagement = () => {
                         className="w-full bg-slate-50 border border-slate-200 px-3 py-2 rounded-xl text-[11px] font-mono font-bold text-slate-700 outline-none focus:border-indigo-400"
                       />
                     </div>
-                    <div className={sub.workflow === 'KM_RATE' ? 'md:col-span-3' : 'md:col-span-4'}>
+                    <div className={sub.workflow === 'KM_RATE' ? 'md:col-span-2' : 'md:col-span-4'}>
                       <select
                         value={sub.workflow}
                         onChange={(e) => updateSubtype(idx, {
                           workflow: e.target.value,
                           photosRequired: e.target.value === 'KM_RATE',
                           ratePerKm: e.target.value === 'KM_RATE' ? (sub.ratePerKm || tmForm.ratePerKm || '') : '',
+                          maxKmPerDay: e.target.value === 'KM_RATE' ? (sub.maxKmPerDay ?? tmForm.maxKmPerDay ?? '') : '',
                           conveyanceRateKey: e.target.value === 'KM_RATE' ? (sub.conveyanceRateKey || tmForm.conveyanceRateKey || '') : '',
                         })}
                         className="w-full bg-slate-50 border border-slate-200 px-2.5 py-2 rounded-xl text-xs font-bold text-slate-800 outline-none"
@@ -4128,22 +4385,39 @@ const ExpenseManagement = () => {
                       </select>
                     </div>
                     {sub.workflow === 'KM_RATE' && (
-                      <div className="md:col-span-2">
-                        <div className="flex items-center bg-amber-50 border border-amber-200 px-2 py-1.5 rounded-xl">
-                          <span className="text-[11px] font-extrabold text-amber-800 mr-1">₹</span>
-                          <input
-                            type="number"
-                            step="0.01"
-                            min="0"
-                            placeholder="Rate/km"
-                            value={sub.ratePerKm}
-                            onChange={(e) => updateSubtype(idx, { ratePerKm: e.target.value })}
-                            className="w-full bg-transparent text-[11px] font-extrabold text-amber-950 outline-none"
-                            title="Company-decided Own-Vehicle rate per km (₹/km)"
-                          />
-                          <span className="text-[9px] font-bold text-amber-700 ml-0.5">/km</span>
+                      <>
+                        <div className="md:col-span-2">
+                          <div className="flex items-center bg-amber-50 border border-amber-200 px-2 py-1.5 rounded-xl">
+                            <span className="text-[11px] font-extrabold text-amber-800 mr-1">₹</span>
+                            <input
+                              type="number"
+                              step="0.01"
+                              min="0"
+                              placeholder="Rate/km"
+                              value={sub.ratePerKm}
+                              onChange={(e) => updateSubtype(idx, { ratePerKm: e.target.value })}
+                              className="w-full bg-transparent text-[11px] font-extrabold text-amber-950 outline-none"
+                              title="Company-decided Own-Vehicle rate per km (₹/km)"
+                            />
+                            <span className="text-[9px] font-bold text-amber-700 ml-0.5">/km</span>
+                          </div>
                         </div>
-                      </div>
+                        <div className="md:col-span-2">
+                          <div className="flex items-center bg-rose-50 border border-rose-200 px-2 py-1.5 rounded-xl">
+                            <input
+                              type="number"
+                              step="1"
+                              min="0"
+                              placeholder="Cap km"
+                              value={sub.maxKmPerDay ?? ''}
+                              onChange={(e) => updateSubtype(idx, { maxKmPerDay: e.target.value })}
+                              className="w-full bg-transparent text-[11px] font-extrabold text-rose-950 outline-none"
+                              title="Daily distance cap in km/day (leave blank for no cap; distance above cap is excess)"
+                            />
+                            <span className="text-[9px] font-bold text-rose-700 ml-0.5 whitespace-nowrap">km/d</span>
+                          </div>
+                        </div>
+                      </>
                     )}
                     <div className="md:col-span-2 flex items-center justify-end gap-1">
                       <button

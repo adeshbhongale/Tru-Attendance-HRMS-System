@@ -392,6 +392,24 @@ export default function ExpenseClaimDetailContent({ claim }) {
   const allowed = Number(claim.allowedAmount ?? claim.grandAllowed ?? requested);
   const excess = Number(claim.excessAmount ?? claim.grandExcess ?? Math.max(0, requested - allowed));
   const policyLimit = Number(claim.grandPolicyLimit ?? claim.policyLimit ?? allowed);
+  const isKmEntryObj = (e) => {
+    if (!e) return false;
+    const t = String(e.expenseType || '').toUpperCase().trim();
+    if (t === 'CONVEYANCE' || t === 'LOCAL_CONVEYANCE') return true;
+    if (t === 'TRAVEL' || t === 'TRAVEL_EXPENSE') {
+      const wf = String(e.travelWorkflow || e.travel?.workflow || '').toUpperCase();
+      const sub = String(e.travelSubtypeCode || e.travelSubTypeCode || e.travel?.subtypeCode || '').toUpperCase();
+      return wf === 'KM_RATE' || sub === 'OWN_VEHICLE' || Number(e.distanceKm) > 0;
+    }
+    return false;
+  };
+  const isPureConveyanceClaim = combinedEntries.length > 0
+    ? combinedEntries.every((e) => ['CONVEYANCE', 'LOCAL_CONVEYANCE'].includes(String(e?.expenseType || '').toUpperCase().trim()))
+    : ['CONVEYANCE', 'LOCAL_CONVEYANCE'].includes(String(claim.claimType || claim.expenseType || '').toUpperCase().trim());
+  const isPureKmClaim = combinedEntries.length > 0
+    ? combinedEntries.every(isKmEntryObj)
+    : isPureConveyanceClaim;
+  const hideGrandConveyanceLimit = isPureKmClaim && !(excess > 0);
 
   const fp = claim.fullPayment || {};
   const isFullPayment = Boolean(
@@ -414,19 +432,31 @@ export default function ExpenseClaimDetailContent({ claim }) {
   const subResp = Array.isArray(subObj.responsibilityCodes)
     ? subObj.responsibilityCodes.map((c) => String(c || '').toUpperCase())
     : [];
-  const isClaimantManagement = Boolean(
-    subRole === 'MANAGEMENT' ||
-    subDept === 'MANAGEMENT' ||
-    subResp.includes('MANAGEMENT') ||
-    /\b(DIRECTOR|CEO|CFO|MD|MANAGING DIRECTOR|PROMOTER|PROPRIETOR|PARTNER|PRESIDENT|VICE PRESIDENT)\b/.test(subDesig)
-  );
-
   const mgr = claim.managerApproval || {};
   const fin = claim.financeApproval || {};
   const acc = claim.accountsApproval || {};
   const rej = claim.rejection || {};
   const disb = claim.disbursement || {};
   const statusUpper = String(claim.status || 'SUBMITTED').toUpperCase();
+  const hasActualExecutiveApproval = Boolean(
+    ['DEPARTMENTAL_VP', 'CEO'].includes(String(mgr.approverRole || '').toUpperCase()) ||
+    statusUpper === 'APPROVAL_PENDING'
+  );
+  const isSubAvp =
+    subRole === 'AVP' ||
+    /(^|[\s_\-/])(AVP|ASSISTANT[\s_\-]*VICE[\s_\-]*PRESIDENT|ASSOCIATE[\s_\-]*VICE[\s_\-]*PRESIDENT|ASST\.?[\s_\-]*VP|ASST\.?[\s_\-]*VICE[\s_\-]*PRESIDENT)($|[\s_\-/])/.test(subDesig);
+  const isBypassedByBackend =
+    String(mgr.kind || 'NONE').toUpperCase() === 'NONE' &&
+    String(mgr.remarks || '').toLowerCase().includes('not applicable for management');
+  const isClaimantManagement = !hasActualExecutiveApproval && (
+    isBypassedByBackend ||
+    (!isSubAvp && Boolean(
+      subRole === 'CEO' ||
+      subRole === 'VP' ||
+      subRole === 'VICE_PRESIDENT' ||
+      /(^|[\s_\-/])(CEO|CHIEF[\s_\-]*EXECUTIVE[\s_\-]*OFFICER|VP|VICE[\s_\-]*PRESIDENT)($|[\s_\-/])/.test(subDesig)
+    ))
+  );
   const isPaid =
     ['PAID', 'DISBURSED', 'SETTLED'].includes(statusUpper) ||
     String(claim.paymentStatus || '').toUpperCase() === 'PAID';
@@ -436,7 +466,7 @@ export default function ExpenseClaimDetailContent({ claim }) {
     const c = String(v || '').trim().toUpperCase();
     if (!c) return '';
     if (c === 'PETROL' || c === 'LOCAL_CONVEYANCE' || c === 'LOCAL_TRAVEL') return 'CONVEYANCE';
-    if (c === 'STAY' || c === 'HOTEL' || c === 'ACCOMMODATION') return 'LODGING';
+    if (c === 'STAY' || c === 'HOTEL' || c === 'ACCOMMODATION' || c === 'LODGING_EXPENSE') return 'LODGING';
     if (c === 'MEAL' || c === 'DA' || c === 'DAILY_ALLOWANCE') return 'FOOD';
     if (c === 'STOCK' || c === 'PURCHASE') return 'STOCK_PURCHASE';
     if (c === 'MISC' || c === 'MISCELLANEOUS' || c === 'OTHER_EXPENSE') return 'OTHER';
@@ -448,6 +478,8 @@ export default function ExpenseClaimDetailContent({ claim }) {
   const claimTypeCodes = Array.from(
     new Set(
       [
+        String(claim.claimMode || '').toUpperCase() === 'LODGING' ? 'LODGING' : '',
+        String(claim.claimMode || '').toUpperCase() === 'LODGING' && (claim.includeFood || (Array.isArray(claim.foodEntries) && claim.foodEntries.length > 0)) ? 'FOOD' : '',
         normalizeTypeCode(claim.claimType),
         normalizeTypeCode(claim.expenseType),
         ...combinedEntries.map((e) =>
@@ -455,8 +487,14 @@ export default function ExpenseClaimDetailContent({ claim }) {
             ? 'STOCK_PURCHASE'
             : normalizeTypeCode(e?.expenseType)
         ),
-      ].filter(Boolean)
+      ].filter((c) => Boolean(c) && c !== 'COMBINE' && c !== 'COMBINED')
     )
+  );
+  const VP_ONLY_FP_TYPES = new Set(['FOOD', 'TRAVEL', 'CONVEYANCE']);
+  const isVpOnlyFullPayment = Boolean(
+    isFullPayment &&
+    claimTypeCodes.length > 0 &&
+    claimTypeCodes.every((code) => VP_ONLY_FP_TYPES.has(code))
   );
   const snapCfoCfg = claim.policySnapshot?.cfoApprovalConfig;
   const cfoCfgEnabled = snapCfoCfg ? snapCfoCfg.enabled !== false : true;
@@ -466,7 +504,7 @@ export default function ExpenseClaimDetailContent({ claim }) {
     : ['STOCK_PURCHASE'];
   const isCfoApplicableByRule = Boolean(
     cfoCfgEnabled &&
-    ((isFullPayment && cfoCfgFullPayment) ||
+    ((isFullPayment && !isVpOnlyFullPayment && cfoCfgFullPayment) ||
       claimTypeCodes.some((code) => cfoCfgTypes.includes(code)))
   );
 
@@ -522,7 +560,16 @@ export default function ExpenseClaimDetailContent({ claim }) {
       mgr.remarks
     );
 
-  // 1st Approval (Reporting Manager) status & details
+  // 1st Approval (Departmental VP / CEO / Reporting Manager) status & details
+  const mgrRoleUpper = String(mgr.approverRole || '').toUpperCase();
+  const mgrRoleLabel =
+    mgrRoleUpper === 'DEPARTMENTAL_VP'
+      ? 'Departmental VP'
+      : mgrRoleUpper === 'CEO'
+        ? 'CEO'
+        : mgrRoleUpper === 'MANAGEMENT'
+          ? 'Management'
+          : 'Reporting Manager';
   const subReportsTo =
     subObj.reportsTo && typeof subObj.reportsTo === 'object' ? subObj.reportsTo : null;
   const mgrObj =
@@ -532,7 +579,7 @@ export default function ExpenseClaimDetailContent({ claim }) {
     mgr.approverName ||
     fp.decidedByName ||
     (typeof mgr.approver === 'string' ? mgr.approver : '') ||
-    'Reporting Manager';
+    mgrRoleLabel;
   const mgrCode = mgrObj?.employeeIdCode || '';
   const mgrDesig = mgrObj?.designation || '';
   const mgrDept = mgrObj?.department || '';
@@ -657,7 +704,7 @@ export default function ExpenseClaimDetailContent({ claim }) {
       const mKind = isFullPayment ? 'Full Payment' : isStockPurchaseClaim ? 'Stock Purchase' : 'Other Expense';
       steps.push({
         num: stepNum++,
-        title: `${showFinanceCard ? '1st Approval: ' : ''}Reporting Manager (${mKind})`,
+        title: `${showFinanceCard ? '1st Approval: ' : ''}${mgrRoleLabel} (${mKind})`,
         badge: isMgrApproved ? 'Approved' : isMgrRejected ? 'Rejected' : 'Pending',
         tone: isMgrApproved ? 'emerald' : isMgrRejected ? 'rose' : 'amber',
         desc: isMgrApproved
@@ -666,7 +713,7 @@ export default function ExpenseClaimDetailContent({ claim }) {
           : isMgrRejected
             ? `Rejected by ${mWho}${mgrDecidedAt ? ` on ${formatDateTime(mgrDecidedAt)}` : ''}.${mgrRemarks ? ` Reason: "${mgrRemarks}"` : ''
             }`
-            : `Awaiting 1st approval from ${mWho}.`,
+            : `Awaiting ${showFinanceCard ? '1st ' : ''}approval from ${mWho} (${mgrRoleLabel}).`,
       });
     }
 
@@ -692,7 +739,7 @@ export default function ExpenseClaimDetailContent({ claim }) {
             ? `Rejected by ${fWho}${fin.decidedAt ? ` on ${formatDateTime(fin.decidedAt)}` : ''}.${fin.remarks ? ` Reason: "${fin.remarks}"` : ''
             }`
             : isMgrRejected
-              ? 'Cancelled because 1st Approval (Reporting Manager) was rejected.'
+              ? `Cancelled because 1st Approval (${mgrRoleLabel}) was rejected.`
               : isMgrApproved
                 ? `Forwarded to ${fWho} for 2nd approval.`
                 : 'Will be routed to CFO / Finance Head after 1st Approval.',
@@ -1108,6 +1155,12 @@ export default function ExpenseClaimDetailContent({ claim }) {
                             .toUpperCase()
                             .includes(k)
                         );
+                      const isKmTravelEntry = isTravel && (
+                        String(entry.travelWorkflow || entry.travel?.workflow || '').toUpperCase() === 'KM_RATE' ||
+                        String(entry.travelSubtypeCode || entry.travelSubTypeCode || '').toUpperCase() === 'OWN_VEHICLE' ||
+                        Number(entry.distanceKm) > 0
+                      );
+                      const isKmEntry = isConveyance || isKmTravelEntry;
 
                       const entryIcon = (() => {
                         if (isEntryLodging) return stayType === 'WITH_RELATIVE' ? '🏠' : '🏨';
@@ -1209,7 +1262,7 @@ export default function ExpenseClaimDetailContent({ claim }) {
                                   }
                                 />
                               ) : null}
-                              {entry.plainExplanation ? (
+                              {entry.plainExplanation && !(isKmTravelEntry && !(entryExc > 0) && /limit|cap|km\/day/i.test(String(entry.plainExplanation))) ? (
                                 <DetailRow
                                   label="Policy Note"
                                   value={cleanExplanationText(entry.plainExplanation)}
@@ -1256,6 +1309,13 @@ export default function ExpenseClaimDetailContent({ claim }) {
                                   value={`${entry.distanceKm} km × ₹${entry.ratePerKm}/km = ${fmtINR(entryReq)}`}
                                 />
                               ) : null}
+                              {entryExc > 0 && entry.limitText && !String(entry.limitText).toLowerCase().includes('actuals') ? (
+                                <DetailRow
+                                  label="Allowed Limit"
+                                  value={entry.limitText}
+                                  valueClass="text-rose-700 font-bold"
+                                />
+                              ) : null}
                             </div>
                           )}
 
@@ -1274,17 +1334,21 @@ export default function ExpenseClaimDetailContent({ claim }) {
                           )}
 
                           {/* 4-Column Figures Grid (Excess in RED) */}
-                          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1">
+                          <div className={`grid grid-cols-2 ${isKmEntry && !(entryExc > 0) ? 'sm:grid-cols-3' : 'sm:grid-cols-4'} gap-2 pt-1`}>
                             <div className="rounded-lg bg-white border border-slate-200 p-2 text-center">
                               <p className="text-[10px] font-bold text-slate-400">Claimed</p>
                               <p className="text-xs font-extrabold text-slate-900 mt-0.5">{fmtINR(entryReq)}</p>
                             </div>
-                            <div className="rounded-lg bg-indigo-50/60 border border-indigo-100 p-2 text-center">
-                              <p className="text-[10px] font-bold text-indigo-500">Policy Limit</p>
-                              <p className="text-xs font-extrabold text-indigo-700 mt-0.5">
-                                {hasDisplayLimit || entryLim > 0 ? fmtINR(entryLim) : 'Actual'}
-                              </p>
-                            </div>
+                            {(!isKmEntry || entryExc > 0) && (
+                              <div className="rounded-lg bg-indigo-50/60 border border-indigo-100 p-2 text-center">
+                                <p className="text-[10px] font-bold text-indigo-500">
+                                  {isKmEntry ? 'Allowed Limit' : 'Policy Limit'}
+                                </p>
+                                <p className="text-xs font-extrabold text-indigo-700 mt-0.5">
+                                  {hasDisplayLimit || entryLim > 0 ? fmtINR(entryLim) : 'Actual'}
+                                </p>
+                              </div>
+                            )}
                             <div className="rounded-lg bg-emerald-50/60 border border-emerald-100 p-2 text-center">
                               <p className="text-[10px] font-bold text-emerald-600">Allowed</p>
                               <p className="text-xs font-extrabold text-emerald-700 mt-0.5">{fmtINR(entryAllow)}</p>
@@ -1512,12 +1576,12 @@ export default function ExpenseClaimDetailContent({ claim }) {
         </div>
       )}
 
-      {/* 1st Approval Card: Reporting Manager */}
+      {/* 1st Approval Card: Departmental VP / CEO / Reporting Manager */}
       {showManagerCard && (
         <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-sm space-y-2">
           <div className="flex items-center justify-between gap-2 mb-2">
             <h4 className="text-sm font-extrabold text-slate-900">
-              {showFinanceCard ? '1st Approval: ' : ''}Reporting Manager Approval (
+              {showFinanceCard ? '1st Approval: ' : ''}{mgrRoleLabel} Approval (
               {isFullPayment
                 ? 'Full Payment'
                 : isStockPurchaseClaim
@@ -1538,7 +1602,7 @@ export default function ExpenseClaimDetailContent({ claim }) {
           </div>
 
           <DetailRow
-            label="Reporting Manager"
+            label={mgrRoleLabel}
             value={
               <div>
                 <p className="font-extrabold text-slate-900">
@@ -1749,17 +1813,21 @@ export default function ExpenseClaimDetailContent({ claim }) {
           6. Calculation Breakdown & Policy Explanation
         </h4>
 
-        <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+        <div className={`grid grid-cols-2 ${hideGrandConveyanceLimit ? 'sm:grid-cols-4' : 'sm:grid-cols-5'} gap-2`}>
           <div className="rounded-lg bg-slate-50 border border-slate-200 p-2.5 text-center">
             <p className="text-[10px] font-bold text-slate-500">Claimed</p>
             <p className="text-sm font-extrabold text-slate-900 mt-0.5">{fmtINR(requested)}</p>
           </div>
-          <div className="rounded-lg bg-indigo-50 border border-indigo-200 p-2.5 text-center">
-            <p className="text-[10px] font-bold text-indigo-600">Policy Limit</p>
-            <p className="text-sm font-extrabold text-indigo-800 mt-0.5">
-              {policyLimit > 0 ? fmtINR(policyLimit) : 'Actual'}
-            </p>
-          </div>
+          {!hideGrandConveyanceLimit && (
+            <div className="rounded-lg bg-indigo-50 border border-indigo-200 p-2.5 text-center">
+              <p className="text-[10px] font-bold text-indigo-600">
+                {isPureKmClaim ? 'Allowed Limit' : 'Policy Limit'}
+              </p>
+              <p className="text-sm font-extrabold text-indigo-800 mt-0.5">
+                {policyLimit > 0 ? fmtINR(policyLimit) : 'Actual'}
+              </p>
+            </div>
+          )}
           <div className="rounded-lg bg-emerald-50 border border-emerald-200 p-2.5 text-center">
             <p className="text-[10px] font-bold text-emerald-600">Allowed</p>
             <p className="text-sm font-extrabold text-emerald-800 mt-0.5">{fmtINR(allowed)}</p>
@@ -1789,7 +1857,7 @@ export default function ExpenseClaimDetailContent({ claim }) {
             </div>
           )}
 
-          {parsedExplanation.combinedRule && (
+          {parsedExplanation.combinedRule && !(hideGrandConveyanceLimit && /limit|cap|km\/day/i.test(parsedExplanation.combinedRule)) && (
             <div className="pt-1 border-t border-slate-200/80">
               <p className="text-xs font-extrabold text-slate-800 mb-0.5">
                 ⚖️ {isLodging ? 'Combined Stay Policy Limit' : 'Combined Daily Policy Limit'}
@@ -1815,41 +1883,57 @@ export default function ExpenseClaimDetailContent({ claim }) {
               }`}
           >
             <p className={`text-xs font-extrabold ${excess > 0 ? 'text-rose-800' : 'text-emerald-900'}`}>
-              {excess > 0 ? '⚠️ Excess Amount Identified' : '✅ Within Policy Limit'}
+              {excess > 0 ? '⚠️ Excess Amount Identified' : (hideGrandConveyanceLimit ? '✅ Fully Allowed' : '✅ Within Policy Limit')}
             </p>
             <p className={`text-xs mt-0.5 ${excess > 0 ? 'text-rose-700 font-medium' : 'text-slate-700'}`}>
-              {parsedExplanation.outcome ||
-                (excess > 0
-                  ? `Claimed bill is ${fmtINR(requested)} against policy limit of ${fmtINR(
-                    policyLimit || allowed
-                  )}. ${fmtINR(allowed)} is allowed under policy and ${fmtINR(excess)} is excess.`
-                  : `Total claimed amount of ${fmtINR(requested)} is fully within the policy limit of ${fmtINR(
-                    policyLimit || allowed
-                  )}.`)}
+              {hideGrandConveyanceLimit
+                ? (parsedExplanation.outcome && !/limit|cap|km\/day/i.test(parsedExplanation.outcome)
+                  ? parsedExplanation.outcome
+                  : `${isPureConveyanceClaim ? 'Local conveyance' : 'Claimed travel'} of ${fmtINR(requested)} is fully allowed.`)
+                : (parsedExplanation.outcome ||
+                  (excess > 0
+                    ? `Claimed ${isPureKmClaim ? 'amount' : 'bill'} is ${fmtINR(requested)} against ${isPureKmClaim ? 'allowed limit' : 'policy limit'} of ${fmtINR(
+                      policyLimit || allowed
+                    )}. ${fmtINR(allowed)} is allowed under policy and ${fmtINR(excess)} is excess.`
+                    : `Total claimed amount of ${fmtINR(requested)} is fully within the policy limit of ${fmtINR(
+                      policyLimit || allowed
+                    )}.`))}
             </p>
           </div>
 
-          {parsedExplanation.extraNotes.length > 0 && (
-            <div className="space-y-1 pt-1">
-              {parsedExplanation.extraNotes.map((n, i) => (
-                <p key={i} className="text-xs text-slate-600">
-                  {n}
-                </p>
-              ))}
-            </div>
-          )}
+          {(() => {
+            const visibleNotes = hideGrandConveyanceLimit
+              ? parsedExplanation.extraNotes.filter((n) => !/limit|cap|km\/day/i.test(String(n || '')))
+              : parsedExplanation.extraNotes;
+            if (!visibleNotes.length) return null;
+            return (
+              <div className="space-y-1 pt-1">
+                {visibleNotes.map((n, i) => (
+                  <p key={i} className="text-xs text-slate-600">
+                    {n}
+                  </p>
+                ))}
+              </div>
+            );
+          })()}
         </div>
 
         {appliedRules.length > 0 && (
           <div className="pt-1">
             <p className="text-xs font-bold text-slate-700 mb-1">Applied Rule(s)</p>
             <div className="space-y-1">
-              {appliedRules.map((r, i) => (
-                <p key={i} className="text-xs text-slate-600">
-                  • <span className="font-semibold text-slate-800">{r.ruleName || 'Policy Rule'}</span>:{' '}
-                  {cleanExplanationText(r.explanation)}
-                </p>
-              ))}
+              {appliedRules.map((r, i) => {
+                const rawRuleExpl = cleanExplanationText(r.explanation);
+                const ruleExpl = hideGrandConveyanceLimit
+                  ? String(rawRuleExpl || '').replace(/\s*\((?:Daily cap|Allowed limit):[^)]*\)/i, '').trim()
+                  : rawRuleExpl;
+                return (
+                  <p key={i} className="text-xs text-slate-600">
+                    • <span className="font-semibold text-slate-800">{r.ruleName || 'Policy Rule'}</span>:{' '}
+                    {ruleExpl}
+                  </p>
+                );
+              })}
             </div>
           </div>
         )}
@@ -1886,7 +1970,7 @@ export default function ExpenseClaimDetailContent({ claim }) {
           />
           {showManagerCard && (
             <DetailRow
-              label={showFinanceCard ? '1st Approval (Reporting Manager)' : 'Reporting Manager Approval'}
+              label={showFinanceCard ? `1st Approval (${mgrRoleLabel})` : `${mgrRoleLabel} Approval`}
               value={
                 mgrStatus === 'APPROVED'
                   ? `APPROVED${mgrName ? ` by ${mgrName}` : ''}`
@@ -1961,6 +2045,12 @@ export default function ExpenseClaimDetailContent({ claim }) {
             label="Applied Date & Time"
             value={formatDateTime(claim.submittedAt || claim.createdAt)}
           />
+          {claim.editedAt ? (
+            <DetailRow
+              label="Edited Date & Time"
+              value={formatDateTime(claim.editedAt)}
+            />
+          ) : null}
         </div>
 
         {/* Vertical Stepper: Claim Journey */}

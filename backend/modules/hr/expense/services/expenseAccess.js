@@ -34,27 +34,35 @@ const isHR = (u) => isCompanyAdmin(u) || isRole(u, HR_ROLES) ||
 const isAccounts = (u) => isCompanyAdmin(u) || isRole(u, ACCOUNTS_ROLES) ||
   (norm(u?.role) === 'department_admin' && ['accounts', 'finance'].includes(norm(u?.departmentAdminType || u?.adminType)));
 const isStaff = (u) => isHR(u) || isAccounts(u);
-// Full-payment approvers (same definition used across the codebase for "Management")
-const MANAGEMENT_ROLES = ['management', 'company_admin', 'companyadmin', 'admin', 'super_admin', 'superadmin', 'tcca1', 'tcsa1', 'tcmgt', 'tcdr1a', 'tcdr2a', 'vp', 'avp', 'general_manager', 'director', 'ceo'];
+// Approval-bypass executive check: ONLY CEO and Departmental VP / Vice President
+// (strictly NEVER AVP / Assistant VP, GM, Director, Admin, or any other role).
 const isManagementUser = (u) => {
   if (!u) return false;
-  if (isRole(u, MANAGEMENT_ROLES)) return true;
   const role = norm(u?.role);
   const roleCode = String(u?.roleCode || '').trim().toUpperCase();
   const desig = norm(u?.designation);
-  const dept = norm(u?.department);
-  const cat = String(u?.levelRef?.category || u?.effectiveCategory || '').trim().toUpperCase();
-  const deptAdminType = norm(u?.departmentAdminType || u?.adminType);
-  if (cat === 'MANAGEMENT') return true;
-  if (['management', 'general_manager', 'vp', 'avp', 'ceo', 'director'].includes(role)) return true;
-  if (/^(TC(MN)|MANAGEMENT|TCMGT|VP|AVP|GM|CEO|TCCA|TCSA|TCDR|TCDI)/i.test(roleCode)) return true;
-  if (deptAdminType === 'management') return true;
-  if (/^(management|executive|director|directors|board of directors|bod)$/i.test(dept) || /management/i.test(dept)) return true;
-  if (/(ceo|vp|vice president|general manager|president|chairman|director|^management$)/i.test(desig)) return true;
-  const resp = Array.isArray(u?.responsibilityCodes)
-    ? u.responsibilityCodes
-    : (u?.responsibilityCodes ? [String(u.responsibilityCodes)] : []);
-  if (resp.some((r) => String(r).toUpperCase().trim() === 'MANAGEMENT_APPROVER')) return true;
+  const levelName = norm(u?.levelRef?.name || u?.levelName);
+  const levelCode = String(u?.levelRef?.code || u?.levelCode || '').trim().toUpperCase();
+
+  // Strictly exclude AVP / Assistant VP / Associate VP (below VP)
+  const isAvp =
+    role === 'avp' ||
+    /^AVP\b/i.test(roleCode) ||
+    /(^|[\s_\-/])(avp|assistant[\s_\-]*vice[\s_\-]*president|associate[\s_\-]*vice[\s_\-]*president|asst\.?[\s_\-]*vp|asst\.?[\s_\-]*vice[\s_\-]*president)($|[\s_\-/])/i.test(desig) ||
+    /(^|[\s_\-/])(avp|assistant[\s_\-]*vice[\s_\-]*president|associate[\s_\-]*vice[\s_\-]*president)($|[\s_\-/])/i.test(levelName) ||
+    /^AVP\b/i.test(levelCode);
+  if (isAvp) return false;
+
+  // CEO
+  if (role === 'ceo' || roleCode === 'CEO' || /^CEO[\s_\-\d]/i.test(roleCode)) return true;
+  if (/(^|[\s_\-/])(ceo|chief[\s_\-]*executive[\s_\-]*officer)($|[\s_\-/])/i.test(desig)) return true;
+  if (/(^|[\s_\-/])ceo($|[\s_\-/])/i.test(levelName) || levelCode === 'CEO') return true;
+
+  // VP / Vice President (Departmental VP)
+  if (role === 'vp' || role === 'vice_president' || roleCode === 'VP' || /^VP[\s_\-\d]/i.test(roleCode)) return true;
+  if (/(^|[\s_\-/])(vp|vice[\s_\-]*president)($|[\s_\-/])/i.test(desig)) return true;
+  if (/(^|[\s_\-/])(vp|vice[\s_\-]*president)($|[\s_\-/])/i.test(levelName) || levelCode === 'VP') return true;
+
   return false;
 };
 // Expense masters / policy configuration
@@ -160,12 +168,16 @@ const isAccountsApproved = (claim) =>
 function isFirstApprovalApproved(claim) {
   if (!claim) return false;
   if (isAccountsApproved(claim)) return true;
+  if (String(claim?.status || '').toUpperCase() === 'APPROVED') return true;
   if (String(claim?.accountsApproval?.status || '').toUpperCase() === 'APPROVED') return true;
   const faStatus = String(claim?.financeApproval?.status || '').toUpperCase();
   if (faStatus === 'PENDING' || faStatus === 'APPROVED') return true;
   const maStatus = String(claim?.managerApproval?.status || '').toUpperCase();
   const maKind = String(claim?.managerApproval?.kind || 'NONE').toUpperCase();
-  if (maStatus === 'APPROVED' && (maKind !== 'NONE' || !!claim?.managerApproval?.decidedAt || !!claim?.managerApproval?.approver)) {
+  const isMgmtAutoSkip =
+    maKind === 'NONE' &&
+    String(claim?.managerApproval?.remarks || '').toLowerCase().includes('not applicable for management');
+  if (maStatus === 'APPROVED' && !isMgmtAutoSkip && (maKind !== 'NONE' || !!claim?.managerApproval?.decidedAt || !!claim?.managerApproval?.approver)) {
     return true;
   }
   if (String(claim?.fullPayment?.status || '').toUpperCase() === 'APPROVED' && !isManagementUser(claim?.submittedBy)) {
@@ -189,6 +201,9 @@ function hasReachedAccounts(claim) {
 function canViewClaim(req, claim) {
   if (!sameCompany(claim, resolveCompanyId(req, { allowAll: true }))) return false;
   const uid = userId(req);
+  if (claim.deletedByUser && !isStaff(req.user) && !isAssignedApprover(claim, uid) && !isFinanceApprover(claim, uid)) {
+    return false;
+  }
   if (isCreator(claim, uid)) return true;
   if (businessStatus(claim) === 'DRAFT') return false;
   if (isOnClaim(claim, uid)) return true;
@@ -219,6 +234,7 @@ function claimPermissions(req, claim) {
   // Accounts only acts once the claim has cleared the approval stage (Reporting Manager & CFO), OR admin override.
   const accountsStage = bs === 'PENDING' && ((reachedAccounts && !awaitingApproval) || superAdmin || companyAdmin);
   const approverCanDecide = awaitingApproval && companyOk && (isCurrentStageApprover(claim, uid) || superAdmin || companyAdmin) && notSelf;
+  const hiddenForUser = !!claim.deletedByUser;
   return {
     businessStatus: bs,
     awaitingApproval,
@@ -226,10 +242,11 @@ function claimPermissions(req, claim) {
     isFirstApprovalApproved: firstApprovalDone,
     // MANAGER = 1st approval (Reporting Manager), FINANCE = 2nd approval (CFO / Finance Head)
     approvalStage: awaitingApproval ? (isFinanceStage(claim) ? 'FINANCE' : 'MANAGER') : null,
-    // Employees edit while Draft, Rejected, or Pending before the 1st applicable approval is completed.
-    canEdit: creator && ['DRAFT', 'PENDING', 'REJECTED'].includes(bs) && !isLocked(claim) && !accountsApproved && !firstApprovalDone,
-    canSubmit: creator && ['DRAFT', 'PENDING', 'REJECTED'].includes(bs) && !isLocked(claim) && !accountsApproved && !firstApprovalDone,
-    canDelete: (bs === 'DRAFT' && creator) || (bs === 'REJECTED' && (creator || (companyAdmin && companyOk))),
+    // Employees edit and delete while Draft, Rejected, or Pending (Submitted / Awaiting Approval) before any approval is completed.
+    canEdit: creator && !hiddenForUser && ['DRAFT', 'PENDING', 'REJECTED'].includes(bs) && !isLocked(claim) && !accountsApproved && !firstApprovalDone,
+    canSubmit: creator && !hiddenForUser && ['DRAFT', 'PENDING', 'REJECTED'].includes(bs) && !isLocked(claim) && !accountsApproved && !firstApprovalDone,
+    canDelete: (creator && !hiddenForUser && ['DRAFT', 'PENDING', 'REJECTED'].includes(bs) && !isLocked(claim) && !accountsApproved && !firstApprovalDone)
+      || (bs === 'REJECTED' && companyAdmin && companyOk),
     // 2-step Accounts Admin workflow:
     // Step 1: Accounts Admin approves or rejects the claim (SUBMITTED -> ACCOUNTS_APPROVED | REJECTED).
     // Step 2: After Accounts approval (ACCOUNTS_APPROVED), Accounts Admin marks Paid with payment date.
@@ -273,7 +290,7 @@ function reportScope(req) {
   } else {
     const uid = new (require('mongoose').Types.ObjectId)(userId(req));
     // In reports, do not show tagged claims for tagged employees: only claims they submitted
-    conditions.push({ submittedBy: uid });
+    conditions.push({ submittedBy: uid, deletedByUser: { $ne: true } });
   }
   return { conditions };
 }

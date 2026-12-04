@@ -35,6 +35,7 @@ function activeSubtypes(mode) {
 }
 
 const requiresSubtype = (mode) => activeSubtypes(mode).length > 0;
+const isKmRateMode = (mode) => !requiresSubtype(mode) && Number(mode?.ratePerKm) > 0;
 
 const DEFAULT_RATES_BY_KEY = {
   twoWheeler: 3.5,
@@ -42,6 +43,274 @@ const DEFAULT_RATES_BY_KEY = {
   eBike: 1.0,
   eCar: 1.75,
 };
+
+const DEFAULT_DAILY_KM_LIMITS_BY_KEY = {
+  twoWheeler: 150,
+  car: null,
+  eBike: 150,
+  eCar: null,
+};
+
+function normalizeConveyanceVehicleKey(vehicle) {
+  const v = String(vehicle || '').trim().toLowerCase().replace(/[\s_-]/g, '');
+  if (!v) return '';
+  if (['ebike', 'twowheelerev', '2wev', 'electricbike'].includes(v)) return 'eBike';
+  if (['ecar', 'fourwheelerev', '4wev', 'electriccar'].includes(v)) return 'eCar';
+  if (['twowheeler', 'bike', 'two', 'twowheelerpetrol', '2w', '2wpetrol', 'petrolbike'].includes(v)) return 'twoWheeler';
+  if (['car', 'fourwheeler', 'four', 'fourwheelerpetrol', '4w', '4wpetrol', 'petrolcar'].includes(v)) return 'car';
+  return '';
+}
+
+function findConveyanceOption(policy, vehicle) {
+  const list = Array.isArray(policy?.conveyanceOptions) ? policy.conveyanceOptions : [];
+  if (!list.length || !vehicle) return null;
+  const raw = String(vehicle || '').trim();
+  const clean = raw.toLowerCase().replace(/[\s_-]/g, '');
+  const stdKey = normalizeConveyanceVehicleKey(raw);
+  return list.find((opt) => {
+    const oKey = String(opt?.key || '').trim();
+    const oLabel = String(opt?.label || '').trim();
+    if (!oKey && !oLabel) return false;
+    if (oKey.toLowerCase() === raw.toLowerCase()) return true;
+    if (oKey.toLowerCase().replace(/[\s_-]/g, '') === clean) return true;
+    if (oLabel.toLowerCase().replace(/[\s_-]/g, '') === clean) return true;
+    if (stdKey && normalizeConveyanceVehicleKey(oKey) === stdKey) return true;
+    return false;
+  }) || null;
+}
+
+function getEffectiveConveyanceOptions(policy) {
+  const list = Array.isArray(policy?.conveyanceOptions) ? policy.conveyanceOptions : [];
+  if (list.length > 0) {
+    return list.map((o) => ({
+      key: String(o.key || '').trim(),
+      label: String(o.label || o.key || '').trim(),
+      ratePerKm: Number.isFinite(Number(o.ratePerKm)) ? round2(Math.max(0, Number(o.ratePerKm))) : 0,
+      maxKmPerDay: o.maxKmPerDay !== null && o.maxKmPerDay !== undefined && Number(o.maxKmPerDay) > 0
+        ? round2(Number(o.maxKmPerDay))
+        : null,
+    }));
+  }
+  const rates = policy?.conveyanceRates || {};
+  const limits = policy?.conveyanceDailyKmLimits;
+  const capFor = (k) => {
+    if (limits && Object.prototype.hasOwnProperty.call(limits, k)) {
+      const v = limits[k];
+      return v !== null && v !== undefined && v !== '' && Number(v) > 0 ? round2(Number(v)) : null;
+    }
+    return DEFAULT_DAILY_KM_LIMITS_BY_KEY[k] ?? null;
+  };
+  return [
+    { key: 'twoWheeler', label: '2-Wheeler / Bike', ratePerKm: Number(rates.twoWheeler ?? 3.5), maxKmPerDay: capFor('twoWheeler') },
+    { key: 'car', label: 'Car (4W)', ratePerKm: Number(rates.car ?? 5.0), maxKmPerDay: capFor('car') },
+    { key: 'eBike', label: 'E-Bike', ratePerKm: Number(rates.eBike ?? 1.0), maxKmPerDay: capFor('eBike') },
+    { key: 'eCar', label: 'E-Car', ratePerKm: Number(rates.eCar ?? 1.75), maxKmPerDay: capFor('eCar') },
+  ];
+}
+
+function resolveConveyanceRate(policy, vehicle) {
+  const opt = findConveyanceOption(policy, vehicle);
+  if (opt && Number.isFinite(Number(opt.ratePerKm)) && Number(opt.ratePerKm) >= 0) {
+    return round2(Number(opt.ratePerKm));
+  }
+  const policyRates = (policy && policy.conveyanceRates) || {};
+  const key = normalizeConveyanceVehicleKey(vehicle);
+  if (key && policyRates[key] !== undefined && policyRates[key] !== null && Number.isFinite(Number(policyRates[key]))) {
+    return round2(Number(policyRates[key]));
+  }
+  if (vehicle && policyRates[vehicle] !== undefined && policyRates[vehicle] !== null && Number.isFinite(Number(policyRates[vehicle]))) {
+    return round2(Number(policyRates[vehicle]));
+  }
+  return Number.isFinite(Number(policyRates.car)) ? round2(Number(policyRates.car)) : 5;
+}
+
+function kmBucketKey(rateKeyOrVehicle) {
+  const std = normalizeConveyanceVehicleKey(rateKeyOrVehicle);
+  if (std === 'twoWheeler' || std === 'eBike') return 'TWO_WHEELER';
+  if (std) return std;
+  const clean = String(rateKeyOrVehicle || '').trim().toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '');
+  return clean ? `CUSTOM_${clean.toUpperCase()}` : '';
+}
+
+/** Authoritative daily KM cap for Local Conveyance (`CONVEYANCE`). Returns positive number or null (no cap). */
+function resolveConveyanceDailyKmLimit(policy, vehicle) {
+  const opt = findConveyanceOption(policy, vehicle);
+  if (opt) {
+    if (opt.maxKmPerDay === null || opt.maxKmPerDay === undefined || opt.maxKmPerDay === '' || Number(opt.maxKmPerDay) <= 0) return null;
+    const n = Number(opt.maxKmPerDay);
+    return Number.isFinite(n) && n > 0 ? round2(n) : null;
+  }
+  const key = normalizeConveyanceVehicleKey(vehicle);
+  if (!key) return null;
+  const limits = policy?.conveyanceDailyKmLimits;
+  if (limits && Object.prototype.hasOwnProperty.call(limits, key)) {
+    const val = limits[key];
+    if (val === null || val === '' || val === 0) return null;
+    const n = Number(val);
+    return Number.isFinite(n) && n > 0 ? round2(n) : null;
+  }
+  return DEFAULT_DAILY_KM_LIMITS_BY_KEY[key] ?? null;
+}
+
+/** Authoritative daily KM cap for a KM_RATE Travel mode / subtype. Returns positive number or null (no cap). */
+function resolveTravelDailyKmLimit(policy, mode, subtype = null) {
+  if (subtype && subtype.maxKmPerDay !== undefined) {
+    if (subtype.maxKmPerDay === null || subtype.maxKmPerDay === '' || Number(subtype.maxKmPerDay) <= 0) return null;
+    return round2(Number(subtype.maxKmPerDay));
+  }
+  if (mode && mode.maxKmPerDay !== undefined) {
+    if (mode.maxKmPerDay === null || mode.maxKmPerDay === '' || Number(mode.maxKmPerDay) <= 0) return null;
+    return round2(Number(mode.maxKmPerDay));
+  }
+  const key = inferRateKey(mode, subtype);
+  if (!key) return null;
+  return resolveConveyanceDailyKmLimit(policy, key);
+}
+
+/**
+ * Split a KM-based claim into allowed and excess parts against a per-day distance cap.
+ * Distance up to remaining daily cap is allowed; distance above the cap is charged as excess.
+ */
+function applyDailyKmCap({ distanceKm, ratePerKm = 0, requestedAmount = 0, maxKmPerDay = null, priorKmOnDate = 0, priorOtherClaimsKm = 0, label = '2-Wheeler' }) {
+  const dist = round2(Math.max(0, Number(distanceKm) || 0));
+  const rate = round2(Math.max(0, Number(ratePerKm) || 0));
+  const req = round2(Math.max(0, Number(requestedAmount) || 0));
+  const cap = maxKmPerDay !== null && maxKmPerDay !== undefined ? round2(Number(maxKmPerDay) || 0) : 0;
+  const prior = round2(Math.max(0, Number(priorKmOnDate) || 0));
+  const priorOther = round2(Math.max(0, Number(priorOtherClaimsKm) || 0));
+
+  if (!(cap > 0) || !(dist > 0)) {
+    return {
+      capped: false,
+      maxKmPerDay: null,
+      priorKmOnDate: prior,
+      remainingKmBefore: null,
+      allowedKm: dist,
+      excessKm: 0,
+      allowed: req,
+      excess: 0,
+      policyLimit: req,
+      limitText: rate > 0 && dist > 0 ? `${dist} km × ${formatINR(rate)}/km` : 'Actuals (Fully Allowed)',
+      plainExplanation: '',
+      excessReason: '',
+    };
+  }
+
+  const remainingKmBefore = round2(Math.max(0, cap - prior));
+  const allowedKm = round2(Math.min(dist, remainingKmBefore));
+  const excessKm = round2(Math.max(0, dist - allowedKm));
+  const allowed = rate > 0
+    ? round2(Math.min(req, allowedKm * rate))
+    : round2(req * (allowedKm / dist));
+  const excess = round2(Math.max(0, req - allowed));
+  const policyLimit = rate > 0
+    ? round2(cap * rate)
+    : round2(req * (cap / dist));
+  const limitText = `${cap} km/day (${formatINR(policyLimit)})`;
+
+  let plainExplanation = '';
+  let excessReason = '';
+  if (prior > 0) {
+    const inClaimKm = round2(Math.max(0, prior - priorOther));
+    const usedParts = [];
+    if (priorOther > 0) usedParts.push(`${priorOther} km in other claims on this date`);
+    if (inClaimKm > 0) usedParts.push(`${inClaimKm} km in above entry`);
+    const usedStr = usedParts.length ? ` (${usedParts.join(' and ')} already used; remaining daily limit: ${remainingKmBefore} km)` : ` (${prior} km already used today; remaining: ${remainingKmBefore} km)`;
+    if (excess > 0) {
+      excessReason = `${label} daily distance limit is ${cap} km/day${usedStr}. ${excessKm} km (${formatINR(excess)}) exceeds the daily limit.`;
+      plainExplanation = `Your daily ${label} limit is ${cap} km/day (${formatINR(policyLimit)})${usedStr}. You claimed ${dist} km at ${formatINR(rate)}/km (${formatINR(req)}). Therefore, ${formatINR(allowed)} (${allowedKm} km) is allowed and ${formatINR(excess)} (${excessKm} km) is excess beyond the daily limit.`;
+    } else {
+      plainExplanation = `Your daily ${label} limit is ${cap} km/day (${formatINR(policyLimit)})${usedStr}. You claimed ${dist} km at ${formatINR(rate)}/km (${formatINR(req)}), which is within your remaining daily limit and fully allowed.`;
+    }
+  } else if (excess > 0) {
+    excessReason = `${label} daily distance limit is ${cap} km/day (${formatINR(policyLimit)}). Distance of ${excessKm} km beyond ${cap} km (${formatINR(excess)}) is excess.`;
+    plainExplanation = `Your daily ${label} limit is ${cap} km/day (${formatINR(policyLimit)}). You claimed ${dist} km at ${formatINR(rate)}/km (${formatINR(req)}). Therefore, ${formatINR(allowed)} (${allowedKm} km) is allowed and ${formatINR(excess)} (${excessKm} km) is excess beyond the ${cap} km/day limit.`;
+  } else {
+    plainExplanation = `Your daily ${label} limit is ${cap} km/day (${formatINR(policyLimit)}). You claimed ${dist} km at ${formatINR(rate)}/km (${formatINR(req)}). Since it is within the ${cap} km/day limit, ${formatINR(allowed)} is fully allowed.`;
+  }
+
+  return {
+    capped: true,
+    maxKmPerDay: cap,
+    priorKmOnDate: prior,
+    remainingKmBefore,
+    allowedKm,
+    excessKm,
+    allowed,
+    excess,
+    policyLimit,
+    limitText,
+    plainExplanation,
+    excessReason,
+  };
+}
+
+/**
+ * Existing daily KM consumption per employee and vehicle bucket on a given date across
+ * Local Conveyance (CONVEYANCE) and Own-Vehicle Travel (TRAVEL KM_RATE) claims.
+ * Returns Map<employeeId, Map<bucketKey, totalKm>>.
+ */
+async function getDailyKmConsumption({ companyId, employeeIds, date, excludeClaimId = null, session = null }) {
+  const out = new Map();
+  const ids = [...new Set((employeeIds || []).map(String))].filter((id) => mongoose.Types.ObjectId.isValid(id));
+  ids.forEach((id) => out.set(id, new Map()));
+  if (!ids.length || !date) return out;
+
+  const ExpenseClaim = mongoose.models.ExpenseClaim || require('../models/ExpenseClaim');
+  const { NON_CONSUMING_STATUSES, dateKey, calendarDate } = require('./foodEntitlementService');
+  const start = date instanceof Date ? date : new Date(date);
+  if (isNaN(start.getTime())) return out;
+  const targetKey = dateKey(start);
+  const toOid = (id) => new mongoose.Types.ObjectId(String(id));
+
+  const filter = {
+    status: { $nin: NON_CONSUMING_STATUSES },
+    'employeeClaims.employee.employeeId': { $in: ids.map(toOid) },
+    'employeeClaims.items.expenseType': { $in: ['CONVEYANCE', 'TRAVEL'] },
+    $or: [
+      { claimDate: start },
+      { claimDate: null, 'employeeClaims.items.expenseDate': { $gte: new Date(start.getTime() - 330 * 60000), $lt: new Date(start.getTime() + 86400000) } },
+    ],
+  };
+  if (companyId && mongoose.Types.ObjectId.isValid(String(companyId))) filter.companyId = toOid(companyId);
+  if (excludeClaimId && mongoose.Types.ObjectId.isValid(String(excludeClaimId))) filter._id = { $ne: toOid(excludeClaimId) };
+
+  let query = ExpenseClaim.find(filter).select('employeeClaims claimDate').lean();
+  if (session) query = query.session(session);
+  const claims = await query;
+
+  for (const c of claims) {
+    for (const ec of c.employeeClaims || []) {
+      const empId = String(ec.employee?.employeeId || '');
+      if (!out.has(empId)) continue;
+      const bucketMap = out.get(empId);
+      for (const it of ec.items || []) {
+        const eType = String(it.expenseType || '').toUpperCase();
+        const isConv = eType === 'CONVEYANCE';
+        const isTravelKm = eType === 'TRAVEL' && String(it.travelWorkflow || '').toUpperCase() === 'KM_RATE';
+        if (!isConv && !isTravelKm) continue;
+        const d = c.claimDate || calendarDate(it.expenseDate);
+        if (!d || dateKey(d) !== targetKey) continue;
+        const km = Number(it.distanceKm) || 0;
+        if (!(km > 0)) continue;
+
+        let rKey = '';
+        if (isConv) {
+          rKey = normalizeConveyanceVehicleKey(it.vehicle) || String(it.vehicle || '').trim();
+        } else {
+          rKey = inferRateKey(
+            { code: it.travelModeCode, name: it.travelModeName },
+            { code: it.travelSubtypeCode, name: it.travelSubtypeName }
+          );
+        }
+        const bKey = kmBucketKey(rKey);
+        if (!bKey) continue;
+        bucketMap.set(bKey, round2((bucketMap.get(bKey) || 0) + km));
+      }
+    }
+  }
+  return out;
+}
 
 const KM_RATE_SUBTYPE_CODES = new Set([
   'OWN_VEHICLE',
@@ -142,18 +411,24 @@ function serializeModes(modes, policy) {
       return true;
     })
     .sort((a, b) => (Number(a.order) || 0) - (Number(b.order) || 0) || String(a.name).localeCompare(String(b.name)))
-    .map((m) => ({
+    .map((m) => {
+      const directKm = isKmRateMode(m);
+      return {
       _id: String(m._id),
       code: m.code,
       name: m.name,
       description: m.description || '',
       requiresSubtype: requiresSubtype(m),
+      workflow: directKm ? 'KM_RATE' : 'STANDARD',
+      photosRequired: directKm,
       conveyanceRateKey: m.conveyanceRateKey || inferRateKey(m, null) || '',
       ratePerKm: travelRate(policy, m),
+      maxKmPerDay: resolveTravelDailyKmLimit(policy, m, null),
       subtypes: activeSubtypes(m).map((s) => {
         const subWf = isKmRateSubtype(s) ? 'KM_RATE' : (s.workflow || 'STANDARD');
         const subRateKey = inferRateKey(m, s);
         const subRate = subWf === 'KM_RATE' ? travelRate(policy, m, s) : 0;
+        const subMaxKm = subWf === 'KM_RATE' ? resolveTravelDailyKmLimit(policy, m, s) : null;
         return {
           _id: String(s._id),
           code: s.code,
@@ -163,10 +438,12 @@ function serializeModes(modes, policy) {
           conveyanceRateKey: subRateKey,
           rateKey: subRateKey,
           ratePerKm: subRate,
+          maxKmPerDay: subMaxKm,
           order: s.order || 0,
         };
       }),
-    }));
+      };
+    });
 }
 
 const toNum = (v) => (v === '' || v === null || v === undefined ? null : Number(v));
@@ -242,7 +519,7 @@ function resolveTravelEntry(entry, { modes, policy, prefix = '' }) {
     }
   }
   // A subtype sent for a mode without subtypes is ignored (mode change on the client)
-  const workflow = isKmRateSubtype(subtype) ? 'KM_RATE' : 'STANDARD';
+  const workflow = (subtype ? isKmRateSubtype(subtype) : isKmRateMode(mode)) ? 'KM_RATE' : 'STANDARD';
 
   const travel = {
     modeId: String(mode._id),
@@ -252,8 +529,10 @@ function resolveTravelEntry(entry, { modes, policy, prefix = '' }) {
     subtypeCode: subtype?.code || '',
     subtypeName: subtype?.name || '',
     workflow,
-    photosRequired: workflow === 'KM_RATE' ? (subtype?.photosRequired !== false) : !!subtype?.photosRequired,
+    photosRequired: workflow === 'KM_RATE' ? (subtype ? subtype.photosRequired !== false : true) : !!subtype?.photosRequired,
     ratePerKm: 0,
+    rateKey: workflow === 'KM_RATE' ? inferRateKey(mode, subtype) : '',
+    maxKmPerDay: workflow === 'KM_RATE' ? resolveTravelDailyKmLimit(policy, mode, subtype) : null,
     startKm: null,
     endKm: null,
     distanceKm: 0,
@@ -317,7 +596,7 @@ function resolveTravelEntry(entry, { modes, policy, prefix = '' }) {
       const labels = { numberPlatePhotos: 'vehicle', startKmPhotos: 'start odometer', endKmPhotos: 'end odometer' };
       const codes = { numberPlatePhotos: 'VEHICLE_PHOTO_REQUIRED', startKmPhotos: 'START_KM_PHOTO_REQUIRED', endKmPhotos: 'END_KM_PHOTO_REQUIRED' };
       Object.keys(labels).forEach((f) => {
-        if (!(entry[f] || []).length) add(f, codes[f], `Please upload the ${labels[f]} photo for ${travel.subtypeName || 'Own Vehicle'}.`, true);
+        if (!(entry[f] || []).length) add(f, codes[f], `Please upload the ${labels[f]} photo for ${travel.subtypeName || travel.modeName || 'Own Vehicle'}.`, true);
       });
     }
     entry.receipts = entry.receipts || [];
@@ -431,9 +710,20 @@ const validObjectId = (v) => mongoose.Types.ObjectId.isValid(sid(v));
 
 module.exports = {
   MAX_KM_PER_ENTRY,
+  DEFAULT_DAILY_KM_LIMITS_BY_KEY,
   activeSubtypes,
   requiresSubtype,
+  inferRateKey,
+  normalizeConveyanceVehicleKey,
+  findConveyanceOption,
+  getEffectiveConveyanceOptions,
+  resolveConveyanceRate,
+  kmBucketKey,
   travelRate,
+  resolveConveyanceDailyKmLimit,
+  resolveTravelDailyKmLimit,
+  applyDailyKmCap,
+  getDailyKmConsumption,
   serializeModes,
   resolveTravelEntry,
   resolveTravelEntitlement,

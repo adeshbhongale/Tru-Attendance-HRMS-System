@@ -23,7 +23,13 @@ router.route('/companies/:id/admins')
 router.route('/org-chart-tree')
   .get(adminConsole.getOrgChartTree);
 
+// Read authoritative VP / CFO / CEO leadership (Accessible to authenticated company users)
+router.get('/leadership', adminConsole.getCompanyLeadership);
+
 router.use(authorize('company_admin', 'admin', 'superadmin'));
+
+// Update authoritative VP / CFO / CEO leadership (Office Setup -> Admin Console)
+router.put('/leadership', adminConsole.updateCompanyLeadership);
 
 // Companies
 // Levels

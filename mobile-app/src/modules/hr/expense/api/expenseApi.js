@@ -211,10 +211,13 @@ export const expenseApi = {
 
   submitClaim: (id) => call(() => api.post(`/expense/claims/${id}/submit`)),
 
-  /** Approver picker: kind = FULL_PAYMENT | OTHER_EXPENSE (Reporting Managers). */
-  getApprovers: async (kind, search = "", amount = undefined, excludeIds = undefined) => {
+  /** Approver picker: kind = FULL_PAYMENT | OTHER_EXPENSE; authority = DEPARTMENTAL_VP | REPORTING_MANAGER. */
+  getApprovers: async (kind, search = "", amount = undefined, excludeIds = undefined, authority = undefined) => {
     try {
       const params = { kind, search };
+      if (authority) {
+        params.authority = authority;
+      }
       if (amount !== undefined && amount !== null && amount !== "") {
         params.amount = amount;
       }
@@ -230,6 +233,12 @@ export const expenseApi = {
       const list = Array.isArray(res.data?.data) ? [...res.data.data] : [];
       if (res.data?.defaultApprover) {
         list.defaultApprover = res.data.defaultApprover;
+      }
+      if (res.data?.defaultApproverRole) {
+        list.defaultApproverRole = res.data.defaultApproverRole;
+      }
+      if (res.data?.defaultApproverRoleLabel) {
+        list.defaultApproverRoleLabel = res.data.defaultApproverRoleLabel;
       }
       if (Array.isArray(res.data?.approvalLimitRules)) {
         list.approvalLimitRules = res.data.approvalLimitRules;
@@ -303,9 +312,13 @@ export const expenseApi = {
   getPettyCashAdvanceProviders: () => call(() => api.get("/expense/petty-cash/advance-providers")),
   getMyPettyCashRequests: () => call(() => api.get("/expense/petty-cash/requests")),
   createPettyCashRequest: (payload) => call(() => api.post("/expense/petty-cash/requests", payload)),
+  updatePettyCashRequest: (id, payload) => call(() => api.put(`/expense/petty-cash/requests/${id}`, payload)),
+  deletePettyCashRequest: (id) => call(() => api.delete(`/expense/petty-cash/requests/${id}`)),
   acceptPettyCashRequest: (id) => call(() => api.post(`/expense/petty-cash/requests/${id}/accept`)),
   getMyPettyCashReturnRequests: () => call(() => api.get("/expense/petty-cash/return-requests")),
   createPettyCashReturnRequest: (payload) => call(() => api.post("/expense/petty-cash/return-requests", payload)),
+  updatePettyCashReturnRequest: (id, payload) => call(() => api.put(`/expense/petty-cash/return-requests/${id}`, payload)),
+  deletePettyCashReturnRequest: (id) => call(() => api.delete(`/expense/petty-cash/return-requests/${id}`)),
 
   /** Team Lead Petty Cash Advance & Return approvals (mobile Other Approvals). */
   getTeamLeadPettyCashRequests: (status = "PENDING") =>

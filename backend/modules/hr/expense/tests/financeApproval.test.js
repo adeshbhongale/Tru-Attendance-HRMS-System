@@ -76,6 +76,16 @@ test.before(async () => {
     next();
   });
   app.use('/api/expense', require('../routes'));
+
+  // Disable past-date window in test policies so sequential fixture dates (nextDate) never expire on future dates
+  const ExpensePolicy = require('../models/ExpensePolicy');
+  const { ensureExpenseMasters } = require('../services/seedExpenseMasters');
+  await ensureExpenseMasters(companyId);
+  await ensureExpenseMasters(otherCompanyId);
+  await ExpensePolicy.updateMany(
+    { companyId: { $in: [companyId, otherCompanyId] } },
+    { $set: { 'claimRules.normalClaimMaxPastDays': null } }
+  );
 });
 
 test.after(async () => {
@@ -257,7 +267,21 @@ it('B4. CFO approves -> Accounts pending -> Accounts approves (Step 1) -> Accoun
 // ── C. Full Payment: CFO rejects ────────────────────────────────────────────
 let fpClaimId;
 it('C1. Full Payment claim: RM approves -> CFO; full payment not approved yet', async () => {
-  const c = await submit('emp', { expenseType: 'OTHER', otherSubType: 'NORMAL', materialName: undefined, barcodeNumber: undefined, quantity: undefined, requestedAmount: 3000, fullPayment: { requested: true, reason: 'Client asked for urgent work' } });
+  const c = await submit('emp', {
+    claimMode: 'LODGING',
+    lodgingType: 'LODGING',
+    stayType: 'IN_HOTEL',
+    fromDate: '2026-10-01',
+    toDate: '2026-10-02',
+    claimDate: undefined,
+    expenseType: 'LODGING',
+    materialName: undefined,
+    barcodeNumber: undefined,
+    quantity: undefined,
+    requestedAmount: 8000,
+    serviceReports: [receipt('sr.jpg')],
+    fullPayment: { requested: true, reason: 'Client asked for urgent work' },
+  });
   fpClaimId = c._id;
   let db = await load(fpClaimId);
   assert.equal(db.status, 'APPROVAL_PENDING');
@@ -824,11 +848,11 @@ it('O1. Pay Limit Set or Not applies only to selected claim types; CFO Approval 
     });
 });
 
-it('P. Edit lock after 1st applicable approval (Reporting Manager or Direct-to-Accounts)', async () => {
+it('P. Edit & Delete lock after 1st applicable approval (Reporting Manager or Direct-to-Accounts)', async () => {
   const access = require('../services/expenseAccess');
   const reqEmp = { user: { _id: ids.emp, companyId: ids.company, role: 'employee' } };
 
-  // 1. Claim requiring Reporting Manager (1st) approval -> editable while managerApproval.status === 'PENDING'
+  // 1. Claim requiring Reporting Manager (1st) approval -> editable & deletable while managerApproval.status === 'PENDING'
   const rmPendingClaim = {
     companyId: ids.company,
     submittedBy: ids.emp,
@@ -837,16 +861,18 @@ it('P. Edit lock after 1st applicable approval (Reporting Manager or Direct-to-A
     financeApproval: { status: 'NOT_REQUIRED' },
   };
   assert.equal(access.claimPermissions(reqEmp, rmPendingClaim).canEdit, true, 'Editable before RM approves');
+  assert.equal(access.claimPermissions(reqEmp, rmPendingClaim).canDelete, true, 'Deletable before RM approves');
 
-  // 2. Once RM approves and claim moves to CFO (2nd approval) -> NOT editable
+  // 2. Once RM approves and claim moves to CFO (2nd approval) -> NOT editable & NOT deletable
   const cfoPendingClaim = {
     ...rmPendingClaim,
     managerApproval: { kind: 'OTHER_EXPENSE', status: 'APPROVED', approver: ids.rm, decidedAt: new Date() },
     financeApproval: { status: 'PENDING', approver: ids.cfo },
   };
   assert.equal(access.claimPermissions(reqEmp, cfoPendingClaim).canEdit, false, 'Not editable after RM approves (awaiting CFO)');
+  assert.equal(access.claimPermissions(reqEmp, cfoPendingClaim).canDelete, false, 'Not deletable after RM approves (awaiting CFO)');
 
-  // 3. Once RM approves and claim moves to Accounts (SUBMITTED) -> NOT editable
+  // 3. Once RM approves and claim moves to Accounts (SUBMITTED) -> NOT editable & NOT deletable
   const rmApprovedSubmittedClaim = {
     ...rmPendingClaim,
     status: 'SUBMITTED',
@@ -854,8 +880,9 @@ it('P. Edit lock after 1st applicable approval (Reporting Manager or Direct-to-A
     financeApproval: { status: 'NOT_REQUIRED' },
   };
   assert.equal(access.claimPermissions(reqEmp, rmApprovedSubmittedClaim).canEdit, false, 'Not editable after RM approves (at Accounts)');
+  assert.equal(access.claimPermissions(reqEmp, rmApprovedSubmittedClaim).canDelete, false, 'Not deletable after RM approves (at Accounts)');
 
-  // 4. Direct-to-Accounts claim (no RM approval required) -> editable while at SUBMITTED (before Accounts approves)
+  // 4. Direct-to-Accounts claim (no RM approval required) -> editable & deletable while at SUBMITTED (before Accounts approves)
   const directAccountsClaim = {
     companyId: ids.company,
     submittedBy: ids.emp,
@@ -865,8 +892,9 @@ it('P. Edit lock after 1st applicable approval (Reporting Manager or Direct-to-A
     accountsApproval: { status: 'PENDING' },
   };
   assert.equal(access.claimPermissions(reqEmp, directAccountsClaim).canEdit, true, 'Editable when routed directly to Accounts before Accounts approves');
+  assert.equal(access.claimPermissions(reqEmp, directAccountsClaim).canDelete, true, 'Deletable when routed directly to Accounts before Accounts approves');
 
-  // 5. Direct-to-Accounts claim after Accounts Step 1 approves -> NOT editable
+  // 5. Direct-to-Accounts claim after Accounts Step 1 approves -> NOT editable & NOT deletable
   const accountsApprovedClaim = {
     ...directAccountsClaim,
     status: 'ACCOUNTS_APPROVED',
@@ -874,6 +902,7 @@ it('P. Edit lock after 1st applicable approval (Reporting Manager or Direct-to-A
     accountsApproval: { status: 'APPROVED', approvedAt: new Date() },
   };
   assert.equal(access.claimPermissions(reqEmp, accountsApprovedClaim).canEdit, false, 'Not editable after Accounts Step 1 approves');
+  assert.equal(access.claimPermissions(reqEmp, accountsApprovedClaim).canDelete, false, 'Not deletable after Accounts Step 1 approves');
 });
 
 it('Q. Submitting Travel Mode Entitlement with All Levels (levelNumber: 0) connects to each level without creating a separate level 0 row', async () => {

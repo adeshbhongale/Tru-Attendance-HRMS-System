@@ -2,6 +2,7 @@ const notificationService = require('../../../../services/notificationService');
 const Notification = require('../../../../models/Notification');
 const EmployeeNotification = require('../../../../models/EmployeeNotification');
 const finance = require('./financeApprovalService');
+const approvers = require('./approverService');
 const { formatINR } = require('./claimRules');
 
 /**
@@ -86,11 +87,12 @@ async function notifyFinanceApprovalRequested(req, claim) {
     const recipient = idOf(fin.approver);
     if (!recipient) return;
     const kind = claimKindLabel(claim);
+    const firstRoleLabel = approvers.getApproverRoleLabel(claim.managerApproval?.approverRole);
     await send({
       recipient,
       title: 'Expense Claim CFO Approval Request 📋',
-      description: `${kind} claim ${claim.claimNumber || ''} of ${formatINR(claim.grandRequested || 0)} by ${employeeName(claim)} was approved by ${req.user?.name || 'the Reporting Manager'} (1st approval) and is awaiting your approval as CFO / Finance Head.`,
-      templateDescription: 'Sent automatically to the CFO / Finance Head when a Full Payment / Stock Purchase claim is approved by the Reporting Manager and awaits the 2nd approval.',
+      description: `${kind} claim ${claim.claimNumber || ''} of ${formatINR(claim.grandRequested || 0)} by ${employeeName(claim)} was approved by ${req.user?.name || `the ${firstRoleLabel}`} (${firstRoleLabel} - 1st approval) and is awaiting your approval as CFO / Finance Head.`,
+      templateDescription: 'Sent automatically to the CFO / Finance Head when a Full Payment / Stock Purchase claim is approved at 1st approval and awaits CFO approval.',
       claim,
       stage: 'FINANCE',
       io: req.app?.get?.('io') || null,

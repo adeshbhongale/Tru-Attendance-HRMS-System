@@ -1,13 +1,23 @@
 const mongoose = require('mongoose');
 const ExpenseFinanceHead = require('../models/ExpenseFinanceHead');
 const User = require('../../../../models/User');
-const { ACTIVE_USER_EXCLUDED, normalizeClaimTypeCode, resolveCfoApprovalConfig } = require('./claimRules');
+const leadershipService = require('../../../../services/companyLeadershipService');
+const {
+  ACTIVE_USER_EXCLUDED,
+  normalizeClaimTypeCode,
+  resolveCfoApprovalConfig,
+  VP_ONLY_FULL_PAYMENT_TYPES,
+  extractClaimTypeCodes,
+} = require('./claimRules');
 
 /**
- * 2nd approval stage (CFO / Finance Head) for claims configured to require CFO approval
- * (by default Full Payment and Stock Purchase claims, or any claim types selected by Admin).
- * Flow: Reporting Manager (1st approval) -> CFO / Finance Head (2nd approval) -> Accounts Admin.
- * The Finance Head is configured strictly per company on the Expense Management page.
+ * 2nd approval stage (CFO / Finance Head) for claims requiring CFO approval:
+ * - Accommodation / Lodging Full Payment -> Departmental VP (1st) -> CFO (2nd) -> Accounts
+ * - Combined Full Payment (with Lodging / Stock Purchase / Other) -> Departmental VP (1st) -> CFO (2nd) -> Accounts
+ * - Stock Item Purchase -> Departmental VP (1st) -> CFO (2nd) -> Accounts
+ * - Standalone Food / Travel / Local Conveyance Full Payment -> Departmental VP ONLY (NO CFO)
+ * - Other Claims beyond limit (no Full Payment) -> Reporting Manager ONLY (NO CFO)
+ * The CFO is configured strictly per company in Office Setup (Admin Console -> VP / CFO / CEO).
  */
 
 const isStockPurchaseClaim = (claim) => {
@@ -21,38 +31,13 @@ const isStockPurchaseClaim = (claim) => {
 };
 
 /**
- * Extract all normalized claim/entry type codes present on a claim.
- */
-const extractClaimTypeCodes = (claim) => {
-  if (!claim) return [];
-  const codes = new Set();
-  const add = (t, sub) => {
-    const c = normalizeClaimTypeCode(t, sub);
-    if (c && c !== 'COMBINE' && c !== 'COMBINED') codes.add(c);
-  };
-  add(claim.claimType, claim.otherSubType);
-  add(claim.expenseType, claim.otherSubType);
-  if (String(claim.claimMode || '').toUpperCase() === 'LODGING') {
-    codes.add('LODGING');
-    if (claim.includeFood) codes.add('FOOD');
-  }
-  if (Array.isArray(claim.entries)) {
-    claim.entries.forEach((e) => e && add(e.expenseType || e.claimType, e.otherSubType));
-  }
-  if (Array.isArray(claim.employeeClaims)) {
-    claim.employeeClaims.forEach((ec) => {
-      if (Array.isArray(ec?.items)) {
-        ec.items.forEach((it) => it && add(it.expenseType || it.claimType, it.otherSubType));
-      }
-    });
-  }
-  return [...codes];
-};
-
-/**
- * Check whether a claim requires CFO / Finance Head 2nd approval based on dynamic configuration.
- * Only claims selected in `cfoApprovalConfig` (Full Payment if `applyOnFullPayment` is true,
- * and claim types in `applicableClaimTypes`) require CFO 2nd approval.
+ * Check whether a claim requires CFO / Finance Head 2nd approval based on authority rules
+ * and dynamic configuration:
+ * - Standalone Food / Travel / Local Conveyance Full Payment -> Departmental VP ONLY (NO CFO,
+ *   unless Admin explicitly added that type to `applicableClaimTypes`).
+ * - Lodging / Stock Purchase / Other / Combined Full Payment -> Departmental VP + CFO.
+ * - Stock Item Purchase (non-Full-Payment) -> Departmental VP + CFO.
+ * - Other Claims beyond limit (non-Full-Payment) -> Reporting Manager ONLY (NO CFO).
  */
 const needsFinanceApproval = (claim, options = {}) => {
   if (!claim) return false;
@@ -64,7 +49,16 @@ const needsFinanceApproval = (claim, options = {}) => {
   const cfoCfg = resolveCfoApprovalConfig(claim, options);
   if (cfoCfg.enabled === false) return false;
 
+  const cfoTypes = new Set(
+    (cfoCfg.applicableClaimTypes || []).map((t) => normalizeClaimTypeCode(t)).filter(Boolean)
+  );
+  const claimCodes = extractClaimTypeCodes(claim);
+
   if (Boolean(claim?.fullPayment?.requested || claim?.requestFullPayment)) {
+    const isVpOnlyFp = claimCodes.length > 0 && claimCodes.every((code) => VP_ONLY_FULL_PAYMENT_TYPES.has(code));
+    if (isVpOnlyFp) {
+      return claimCodes.some((code) => cfoTypes.has(code));
+    }
     return cfoCfg.applyOnFullPayment !== false;
   }
 
@@ -80,12 +74,8 @@ const needsFinanceApproval = (claim, options = {}) => {
     return false;
   }
 
-  const cfoTypes = new Set(
-    (cfoCfg.applicableClaimTypes || []).map((t) => normalizeClaimTypeCode(t)).filter(Boolean)
-  );
   if (cfoTypes.size === 0) return false;
 
-  const claimCodes = extractClaimTypeCodes(claim);
   return claimCodes.some((code) => cfoTypes.has(code));
 };
 
@@ -112,18 +102,35 @@ const belongsToCompany = (emp, companyId) => {
   return Boolean(empComp && String(empComp) === String(cid));
 };
 
-/** Configured Finance Head record of the company (populated employee), or null. */
+/** Configured Finance Head / CFO record of the company (Office Setup CFO is authoritative). */
 async function getFinanceHeadRecord(companyId) {
   const cid = toObjectIdOrNull(companyId);
   if (!cid) return null;
-  const rec = await ExpenseFinanceHead.findOne({ companyId: cid })
-    .populate('employee', 'name employeeIdCode department designation email status companyId company')
-    .lean();
+  const [leadership, rec] = await Promise.all([
+    leadershipService.getCompanyLeadership(cid).catch(() => null),
+    ExpenseFinanceHead.findOne({ companyId: cid })
+      .populate('employee', 'name employeeIdCode department designation email status companyId company')
+      .lean(),
+  ]);
+
+  if (leadership && leadership.configured) {
+    if (!leadership.cfo) return null;
+    return {
+      ...(rec || {}),
+      companyId: cid,
+      company: cid,
+      employee: leadership.cfo,
+      employeeName: leadership.cfo.name || '',
+      updatedAt: leadership.updatedAt || rec?.updatedAt || null,
+      updatedByName: leadership.updatedByName || rec?.updatedByName || '',
+    };
+  }
+
   if (!rec || !rec.employee || !belongsToCompany(rec.employee, cid)) return null;
   return rec;
 }
 
-/** Active Finance Head user of the company, or null when not configured / inactive. */
+/** Active Finance Head / CFO user of the company, or null when not configured / inactive. */
 async function getFinanceHead(companyId) {
   const rec = await getFinanceHeadRecord(companyId);
   const emp = rec?.employee;
@@ -132,12 +139,13 @@ async function getFinanceHead(companyId) {
   return emp;
 }
 
-/** Is this user the Finance Head of the given company? (Strictly company-wise) */
+/** Is this user the CFO / Finance Head of the given company? (Office Setup CFO is authoritative) */
 async function isFinanceHeadUser(userId, companyId) {
   const uid = toObjectIdOrNull(userId);
   const cid = toObjectIdOrNull(companyId);
   if (!uid || !cid) return false;
-  return Boolean(await ExpenseFinanceHead.exists({ companyId: cid, employee: uid }));
+  const head = await getFinanceHead(cid);
+  return Boolean(head && String(head._id) === String(uid));
 }
 
 /** Active employee of the company that can be selected as Finance Head. */

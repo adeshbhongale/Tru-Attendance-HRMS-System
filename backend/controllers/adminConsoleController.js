@@ -1609,3 +1609,136 @@ exports.getAllEmployeesAcrossCompanies = async (req, res) => {
   }
 };
 
+// --- EXECUTIVE LEADERSHIP (VP, CFO, CEO) ---
+const CompanyExecutiveConfig = require('../models/CompanyExecutiveConfig');
+const leadershipService = require('../services/companyLeadershipService');
+
+// @desc    Get authoritative company CEO, CFO, Default VP, and Departmental VPs
+// @route   GET /api/admin/console/leadership
+// @access  Private (Authenticated users of company; Super Admin may pass companyId)
+exports.getCompanyLeadership = async (req, res) => {
+  try {
+    let companyId = resolveTenantCompanyId(req);
+    if (!companyId && isSuperAdminUser(req)) {
+      const firstComp = await Company.findOne({ status: { $nin: ['SUSPENDED', 'INACTIVE', 'inactive'] } }).select('_id').lean();
+      if (firstComp) companyId = String(firstComp._id);
+    }
+    if (!companyId) {
+      return res.status(422).json({ success: false, message: 'Please select a company.' });
+    }
+    const data = await leadershipService.getCompanyLeadership(companyId);
+    res.json({
+      success: true,
+      companyId: String(companyId),
+      data,
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+// @desc    Save authoritative company CEO, CFO, Default VP, and Departmental VPs (used everywhere)
+// @route   PUT /api/admin/console/leadership
+// @access  Private (Super Admin / Company Admin)
+exports.updateCompanyLeadership = async (req, res) => {
+  try {
+    if (!canManageAdminConsole(req)) {
+      return res.status(403).json({ success: false, message: 'Only Super Admin or Company Admin can update executive leadership.' });
+    }
+    let companyId = resolveTenantCompanyId(req);
+    if (!companyId && isSuperAdminUser(req)) {
+      const firstComp = await Company.findOne({ status: { $nin: ['SUSPENDED', 'INACTIVE', 'inactive'] } }).select('_id').lean();
+      if (firstComp) companyId = String(firstComp._id);
+    }
+    const cid = leadershipService.toOid(companyId);
+    if (!cid) {
+      return res.status(422).json({ success: false, message: 'Please select a company.' });
+    }
+
+    const body = req.body || {};
+
+    let ceoUser = null;
+    if (body.ceoId || body.ceo) {
+      ceoUser = await leadershipService.findSelectableExecutive(cid, body.ceoId || body.ceo);
+      if (!ceoUser) {
+        return res.status(422).json({ success: false, message: 'Selected CEO is not an active employee of this company.' });
+      }
+    }
+
+    let cfoUser = null;
+    if (body.cfoId || body.cfo) {
+      cfoUser = await leadershipService.findSelectableExecutive(cid, body.cfoId || body.cfo);
+      if (!cfoUser) {
+        return res.status(422).json({ success: false, message: 'Selected CFO is not an active employee of this company.' });
+      }
+    }
+
+    let defaultVpUser = null;
+    if (body.defaultVpId || body.defaultVp) {
+      defaultVpUser = await leadershipService.findSelectableExecutive(cid, body.defaultVpId || body.defaultVp);
+      if (!defaultVpUser) {
+        return res.status(422).json({ success: false, message: 'Selected Default VP is not an active employee of this company.' });
+      }
+    }
+
+    const rawDeptVps = Array.isArray(body.departmentalVps) ? body.departmentalVps : [];
+    const departmentalVps = [];
+    const seenDepts = new Set();
+    for (const row of rawDeptVps) {
+      const vpId = row?.vpId || row?.vp?._id || row?.vp;
+      if (!vpId) continue;
+      let deptId = leadershipService.toOid(row?.departmentId);
+      let deptName = String(row?.departmentName || '').trim();
+      if (deptId) {
+        // eslint-disable-next-line no-await-in-loop
+        const deptDoc = await Department.findOne({ _id: deptId, companyId: cid }).select('name').lean();
+        if (deptDoc) deptName = deptDoc.name;
+      }
+      if (!deptName) continue;
+      const deptKey = deptName.toLowerCase();
+      if (seenDepts.has(deptKey)) continue;
+      // eslint-disable-next-line no-await-in-loop
+      const vpUser = await leadershipService.findSelectableExecutive(cid, vpId);
+      if (!vpUser) {
+        return res.status(422).json({ success: false, message: `Selected VP for ${deptName} is not an active employee of this company.` });
+      }
+      seenDepts.add(deptKey);
+      departmentalVps.push({
+        departmentId: deptId || null,
+        departmentName: deptName,
+        vp: vpUser._id,
+      });
+    }
+
+    await CompanyExecutiveConfig.findOneAndUpdate(
+      { companyId: cid },
+      {
+        $set: {
+          companyId: cid,
+          company: cid,
+          ceo: ceoUser ? ceoUser._id : null,
+          cfo: cfoUser ? cfoUser._id : null,
+          defaultVp: defaultVpUser ? defaultVpUser._id : null,
+          departmentalVps,
+          updatedBy: req.user?._id || null,
+          updatedByName: req.user?.name || '',
+        },
+      },
+      { upsert: true, new: true, setDefaultsOnInsert: true }
+    );
+
+    // Keep ExpenseFinanceHead synced with the Office Setup CFO
+    await leadershipService.syncFinanceHeadFromCfo(cid, cfoUser, req.user);
+
+    const updated = await leadershipService.getCompanyLeadership(cid);
+    res.json({
+      success: true,
+      message: 'Executive leadership (VP, CFO, CEO) updated successfully',
+      companyId: String(cid),
+      data: updated,
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+};
+

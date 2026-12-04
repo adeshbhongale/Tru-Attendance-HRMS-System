@@ -53,13 +53,119 @@ const DEFAULT_FULL_PAYMENT_RULES = { enabled: true, approvalRequired: true, proo
 const DEFAULT_PAY_LIMIT_CONFIG = { enabled: true, applicableClaimTypes: ['OTHER'] };
 const DEFAULT_CFO_APPROVAL_CONFIG = { enabled: true, applyOnFullPayment: true, applicableClaimTypes: ['STOCK_PURCHASE'] };
 
+const VP_ONLY_FULL_PAYMENT_TYPES = new Set(['FOOD', 'TRAVEL', 'CONVEYANCE']);
+
 function normalizeClaimTypeCode(t, sub = '') {
   const u = String(t || '').trim().toUpperCase();
   const s = String(sub || '').trim().toUpperCase();
   if (!u) return '';
   if (u === 'OTHER' && s === 'PURCHASE') return 'STOCK_PURCHASE';
-  if (u === 'OTHER_EXPENSE') return 'OTHER';
+  if (u === 'OTHER_EXPENSE' || u === 'MISC' || u === 'MISCELLANEOUS') return 'OTHER';
+  if (u === 'LOCAL_CONVEYANCE' || u === 'LOCAL_TRAVEL' || u === 'PETROL') return 'CONVEYANCE';
+  if (u === 'LODGING_EXPENSE' || u === 'ACCOMMODATION' || u === 'STAY' || u === 'HOTEL') return 'LODGING';
+  if (u === 'MEAL' || u === 'DA' || u === 'DAILY_ALLOWANCE') return 'FOOD';
+  if (u === 'STOCK' || u === 'PURCHASE') return 'STOCK_PURCHASE';
   return u;
+}
+
+/**
+ * Extract all normalized expense type codes present on a claim or normalized input.
+ * Excludes generic container codes ('COMBINE', 'COMBINED').
+ */
+function extractClaimTypeCodes(src = {}) {
+  if (!src) return [];
+  const codes = new Set();
+  const add = (t, sub) => {
+    const c = normalizeClaimTypeCode(t, sub);
+    if (c && c !== 'COMBINE' && c !== 'COMBINED') codes.add(c);
+  };
+  if (String(src.claimMode || '').toUpperCase() === 'LODGING') {
+    codes.add('LODGING');
+    if (src.includeFood || (Array.isArray(src.foodEntries) && src.foodEntries.length > 0)) {
+      codes.add('FOOD');
+    }
+  }
+  const entries = Array.isArray(src.entries) ? src.entries : [];
+  if (entries.length > 0) {
+    entries.forEach((e) => e && add(e.expenseType || e.claimType, e.otherSubType));
+  }
+  if (Array.isArray(src.employeeClaims)) {
+    src.employeeClaims.forEach((ec) => {
+      if (Array.isArray(ec?.items)) {
+        ec.items.forEach((it) => it && add(it.expenseType || it.claimType, it.otherSubType));
+      }
+    });
+  }
+  if (codes.size === 0) {
+    add(src.claimType, src.otherSubType);
+    add(src.expenseType, src.otherSubType);
+  }
+  return [...codes];
+}
+
+/**
+ * True when a Full Payment claim contains ONLY Food / Travel / Local Conveyance entries
+ * (not combined with Lodging, Stock Purchase, Other, or any other claim type).
+ * Rule: standalone Food / Travel / Local Conveyance Full Payment -> Departmental VP only (NO CFO);
+ * combined with Lodging / Stock Purchase / Other -> Departmental VP + CFO.
+ */
+function isVpOnlyFullPaymentClaim(src = {}) {
+  if (!Boolean(src?.fullPayment?.requested || src?.requestFullPayment)) return false;
+  const codes = extractClaimTypeCodes(src);
+  return codes.length > 0 && codes.every((c) => VP_ONLY_FULL_PAYMENT_TYPES.has(c));
+}
+
+/**
+ * Single authoritative approving-authority resolver for expense claims:
+ * - Accommodation / Lodging Full Payment              -> Departmental VP + CFO
+ * - Food / Travel / Local Conveyance Full Payment     -> Departmental VP only (NO CFO)
+ * - Combined Full Payment (with Lodging/Stock/Other)  -> Departmental VP + CFO
+ * - Stock Item Purchase (with or without Full Pay)    -> Departmental VP + CFO
+ * - Other Claims beyond direct payment limit          -> Reporting Manager only
+ */
+function resolveApprovalAuthority(src = {}, options = {}) {
+  const kind = approvalKindFor(src, options);
+  const claimCodes = extractClaimTypeCodes(src);
+  if (kind === 'NONE') {
+    return {
+      kind: 'NONE',
+      firstApproverType: 'NONE',
+      requiresCfo: false,
+      claimCodes,
+      isVpOnlyFullPayment: false,
+    };
+  }
+
+  const cfoCfg = resolveCfoApprovalConfig(src, options);
+  const cfoTypes = new Set(
+    cfoCfg.enabled !== false
+      ? (cfoCfg.applicableClaimTypes || []).map((t) => normalizeClaimTypeCode(t)).filter(Boolean)
+      : []
+  );
+
+  if (kind === 'FULL_PAYMENT') {
+    const vpOnlyFp = claimCodes.length > 0 && claimCodes.every((c) => VP_ONLY_FULL_PAYMENT_TYPES.has(c));
+    const requiresCfo = cfoCfg.enabled !== false
+      && (!vpOnlyFp ? cfoCfg.applyOnFullPayment !== false : claimCodes.some((c) => cfoTypes.has(c)));
+    return {
+      kind: 'FULL_PAYMENT',
+      firstApproverType: 'DEPARTMENTAL_VP',
+      requiresCfo,
+      claimCodes,
+      isVpOnlyFullPayment: vpOnlyFp,
+    };
+  }
+
+  // kind === 'OTHER_EXPENSE' (non-Full-Payment)
+  const hasStockPurchase = claimCodes.includes('STOCK_PURCHASE');
+  const requiresCfo = cfoCfg.enabled !== false && claimCodes.some((c) => cfoTypes.has(c));
+  return {
+    kind: 'OTHER_EXPENSE',
+    firstApproverType: hasStockPurchase ? 'DEPARTMENTAL_VP' : 'REPORTING_MANAGER',
+    requiresCfo,
+    claimCodes,
+    isVpOnlyFullPayment: false,
+  };
 }
 
 function resolvePayLimitConfig(src = {}, options = {}) {
@@ -139,6 +245,9 @@ const MAX_TEXT = { customerName: 150, destinationCity: 100, fullPaymentReason: 5
 
 // Lodging Stay Type (employee-selected on every new lodging claim)
 const STAY_TYPES = ['IN_HOTEL', 'WITH_RELATIVE'];
+// Lodging Form Type: 'LODGING' (standard stay) or 'DAY_ALLOWANCE' (single day, 50% of 1-day limit)
+const LODGING_TYPES = ['LODGING', 'DAY_ALLOWANCE'];
+const DAY_ALLOWANCE_PERCENT = 50;
 
 /**
  * Strictly parse a relative-stay percentage (0-100 inclusive, max 2 decimals).
@@ -156,6 +265,12 @@ function parseRelativeStayPercent(value) {
 /** Configured relative-stay percentage of the policy, or null when missing / invalid. */
 function resolveRelativeStayPercent(policy) {
   return parseRelativeStayPercent(policy?.relativeStayPercent);
+}
+
+/** Configured Day Allowance percentage of the policy (defaults to 50% when unset). */
+function resolveDayAllowancePercent(policy) {
+  const parsed = parseRelativeStayPercent(policy?.dayAllowancePercent);
+  return parsed !== null ? parsed : DAY_ALLOWANCE_PERCENT;
 }
 
 const formatINR = (n) => `₹${Number(n || 0).toLocaleString('en-IN', { maximumFractionDigits: 2 })}`;
@@ -186,6 +301,34 @@ function applyRelativeStayPercent(result, percent) {
     ruleCode: `${result.ruleCode}_RELATIVE_${percent}_PCT`,
     ruleDescription: `${result.ruleDescription} -> Stay at relative: ${percent}% of entitlement`,
     formula: `${result.formula}. Stay at relative: ${percent}% × ${formatINR(base)} = ${formatINR(totalPolicyLimit)}`,
+  };
+}
+
+/**
+ * Apply the Day Allowance percentage (50%) ONCE to an already-computed 1-day lodging budget.
+ * Per-employee limits are scaled and the last one absorbs paise rounding so they still add up.
+ */
+function applyDayAllowancePercent(result, percent = DAY_ALLOWANCE_PERCENT) {
+  const base = result.totalPolicyLimit;
+  const totalPolicyLimit = round2(base * (percent / 100));
+  const n = result.effectiveLimits.length;
+  let acc = 0;
+  const effectiveLimits = result.effectiveLimits.map((lim, i) => {
+    if (i === n - 1) return Math.max(0, round2(totalPolicyLimit - acc));
+    const v = round2(lim * (percent / 100));
+    acc = round2(acc + v);
+    return v;
+  });
+  return {
+    ...result,
+    totalPolicyLimit,
+    effectiveLimits,
+    baseTotalPolicyLimit: base,
+    baseEffectiveLimits: result.effectiveLimits,
+    dayAllowancePercent: percent,
+    ruleCode: `${result.ruleCode}_DAY_ALLOWANCE_${percent}_PCT`,
+    ruleDescription: `${result.ruleDescription} -> Day Allowance: ${percent}% of 1-day lodging entitlement`,
+    formula: `Day Allowance (1 day): ${percent}% × ${formatINR(base)} = ${formatINR(totalPolicyLimit)}`,
   };
 }
 
@@ -453,10 +596,17 @@ function normalizeFoodSection(body, claimMode) {
 function normalizeInput(body = {}) {
   const claimMode = String(body.claimMode || '').toUpperCase();
   const fp = body.fullPayment || {};
-  // Lodging Stay Type. With Relative: the amount is the server-calculated entitlement, so any
+  // Lodging Form Type: 'LODGING' (default) or 'DAY_ALLOWANCE' (single day, 50% of 1-day lodging limit)
+  const rawLodgingType = claimMode === 'LODGING' ? toStr(body.lodgingType, 30).toUpperCase() : '';
+  const lodgingType = claimMode === 'LODGING' ? (rawLodgingType || 'LODGING') : '';
+  const isDayAllowance = claimMode === 'LODGING' && lodgingType === 'DAY_ALLOWANCE';
+  // Lodging Stay Type. Day Allowance always follows the IN_HOTEL rule (no Stay Type selection).
+  // With Relative: the amount is the server-calculated entitlement, so any
   // client amount, hotel bills and full-payment request are not applicable and are dropped.
-  const lodgingStayType = claimMode === 'LODGING' ? toStr(body.stayType, 30).toUpperCase() : '';
-  const isRelativeStay = lodgingStayType === 'WITH_RELATIVE';
+  const lodgingStayType = claimMode === 'LODGING'
+    ? (isDayAllowance ? 'IN_HOTEL' : toStr(body.stayType, 30).toUpperCase())
+    : '';
+  const isRelativeStay = !isDayAllowance && lodgingStayType === 'WITH_RELATIVE';
   const rawIds = Array.isArray(body.employeeIds) ? body.employeeIds : [];
   const employeeIds = [...new Set(rawIds.map((id) => toStr(id && typeof id === 'object' ? id._id : id, 50)).filter(Boolean))];
   const rawEntries = Array.isArray(body.entries) ? body.entries : (Array.isArray(body.items) ? body.items : []);
@@ -542,18 +692,23 @@ function normalizeInput(body = {}) {
   const finalServiceReports = directServiceReports.length > 0 ? directServiceReports : entryServiceReportsAll;
   const { includeFood, foodEntries } = normalizeFoodSection(body, claimMode);
 
+  const dayAllowanceDate = isDayAllowance
+    ? parseDateOnly(body.dayDate || body.fromDate || body.claimDate || body.toDate)
+    : null;
+
   return {
     claimMode,
+    lodgingType,
     // Each mode only ever sees its own date fields.
     claimDate: claimMode === 'NORMAL' ? parseDateOnly(body.claimDate) : null,
-    fromDate: claimMode === 'LODGING' ? parseDateOnly(body.fromDate) : null,
-    toDate: claimMode === 'LODGING' ? parseDateOnly(body.toDate) : null,
+    fromDate: claimMode === 'LODGING' ? (isDayAllowance ? dayAllowanceDate : parseDateOnly(body.fromDate)) : null,
+    toDate: claimMode === 'LODGING' ? (isDayAllowance ? dayAllowanceDate : parseDateOnly(body.toDate)) : null,
     // LODGING only. Kept as sent (upper-cased) so validation can reject unknown values.
     stayType: lodgingStayType,
     // LODGING only: Food section over the same (inclusive) date range
     includeFood,
     foodEntries,
-    rawDates: { claimDate: body.claimDate, fromDate: body.fromDate, toDate: body.toDate },
+    rawDates: { claimDate: body.claimDate, fromDate: body.fromDate, toDate: body.toDate, dayDate: body.dayDate },
     numberOfEmployees: body.numberOfEmployees === undefined ? employeeIds.length : Number(body.numberOfEmployees),
     employeeIds,
     customerName: toStr(body.customerName, 500),
@@ -574,7 +729,10 @@ function normalizeInput(body = {}) {
     },
     // Employee-selected approver (Management for full payment, Reporting Manager for OTHER expense)
     approverId: toStr(body.approverId && typeof body.approverId === 'object' ? body.approverId._id : body.approverId, 50),
-    clientRequestId: /^[A-Za-z0-9_-]{8,64}$/.test(String(body.clientRequestId || '')) ? String(body.clientRequestId) : null,
+    clientRequestId: (() => {
+      const rawReqId = String(body.clientRequestId || body.requestId || '').trim();
+      return /^[A-Za-z0-9_-]{8,64}$/.test(rawReqId) ? rawReqId : null;
+    })(),
   };
 }
 
@@ -707,7 +865,7 @@ const isValidFileUrl = (url) => /^https?:\/\/\S+$/i.test(url) || /^\/uploads\/\S
  * Field-level validation. Returns [{ field, code, message, required? }].
  * `required` errors are skipped for drafts so a half-filled form can be saved.
  */
-function validateClaimInput(input, { policyConfig, typeConfig, foodTypeConfig = null, today = todayDateOnly(), isDraft = false, user = null, isManagement = false, maxPastDaysNormal = null }) {
+function validateClaimInput(input, { policyConfig, typeConfig, foodTypeConfig = null, today = todayDateOnly(), isDraft = false, user = null, isManagement = undefined, maxPastDaysNormal = null }) {
   const errors = [];
   const add = (field, code, message, required = false) => errors.push({ field, code, message, required });
   const { claimRules, receiptRules, fullPaymentRules } = policyConfig;
@@ -731,34 +889,46 @@ function validateClaimInput(input, { policyConfig, typeConfig, foodTypeConfig = 
     }
   }
   if (input.claimMode === 'LODGING') {
-    if (!input.fromDate) {
-      if (input.rawDates?.fromDate) add('fromDate', 'INVALID_DATE', 'Please select a valid From Date.');
-      else add('fromDate', 'FROM_DATE_REQUIRED', 'Please select the From Date.', true);
+    if (input.lodgingType && !LODGING_TYPES.includes(input.lodgingType)) {
+      add('lodgingType', 'LODGING_TYPE_INVALID', 'Lodging Type must be either Day Allowance or Lodging Claim.');
     }
-    if (!input.toDate) {
-      if (input.rawDates?.toDate) add('toDate', 'INVALID_DATE', 'Please select a valid To Date.');
-      else add('toDate', 'TO_DATE_REQUIRED', 'Please select the To Date.', true);
-    }
-    if (input.fromDate && input.toDate) {
-      if (input.toDate < input.fromDate) {
-        add('toDate', 'INVALID_DATE_RANGE', 'To Date cannot be earlier than From Date.');
-      } else if (nightsBetween(input.fromDate, input.toDate) < 1) {
-        add('toDate', 'INVALID_DATE_RANGE', 'From Date and To Date cannot be the same date. Please select a To Date after From Date.');
-      } else {
-        const nights = nightsBetween(input.fromDate, input.toDate);
-        if (claimRules.maxLodgingNights > 0 && nights > claimRules.maxLodgingNights) {
-          add('toDate', 'INVALID_DATE_RANGE', `A single lodging claim can cover at most ${claimRules.maxLodgingNights} nights.`);
-        }
+    if (input.lodgingType === 'DAY_ALLOWANCE') {
+      if (!input.fromDate) {
+        if (input.rawDates?.dayDate || input.rawDates?.fromDate) add('fromDate', 'INVALID_DATE', 'Please select a valid Date.');
+        else add('fromDate', 'FROM_DATE_REQUIRED', 'Please select the Date for Day Allowance.', true);
+      } else if (!claimRules.allowFutureDates && input.fromDate > today) {
+        add('fromDate', 'FUTURE_DATE', 'Date cannot be in the future.');
       }
-      if (!claimRules.allowFutureDates && (input.fromDate > today || input.toDate > today)) {
-        if (input.fromDate > today) add('fromDate', 'FUTURE_DATE', 'From Date cannot be in the future.');
-        if (input.toDate > today) add('toDate', 'FUTURE_DATE', 'To Date cannot be in the future.');
+    } else {
+      if (!input.fromDate) {
+        if (input.rawDates?.fromDate) add('fromDate', 'INVALID_DATE', 'Please select a valid From Date.');
+        else add('fromDate', 'FROM_DATE_REQUIRED', 'Please select the From Date.', true);
+      }
+      if (!input.toDate) {
+        if (input.rawDates?.toDate) add('toDate', 'INVALID_DATE', 'Please select a valid To Date.');
+        else add('toDate', 'TO_DATE_REQUIRED', 'Please select the To Date.', true);
+      }
+      if (input.fromDate && input.toDate) {
+        if (input.toDate < input.fromDate) {
+          add('toDate', 'INVALID_DATE_RANGE', 'To Date cannot be earlier than From Date.');
+        } else if (nightsBetween(input.fromDate, input.toDate) < 1) {
+          add('toDate', 'INVALID_DATE_RANGE', 'From Date and To Date cannot be the same date. Please select a To Date after From Date.');
+        } else {
+          const nights = nightsBetween(input.fromDate, input.toDate);
+          if (claimRules.maxLodgingNights > 0 && nights > claimRules.maxLodgingNights) {
+            add('toDate', 'INVALID_DATE_RANGE', `A single lodging claim can cover at most ${claimRules.maxLodgingNights} nights.`);
+          }
+        }
+        if (!claimRules.allowFutureDates && (input.fromDate > today || input.toDate > today)) {
+          if (input.fromDate > today) add('fromDate', 'FUTURE_DATE', 'From Date cannot be in the future.');
+          if (input.toDate > today) add('toDate', 'FUTURE_DATE', 'To Date cannot be in the future.');
+        }
       }
     }
   }
 
-  // Stay Type (LODGING only): must be explicitly chosen by the employee (no default)
-  if (input.claimMode === 'LODGING') {
+  // Stay Type (standard LODGING only — Day Allowance always applies the IN_HOTEL rule)
+  if (input.claimMode === 'LODGING' && input.lodgingType !== 'DAY_ALLOWANCE') {
     if (!input.stayType) {
       add('stayType', 'STAY_TYPE_REQUIRED', 'Please select the Stay Type (In Hotel or At Relative).', true);
     } else if (!STAY_TYPES.includes(input.stayType)) {
@@ -881,6 +1051,9 @@ function validateClaimInput(input, { policyConfig, typeConfig, foodTypeConfig = 
       else if (f.requestedAmount < 0) add(`${p}requestedAmount`, 'AMOUNT_NEGATIVE', `${label}: amount cannot be negative.`);
       else if (f.requestedAmount === 0) add(`${p}requestedAmount`, 'AMOUNT_ZERO', `${label}: amount must be greater than zero.`, true);
       else if (f.requestedAmount > MAX_AMOUNT) add(`${p}requestedAmount`, 'AMOUNT_TOO_HIGH', `${label}: amount cannot exceed ${formatINR(MAX_AMOUNT)}.`);
+      if (!f.remark || !String(f.remark).trim()) {
+        add(`${p}remark`, 'FOOD_REMARK_REQUIRED', `Please enter the remark for ${label}.`, true);
+      }
       if ((f.receipts || []).length > maxPerEntry) add(`${p}receipts`, 'TOO_MANY_FILES', `${label}: you can attach a maximum of ${maxPerEntry} images per entry.`);
       checkFiles(f.receipts || [], `${p}receipts`);
     });
@@ -930,7 +1103,9 @@ function validateClaimInput(input, { policyConfig, typeConfig, foodTypeConfig = 
 
   // Approver: Management user (full payment) or Reporting Manager (OTHER / STOCK_PURCHASE expense)
   // For Management users, approval is not applicable; claims route directly to Accounts.
-  const isMgmt = Boolean(isManagement || (user && require('./expenseAccess').isManagementUser(user)));
+  const isMgmt = typeof isManagement === 'boolean'
+    ? isManagement
+    : Boolean(user && require('./expenseAccess').isManagementUser(user));
   const approvalKind = isMgmt ? 'NONE' : approvalKindFor(input, { policyConfig, user });
   if (approvalKind !== 'NONE') {
     if (!input.approverId) {
@@ -1001,18 +1176,20 @@ function computePayable(claim) {
  * After approval the claim moves to SUBMITTED; Accounts then marks it PAID or REJECTED.
  * Full payment amount only becomes payable once Management approves it.
  */
-function routeSubmission(claim, { now = new Date(), isManagement = false, user = null } = {}) {
+function routeSubmission(claim, { now = new Date(), isManagement = false, user = null, bypassManagement = null } = {}) {
   const fp = claim.fullPayment || {};
   // 2nd approval (CFO / Finance Head) starts fresh on every (re)submission; it is
-  // requested only after the Reporting Manager approves (see expenseApproval.controller).
+  // requested only after the 1st approval (see expenseApproval.controller).
   claim.financeApproval = {
     approver: null, approverName: '', status: 'NOT_REQUIRED', requestedAt: null, decidedAt: null, remarks: '',
   };
-  const isMgmt = Boolean(
-    isManagement ||
-    (user && require('./expenseAccess').isManagementUser(user)) ||
-    (claim.submittedBy && require('./expenseAccess').isManagementUser(claim.submittedBy))
-  );
+  const isMgmt = bypassManagement !== null && bypassManagement !== undefined
+    ? Boolean(bypassManagement)
+    : Boolean(
+      isManagement ||
+      (user && require('./expenseAccess').isManagementUser(user)) ||
+      (claim.submittedBy && require('./expenseAccess').isManagementUser(claim.submittedBy))
+    );
 
   if (isMgmt) {
     if (fp.requested) {
@@ -1044,7 +1221,7 @@ function routeSubmission(claim, { now = new Date(), isManagement = false, user =
     claim.approvalFlow = 'NONE';
     claim.paymentStatus = 'PENDING';
     claim.payableAmount = computePayable(claim);
-    claim.submittedAt = now;
+    if (!claim.submittedAt) claim.submittedAt = now;
     return claim;
   }
 
@@ -1069,7 +1246,7 @@ function routeSubmission(claim, { now = new Date(), isManagement = false, user =
       kind,
       approver: prev.approver || null,
       approverName: prev.approverName || '',
-      approverRole: kind === 'FULL_PAYMENT' ? 'MANAGEMENT' : 'REPORTING_MANAGER',
+      approverRole: prev.approverRole || (kind === 'FULL_PAYMENT' ? 'MANAGEMENT' : 'REPORTING_MANAGER'),
       status: 'PENDING',
       requestedAt: now,
       decidedAt: null,
@@ -1087,7 +1264,7 @@ function routeSubmission(claim, { now = new Date(), isManagement = false, user =
   claim.approvalFlow = 'NONE';
   claim.paymentStatus = 'PENDING';
   claim.payableAmount = computePayable(claim);
-  claim.submittedAt = now;
+  if (!claim.submittedAt) claim.submittedAt = now;
   return claim;
 }
 
@@ -1196,22 +1373,40 @@ async function evaluateBusinessRules({ companyId, input, typeConfig, employees, 
       }
     }
 
-    // Lodging overlap is about nights: a same-day (0-night, food-only) claim never overlaps a stay,
-    // and checkout day = next check-in day is not an overlap.
-    if (!isNormal && isLodgingType && !typeConfig.allowOverlap && nightsBetween(start, end) > 0) {
+    // Lodging overlap is about nights (or single-day Day Allowance): checkout day = next check-in day is not an overlap.
+    if (!isNormal && isLodgingType && !typeConfig.allowOverlap && input.lodgingType === 'DAY_ALLOWANCE' && start) {
       const existing = await ExpenseClaim.findOne({
         ...base,
         claimMode: 'LODGING',
         claimType: code,
         'employeeClaims.employee.employeeId': emp._id,
-        numberOfNights: { $gt: 0 },
-        fromDate: { $lt: end },
-        toDate: { $gt: start },
-      }).select('claimNumber fromDate toDate').lean();
+        $or: [
+          { lodgingType: 'DAY_ALLOWANCE', fromDate: start },
+          { numberOfNights: { $gt: 0 }, fromDate: { $lte: start }, toDate: { $gt: start } },
+        ],
+      }).select('claimNumber lodgingType fromDate toDate').lean();
       if (existing) {
-        add('fromDate', `${code}_OVERLAP`,
-          `${typeName} claim overlaps with an existing ${typeName.toLowerCase()} claim${who} from ${formatDate(existing.fromDate)} to ${formatDate(existing.toDate)}.`,
-          { claimNumber: existing.claimNumber });
+        const msg = existing.lodgingType === 'DAY_ALLOWANCE'
+          ? `Day Allowance has already been claimed${who} for ${formatDate(start)}.`
+          : `Day Allowance on ${formatDate(start)} overlaps with an existing ${typeName.toLowerCase()} claim${who} from ${formatDate(existing.fromDate)} to ${formatDate(existing.toDate)}.`;
+        add('fromDate', `${code}_OVERLAP`, msg, { claimNumber: existing.claimNumber });
+      }
+    } else if (!isNormal && isLodgingType && !typeConfig.allowOverlap && nightsBetween(start, end) > 0) {
+      const existing = await ExpenseClaim.findOne({
+        ...base,
+        claimMode: 'LODGING',
+        claimType: code,
+        'employeeClaims.employee.employeeId': emp._id,
+        $or: [
+          { numberOfNights: { $gt: 0 }, fromDate: { $lt: end }, toDate: { $gt: start } },
+          { lodgingType: 'DAY_ALLOWANCE', fromDate: { $gte: start, $lt: end } },
+        ],
+      }).select('claimNumber lodgingType fromDate toDate').lean();
+      if (existing) {
+        const msg = existing.lodgingType === 'DAY_ALLOWANCE'
+          ? `${typeName} claim overlaps with an existing Day Allowance claim${who} on ${formatDate(existing.fromDate)}.`
+          : `${typeName} claim overlaps with an existing ${typeName.toLowerCase()} claim${who} from ${formatDate(existing.fromDate)} to ${formatDate(existing.toDate)}.`;
+        add('fromDate', `${code}_OVERLAP`, msg, { claimNumber: existing.claimNumber });
       }
     }
   }
@@ -1437,8 +1632,8 @@ function travelItemFields(entry) {
   };
 }
 
-/** Apply the Level Entitlement of the selected mode / subtype to one employee's share. */
-function applyTravelToCalc(calc, entry, share, { travelEntitlements, levelNumber, gradeCode, destinationClass, totalEntryRequested, employeeCount = 1 }) {
+/** Apply the Level Entitlement (and daily KM cap for KM_RATE vehicles) of the selected mode / subtype to one employee's share. */
+function applyTravelToCalc(calc, entry, share, { travelEntitlements, levelNumber, gradeCode, destinationClass, totalEntryRequested, employeeCount = 1, policy = null, priorKmOnDate = 0, priorOtherClaimsKm = 0 }) {
   const hasFallbackTravel = Boolean(
     entry?.travelModeId || entry?.travelModeCode || entry?.travelSubtypeId || entry?.travelSubtypeCode
   );
@@ -1452,6 +1647,7 @@ function applyTravelToCalc(calc, entry, share, { travelEntitlements, levelNumber
     workflow: entry.travelWorkflow === 'KM_RATE' ? 'KM_RATE' : 'STANDARD',
     distanceKm: Number(entry.distanceKm || 0),
     ratePerKm: Number(entry.ratePerKm || 0),
+    maxKmPerDay: entry.maxKmPerDay,
     startKm: entry.startKm ?? null,
     endKm: entry.endKm ?? null,
   } : null);
@@ -1469,6 +1665,47 @@ function applyTravelToCalc(calc, entry, share, { travelEntitlements, levelNumber
   });
   const r = travelPolicy.applyTravelEntitlement(share, ent, { label, levelNumber });
   const totalKmAmt = round2(totalEntryRequested !== undefined ? totalEntryRequested : share);
+
+  // Daily KM cap for Own Vehicle (KM_RATE) — e.g. 150 km/day for 2-Wheeler / Bike
+  let kmCap = null;
+  if (t.workflow === 'KM_RATE' && Number(t.distanceKm) > 0) {
+    const resolvedMaxKm = t.maxKmPerDay !== undefined
+      ? (t.maxKmPerDay !== null && Number(t.maxKmPerDay) > 0 ? Number(t.maxKmPerDay) : null)
+      : travelPolicy.resolveTravelDailyKmLimit(
+        policy,
+        { code: t.modeCode, name: t.modeName },
+        { code: t.subtypeCode, name: t.subtypeName }
+      );
+    if (resolvedMaxKm > 0) {
+      const fullCap = travelPolicy.applyDailyKmCap({
+        distanceKm: t.distanceKm,
+        ratePerKm: t.ratePerKm,
+        requestedAmount: totalKmAmt,
+        maxKmPerDay: resolvedMaxKm,
+        priorKmOnDate,
+        priorOtherClaimsKm,
+        label: t.modeName || label,
+      });
+      if (fullCap.capped) {
+        const ratio = totalKmAmt > 0 ? (share / totalKmAmt) : (1 / Math.max(1, employeeCount));
+        kmCap = {
+          ...fullCap,
+          shareAllowed: employeeCount > 1 ? round2(fullCap.allowed * ratio) : fullCap.allowed,
+          sharePolicyLimit: employeeCount > 1 ? round2(fullCap.policyLimit * ratio) : fullCap.policyLimit,
+        };
+      }
+    }
+  }
+
+  let finalAllowed = r.allowed;
+  let finalExcess = r.excess;
+  let finalPolicyLimit = r.policyLimit;
+  let finalLimitText = r.limitText;
+  let finalStatus = r.status;
+  let finalExcessReason = r.excessReason;
+  let finalFormula = r.status === 'NOT_ENTITLED' ? 'Not entitled -> allowed 0' : (r.status === 'PARTIAL' || r.status === 'ENTITLED' ? 'MIN(claimed, entitlement)' : 'Actuals');
+  let finalRuleCode = `TRAVEL_${r.status}`;
+
   const kmText = t.workflow === 'KM_RATE'
     ? (employeeCount > 1
       ? ` (${t.distanceKm} km × ${formatINR(t.ratePerKm)}/km = ${formatINR(totalKmAmt)}, share ${formatINR(share)})`
@@ -1481,16 +1718,41 @@ function applyTravelToCalc(calc, entry, share, { travelEntitlements, levelNumber
   else if (r.excess > 0) explanation = `${label}${kmText}: entitlement ${formatINR(r.policyLimit)}, claimed ${formatINR(share)}. Therefore ${formatINR(r.allowed)} is allowed and ${formatINR(r.excess)} is excess.`;
   else explanation = `${label}${kmText}: entitlement ${formatINR(r.policyLimit)}, claimed ${formatINR(share)} is fully allowed.`;
 
+  const exceededKmCap = Boolean(kmCap && kmCap.capped && r.status !== 'NOT_ENTITLED' && kmCap.shareAllowed < finalAllowed);
+  if (exceededKmCap) {
+    finalAllowed = kmCap.shareAllowed;
+    finalExcess = round2(Math.max(0, share - finalAllowed));
+    finalPolicyLimit = r.status === 'NOT_CONFIGURED' || r.status === 'ACTUALS'
+      ? kmCap.sharePolicyLimit
+      : Math.min(finalPolicyLimit, kmCap.sharePolicyLimit);
+    finalLimitText = kmCap.limitText;
+    finalStatus = finalExcess > 0 ? 'PARTIAL' : 'ENTITLED';
+    finalExcessReason = kmCap.excessReason;
+    finalRuleCode = 'TRAVEL_DAILY_KM_CAP';
+    finalFormula = `${t.distanceKm} km × ${formatINR(t.ratePerKm)}/km (Allowed limit: ${kmCap.maxKmPerDay} km/day)`;
+    explanation = kmCap.plainExplanation;
+  } else if (t.workflow === 'KM_RATE' && (r.status === 'NOT_CONFIGURED' || r.status === 'ACTUALS')) {
+    // Within daily KM cap (or no cap): do not reveal daily KM limit or its policy money
+    finalPolicyLimit = round2(share);
+    finalLimitText = t.ratePerKm > 0 && t.distanceKm > 0
+      ? `${t.distanceKm} km × ${formatINR(t.ratePerKm)}/km`
+      : 'Actuals (Fully Allowed)';
+    finalFormula = t.ratePerKm > 0 && t.distanceKm > 0
+      ? `${t.distanceKm} km × ${formatINR(t.ratePerKm)}/km`
+      : 'Actuals (Fully Allowed)';
+    explanation = `${label}${kmText}: claimed ${formatINR(share)} is fully allowed.`;
+  }
+
   calc.requestedAmount = round2(share);
-  calc.allowedAmount = r.allowed;
-  calc.excessAmount = r.excess;
-  calc.policyLimit = r.policyLimit;
-  calc.limitText = r.limitText;
-  calc.ruleCode = `TRAVEL_${r.status}`;
-  calc.formula = r.status === 'NOT_ENTITLED' ? 'Not entitled -> allowed 0' : (r.status === 'PARTIAL' || r.status === 'ENTITLED' ? 'MIN(claimed, entitlement)' : 'Actuals');
+  calc.allowedAmount = finalAllowed;
+  calc.excessAmount = finalExcess;
+  calc.policyLimit = finalPolicyLimit;
+  calc.limitText = finalLimitText;
+  calc.ruleCode = finalRuleCode;
+  calc.formula = finalFormula;
   calc.plainExplanation = explanation;
-  calc.entitlementStatus = r.status;
-  calc.excessReason = r.excessReason;
+  calc.entitlementStatus = finalStatus;
+  calc.excessReason = finalExcessReason;
   const kmShareSuffix = employeeCount > 1 ? ` (Employee share: ${formatINR(share)})` : '';
   const kmStep = t.workflow === 'KM_RATE'
     ? (t.startKm !== null && t.endKm !== null
@@ -1505,20 +1767,25 @@ function applyTravelToCalc(calc, entry, share, { travelEntitlements, levelNumber
     workflow: t.workflow,
     distanceKm: t.workflow === 'KM_RATE' ? t.distanceKm : undefined,
     ratePerKm: t.workflow === 'KM_RATE' ? t.ratePerKm : undefined,
+    maxKmPerDay: kmCap ? kmCap.maxKmPerDay : undefined,
+    priorKmOnDate: kmCap ? kmCap.priorKmOnDate : undefined,
+    allowedKm: kmCap ? kmCap.allowedKm : undefined,
+    excessKm: kmCap ? kmCap.excessKm : undefined,
     levelNumber,
     gradeCode,
     cityClass: destinationClass,
     entitlementRowId: ent.row?._id ? String(ent.row._id) : null,
     entitlementMax: ent.maxAmount ?? null,
-    entitlementStatus: r.status,
-    policyLimit: r.policyLimit,
+    entitlementStatus: finalStatus,
+    policyLimit: finalPolicyLimit,
     requestedAmount: round2(share),
-    allowedAmount: r.allowed,
-    excessAmount: r.excess,
-    excessReason: r.excessReason,
+    allowedAmount: finalAllowed,
+    excessAmount: finalExcess,
+    excessReason: finalExcessReason,
     plainExplanation: explanation,
     steps: [
       ...(kmStep ? [kmStep] : []),
+      ...(exceededKmCap ? [`Allowed KM Limit: ${kmCap.maxKmPerDay} km/day (${kmCap.allowedKm} km allowed${kmCap.excessKm > 0 ? `, ${kmCap.excessKm} km excess` : ''})`] : []),
       explanation,
     ],
   };
@@ -1631,13 +1898,15 @@ function calculateLodgingFood({ input, ordered, foodRows, destinationClass }) {
  *   daily:       { [employeeId]: [{ date, dailyLimit, priorConsumed }] }  (lodging Food section)
  * travelEntitlements: active TRAVEL Level Entitlement rows of the policy.
  */
-async function calculateAmounts({ input, typeConfig, employees, policy, entitlements, destinationClass, actor, allTypes = [], foodContext = null, travelEntitlements = [] }) {
+async function calculateAmounts({ input, typeConfig, employees, policy, entitlements, destinationClass, actor, allTypes = [], foodContext = null, travelEntitlements = [], kmContext = null }) {
   const code = typeConfig ? typeConfig.code : (input.expenseType || 'OTHER');
   const isLodgingMode = input.claimMode === 'LODGING';
   const isLodging = isLodgingMode && (code === 'LODGING' || typeConfig?.category === 'LODGING');
-  // Lodging is calculated by NIGHTS (checkout - checkin); Food by inclusive days (see calculateLodgingFood).
-  const days = isLodgingMode ? nightsBetween(input.fromDate, input.toDate) : 1;
-  const zeroNights = isLodgingMode && days === 0;
+  const isDayAllowance = isLodging && input.lodgingType === 'DAY_ALLOWANCE';
+  // Lodging is calculated by NIGHTS (checkout - checkin), except Day Allowance which is 1 day at 50% of 1-day limit.
+  // Food is calculated by inclusive days (see calculateLodgingFood).
+  const days = isLodgingMode ? (isDayAllowance ? 1 : nightsBetween(input.fromDate, input.toDate)) : 1;
+  const zeroNights = isLodgingMode && !isDayAllowance && days === 0;
   const ordered = [...employees].sort((a, b) => (String(a._id) === String(actor) ? -1 : String(b._id) === String(actor) ? 1 : 0));
   const shared = isLodging && ordered.length >= 2;
 
@@ -1659,6 +1928,8 @@ async function calculateAmounts({ input, typeConfig, employees, policy, entitlem
     const otherClaimsFood = ordered.map((emp) => round2(Number(foodContext?.normalPrior?.[String(emp._id)]) || 0));
     const priorAllowedPerEmp = ordered.map((_, i) => (otherClaimsFood[i] > 0 ? { FOOD: otherClaimsFood[i] } : {}));
     const priorClaimedPerEmp = ordered.map((_, i) => (otherClaimsFood[i] > 0 ? { FOOD: otherClaimsFood[i] } : {}));
+    const otherClaimsKmPerEmp = ordered.map((emp) => ({ ...(kmContext?.normalPrior?.[String(emp._id)] || {}) }));
+    const priorKmPerEmp = ordered.map((_, i) => ({ ...otherClaimsKmPerEmp[i] }));
     const entryIndexByType = {};
 
     for (let eIdx = 0; eIdx < input.entries.length; eIdx++) {
@@ -1668,26 +1939,7 @@ async function calculateAmounts({ input, typeConfig, employees, policy, entitlem
         || resolveTypeConfig({ code: entryCode });
       let entryReq = round2(Number(entry.requestedAmount || 0));
       if (entryCode === 'CONVEYANCE' && (!entryReq || entryReq === 0) && Number(entry.distanceKm) > 0) {
-        const policyRates = (policy && policy.conveyanceRates) || {};
-        const vClean = String(entry.vehicle || 'car').toLowerCase().replace(/[\s_-]/g, '');
-        const rMap = {
-          twowheeler: policyRates.twoWheeler,
-          two_wheeler: policyRates.twoWheeler,
-          'two-wheeler': policyRates.twoWheeler,
-          bike: policyRates.twoWheeler,
-          two: policyRates.twoWheeler,
-          car: policyRates.car,
-          fourwheeler: policyRates.car,
-          four_wheeler: policyRates.car,
-          'four-wheeler': policyRates.car,
-          ebike: policyRates.eBike,
-          e_bike: policyRates.eBike,
-          'e-bike': policyRates.eBike,
-          ecar: policyRates.eCar,
-          e_car: policyRates.eCar,
-          'e-car': policyRates.eCar,
-        };
-        const r = rMap[vClean] ?? rMap[entry.vehicle] ?? policyRates.car ?? 5;
+        const r = travelPolicy.resolveConveyanceRate(policy, entry.vehicle || 'car');
         entryReq = round2(Number(entry.distanceKm) * r);
       }
 
@@ -1807,6 +2059,20 @@ async function calculateAmounts({ input, typeConfig, employees, policy, entitlem
         const priorAllowed = isCombinedLimitType ? (priorAllowedPerEmp[i][entryCode] || 0) : 0;
         const priorClaimed = isCombinedLimitType ? (priorClaimedPerEmp[i][entryCode] || 0) : 0;
 
+        // Resolve vehicle bucket & prior daily KM for CONVEYANCE / TRAVEL KM_RATE
+        let entryKmBucket = '';
+        if (entryCode === 'CONVEYANCE') {
+          entryKmBucket = travelPolicy.kmBucketKey(entry.vehicle);
+        } else if (entryCode === 'TRAVEL' && (entry.travel?.workflow === 'KM_RATE' || entry.travelWorkflow === 'KM_RATE')) {
+          const tKey = entry.travel?.rateKey || travelPolicy.inferRateKey(
+            { code: entry.travel?.modeCode || entry.travelModeCode, name: entry.travel?.modeName || entry.travelModeName },
+            { code: entry.travel?.subtypeCode || entry.travelSubtypeCode, name: entry.travel?.subtypeName || entry.travelSubtypeName }
+          );
+          entryKmBucket = travelPolicy.kmBucketKey(tKey);
+        }
+        const priorKm = entryKmBucket ? (priorKmPerEmp[i][entryKmBucket] || 0) : 0;
+        const priorOtherKm = entryKmBucket ? (otherClaimsKmPerEmp[i][entryKmBucket] || 0) : 0;
+
         const calc = await calculateItem({
           item,
           employeeLevelNumber: levelNumber,
@@ -1818,10 +2084,13 @@ async function calculateAmounts({ input, typeConfig, employees, policy, entitlem
           priorAllowedOnDate: priorAllowed,
           priorClaimedOnDate: priorClaimed,
           priorOtherClaims: entryCode === 'FOOD' ? otherClaimsFood[i] : 0,
+          priorKmOnDate: entryCode === 'CONVEYANCE' ? priorKm : 0,
+          priorOtherClaimsKm: entryCode === 'CONVEYANCE' ? priorOtherKm : 0,
           sameDateEntryIndex: currentTypeIndex,
           sameDateEntriesCount: currentTypeCount,
         });
 
+        const isConvDailyCapped = entryCode === 'CONVEYANCE' && calc.ruleCode === 'CONVEYANCE_DAILY_KM_CAP';
         if (ordered.length > 1) {
           if (isCombinedLimitType && empDailyCaps[i] > 0) {
             calc.policyLimit = empDailyCaps[i];
@@ -1829,21 +2098,41 @@ async function calculateAmounts({ input, typeConfig, employees, policy, entitlem
             calc.excessAmount = excessShares[i];
             calc.remainingLimit = Math.max(0, round2(empDailyCaps[i] - (priorAllowed + allowedShares[i])));
             calc.limitText = `${formatINR(empDailyCaps[i])}/day`;
+          } else if (isConvDailyCapped) {
+            // Split the entry's daily-km-capped allowed & excess across tagged employees
+            const maxKm = calc.calculationBreakdown?.sourceValues?.maxKmPerDay || 0;
+            const rate = calc.calculationBreakdown?.sourceValues?.rate || 0;
+            const fullConvCap = travelPolicy.applyDailyKmCap({
+              distanceKm: Number(entry.distanceKm) || 0,
+              ratePerKm: rate,
+              requestedAmount: entryReq,
+              maxKmPerDay: maxKm,
+              priorKmOnDate: priorKm,
+              priorOtherClaimsKm: priorOtherKm,
+              label: entry.vehicle || '2-Wheeler',
+            });
+            const empAllowedShare = splitAmount(fullConvCap.allowed, ordered.length)[i];
+            const empExcessShare = round2(Math.max(0, reqShares[i] - empAllowedShare));
+            calc.policyLimit = splitAmount(fullConvCap.policyLimit, ordered.length)[i];
+            calc.allowedAmount = empAllowedShare;
+            calc.excessAmount = empExcessShare;
+            calc.limitText = fullConvCap.limitText;
+            calc.plainExplanation = fullConvCap.plainExplanation;
           } else {
-            // For CONVEYANCE, TRAVEL, OTHER: directly show all payment is allowed, no combined limit values
+            // For uncapped CONVEYANCE, TRAVEL, OTHER: directly show all payment is allowed
             calc.policyLimit = reqShares[i];
             calc.allowedAmount = reqShares[i];
             calc.excessAmount = 0;
             calc.remainingLimit = 0;
             calc.limitText = 'Actuals (Fully Allowed)';
           }
-        } else if (!isCombinedLimitType) {
+        } else if (!isCombinedLimitType && !isConvDailyCapped) {
           calc.policyLimit = reqShares[0];
           calc.allowedAmount = reqShares[0];
           calc.excessAmount = 0;
         }
 
-        // TRAVEL: Level Entitlements decide the allowed part of the selected mode / subtype
+        // TRAVEL: Level Entitlements + daily KM cap (for KM_RATE own vehicles) decide allowed/excess
         if (entryCode === 'TRAVEL') {
           applyTravelToCalc(calc, entry, reqShares[i], {
             travelEntitlements,
@@ -1852,7 +2141,13 @@ async function calculateAmounts({ input, typeConfig, employees, policy, entitlem
             destinationClass,
             totalEntryRequested: entryReq,
             employeeCount: ordered.length,
+            policy,
+            priorKmOnDate: priorKm,
+            priorOtherClaimsKm: priorOtherKm,
           });
+        }
+        if (entryKmBucket && Number(entry.distanceKm) > 0) {
+          priorKmPerEmp[i][entryKmBucket] = round2(priorKm + Number(entry.distanceKm));
         }
         // FOOD: record the date-wise use of the shared daily entitlement
         if (entryCode === 'FOOD' && input.claimDate) {
@@ -1977,9 +2272,12 @@ async function calculateAmounts({ input, typeConfig, employees, policy, entitlem
       const isComb = entryType === 'FOOD' || entryType === 'LODGING';
       const anyTravelEntitlement = entryType === 'TRAVEL' && employeeClaims.some((ec) => ec.items[0]?.entitlementStatus && ec.items[0].entitlementStatus !== 'NOT_CONFIGURED');
       const isTravelKm = entryType === 'TRAVEL' && (entry0.travel?.workflow === 'KM_RATE' || entry0.travelWorkflow === 'KM_RATE');
+      const isConvCapped = entryType === 'CONVEYANCE' && firstEmpItems[0]?.ruleCode === 'CONVEYANCE_DAILY_KM_CAP';
       if (anyTravelEntitlement || isTravelKm) {
         plainExplanation = employeeClaims.map((ec) => `• ${ec.employee.name}: ${ec.items[0]?.plainExplanation || ''}`).join('\n')
           + `\n\nTotal: Claimed ${formatINR(grandRequested)} | Allowed ${formatINR(grandAllowed)}${grandExcess > 0 ? ` | Excess ${formatINR(grandExcess)}` : ''}.`;
+      } else if (isConvCapped) {
+        plainExplanation = `${firstEmpItems[0]?.plainExplanation || ''}\n\nTotal: Claimed ${formatINR(grandRequested)} | Allowed ${formatINR(grandAllowed)}${grandExcess > 0 ? ` | Excess ${formatINR(grandExcess)}` : ''}.`;
       } else if (!isComb) {
         plainExplanation = `Claimed bill: ${formatINR(grandRequested)}. All payment of ${formatINR(grandAllowed)} is fully allowed across ${ordered.length} employees (${formatINR(round2(grandAllowed / ordered.length))} each).`;
       } else {
@@ -2013,15 +2311,20 @@ async function calculateAmounts({ input, typeConfig, employees, policy, entitlem
         const it = firstEmpItems[idx];
         const priorAllowedForType = runningPriorAllowed[entryCode] || 0;
         const isComb = entryCode === 'FOOD' || entryCode === 'LODGING';
-        const hasTravelEnt = entryCode === 'TRAVEL' && employeeClaims.some((ec) => ec.items[idx]?.entitlementStatus && ec.items[idx].entitlementStatus !== 'NOT_CONFIGURED');
+        const hasTravelEnt = entryCode === 'TRAVEL' && (employeeClaims.some((ec) => ec.items[idx]?.entitlementStatus && ec.items[idx].entitlementStatus !== 'NOT_CONFIGURED') || it?.ruleCode === 'TRAVEL_DAILY_KM_CAP');
+        const hasConvCap = entryCode === 'CONVEYANCE' && it?.ruleCode === 'CONVEYANCE_DAILY_KM_CAP';
 
         let resultLine = '';
         if (hasTravelEnt) {
           const label = it?.travelSubtypeName || it?.travelModeName || entry.travelSubtypeName || entry.travelModeName || entryName;
           const reasonStr = entry.excessReason || it?.excessReason || '';
           resultLine = `Entry #${idx + 1} (${entryName} - ${label}):\n• Claimed: ${formatINR(entryReq)} -> Allowed: ${formatINR(entryAllowed)}${entryExcess > 0 ? `, Excess: ${formatINR(entryExcess)}` : ''}${reasonStr ? `\n• ${reasonStr}` : ''}`;
+        } else if (hasConvCap) {
+          resultLine = `Entry #${idx + 1} (${entryName}):\n• Allowed Limit: ${it?.limitText || ''}\n• Claimed: ${formatINR(entryReq)} -> Allowed: ${formatINR(entryAllowed)}${entryExcess > 0 ? `, Excess: ${formatINR(entryExcess)} beyond daily KM limit` : ' (Fully allowed)'}`;
+        } else if (entryCode === 'CONVEYANCE') {
+          resultLine = `Entry #${idx + 1} (${entryName}):\n• Claimed: ${formatINR(entryReq)} -> Allowed: ${formatINR(entryAllowed)} (Fully allowed)`;
         } else if (!isComb) {
-          // For CONVEYANCE, TRAVEL, OTHER: no combined limit values, directly show all payment is allowed
+          // For TRAVEL, OTHER: no combined limit values, directly show all payment is allowed
           resultLine = `Entry #${idx + 1} (${entryName}):\n• Claimed: ${formatINR(entryReq)} -> Allowed: ${formatINR(entryAllowed)} (All payment allowed - no limit cap)`;
         } else if (ordered.length > 1) {
           const empCaps = ordered.map(emp => {
@@ -2161,9 +2464,8 @@ async function calculateAmounts({ input, typeConfig, employees, policy, entitlem
       formula: '',
     };
 
-  // Stay with relative (LODGING only): reduce the final stay budget by the configured % ONCE,
-  // AFTER every existing lodging rule (level, city class, days, employee-count sharing).
-  const relativeStay = isLodging && input.stayType === 'WITH_RELATIVE';
+  // Stay with relative (standard LODGING only — Day Allowance always follows the IN_HOTEL rule)
+  const relativeStay = isLodging && !isDayAllowance && input.stayType === 'WITH_RELATIVE';
   let relativeStayPercent = null;
   if (relativeStay) {
     relativeStayPercent = resolveRelativeStayPercent(policy);
@@ -2179,11 +2481,14 @@ async function calculateAmounts({ input, typeConfig, employees, policy, entitlem
     ruleDescription: 'Same-day check-in and check-out: 0 lodging nights',
     formula: '0 lodging nights (same-day check-in and check-out): no lodging allowance',
   };
+  const dayAllowancePercent = isDayAllowance ? resolveDayAllowancePercent(policy) : null;
   const lodgingResult = isLodging && zeroNights
     ? zeroNightResult
-    : (relativeStay
-      ? computeRelativeStayPolicyLimit({ empLimits, ordered, days, percent: relativeStayPercent })
-      : baseLodgingResult);
+    : (isDayAllowance
+      ? applyDayAllowancePercent(baseLodgingResult, dayAllowancePercent)
+      : (relativeStay
+        ? computeRelativeStayPolicyLimit({ empLimits, ordered, days, percent: relativeStayPercent })
+        : baseLodgingResult));
 
   const totalPolicyLimit = lodgingResult.totalPolicyLimit;
   // Stay with relative: claimed amount = final entitlement (no bill amount is entered)
@@ -2263,8 +2568,8 @@ async function calculateAmounts({ input, typeConfig, employees, policy, entitlem
       itemDate: itemDateStr,
     });
 
-    // In multi-employee claims, apply the combined effective policy limit & allowed/excess
-    if ((isMultiEmpShared || relativeStay) && lodgingResult.effectiveLimits) {
+    // In multi-employee, relative-stay, or Day Allowance claims, apply the computed effective policy limit & allowed/excess
+    if ((isMultiEmpShared || relativeStay || isDayAllowance) && lodgingResult.effectiveLimits) {
       calc.policyLimit = lodgingResult.effectiveLimits[i];
       calc.allowedAmount = Math.min(shares[i], lodgingResult.effectiveLimits[i]);
       calc.excessAmount = Math.max(0, round2(shares[i] - calc.allowedAmount));
@@ -2275,8 +2580,29 @@ async function calculateAmounts({ input, typeConfig, employees, policy, entitlem
       calc.limitText = 'Actuals (Fully Allowed)';
     }
 
-    // Audit snapshot of the relative-stay adjustment applied to this item
-    if (relativeStay) {
+    // Audit snapshot of the Day Allowance (% of 1-day limit) or relative-stay adjustment applied to this item
+    if (isDayAllowance) {
+      const baseLimit = lodgingResult.baseEffectiveLimits ? lodgingResult.baseEffectiveLimits[i] : empLimits[i];
+      const finalLimit = lodgingResult.effectiveLimits[i];
+      calc.ruleCode = lodgingResult.ruleCode;
+      calc.remainingLimit = Math.max(0, round2(finalLimit - calc.allowedAmount));
+      calc.calculationBreakdown = {
+        ...(calc.calculationBreakdown || {}),
+        rule: lodgingResult.ruleCode,
+        lodgingType: 'DAY_ALLOWANCE',
+        stayType: 'IN_HOTEL',
+        dayAllowancePercent,
+        baseEntitlement: baseLimit,
+        finalEntitlement: finalLimit,
+        policyLimit: calc.policyLimit,
+        allowedAmount: calc.allowedAmount,
+        excessAmount: calc.excessAmount,
+        steps: [
+          ...((calc.calculationBreakdown && calc.calculationBreakdown.steps) || []),
+          `Day Allowance (1 day): ${dayAllowancePercent}% × 1-day limit ${formatINR(baseLimit)} = ${formatINR(finalLimit)} -> MIN(${formatINR(shares[i])}, ${formatINR(finalLimit)}) = ${formatINR(calc.allowedAmount)}`,
+        ],
+      };
+    } else if (relativeStay) {
       const baseLimit = lodgingResult.baseEffectiveLimits ? lodgingResult.baseEffectiveLimits[i] : empLimits[i];
       const finalLimit = lodgingResult.effectiveLimits[i];
       calc.ruleCode = lodgingResult.ruleCode;
@@ -2354,9 +2680,13 @@ async function calculateAmounts({ input, typeConfig, employees, policy, entitlem
     : grandRequested;
 
   // If shared claim with pooled limits, update explanation on the primary item
-  if (!zeroNights && (isMultiEmpShared || (relativeStay && ordered.length >= 2)) && employeeClaims[0]?.items?.[0]) {
+  if (!zeroNights && (isMultiEmpShared || ((relativeStay || isDayAllowance) && ordered.length >= 2)) && employeeClaims[0]?.items?.[0]) {
     const empLines = ordered.map((e, idx) => {
       const perDay = days > 0 ? round2(empLimits[idx] / days) : empLimits[idx];
+      if (isDayAllowance) {
+        const effLimit = lodgingResult.effectiveLimits[idx];
+        return `${e.name || `Employee #${idx + 1}`}: ${formatINR(effLimit)} (${dayAllowancePercent}% of ${formatINR(perDay)}/day)`;
+      }
       if (relativeStay) {
         const effLimit = lodgingResult.effectiveLimits[idx];
         const effPerDay = days > 0 ? round2(effLimit / days) : effLimit;
@@ -2379,9 +2709,11 @@ async function calculateAmounts({ input, typeConfig, employees, policy, entitlem
         : `${e.name || `Employee #${idx + 1}`}: ${formatINR(perDay)}/night${tag}`;
     });
 
-    const combinedLimitText = isLodging
-      ? `Combined Whole Claim Limit: ${formatINR(grandPolicyLimit)} (${days} night${days > 1 ? 's' : ''})`
-      : `Combined daily limit: ${formatINR(grandPolicyLimit)}`;
+    const combinedLimitText = isDayAllowance
+      ? `Combined Day Allowance Limit: ${formatINR(grandPolicyLimit)} (1 day — ${dayAllowancePercent}% of ${formatINR(lodgingResult.baseTotalPolicyLimit)})`
+      : (isLodging
+        ? `Combined Whole Claim Limit: ${formatINR(grandPolicyLimit)} (${days} night${days > 1 ? 's' : ''})`
+        : `Combined daily limit: ${formatINR(grandPolicyLimit)}`);
 
     let combinedExplanation = '';
     const perEmpExcessText = ordered.length > 1 && grandExcess > 0
@@ -2389,15 +2721,16 @@ async function calculateAmounts({ input, typeConfig, employees, policy, entitlem
       : '';
 
     const formulaPrefix = (isLodging && lodgingResult.formula) ? `${lodgingResult.formula}.\n\n` : '';
+    const headerLabel = isDayAllowance ? 'Individual Day Allowance limits (1 day):' : 'Individual limits per night:';
 
     if (grandExcess > 0) {
-      combinedExplanation = `Individual limits per night:\n• ${empLines.join('\n• ')}\n\n${formulaPrefix}${combinedLimitText}.\n\nClaimed bill: ${formatINR(grandRequested)}. Therefore, ${formatINR(grandAllowed)} is allowed and ${formatINR(grandExcess)} is excess beyond policy limit${perEmpExcessText}.`;
+      combinedExplanation = `${headerLabel}\n• ${empLines.join('\n• ')}\n\n${formulaPrefix}${combinedLimitText}.\n\nClaimed bill: ${formatINR(grandRequested)}. Therefore, ${formatINR(grandAllowed)} is allowed and ${formatINR(grandExcess)} is excess beyond policy limit${perEmpExcessText}.`;
     } else {
-      combinedExplanation = `Individual limits per night:\n• ${empLines.join('\n• ')}\n\n${formulaPrefix}${combinedLimitText}.\n\nClaimed bill: ${formatINR(grandRequested)}. Since your bill is within your ${isLodging ? 'combined whole claim limit' : 'combined daily limit'}, ${formatINR(grandAllowed)} is fully allowed.`;
+      combinedExplanation = `${headerLabel}\n• ${empLines.join('\n• ')}\n\n${formulaPrefix}${combinedLimitText}.\n\nClaimed bill: ${formatINR(grandRequested)}. Since your bill is within your ${isDayAllowance ? 'combined Day Allowance limit' : (isLodging ? 'combined whole claim limit' : 'combined daily limit')}, ${formatINR(grandAllowed)} is fully allowed.`;
     }
 
     if (relativeStay) {
-      combinedExplanation = `Individual limits per night:\n• ${empLines.join('\n• ')}\n\n${formulaPrefix}${combinedLimitText}.\n\nStay at relative: no hotel bill required. ${formatINR(grandAllowed)} is allowed.`;
+      combinedExplanation = `${headerLabel}\n• ${empLines.join('\n• ')}\n\n${formulaPrefix}${combinedLimitText}.\n\n${isDayAllowance ? 'Day Allowance (stay at relative)' : 'Stay at relative'}: no hotel bill required. ${formatINR(grandAllowed)} is allowed.`;
     }
 
     const combinedFormula = lodgingResult.formula;
@@ -2406,10 +2739,14 @@ async function calculateAmounts({ input, typeConfig, employees, policy, entitlem
       const ec = employeeClaims[i];
       if (ec.items && ec.items[0]) {
         const perDay = days > 0 ? round2(empLimits[i] / days) : empLimits[i];
-        ec.items[0].perDayLimit = relativeStay ? round2(perDay * (relativeStayPercent / 100)) : perDay;
+        ec.items[0].perDayLimit = isDayAllowance
+          ? round2(lodgingResult.effectiveLimits[i])
+          : (relativeStay ? round2(perDay * (relativeStayPercent / 100)) : perDay);
         ec.items[0].plainExplanation = combinedExplanation;
         ec.items[0].formula = combinedFormula;
-        ec.items[0].limitText = `${formatINR(grandPolicyLimit)} (${days} nights combined)`;
+        ec.items[0].limitText = isDayAllowance
+          ? `${formatINR(grandPolicyLimit)} (Day Allowance — ${dayAllowancePercent}% of 1-day limit)`
+          : `${formatINR(grandPolicyLimit)} (${days} nights combined)`;
         if (ec.items[0].calculationBreakdown) {
           ec.items[0].calculationBreakdown.plainExplanation = combinedExplanation;
           ec.items[0].calculationBreakdown.formula = combinedFormula;
@@ -2421,32 +2758,37 @@ async function calculateAmounts({ input, typeConfig, employees, policy, entitlem
     const perDay = days > 0 ? round2(empLimits[0] / days) : empLimits[0];
     const effLimit = lodgingResult.effectiveLimits[0];
     const effPerDay = days > 0 ? round2(effLimit / days) : effLimit;
-    const empLine = relativeStay
-      ? (days > 1
-        ? `${e?.name || 'Employee'}: ${formatINR(effPerDay)}/night (Total: ${formatINR(effLimit)} for ${days} nights, ${relativeStayPercent}% of ${formatINR(perDay)}/night)`
-        : `${e?.name || 'Employee'}: ${formatINR(effPerDay)}/night (${relativeStayPercent}% of ${formatINR(perDay)}/night)`)
+    const empLine = isDayAllowance
+      ? `${e?.name || 'Employee'}: ${formatINR(effLimit)} (${dayAllowancePercent}% of ${formatINR(perDay)}/day)`
+      : (relativeStay
+        ? (days > 1
+          ? `${e?.name || 'Employee'}: ${formatINR(effPerDay)}/night (Total: ${formatINR(effLimit)} for ${days} nights, ${relativeStayPercent}% of ${formatINR(perDay)}/night)`
+          : `${e?.name || 'Employee'}: ${formatINR(effPerDay)}/night (${relativeStayPercent}% of ${formatINR(perDay)}/night)`)
+        : (days > 1
+          ? `${e?.name || 'Employee'}: ${formatINR(perDay)}/night (Total: ${formatINR(empLimits[0])} for ${days} nights)`
+          : `${e?.name || 'Employee'}: ${formatINR(perDay)}/night`));
+
+    const displayPerNight = (isDayAllowance || relativeStay) ? effPerDay : perDay;
+    const baseLimitText = isDayAllowance
+      ? `Day Allowance Limit: ${formatINR(grandPolicyLimit)} (${dayAllowancePercent}% of ${formatINR(lodgingResult.baseTotalPolicyLimit)} for 1 day)`
       : (days > 1
-        ? `${e?.name || 'Employee'}: ${formatINR(perDay)}/night (Total: ${formatINR(empLimits[0])} for ${days} nights)`
-        : `${e?.name || 'Employee'}: ${formatINR(perDay)}/night`);
+        ? `Whole Claim Limit: ${formatINR(grandPolicyLimit)} (${days} nights at ${formatINR(displayPerNight)}/night)`
+        : `Whole Claim Limit: ${formatINR(grandPolicyLimit)} (${formatINR(displayPerNight)}/night)`);
 
-    const displayPerNight = relativeStay ? effPerDay : perDay;
-    const baseLimitText = days > 1
-      ? `Whole Claim Limit: ${formatINR(grandPolicyLimit)} (${days} nights at ${formatINR(displayPerNight)}/night)`
-      : `Whole Claim Limit: ${formatINR(grandPolicyLimit)} (${formatINR(displayPerNight)}/night)`;
-
-    const limitText = relativeStay
+    const limitText = !isDayAllowance && relativeStay
       ? `${baseLimitText} — stay at relative: ${relativeStayPercent}% of ${formatINR(lodgingResult.baseTotalPolicyLimit)}`
       : baseLimitText;
 
+    const headerLabel = isDayAllowance ? 'Individual Day Allowance limit (1 day):' : 'Individual limit per night:';
     let singleExplanation = '';
     if (grandExcess > 0) {
-      singleExplanation = `Individual limit per night:\n• ${empLine}\n\n${lodgingResult.formula}.\n\n${limitText}.\n\nClaimed bill: ${formatINR(grandRequested)}. Therefore, ${formatINR(grandAllowed)} is allowed and ${formatINR(grandExcess)} is excess beyond policy limit.`;
+      singleExplanation = `${headerLabel}\n• ${empLine}\n\n${lodgingResult.formula}.\n\n${limitText}.\n\nClaimed bill: ${formatINR(grandRequested)}. Therefore, ${formatINR(grandAllowed)} is allowed and ${formatINR(grandExcess)} is excess beyond policy limit.`;
     } else {
-      singleExplanation = `Individual limit per night:\n• ${empLine}\n\n${lodgingResult.formula}.\n\n${limitText}.\n\nClaimed bill: ${formatINR(grandRequested)}. Since your bill is within your policy limit, ${formatINR(grandAllowed)} is fully allowed.`;
+      singleExplanation = `${headerLabel}\n• ${empLine}\n\n${lodgingResult.formula}.\n\n${limitText}.\n\nClaimed bill: ${formatINR(grandRequested)}. Since your bill is within your policy limit, ${formatINR(grandAllowed)} is fully allowed.`;
     }
 
     if (relativeStay) {
-      singleExplanation = `Individual limit per night:\n• ${empLine}\n\n${lodgingResult.formula}.\n\n${limitText}.\n\nStay at relative: no hotel bill required. ${formatINR(grandAllowed)} is allowed.`;
+      singleExplanation = `${headerLabel}\n• ${empLine}\n\n${lodgingResult.formula}.\n\n${limitText}.\n\n${isDayAllowance ? 'Day Allowance (stay at relative)' : 'Stay at relative'}: no hotel bill required. ${formatINR(grandAllowed)} is allowed.`;
     }
 
     const singleFormula = lodgingResult.formula;
@@ -2454,7 +2796,9 @@ async function calculateAmounts({ input, typeConfig, employees, policy, entitlem
     employeeClaims[0].items[0].plainExplanation = singleExplanation;
     employeeClaims[0].items[0].formula = singleFormula;
     employeeClaims[0].items[0].limitText = limitText;
-    employeeClaims[0].items[0].perDayLimit = relativeStay ? round2(perDay * (relativeStayPercent / 100)) : perDay;
+    employeeClaims[0].items[0].perDayLimit = isDayAllowance
+      ? effLimit
+      : (relativeStay ? round2(perDay * (relativeStayPercent / 100)) : perDay);
     if (employeeClaims[0].items[0].calculationBreakdown) {
       employeeClaims[0].items[0].calculationBreakdown.plainExplanation = singleExplanation;
       employeeClaims[0].items[0].calculationBreakdown.formula = singleFormula;
@@ -2504,19 +2848,29 @@ async function calculateAmounts({ input, typeConfig, employees, policy, entitlem
     employeeClaims,
     // Inclusive calendar days of the range (= food days) and lodging nights are reported separately
     numberOfDays: isLodgingMode ? daysBetween(input.fromDate, input.toDate) : days,
-    numberOfNights: days,
-    lodgingNights: isLodgingMode ? days : null,
+    numberOfNights: isDayAllowance ? 0 : days,
+    lodgingNights: isLodgingMode ? (isDayAllowance ? 0 : days) : null,
     foodDays: isLodgingMode ? daysBetween(input.fromDate, input.toDate) : null,
     isSharedLodging: shared,
     grandRequested: round2(grandRequested + (fs ? fs.requested : 0)),
     grandAllowed: round2(grandAllowed + (fs ? fs.allowed : 0)),
     grandExcess: round2(grandExcess + (fs ? fs.excess : 0)),
     grandPolicyLimit: round2(grandPolicyLimit + (fs ? fs.entitlement : 0)),
-    perDayLimit: relativeStay && primaryPerDay !== null ? round2(primaryPerDay * (relativeStayPercent / 100)) : primaryPerDay,
+    perDayLimit: isDayAllowance && primaryPerDay !== null
+      ? round2(primaryPerDay * (dayAllowancePercent / 100))
+      : (relativeStay && primaryPerDay !== null ? round2(primaryPerDay * (relativeStayPercent / 100)) : primaryPerDay),
     plainExplanation: foodExplanation
-      ? `Lodging (${days} night${days === 1 ? '' : 's'}):\n${lodgingExplanation || ''}\n\nFood (${fs.foodDays} day${fs.foodDays === 1 ? '' : 's'}):\n${foodExplanation}`
+      ? `${isDayAllowance ? `Day Allowance (1 day — ${dayAllowancePercent}% limit)` : `Lodging (${days} night${days === 1 ? '' : 's'})`}:\n${lodgingExplanation || ''}\n\nFood (${fs.foodDays} day${fs.foodDays === 1 ? '' : 's'}):\n${foodExplanation}`
       : lodgingExplanation,
-    lodgingSummary: isLodging ? { nights: days, ...lodgingTotals } : undefined,
+    lodgingSummary: isLodging
+      ? {
+        nights: isDayAllowance ? 0 : days,
+        days: isDayAllowance ? 1 : days,
+        isDayAllowance,
+        dayAllowancePercent: isDayAllowance ? dayAllowancePercent : undefined,
+        ...lodgingTotals,
+      }
+      : undefined,
     foodSummary: fs || undefined,
     foodEntries: foodResult ? foodResult.foodEntries : undefined,
   };
@@ -2566,6 +2920,7 @@ function claimToInput(claim) {
 
   return normalizeInput({
     claimMode: claim.claimMode || 'NORMAL',
+    lodgingType: claim.claimMode === 'LODGING' ? (claim.lodgingType || 'LODGING') : undefined,
     visitType: claim.visitType || (claim.isVisit ? 'VISIT' : undefined),
     isVisit: claim.isVisit,
     claimDate: key(claim.claimDate),
@@ -2607,6 +2962,10 @@ module.exports = {
   DEFAULT_PAY_LIMIT_CONFIG,
   DEFAULT_CFO_APPROVAL_CONFIG,
   normalizeClaimTypeCode,
+  VP_ONLY_FULL_PAYMENT_TYPES,
+  extractClaimTypeCodes,
+  isVpOnlyFullPaymentClaim,
+  resolveApprovalAuthority,
   resolvePayLimitConfig,
   resolveCfoApprovalConfig,
   parseDateOnly,
@@ -2634,9 +2993,13 @@ module.exports = {
   calculateAmounts,
   claimToInput,
   STAY_TYPES,
+  LODGING_TYPES,
+  DAY_ALLOWANCE_PERCENT,
   parseRelativeStayPercent,
   resolveRelativeStayPercent,
+  resolveDayAllowancePercent,
   applyRelativeStayPercent,
+  applyDayAllowancePercent,
   computeRelativeStayPolicyLimit,
   computeLodgingPolicyLimit,
   ACTIVE_USER_EXCLUDED,

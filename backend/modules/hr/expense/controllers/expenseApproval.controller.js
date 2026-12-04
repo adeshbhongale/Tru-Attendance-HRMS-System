@@ -38,7 +38,7 @@ const withPermissions = (req, claim) => {
   return { ...c, permissions: access.claimPermissions(req, c) };
 };
 
-/** GET /api/expense/approvers?kind=FULL_PAYMENT|OTHER_EXPENSE&search= — picker for the claim form. */
+/** GET /api/expense/approvers?kind=FULL_PAYMENT|OTHER_EXPENSE&authority=DEPARTMENTAL_VP|REPORTING_MANAGER&search= — picker for the claim form. */
 exports.listApprovers = async (req, res) => {
   try {
     const kind = String(req.query.kind || '').toUpperCase();
@@ -55,14 +55,24 @@ exports.listApprovers = async (req, res) => {
     const effectiveListKind = (kind === 'FULL_PAYMENT' || kind === 'OTHER_EXPENSE') ? 'OTHER_EXPENSE' : kind;
     const data = await approvers.listApprovers({ companyId, kind: effectiveListKind, excludeIds: excludeIdsList, search: str(req.query.search, 100) });
     let defaultApprover = null;
+    let defaultApproverRole = '';
+    const requestedAuthority = String(req.query.authority || '').toUpperCase().trim();
+    const useDeptVp = requestedAuthority === 'DEPARTMENTAL_VP' || (!requestedAuthority && kind === 'FULL_PAYMENT');
     if (kind === 'OTHER_EXPENSE' || kind === 'FULL_PAYMENT') {
       const amount = req.query.amount !== undefined && req.query.amount !== '' ? Number(req.query.amount) : undefined;
       const meta = await approvers.resolveEmployeeReportingManagerWithMeta(req.user, companyId, excludeIdsList, { amount });
-      defaultApprover = meta.approver || null;
       req._approvalLimitRules = meta.approvalLimitRules || [];
       req._directLimit = meta.directLimit ?? null;
       req._matchedRule = meta.matchedRule || null;
       req._exceededRules = meta.exceededRules || [];
+      if (useDeptVp) {
+        const vpRes = await approvers.resolveDepartmentalVpApprover(req.user, companyId, excludeIdsList, { amount });
+        defaultApprover = vpRes?.approver || meta.approver || null;
+        defaultApproverRole = vpRes?.approverRole || (defaultApprover ? 'DEPARTMENTAL_VP' : '');
+      } else {
+        defaultApprover = meta.approver || null;
+        defaultApproverRole = defaultApprover ? 'REPORTING_MANAGER' : '';
+      }
       if (defaultApprover) {
         const idx = data.findIndex((u) => String(u._id) === String(defaultApprover._id));
         if (idx > 0) {
@@ -77,6 +87,8 @@ exports.listApprovers = async (req, res) => {
       success: true,
       data,
       defaultApprover,
+      defaultApproverRole,
+      defaultApproverRoleLabel: approvers.getApproverRoleLabel(defaultApproverRole),
       approvalLimitRules: req._approvalLimitRules || [],
       directLimit: req._directLimit ?? null,
       matchedRule: req._matchedRule || null,
@@ -360,6 +372,7 @@ exports.approveClaim = async (req, res) => {
       };
       if (!access.isCompanyAdmin(req.user)) fwdQuery['managerApproval.approver'] = req.user._id;
       const headName = financeHead.name || 'CFO / Finance Head';
+      const firstRoleLabel = approvers.getApproverRoleLabel(claim.managerApproval?.approverRole);
       const forwarded = await ExpenseClaim.findOneAndUpdate(
         fwdQuery,
         {
@@ -380,7 +393,7 @@ exports.approveClaim = async (req, res) => {
             approvalHistory: { user: req.user._id, role: req.user.role, action: 'approved', timestamp: now, remarks },
             timeline: {
               action: 'APPROVED',
-              description: `${kindLabel(claim.managerApproval, claim)} approved by ${name || 'approver'} (1st approval)${remarks ? `: ${remarks}` : ''}. Awaiting 2nd approval from ${headName} (CFO / Finance Head).`,
+              description: `${kindLabel(claim.managerApproval, claim)} approved by ${name || 'approver'} (${firstRoleLabel} - 1st approval)${remarks ? `: ${remarks}` : ''}. Awaiting 2nd approval from ${headName} (CFO / Finance Head).`,
               user: req.user._id,
               timestamp: now,
             },
@@ -442,7 +455,8 @@ exports.approveClaim = async (req, res) => {
     if (!access.isCompanyAdmin(req.user)) {
       query[financeStage ? 'financeApproval.approver' : 'managerApproval.approver'] = req.user._id;
     }
-    const stageSuffix = financeStage ? ' (2nd approval - CFO / Finance Head)' : '';
+    const firstRoleLabel = approvers.getApproverRoleLabel(claim.managerApproval?.approverRole);
+    const stageSuffix = financeStage ? ' (2nd approval - CFO / Finance Head)' : ` (${firstRoleLabel})`;
     const updated = await ExpenseClaim.findOneAndUpdate(
       query,
       {
@@ -538,7 +552,8 @@ exports.rejectApproval = async (req, res) => {
     if (!access.isCompanyAdmin(req.user)) {
       query[financeStage ? 'financeApproval.approver' : 'managerApproval.approver'] = req.user._id;
     }
-    const rejectSuffix = financeStage ? ' (2nd approval - CFO / Finance Head)' : '';
+    const firstRoleLabel = approvers.getApproverRoleLabel(claim.managerApproval?.approverRole);
+    const rejectSuffix = financeStage ? ' (2nd approval - CFO / Finance Head)' : ` (${firstRoleLabel})`;
     // Rejection + reversal of the submitter's petty cash debit, atomically.
     const updated = await pettyCash.runAtomic(async (session) => {
       const u = await ExpenseClaim.findOneAndUpdate(

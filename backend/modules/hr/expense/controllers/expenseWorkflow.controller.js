@@ -1,7 +1,7 @@
 const mongoose = require('mongoose');
-try { require('../../../../models/Company'); } catch (_) {}
-try { require('../../../../models/User'); } catch (_) {}
-try { require('../../../../models/Location'); } catch (_) {}
+try { require('../../../../models/Company'); } catch (_) { }
+try { require('../../../../models/User'); } catch (_) { }
+try { require('../../../../models/Location'); } catch (_) { }
 const User = require('../../../../models/User');
 const ExpenseClaim = require('../models/ExpenseClaim');
 const ExpenseAuditLog = require('../models/ExpenseAuditLog');
@@ -538,6 +538,8 @@ exports.reopenClaim = async (req, res) => {
       paymentStatus: 'PENDING',
       rejection: { reason: '', rejectedAt: null, rejectedBy: null, rejectedByName: '' },
       accountsApproval: { status: 'PENDING', approvedBy: null, approvedByName: '', approvedAt: null, remarks: '' },
+      deletedByUser: false,
+      deletedByUserAt: null,
     };
     if (needsApproval) {
       Object.assign(set, {
@@ -1215,6 +1217,7 @@ function normalizeClaimForReport(c) {
     fromDate: c.fromDate || null,
     toDate: c.toDate || null,
     submittedAt: c.submittedAt || c.createdAt,
+    editedAt: c.editedAt || null,
     claimedAmount: claimed,
     allowedAmount: allowed,
     excessAmount: excess,
@@ -1416,7 +1419,7 @@ exports.getReportFilterOptions = async (req, res) => {
     if (companyId && companyId !== 'ALL') {
       try {
         await ensureExpenseMasters(companyId);
-      } catch (_) {}
+      } catch (_) { }
     }
 
     // 1. Fetch cities: all active cities from Expense Management (CityClassification) + any claim destinations
@@ -1546,4 +1549,4 @@ exports.exportExpenseReportsCSV = async (req, res) => {
 };
 
 exports._internal = { buildReportFilter, normalizeClaimForReport, resolveClaimTypeInfo, computeCategoryBreakdown, parsePaymentDate, denyReason, CSV_COLUMNS };
-
+

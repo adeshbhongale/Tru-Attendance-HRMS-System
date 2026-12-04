@@ -105,9 +105,13 @@ router.get('/petty-cash/transactions', petty.myTransactions);
 router.get('/petty-cash/advance-providers', petty.advanceProviders);
 router.get('/petty-cash/requests', petty.myRequests);
 router.post('/petty-cash/requests', petty.createRequest);
+router.put('/petty-cash/requests/:id', petty.updateRequest);
+router.delete('/petty-cash/requests/:id', petty.deleteRequest);
 router.post('/petty-cash/requests/:id/accept', petty.acceptRequest);
 router.get('/petty-cash/return-requests', petty.myReturnRequests);
 router.post('/petty-cash/return-requests', petty.createReturnRequest);
+router.put('/petty-cash/return-requests/:id', petty.updateReturnRequest);
+router.delete('/petty-cash/return-requests/:id', petty.deleteReturnRequest);
 
 // Petty cash wallet: Team Lead advance & return approvals (mobile Other Approvals)
 router.get('/petty-cash/team-lead/requests', petty.teamLeadRequests);

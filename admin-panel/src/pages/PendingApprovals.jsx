@@ -51,31 +51,31 @@ const roundRupee = (n) => {
   if (!Number.isFinite(num) || num <= 0) return 0;
   return Math.floor(num + 0.5 + 1e-9);
 };
-const MANAGEMENT_ROLES = [
-  'management', 'company_admin', 'companyadmin', 'admin',
-  'super_admin', 'superadmin', 'tcca1', 'tcsa1', 'tcmgt',
-  'tcdr1a', 'tcdr2a', 'vp', 'avp', 'general_manager', 'director', 'ceo'
-];
-
+// Approval-bypass check: ONLY CEO and Departmental VP / Vice President (strictly NEVER AVP or any other role)
 const isManagementFiler = (u) => {
   if (!u) return false;
   const role = normStr(u.role);
   const roleCode = String(u.roleCode || '').trim().toUpperCase();
-  if (MANAGEMENT_ROLES.some((t) => role === t || normStr(roleCode) === t)) return true;
   const desig = normStr(u.designation);
-  const dept = normStr(u.department);
-  const cat = String(u.levelRef?.category || u.effectiveCategory || u.category || '').trim().toUpperCase();
-  const deptAdminType = normStr(u.departmentAdminType || u.adminType);
-  if (cat === 'MANAGEMENT') return true;
-  if (['management', 'general_manager', 'vp', 'avp', 'ceo', 'director'].includes(role)) return true;
-  if (/^(TC(MN)|MANAGEMENT|TCMGT|VP|AVP|GM|CEO|TCCA|TCSA|TCDR|TCDI)/i.test(roleCode)) return true;
-  if (deptAdminType === 'management') return true;
-  if (/^(management|executive|director|directors|board of directors|bod)$/i.test(dept) || /management/i.test(dept)) return true;
-  if (/(ceo|vp|vice president|general manager|president|chairman|director|^management$)/i.test(desig)) return true;
-  const resp = Array.isArray(u.responsibilityCodes)
-    ? u.responsibilityCodes
-    : (u.responsibilityCodes ? [String(u.responsibilityCodes)] : []);
-  if (resp.some((r) => String(r).toUpperCase().trim() === 'MANAGEMENT_APPROVER')) return true;
+  const levelName = normStr(u.levelRef?.name || u.levelName);
+  const levelCode = String(u.levelRef?.code || u.levelCode || '').trim().toUpperCase();
+
+  const isAvp =
+    role === 'avp' ||
+    /^AVP\b/i.test(roleCode) ||
+    /(^|[\s_\-/])(avp|assistant[\s_\-]*vice[\s_\-]*president|associate[\s_\-]*vice[\s_\-]*president|asst\.?[\s_\-]*vp|asst\.?[\s_\-]*vice[\s_\-]*president)($|[\s_\-/])/i.test(desig) ||
+    /(^|[\s_\-/])(avp|assistant[\s_\-]*vice[\s_\-]*president|associate[\s_\-]*vice[\s_\-]*president)($|[\s_\-/])/i.test(levelName) ||
+    /^AVP\b/i.test(levelCode);
+  if (isAvp) return false;
+
+  if (role === 'ceo' || roleCode === 'CEO' || /^CEO[\s_\-\d]/i.test(roleCode)) return true;
+  if (/(^|[\s_\-/])(ceo|chief[\s_\-]*executive[\s_\-]*officer)($|[\s_\-/])/i.test(desig)) return true;
+  if (/(^|[\s_\-/])ceo($|[\s_\-/])/i.test(levelName) || levelCode === 'CEO') return true;
+
+  if (role === 'vp' || role === 'vice_president' || roleCode === 'VP' || /^VP[\s_\-\d]/i.test(roleCode)) return true;
+  if (/(^|[\s_\-/])(vp|vice[\s_\-]*president)($|[\s_\-/])/i.test(desig)) return true;
+  if (/(^|[\s_\-/])(vp|vice[\s_\-]*president)($|[\s_\-/])/i.test(levelName) || levelCode === 'VP') return true;
+
   return false;
 };
 

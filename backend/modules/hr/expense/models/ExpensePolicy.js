@@ -57,6 +57,10 @@ const ExpensePolicySchema = new mongoose.Schema({
   // initial value; seedExpenseMasters backfills policies created before this field existed.
   relativeStayPercent: { type: Number, default: 50, min: 0, max: 100 },
 
+  // Lodging Policy — Day Allowance: % of the 1-day lodging entitlement payable for a single-day
+  // Day Allowance claim (default 50 = half). Configurable per policy by Super / Company / HR Admin.
+  dayAllowancePercent: { type: Number, default: 50, min: 0, max: 100 },
+
   // Official Lodging Rules by employee count (1, 2, 3, 4+ engineers)
   lodgingRules: {
     singleEmployee: {
@@ -88,6 +92,22 @@ const ExpensePolicySchema = new mongoose.Schema({
     eBike: { type: Number, default: 1.0 },
     eCar: { type: Number, default: 1.75 },
   },
+
+  // Daily distance cap per conveyance vehicle (km/day; null = no cap). Distance above cap is excess.
+  conveyanceDailyKmLimits: {
+    twoWheeler: { type: Number, default: 150 },
+    car: { type: Number, default: null },
+    eBike: { type: Number, default: 150 },
+    eCar: { type: Number, default: null },
+  },
+
+  // Dynamic Local Conveyance vehicle options configured in Add/Edit Policy (rate ₹/km + optional daily km cap)
+  conveyanceOptions: [{
+    key: { type: String, required: true, trim: true },
+    label: { type: String, required: true, trim: true },
+    ratePerKm: { type: Number, default: 0, min: 0 },
+    maxKmPerDay: { type: Number, default: null },
+  }],
 
   // Local travel food not allowed
   localTravelFoodAllowed: { type: Boolean, default: false },

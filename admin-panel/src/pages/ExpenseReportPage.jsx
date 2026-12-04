@@ -134,31 +134,32 @@ const formatExpDateDisplay = (dStr) => {
 };
 
 const normStr = (v) => String(v || '').trim().toLowerCase();
-const MANAGEMENT_ROLES = [
-  'management', 'company_admin', 'companyadmin', 'admin',
-  'super_admin', 'superadmin', 'tcca1', 'tcsa1', 'tcmgt',
-  'tcdr1a', 'tcdr2a', 'vp', 'avp', 'general_manager', 'director', 'ceo'
-];
 
+// Approval-bypass check: ONLY CEO and Departmental VP / Vice President (strictly NEVER AVP or any other role)
 const isManagementFiler = (u) => {
   if (!u) return false;
   const role = normStr(u.role);
   const roleCode = String(u.roleCode || '').trim().toUpperCase();
-  if (MANAGEMENT_ROLES.some((t) => role === t || normStr(roleCode) === t)) return true;
   const desig = normStr(u.designation);
-  const dept = normStr(u.department);
-  const cat = String(u.levelRef?.category || u.effectiveCategory || u.category || '').trim().toUpperCase();
-  const deptAdminType = normStr(u.departmentAdminType || u.adminType);
-  if (cat === 'MANAGEMENT') return true;
-  if (['management', 'general_manager', 'vp', 'avp', 'ceo', 'director'].includes(role)) return true;
-  if (/^(TC(MN)|MANAGEMENT|TCMGT|VP|AVP|GM|CEO|TCCA|TCSA|TCDR|TCDI)/i.test(roleCode)) return true;
-  if (deptAdminType === 'management') return true;
-  if (/^(management|executive|director|directors|board of directors|bod)$/i.test(dept) || /management/i.test(dept)) return true;
-  if (/(ceo|vp|vice president|general manager|president|chairman|director|^management$)/i.test(desig)) return true;
-  const resp = Array.isArray(u.responsibilityCodes)
-    ? u.responsibilityCodes
-    : (u.responsibilityCodes ? [String(u.responsibilityCodes)] : []);
-  if (resp.some((r) => String(r).toUpperCase().trim() === 'MANAGEMENT_APPROVER')) return true;
+  const levelName = normStr(u.levelRef?.name || u.levelName);
+  const levelCode = String(u.levelRef?.code || u.levelCode || '').trim().toUpperCase();
+
+  const isAvp =
+    role === 'avp' ||
+    /^AVP\b/i.test(roleCode) ||
+    /(^|[\s_\-/])(avp|assistant[\s_\-]*vice[\s_\-]*president|associate[\s_\-]*vice[\s_\-]*president|asst\.?[\s_\-]*vp|asst\.?[\s_\-]*vice[\s_\-]*president)($|[\s_\-/])/i.test(desig) ||
+    /(^|[\s_\-/])(avp|assistant[\s_\-]*vice[\s_\-]*president|associate[\s_\-]*vice[\s_\-]*president)($|[\s_\-/])/i.test(levelName) ||
+    /^AVP\b/i.test(levelCode);
+  if (isAvp) return false;
+
+  if (role === 'ceo' || roleCode === 'CEO' || /^CEO[\s_\-\d]/i.test(roleCode)) return true;
+  if (/(^|[\s_\-/])(ceo|chief[\s_\-]*executive[\s_\-]*officer)($|[\s_\-/])/i.test(desig)) return true;
+  if (/(^|[\s_\-/])ceo($|[\s_\-/])/i.test(levelName) || levelCode === 'CEO') return true;
+
+  if (role === 'vp' || role === 'vice_president' || roleCode === 'VP' || /^VP[\s_\-\d]/i.test(roleCode)) return true;
+  if (/(^|[\s_\-/])(vp|vice[\s_\-]*president)($|[\s_\-/])/i.test(desig)) return true;
+  if (/(^|[\s_\-/])(vp|vice[\s_\-]*president)($|[\s_\-/])/i.test(levelName) || levelCode === 'VP') return true;
+
   return false;
 };
 
@@ -1276,7 +1277,12 @@ const ExpenseReportPage = ({ embedded = false, initialFilters = {} }) => {
                           ? `${formatDateDisplay(claim.fromDate)} → ${formatDateDisplay(claim.toDate)}`
                           : formatDateDisplay(claim.expenseDate)}
                       </td>
-                      <td className="px-2.5 py-2.5 text-left border-r border-slate-200 whitespace-nowrap text-xs">{formatDateDisplay(claim.submittedAt)}</td>
+                      <td className="px-2.5 py-2.5 text-left border-r border-slate-200 whitespace-nowrap text-xs">
+                        <div>{formatDateDisplay(claim.submittedAt)}</div>
+                        {claim.editedAt && (
+                          <div className="text-[10px] text-amber-600 font-semibold">Edited: {formatDateDisplay(claim.editedAt)}</div>
+                        )}
+                      </td>
                       <td className="px-2.5 py-2.5 text-left font-bold text-slate-700 border-r border-slate-200 whitespace-nowrap text-xs">
                         ₹ {formatINR(claim.claimedAmount)}
                         {claim.isFullPayment && (
@@ -1870,6 +1876,12 @@ const ExpenseReportPage = ({ embedded = false, initialFilters = {} }) => {
                         <Clock size={13} />
                         <span>Applied: {formatAppliedDateTime(raw.submissionDate || raw.submittedAt || raw.createdAt)}</span>
                       </span>
+                      {raw.editedAt && (
+                        <span className="text-xs text-amber-200 flex items-center gap-1.5 font-bold bg-amber-500/20 px-3 py-1 rounded-full">
+                          <Clock size={13} />
+                          <span>Edited: {formatAppliedDateTime(raw.editedAt)}</span>
+                        </span>
+                      )}
                     </div>
                     <h2 className="text-2xl font-bold tracking-tight text-white m-0">
                       Expense Claim ({getResolvedClaimType(raw).label}) • ₹{formatINR(grandAllow || grandReq)}

@@ -395,7 +395,7 @@ test('approval stage permissions: only the selected approver decides; Accounts w
   assert.ok(access.STATUS_LISTS.PENDING.includes('APPROVAL_PENDING'), 'counted as Pending in reports');
 });
 
-test('TC21/TC22 employee can edit pending claim, cannot delete it or decide it, cannot edit/delete paid claim', () => {
+test('TC21/TC22 employee can edit and delete unapproved pending claim, cannot decide it, cannot edit/delete once approved or paid', () => {
   const req = { user: { _id: EMP1, role: 'employee' }, tenant: { companyId: 'c1' }, headers: {}, query: {} };
   const claim = { companyId: 'c1', submittedBy: EMP1, status: 'SUBMITTED', employeeClaims: [{ employee: { employeeId: EMP1 } }], fullPayment: {} };
   let p = access.claimPermissions(req, claim);
@@ -403,7 +403,23 @@ test('TC21/TC22 employee can edit pending claim, cannot delete it or decide it, 
   assert.equal(p.canMarkPaid, false);
   assert.equal(p.canReject, false);
   assert.equal(p.canEdit, true);
+  assert.equal(p.canDelete, true);
+  // Awaiting approval (before 1st approval) -> still editable & deletable by creator
+  const awaiting = { ...claim, status: 'APPROVAL_PENDING', managerApproval: { kind: 'OTHER_EXPENSE', status: 'PENDING', approver: EMP2 } };
+  p = access.claimPermissions(req, awaiting);
+  assert.equal(p.canEdit, true);
+  assert.equal(p.canDelete, true);
+  // Once 1st approver approves -> neither editable nor deletable
+  const mgrApproved = { ...claim, status: 'SUBMITTED', managerApproval: { kind: 'OTHER_EXPENSE', status: 'APPROVED', approver: EMP2, decidedAt: new Date() } };
+  p = access.claimPermissions(req, mgrApproved);
+  assert.equal(p.canEdit, false);
   assert.equal(p.canDelete, false);
+  // Once Accounts approves -> neither editable nor deletable
+  const accApproved = { ...claim, status: 'ACCOUNTS_APPROVED', accountsApproval: { status: 'APPROVED', approvedAt: new Date() } };
+  p = access.claimPermissions(req, accApproved);
+  assert.equal(p.canEdit, false);
+  assert.equal(p.canDelete, false);
+  // Once Paid / locked -> neither editable nor deletable
   claim.status = 'PAID';
   claim.lockedAt = new Date();
   p = access.claimPermissions(req, claim);

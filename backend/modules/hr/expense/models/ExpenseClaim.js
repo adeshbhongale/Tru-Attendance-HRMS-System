@@ -69,13 +69,13 @@ const fullPaymentSchema = new mongoose.Schema({
 }, { _id: false });
 
 // In-app approval before a claim reaches Accounts:
-// FULL_PAYMENT  -> approved by an employee-selected Management user
-// OTHER_EXPENSE -> approved by an employee-selected Reporting Manager
+// FULL_PAYMENT / STOCK_PURCHASE -> Departmental VP (fallback Default VP -> CEO; escalated to CEO if VP is on claim)
+// OTHER_EXPENSE (beyond limit)  -> Reporting Manager
 const managerApprovalSchema = new mongoose.Schema({
   kind: { type: String, enum: ['NONE', 'FULL_PAYMENT', 'OTHER_EXPENSE'], default: 'NONE' },
   approver: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
   approverName: { type: String, default: '' },
-  approverRole: { type: String, enum: ['', 'MANAGEMENT', 'REPORTING_MANAGER'], default: '' },
+  approverRole: { type: String, enum: ['', 'MANAGEMENT', 'REPORTING_MANAGER', 'DEPARTMENTAL_VP', 'CEO'], default: '' },
   status: { type: String, enum: ['NOT_REQUIRED', 'PENDING', 'APPROVED', 'REJECTED'], default: 'NOT_REQUIRED' },
   requestedAt: { type: Date, default: null },
   decidedAt: { type: Date, default: null },
@@ -171,6 +171,8 @@ const expenseClaimSchema = new mongoose.Schema(
     // NORMAL  -> Food / Travel / Local Conveyance / Other, rules evaluated on claimDate.
     // LODGING -> Lodging, rules evaluated on the fromDate -> toDate range.
     claimMode: { type: String, enum: ['NORMAL', 'LODGING'], default: 'NORMAL', index: true },
+    // LODGING only: 'LODGING' (standard multi-day stay) or 'DAY_ALLOWANCE' (single-day, 50% of 1-day limit)
+    lodgingType: { type: String, enum: ['LODGING', 'DAY_ALLOWANCE'], default: 'LODGING' },
     // LODGING only, explicitly chosen by the employee (no default). Older lodging claims
     // without this field were calculated with the normal (hotel) lodging rules.
     stayType: { type: String, enum: ['IN_HOTEL', 'WITH_RELATIVE'], default: undefined },
@@ -311,6 +313,9 @@ const expenseClaimSchema = new mongoose.Schema(
     hrRemarks: { type: String, default: '' },
 
     submittedAt: { type: Date, default: null },
+    editedAt: { type: Date, default: null },
+    deletedByUser: { type: Boolean, default: false },
+    deletedByUserAt: { type: Date, default: null },
     createdAt: { type: Date, default: Date.now },
   },
   {

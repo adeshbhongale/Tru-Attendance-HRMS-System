@@ -308,17 +308,6 @@ const ExpenseDashboardScreen = ({ navigation }) => {
         title="Expense Claims"
         subtitle={activePolicy ? `${activePolicy.code} v${activePolicy.version}` : "Expense Management"}
         navigation={navigation}
-        rightElement={
-          <TouchableOpacity
-            style={[styles.newBtn, !claimsEnabled && { opacity: 0.45 }]}
-            onPress={() => {
-              if (!claimsEnabled) return showClaimsPausedAlert();
-              navigation.navigate("CreateExpenseClaim", { mode: "NORMAL" });
-            }}
-          >
-            <Plus size={18} color="#ffffff" />
-          </TouchableOpacity>
-        }
       />
 
       <ScrollView
@@ -516,20 +505,23 @@ const ExpenseDashboardScreen = ({ navigation }) => {
             ].includes(statusUpper);
             const maStatusUpper = String(c.managerApproval?.status || "").toUpperCase();
             const maKindUpper = String(c.managerApproval?.kind || "NONE").toUpperCase();
+            const isMgmtAutoSkip =
+              maKindUpper === "NONE" &&
+              String(c.managerApproval?.remarks || "").toLowerCase().includes("not applicable for management");
             const faStatusUpper = String(c.financeApproval?.status || "").toUpperCase();
             const isFirstApprovalDone = !isDraftOrRejected && Boolean(
               isApprovedOrPaid ||
               faStatusUpper === "PENDING" ||
               faStatusUpper === "APPROVED" ||
-              (maStatusUpper === "APPROVED" && (maKindUpper !== "NONE" || Boolean(c.managerApproval?.decidedAt || c.managerApproval?.approver))) ||
+              (maStatusUpper === "APPROVED" && !isMgmtAutoSkip && (maKindUpper !== "NONE" || Boolean(c.managerApproval?.decidedAt || c.managerApproval?.approver))) ||
               c.permissions?.isFirstApprovalApproved
             );
             const isEditable = isOwner && !isApprovedOrPaid && !isFirstApprovalDone && (c.permissions?.canEdit !== false);
-            const isDeletable = isOwner && isDraftOrRejected;
+            const isDeletable = isOwner && !isApprovedOrPaid && !isFirstApprovalDone && (c.permissions?.canDelete !== false);
 
             const isLodgingClaim = c.claimMode === "LODGING" || claimTypeCode === "LODGING";
             const appliedDateText = c.submittedAt
-              ? `Applied: ${formatDateTime(c.submittedAt)}`
+              ? `Applied: ${formatDateTime(c.submittedAt)}${c.editedAt ? ` · Edited: ${formatDateTime(c.editedAt)}` : ""}`
               : `Created: ${formatDateTime(c.createdAt)}`;
 
             const dateRangeText = isLodgingClaim && c.fromDate && c.toDate

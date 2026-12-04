@@ -977,10 +977,12 @@ async function createReturnRequest({
     ? attachments
         .map((a) => (typeof a === 'string' ? a.trim() : String(a?.url || a?.uri || '').trim()))
         .filter(Boolean)
-        .slice(0, 10)
     : [];
   if (!cleanAttachments.length) {
     throw new PettyCashError(422, 'At least one payment proof photo is required to submit a return request.');
+  }
+  if (cleanAttachments.length > 5) {
+    throw new PettyCashError(422, 'You can upload a maximum of 5 payment proof photos.');
   }
   const cleanReason = String(reason || cleanRemarks).trim();
   const wallet = await ensureWallet(companyId, employeeId);
@@ -1020,6 +1022,130 @@ async function createReturnRequest({
     status: 'PENDING',
   });
   return doc.toObject();
+}
+
+/** Employee edits their own PENDING Return Request (before approval or rejection). */
+async function updateReturnRequest({
+  companyId,
+  employeeId,
+  returnRequestId,
+  requestedAmountPaise,
+  reason,
+  remarks,
+  attachments = [],
+  recipientType = 'COMPANY',
+  recipientEmployeeId = null,
+  recipientEmployeeName = '',
+}) {
+  const existing = await PettyCashReturnRequest.findOne({
+    _id: oid(returnRequestId),
+    companyId: oid(companyId),
+  }).lean();
+  if (!existing) throw new PettyCashError(404, 'Return request not found.');
+  if (String(existing.employeeId) !== String(employeeId)) {
+    throw new PettyCashError(403, 'You can only edit your own return requests.');
+  }
+  if (existing.status !== 'PENDING' || existing.transactionId) {
+    throw new PettyCashError(409, 'This return request has already been reviewed and cannot be edited.');
+  }
+  if (!Number.isInteger(requestedAmountPaise) || requestedAmountPaise <= 0) {
+    throw new PettyCashError(422, 'Return amount must be greater than zero.');
+  }
+  const cleanRemarks = String(remarks || reason || '').trim();
+  if (cleanRemarks.length < 3) {
+    throw new PettyCashError(422, 'Please provide a remark for returning petty cash (at least 3 characters).');
+  }
+  const cleanAttachments = Array.isArray(attachments)
+    ? attachments
+        .map((a) => (typeof a === 'string' ? a.trim() : String(a?.url || a?.uri || '').trim()))
+        .filter(Boolean)
+    : [];
+  if (!cleanAttachments.length) {
+    throw new PettyCashError(422, 'At least one payment proof photo is required to update a return request.');
+  }
+  if (cleanAttachments.length > 5) {
+    throw new PettyCashError(422, 'You can upload a maximum of 5 payment proof photos.');
+  }
+  const cleanReason = String(reason || cleanRemarks).trim();
+  await ensureWallet(companyId, employeeId);
+  // Exclude this return request itself from reserved pending return amount when checking available excess
+  const { baseLimitPaise, balancePaise, excessPaise, reservedPaise, availablePaise } = await getAvailableForReturn(
+    companyId,
+    employeeId,
+    existing._id
+  );
+  if (balancePaise <= baseLimitPaise || excessPaise <= 0) {
+    throw new PettyCashError(
+      422,
+      `Return request is only allowed when your Petty Cash Balance (${rupee(balancePaise)}) is greater than your Base Limit (${rupee(baseLimitPaise)}).`
+    );
+  }
+  if (requestedAmountPaise > excessPaise) {
+    throw new PettyCashError(
+      422,
+      `Return amount (${rupee(requestedAmountPaise)}) cannot exceed the extra amount above your Base Limit (${rupee(excessPaise)} = ${rupee(balancePaise)} − ${rupee(baseLimitPaise)}).`
+    );
+  }
+  if (requestedAmountPaise > availablePaise) {
+    throw new PettyCashError(
+      422,
+      `Return amount (${rupee(requestedAmountPaise)}) exceeds available returnable excess (${rupee(availablePaise)}) after accounting for other pending return requests (${rupee(reservedPaise)}).`
+    );
+  }
+
+  const updated = await PettyCashReturnRequest.findOneAndUpdate(
+    {
+      _id: existing._id,
+      companyId: oid(companyId),
+      employeeId: oid(employeeId),
+      status: 'PENDING',
+      transactionId: null,
+    },
+    {
+      $set: {
+        recipientType: recipientType === 'TEAM_LEAD' ? 'TEAM_LEAD' : 'COMPANY',
+        recipientEmployeeId: recipientType === 'TEAM_LEAD' && recipientEmployeeId ? oid(recipientEmployeeId) : null,
+        recipientEmployeeName: recipientType === 'TEAM_LEAD' ? String(recipientEmployeeName || '').trim() : '',
+        requestedAmountPaise,
+        reason: cleanReason.slice(0, 500),
+        remarks: cleanRemarks.slice(0, 500),
+        attachments: cleanAttachments,
+      },
+    },
+    { new: true }
+  )
+    .populate('recipientEmployeeId', 'name employeeIdCode department designation')
+    .lean();
+  if (!updated) {
+    throw new PettyCashError(409, 'This return request has already been reviewed and cannot be edited.');
+  }
+  return { returnRequest: updated, previous: existing };
+}
+
+/** Employee deletes their own PENDING Return Request (before approval or rejection). */
+async function deleteReturnRequest({ companyId, employeeId, returnRequestId }) {
+  const existing = await PettyCashReturnRequest.findOne({
+    _id: oid(returnRequestId),
+    companyId: oid(companyId),
+  }).lean();
+  if (!existing) throw new PettyCashError(404, 'Return request not found.');
+  if (String(existing.employeeId) !== String(employeeId)) {
+    throw new PettyCashError(403, 'You can only delete your own return requests.');
+  }
+  if (existing.status !== 'PENDING' || existing.transactionId) {
+    throw new PettyCashError(409, 'This return request has already been reviewed and cannot be deleted.');
+  }
+  const deleted = await PettyCashReturnRequest.findOneAndDelete({
+    _id: existing._id,
+    companyId: oid(companyId),
+    employeeId: oid(employeeId),
+    status: 'PENDING',
+    transactionId: null,
+  }).lean();
+  if (!deleted) {
+    throw new PettyCashError(409, 'This return request has already been reviewed and cannot be deleted.');
+  }
+  return { deleted };
 }
 
 /**
@@ -1334,6 +1460,8 @@ module.exports = {
   acceptTeamLeadAdvance,
   getAvailableForReturn,
   createReturnRequest,
+  updateReturnRequest,
+  deleteReturnRequest,
   approveReturnRequest,
   rejectReturnRequest,
   approveTeamLeadReturnRequest,

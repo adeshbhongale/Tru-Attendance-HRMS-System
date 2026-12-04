@@ -409,6 +409,134 @@ exports.createRequest = handle(async (req, res) => {
   res.status(201).json({ success: true, data: requestOut(doc.toObject()) });
 });
 
+/** PUT /petty-cash/requests/:id — Employee edits their own PENDING enhancement request (before approval or rejection). */
+exports.updateRequest = handle(async (req, res) => {
+  const companyId = companyOf(req);
+  if (!isOid(req.params.id)) throw new PettyCashError(404, 'Enhancement request not found.');
+
+  const existing = await PettyCashRequest.findOne({ _id: oid(req.params.id), companyId: oid(companyId) }).lean();
+  if (!existing) throw new PettyCashError(404, 'Enhancement request not found.');
+  if (String(existing.employeeId) !== String(req.user._id)) {
+    throw new PettyCashError(403, 'You can only edit your own enhancement requests.');
+  }
+  if (existing.status !== 'PENDING') {
+    throw new PettyCashError(409, 'This enhancement request has already been reviewed and cannot be edited.');
+  }
+
+  const requestedAmountPaise = parseAmount(req.body?.amount, 'Requested amount');
+  const reason = str(req.body?.reason, 500);
+  if (reason.length < 5) throw new PettyCashError(422, 'Please give a reason (at least 5 characters).');
+
+  const rawProviderType = str(req.body?.providerType || existing.providerType || 'COMPANY', 20).toUpperCase();
+  if (!REQUEST_PROVIDER_TYPES.includes(rawProviderType)) {
+    throw new PettyCashError(422, 'providerType must be COMPANY or TEAM_LEAD.');
+  }
+
+  let providerEmployeeId = null;
+  let providerEmployeeName = '';
+  if (rawProviderType === 'TEAM_LEAD') {
+    const rawId = str(req.body?.providerEmployeeId, 40);
+    if (!isOid(rawId)) throw new PettyCashError(422, 'Please select a Team Lead to request the petty cash advance from.');
+    if (String(rawId) === String(req.user._id)) {
+      throw new PettyCashError(422, 'You cannot request a petty cash advance from yourself. Select another Team Lead or Company.');
+    }
+    const [tlUser, tlWallet] = await Promise.all([
+      User.findOne({ _id: oid(rawId), companyId: oid(companyId), ...svc.ACTIVE_EMPLOYEE_FILTER }).select('name employeeIdCode').lean(),
+      PettyCashWallet.findOne({ companyId: oid(companyId), employeeId: oid(rawId), isAdvanceProvider: true }).lean(),
+    ]);
+    if (!tlUser || !tlWallet) {
+      throw new PettyCashError(422, 'The selected employee is not configured as a Petty Cash Advance Provider.');
+    }
+    providerEmployeeId = tlUser._id;
+    providerEmployeeName = tlUser.name || '';
+  }
+
+  const updated = await PettyCashRequest.findOneAndUpdate(
+    { _id: existing._id, companyId: oid(companyId), employeeId: oid(req.user._id), status: 'PENDING' },
+    {
+      $set: {
+        providerType: rawProviderType,
+        providerEmployeeId,
+        providerEmployeeName,
+        requestedAmountPaise,
+        reason,
+      },
+    },
+    { new: true }
+  )
+    .populate('providerEmployeeId', 'name employeeIdCode department designation')
+    .lean();
+
+  if (!updated) {
+    throw new PettyCashError(409, 'This enhancement request has already been reviewed and cannot be edited.');
+  }
+
+  await auditPetty(
+    req,
+    companyId,
+    'PETTY_CASH_REQUEST_UPDATED',
+    `Petty cash enhancement request updated to ₹${fromPaise(requestedAmountPaise)} (${rawProviderType === 'TEAM_LEAD' ? `Team Lead ${providerEmployeeName}` : 'Company'}).`,
+    {
+      previousAmount: fromPaise(existing.requestedAmountPaise),
+      newAmount: fromPaise(requestedAmountPaise),
+      reason,
+      providerType: rawProviderType,
+      providerEmployeeId,
+    },
+    updated._id
+  );
+
+  if (
+    rawProviderType === 'TEAM_LEAD' &&
+    (existing.providerType !== 'TEAM_LEAD' || String(existing.providerEmployeeId || '') !== String(providerEmployeeId || ''))
+  ) {
+    await claimNotifications.notifyTeamLeadAdvanceRequested(req, updated, req.user?.name);
+  }
+
+  res.json({ success: true, data: requestOut(updated) });
+});
+
+/** DELETE /petty-cash/requests/:id — Employee deletes their own PENDING enhancement request (before approval or rejection). */
+exports.deleteRequest = handle(async (req, res) => {
+  const companyId = companyOf(req);
+  if (!isOid(req.params.id)) throw new PettyCashError(404, 'Enhancement request not found.');
+
+  const existing = await PettyCashRequest.findOne({ _id: oid(req.params.id), companyId: oid(companyId) }).lean();
+  if (!existing) throw new PettyCashError(404, 'Enhancement request not found.');
+  if (String(existing.employeeId) !== String(req.user._id)) {
+    throw new PettyCashError(403, 'You can only delete your own enhancement requests.');
+  }
+  if (existing.status !== 'PENDING') {
+    throw new PettyCashError(409, 'This enhancement request has already been reviewed and cannot be deleted.');
+  }
+
+  const deleted = await PettyCashRequest.findOneAndDelete({
+    _id: existing._id,
+    companyId: oid(companyId),
+    employeeId: oid(req.user._id),
+    status: 'PENDING',
+  }).lean();
+  if (!deleted) {
+    throw new PettyCashError(409, 'This enhancement request has already been reviewed and cannot be deleted.');
+  }
+
+  await auditPetty(
+    req,
+    companyId,
+    'PETTY_CASH_REQUEST_DELETED',
+    `Pending petty cash enhancement request of ₹${fromPaise(deleted.requestedAmountPaise)} deleted by employee.`,
+    {
+      requestedAmount: fromPaise(deleted.requestedAmountPaise),
+      reason: deleted.reason,
+      providerType: deleted.providerType,
+      providerEmployeeId: deleted.providerEmployeeId,
+    },
+    deleted._id
+  );
+
+  res.json({ success: true, message: 'Enhancement request deleted successfully.' });
+});
+
 /** POST /petty-cash/requests/:id/accept — Employee accepts a Team Lead advance (accept-only; atomically transfers balance). */
 exports.acceptRequest = handle(async (req, res) => {
   const companyId = companyOf(req);
@@ -619,6 +747,117 @@ exports.createReturnRequest = handle(async (req, res) => {
     await claimNotifications.notifyTeamLeadReturnRequested(req, doc, req.user?.name);
   }
   res.status(201).json({ success: true, data: returnRequestOut(doc) });
+});
+
+/** PUT /petty-cash/return-requests/:id — Employee edits their own PENDING return request (before approval or rejection). */
+exports.updateReturnRequest = handle(async (req, res) => {
+  const companyId = companyOf(req);
+  if (!isOid(req.params.id)) throw new PettyCashError(404, 'Return request not found.');
+
+  const rawAmt = req.body?.amount !== undefined ? req.body.amount : req.body?.requestedAmount;
+  const requestedAmountPaise = parseAmount(rawAmt, 'Return amount');
+  const remarks = str(req.body?.remarks || req.body?.reason, 500);
+  const reason = str(req.body?.reason || remarks, 500);
+  if (remarks.length < 3) throw new PettyCashError(422, 'Please provide a remark for returning petty cash (at least 3 characters).');
+  const rawAttachments = Array.isArray(req.body?.attachments)
+    ? req.body.attachments
+    : (Array.isArray(req.body?.proofs) ? req.body.proofs : []);
+  const attachments = rawAttachments
+    .map((a) => (typeof a === 'string' ? a.trim() : str(a?.url || a?.uri, 1000)))
+    .filter(Boolean);
+  if (!attachments.length) {
+    throw new PettyCashError(422, 'At least one payment proof photo is required to update a return request.');
+  }
+
+  const rawRecipientType = str(req.body?.recipientType || 'COMPANY', 20).toUpperCase();
+  if (!REQUEST_PROVIDER_TYPES.includes(rawRecipientType)) {
+    throw new PettyCashError(422, 'recipientType must be COMPANY or TEAM_LEAD.');
+  }
+
+  let recipientEmployeeId = null;
+  let recipientEmployeeName = '';
+  if (rawRecipientType === 'TEAM_LEAD') {
+    const rawId = str(req.body?.recipientEmployeeId || req.body?.providerEmployeeId, 40);
+    if (!isOid(rawId)) throw new PettyCashError(422, 'Please select a Team Lead to return petty cash to.');
+    if (String(rawId) === String(req.user._id)) {
+      throw new PettyCashError(422, 'You cannot return petty cash to yourself. Select another Team Lead or Company.');
+    }
+    const [tlUser, tlWallet] = await Promise.all([
+      User.findOne({ _id: oid(rawId), companyId: oid(companyId), ...svc.ACTIVE_EMPLOYEE_FILTER }).select('name employeeIdCode').lean(),
+      PettyCashWallet.findOne({ companyId: oid(companyId), employeeId: oid(rawId), isAdvanceProvider: true }).lean(),
+    ]);
+    if (!tlUser || !tlWallet) {
+      throw new PettyCashError(422, 'The selected employee is not configured as a Petty Cash Advance Provider (Team Lead).');
+    }
+    recipientEmployeeId = tlUser._id;
+    recipientEmployeeName = tlUser.name || '';
+  }
+
+  const { returnRequest: updated, previous } = await svc.updateReturnRequest({
+    companyId,
+    employeeId: req.user._id,
+    returnRequestId: req.params.id,
+    requestedAmountPaise,
+    reason,
+    remarks,
+    attachments,
+    recipientType: rawRecipientType,
+    recipientEmployeeId,
+    recipientEmployeeName,
+  });
+
+  await auditPetty(
+    req,
+    companyId,
+    'PETTY_CASH_RETURN_UPDATED',
+    `Petty cash return request updated to ₹${fromPaise(requestedAmountPaise)} (${rawRecipientType === 'TEAM_LEAD' ? `Team Lead ${recipientEmployeeName}` : 'Company'}).`,
+    {
+      previousAmount: fromPaise(previous.requestedAmountPaise),
+      newAmount: fromPaise(requestedAmountPaise),
+      remarks,
+      attachmentsCount: attachments.length,
+      recipientType: rawRecipientType,
+      recipientEmployeeId,
+    },
+    updated._id
+  );
+
+  if (
+    rawRecipientType === 'TEAM_LEAD' &&
+    (previous.recipientType !== 'TEAM_LEAD' || String(previous.recipientEmployeeId || '') !== String(recipientEmployeeId || ''))
+  ) {
+    await claimNotifications.notifyTeamLeadReturnRequested(req, updated, req.user?.name);
+  }
+
+  res.json({ success: true, data: returnRequestOut(updated) });
+});
+
+/** DELETE /petty-cash/return-requests/:id — Employee deletes their own PENDING return request (before approval or rejection). */
+exports.deleteReturnRequest = handle(async (req, res) => {
+  const companyId = companyOf(req);
+  if (!isOid(req.params.id)) throw new PettyCashError(404, 'Return request not found.');
+
+  const { deleted } = await svc.deleteReturnRequest({
+    companyId,
+    employeeId: req.user._id,
+    returnRequestId: req.params.id,
+  });
+
+  await auditPetty(
+    req,
+    companyId,
+    'PETTY_CASH_RETURN_DELETED',
+    `Pending petty cash return request of ₹${fromPaise(deleted.requestedAmountPaise)} deleted by employee.`,
+    {
+      requestedAmount: fromPaise(deleted.requestedAmountPaise),
+      remarks: deleted.remarks || deleted.reason,
+      recipientType: deleted.recipientType,
+      recipientEmployeeId: deleted.recipientEmployeeId,
+    },
+    deleted._id
+  );
+
+  res.json({ success: true, message: 'Return request deleted successfully.' });
 });
 
 /** GET /petty-cash/team-lead/return-requests?status=PENDING|DECIDED */

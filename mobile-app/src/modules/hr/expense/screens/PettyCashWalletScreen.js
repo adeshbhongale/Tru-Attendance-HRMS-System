@@ -9,6 +9,7 @@ import {
   ChevronRight,
   CornerUpLeft,
   Image as ImageIcon,
+  Pencil,
   Plus,
   Receipt,
   Trash2,
@@ -35,7 +36,9 @@ import { SafeAreaView } from "react-native-safe-area-context";
 import HRModuleFooter from "../../../../components/HRModuleFooter";
 import { resolveProofImageUrl } from "../../../../utils/imageUrl";
 import expenseApi from "../api/expenseApi";
+import { getLivePhotoGeoTag } from "../api/geoTag";
 import ExpenseHeader from "../components/ExpenseHeader";
+import ZoomableImage from "../components/ZoomableImage";
 
 const fmtINR = (n) => {
   const v = Number(n) || 0;
@@ -186,17 +189,20 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
 
-  // Request Enhancement modal
+  // Request Enhancement modal (create or edit PENDING)
   const [reqModal, setReqModal] = useState(false);
+  const [editingRequest, setEditingRequest] = useState(null);
   const [reqProviderType, setReqProviderType] = useState("COMPANY"); // COMPANY | TEAM_LEAD
   const [reqProviderId, setReqProviderId] = useState("");
   const [reqAmount, setReqAmount] = useState("");
   const [reqReason, setReqReason] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [acceptingId, setAcceptingId] = useState(null);
+  const [deletingRequestId, setDeletingRequestId] = useState(null);
 
-  // Return Request modal + confirmation dialog
+  // Return Request modal + confirmation dialog (create or edit PENDING)
   const [retModal, setRetModal] = useState(false);
+  const [editingReturnRequest, setEditingReturnRequest] = useState(null);
   const [retConfirmVisible, setRetConfirmVisible] = useState(false);
   const [retRecipientType, setRetRecipientType] = useState("COMPANY"); // COMPANY | TEAM_LEAD
   const [retRecipientId, setRetRecipientId] = useState("");
@@ -205,6 +211,8 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
   const [retProofs, setRetProofs] = useState([]); // [{ localId, uri, url, name, isUploading, uploadFailed }]
   const [retUploadingProof, setRetUploadingProof] = useState(false);
   const [retSubmitting, setRetSubmitting] = useState(false);
+  const [deletingReturnId, setDeletingReturnId] = useState(null);
+  const [photoPreviewModal, setPhotoPreviewModal] = useState({ visible: false, uri: "", title: "" });
 
   const load = useCallback(async (page = 1, showSpinner = true) => {
     if (showSpinner) setLoading(true);
@@ -242,9 +250,50 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
   }, [route?.params?.tab, route?.params?.timestamp, load]);
 
   const openEnhanceModal = () => {
+    setEditingRequest(null);
     setReqProviderType("COMPANY");
     setReqProviderId(advanceProviders.length === 1 ? String(advanceProviders[0]._id) : "");
+    setReqAmount("");
+    setReqReason("");
     setReqModal(true);
+  };
+
+  const openEditEnhanceModal = (r) => {
+    setEditingRequest(r);
+    const pType = r.providerType === "TEAM_LEAD" ? "TEAM_LEAD" : "COMPANY";
+    setReqProviderType(pType);
+    const pId = r.providerEmployee?._id || r.providerEmployeeId || "";
+    setReqProviderId(pType === "TEAM_LEAD" ? String(pId) : (advanceProviders.length === 1 ? String(advanceProviders[0]._id) : ""));
+    setReqAmount(String(r.requestedAmount ?? ""));
+    setReqReason(String(r.reason || ""));
+    setReqModal(true);
+  };
+
+  const handleDeleteRequest = (r) => {
+    const runDelete = async () => {
+      setDeletingRequestId(r._id);
+      try {
+        const res = await expenseApi.deletePettyCashRequest(r._id);
+        if (res.success) {
+          notifyAlert("Enhancement Request Deleted", "Your pending enhancement request has been deleted.");
+          load(1, false);
+        } else {
+          notifyAlert("Delete Failed", res.message || "Unable to delete enhancement request.");
+        }
+      } finally {
+        setDeletingRequestId(null);
+      }
+    };
+
+    const msg = `Delete this pending enhancement request of ${fmtINR(r.requestedAmount)}?`;
+    if (Platform.OS === "web" && typeof window !== "undefined" && window.confirm) {
+      if (window.confirm(msg)) runDelete();
+    } else {
+      Alert.alert("Delete Enhancement Request", msg, [
+        { text: "Cancel", style: "cancel" },
+        { text: "Delete", style: "destructive", onPress: runDelete },
+      ]);
+    }
   };
 
   const handleCreateRequest = async () => {
@@ -269,23 +318,29 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
         providerType: reqProviderType,
         ...(reqProviderType === "TEAM_LEAD" ? { providerEmployeeId: reqProviderId } : {}),
       };
-      const res = await expenseApi.createPettyCashRequest(payload);
+      const isEditing = Boolean(editingRequest?._id);
+      const res = isEditing
+        ? await expenseApi.updatePettyCashRequest(editingRequest._id, payload)
+        : await expenseApi.createPettyCashRequest(payload);
       if (res.success) {
         const pickedTL = advanceProviders.find((p) => String(p._id) === String(reqProviderId));
         setReqModal(false);
+        setEditingRequest(null);
         setReqAmount("");
         setReqReason("");
         setReqProviderType("COMPANY");
         setReqProviderId("");
         notifyAlert(
-          "Enhancement Request Submitted",
-          reqProviderType === "TEAM_LEAD"
-            ? `Your petty cash advance request has been sent to ${pickedTL?.name || "the selected Team Lead"}.`
-            : "Your request to increase petty cash allocation has been sent to Accounts Admin."
+          isEditing ? "Enhancement Request Updated" : "Enhancement Request Submitted",
+          isEditing
+            ? "Your pending enhancement request has been updated."
+            : reqProviderType === "TEAM_LEAD"
+              ? `Your petty cash advance request has been sent to ${pickedTL?.name || "the selected Team Lead"}.`
+              : "Your request to increase petty cash allocation has been sent to Accounts Admin."
         );
         load(1, false);
       } else {
-        notifyAlert("Request Failed", res.message || "Unable to submit request.");
+        notifyAlert(isEditing ? "Update Failed" : "Request Failed", res.message || "Unable to submit request.");
       }
     } finally {
       setSubmitting(false);
@@ -337,10 +392,78 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
       ? wallet.availableForReturn
       : excessAboveBase
   );
+  const effectiveAvailableForReturn = editingReturnRequest
+    ? Math.min(
+        excessAboveBase,
+        Number((availableForReturn + Number(editingReturnRequest.requestedAmount || 0)).toFixed(2))
+      )
+    : availableForReturn;
   const isNegative = Boolean(wallet?.negative || currentBalance < 0);
+
+  const openEditReturnModal = (r) => {
+    setEditingReturnRequest(r);
+    const rType = r.recipientType === "TEAM_LEAD" ? "TEAM_LEAD" : "COMPANY";
+    setRetRecipientType(rType);
+    const rId = r.recipientEmployee?._id || r.recipientEmployeeId || "";
+    setRetRecipientId(rType === "TEAM_LEAD" ? String(rId) : (advanceProviders.length === 1 ? String(advanceProviders[0]._id) : ""));
+    setRetAmount(String(r.requestedAmount ?? ""));
+    setRetRemarks(String(r.remarks || r.employeeRemarks || r.reason || ""));
+    const existingProofs = (Array.isArray(r.attachments) ? r.attachments : [])
+      .map((att, idx) => {
+        const rawUrl = typeof att === "string" ? att : (att?.url || att?.uri || "");
+        if (!rawUrl) return null;
+        return {
+          localId: `existing_ret_${r._id}_${idx}`,
+          uri: resolveProofImageUrl(rawUrl) || rawUrl,
+          url: rawUrl,
+          name: `ReturnProof_${idx + 1}.jpg`,
+          isUploading: false,
+          uploadFailed: false,
+        };
+      })
+      .filter(Boolean);
+    setRetProofs(existingProofs);
+    setRetConfirmVisible(false);
+    setRetModal(true);
+  };
+
+  const handleDeleteReturnRequest = (r) => {
+    const runDelete = async () => {
+      setDeletingReturnId(r._id);
+      try {
+        const res = await expenseApi.deletePettyCashReturnRequest(r._id);
+        if (res.success) {
+          notifyAlert("Return Request Deleted", "Your pending return request has been deleted.");
+          load(1, false);
+        } else {
+          notifyAlert("Delete Failed", res.message || "Unable to delete return request.");
+        }
+      } finally {
+        setDeletingReturnId(null);
+      }
+    };
+
+    const msg = `Delete this pending return request of ${fmtINR(r.requestedAmount)}?`;
+    if (Platform.OS === "web" && typeof window !== "undefined" && window.confirm) {
+      if (window.confirm(msg)) runDelete();
+    } else {
+      Alert.alert("Delete Return Request", msg, [
+        { text: "Cancel", style: "cancel" },
+        { text: "Delete", style: "destructive", onPress: runDelete },
+      ]);
+    }
+  };
+
+  const MAX_RETURN_PROOF_IMAGES = 5;
 
   const handlePickReturnProof = async (useCamera = false) => {
     try {
+      const remainingSlots = Math.max(0, MAX_RETURN_PROOF_IMAGES - retProofs.length);
+      if (remainingSlots <= 0) {
+        notifyAlert("Image Limit Reached", `You can upload or capture a maximum of ${MAX_RETURN_PROOF_IMAGES} proof images.`);
+        return;
+      }
+
       let result;
       if (useCamera) {
         const { status } = await ImagePicker.requestCameraPermissionsAsync();
@@ -366,14 +489,27 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
           mediaTypes: ["images"],
           quality: 0.6,
           allowsMultipleSelection: true,
+          selectionLimit: remainingSlots,
           base64: true,
         });
       }
 
       if (result.canceled || !result.assets || !result.assets.length) return;
 
+      const selectedAssets = result.assets.slice(0, remainingSlots);
+      if (result.assets.length > remainingSlots) {
+        notifyAlert(
+          "Image Limit Reached",
+          `Only up to ${MAX_RETURN_PROOF_IMAGES} proof images are allowed. Extra images were skipped.`
+        );
+      }
+
+      // Geo-tag captured & gallery-uploaded return proof photos (stamped on the image by the server on upload)
+      const geoTag = await getLivePhotoGeoTag();
+      if (!geoTag) return;
+
       setRetUploadingProof(true);
-      for (const asset of result.assets) {
+      for (const asset of selectedAssets) {
         const localId = `ret_proof_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
         const fileName = asset.fileName || `ReturnProof_${Date.now()}.jpg`;
         const newFile = {
@@ -384,6 +520,7 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
           type: asset.mimeType || "image/jpeg",
           isUploading: true,
           uploadFailed: false,
+          geoTag,
         };
         setRetProofs((prev) => [...prev, newFile]);
 
@@ -395,15 +532,17 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
               type: asset.mimeType || "image/jpeg",
               file: asset.file,
               base64: asset.base64,
+              geoTag,
             },
             null,
             "receipt"
           );
           const uploadedUrl = upRes?.data?.url || upRes?.url || "";
           if (upRes?.success && uploadedUrl) {
+            const finalPreviewUri = resolveProofImageUrl(uploadedUrl) || uploadedUrl;
             setRetProofs((prev) =>
               prev.map((p) =>
-                p.localId === localId ? { ...p, url: uploadedUrl, isUploading: false } : p
+                p.localId === localId ? { ...p, url: uploadedUrl, uri: finalPreviewUri, isUploading: false } : p
               )
             );
           } else {
@@ -436,7 +575,7 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
       notifyAlert("Team Lead Required", "Please select a Team Lead to return petty cash to.");
       return;
     }
-    if (currentBalance <= currentBaseLimit || availableForReturn <= 0) {
+    if (currentBalance <= currentBaseLimit || effectiveAvailableForReturn <= 0) {
       notifyAlert(
         "Return Not Allowed",
         `You can only return excess petty cash when your Petty Cash Balance (${fmtINR(currentBalance)}) is greater than your Base Limit (${fmtINR(currentBaseLimit)}).`
@@ -448,10 +587,10 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
       notifyAlert("Invalid Return Amount", "Please enter a valid return amount greater than zero.");
       return;
     }
-    if (amt > availableForReturn) {
+    if (amt > effectiveAvailableForReturn) {
       notifyAlert(
         "Exceeds Extra Amount Above Base Limit",
-        `Return amount (${fmtINR(amt)}) cannot exceed the extra amount above your Base Limit (${fmtINR(availableForReturn)} = ${fmtINR(currentBalance)} − ${fmtINR(currentBaseLimit)}).`
+        `Return amount (${fmtINR(amt)}) cannot exceed the extra amount above your Base Limit (${fmtINR(effectiveAvailableForReturn)} = ${fmtINR(currentBalance)} − ${fmtINR(currentBaseLimit)}).`
       );
       return;
     }
@@ -484,7 +623,7 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
     setRetSubmitting(true);
     try {
       const pickedTL = advanceProviders.find((p) => String(p._id) === String(retRecipientId));
-      const res = await expenseApi.createPettyCashReturnRequest({
+      const payload = {
         amount: amt,
         requestedAmount: amt,
         remarks: retRemarks.trim(),
@@ -492,25 +631,32 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
         attachments: uploadedAttachments,
         recipientType: retRecipientType,
         ...(retRecipientType === "TEAM_LEAD" ? { recipientEmployeeId: retRecipientId } : {}),
-      });
+      };
+      const isEditing = Boolean(editingReturnRequest?._id);
+      const res = isEditing
+        ? await expenseApi.updatePettyCashReturnRequest(editingReturnRequest._id, payload)
+        : await expenseApi.createPettyCashReturnRequest(payload);
       if (res.success) {
         setRetConfirmVisible(false);
         setRetModal(false);
+        setEditingReturnRequest(null);
         setRetRecipientType("COMPANY");
         setRetRecipientId("");
         setRetAmount("");
         setRetRemarks("");
         setRetProofs([]);
         notifyAlert(
-          "Return Request Submitted",
-          retRecipientType === "TEAM_LEAD"
-            ? `Your Petty Cash Return Request has been sent to ${pickedTL?.name || "the selected Team Lead"}. Once accepted, the amount will transfer to their petty cash.`
-            : "Your Petty Cash Return Request has been submitted to Accounts. Your Petty Cash Balance will update once Accounts approves the return."
+          isEditing ? "Return Request Updated" : "Return Request Submitted",
+          isEditing
+            ? "Your pending Petty Cash Return Request has been updated."
+            : retRecipientType === "TEAM_LEAD"
+              ? `Your Petty Cash Return Request has been sent to ${pickedTL?.name || "the selected Team Lead"}. Once accepted, the amount will transfer to their petty cash.`
+              : "Your Petty Cash Return Request has been submitted to Accounts. Your Petty Cash Balance will update once Accounts approves the return."
         );
         load(1, false);
       } else {
         setRetConfirmVisible(false);
-        notifyAlert("Submission Failed", res.message || "Unable to submit return request.");
+        notifyAlert(isEditing ? "Update Failed" : "Submission Failed", res.message || "Unable to submit return request.");
       }
     } finally {
       setRetSubmitting(false);
@@ -527,11 +673,6 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
         title="Petty Cash Wallet"
         subtitle={wallet?.enabled ? "Active Petty Cash Account" : "Petty Cash Allocation & Balance"}
         navigation={navigation}
-        rightElement={
-          <TouchableOpacity style={styles.reqTopBtn} onPress={openEnhanceModal}>
-            <Plus size={16} color="#ffffff" />
-          </TouchableOpacity>
-        }
       />
 
       <ScrollView
@@ -621,9 +762,12 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
                     );
                     return;
                   }
+                  setEditingReturnRequest(null);
                   setRetRecipientType("COMPANY");
                   setRetRecipientId(advanceProviders.length === 1 ? String(advanceProviders[0]._id) : "");
                   setRetAmount(String(availableForReturn));
+                  setRetRemarks("");
+                  setRetProofs([]);
                   setRetConfirmVisible(false);
                   setRetModal(true);
                 }}
@@ -932,7 +1076,7 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
                           return (
                             <TouchableOpacity
                               key={`${r._id}_tlp_${idx}`}
-                              onPress={() => Linking.openURL(url).catch(() => {})}
+                              onPress={() => setPhotoPreviewModal({ visible: true, uri: url, title: `Advance Proof #${idx + 1}` })}
                               style={styles.proofThumbItem}
                             >
                               <Image source={{ uri: url }} style={styles.proofThumbImg} />
@@ -960,6 +1104,35 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
                           </>
                         )}
                       </TouchableOpacity>
+                    )}
+
+                    {r.status === "PENDING" && (
+                      <View style={styles.pendingActionRow}>
+                        <TouchableOpacity
+                          style={styles.editReqBtn}
+                          onPress={() => openEditEnhanceModal(r)}
+                          disabled={deletingRequestId === r._id}
+                          activeOpacity={0.8}
+                        >
+                          <Pencil size={13} color="#4338ca" />
+                          <Text style={styles.editReqBtnText}>Edit</Text>
+                        </TouchableOpacity>
+                        <TouchableOpacity
+                          style={[styles.deleteReqBtn, deletingRequestId === r._id && { opacity: 0.6 }]}
+                          onPress={() => handleDeleteRequest(r)}
+                          disabled={deletingRequestId === r._id}
+                          activeOpacity={0.8}
+                        >
+                          {deletingRequestId === r._id ? (
+                            <ActivityIndicator size="small" color="#dc2626" />
+                          ) : (
+                            <>
+                              <Trash2 size={13} color="#dc2626" />
+                              <Text style={styles.deleteReqBtnText}>Delete</Text>
+                            </>
+                          )}
+                        </TouchableOpacity>
+                      </View>
                     )}
 
                     <View style={styles.txnMetaRow}>
@@ -1054,7 +1227,7 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
                           return (
                             <TouchableOpacity
                               key={`${r._id}_att_${idx}`}
-                              onPress={() => Linking.openURL(url).catch(() => { })}
+                              onPress={() => setPhotoPreviewModal({ visible: true, uri: url, title: `Return Proof #${idx + 1}` })}
                               style={styles.proofThumbItem}
                             >
                               <Image source={{ uri: url }} style={styles.proofThumbImg} />
@@ -1068,6 +1241,34 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
                         {isTL ? "Team Lead Remark: " : "Accounts Remark: "}{r.accountsRemarks}
                       </Text>
                     ) : null}
+                    {displayStatus === "PENDING" && (
+                      <View style={styles.pendingActionRow}>
+                        <TouchableOpacity
+                          style={styles.editReqBtn}
+                          onPress={() => openEditReturnModal(r)}
+                          disabled={deletingReturnId === r._id}
+                          activeOpacity={0.8}
+                        >
+                          <Pencil size={13} color="#4338ca" />
+                          <Text style={styles.editReqBtnText}>Edit</Text>
+                        </TouchableOpacity>
+                        <TouchableOpacity
+                          style={[styles.deleteReqBtn, deletingReturnId === r._id && { opacity: 0.6 }]}
+                          onPress={() => handleDeleteReturnRequest(r)}
+                          disabled={deletingReturnId === r._id}
+                          activeOpacity={0.8}
+                        >
+                          {deletingReturnId === r._id ? (
+                            <ActivityIndicator size="small" color="#dc2626" />
+                          ) : (
+                            <>
+                              <Trash2 size={13} color="#dc2626" />
+                              <Text style={styles.deleteReqBtnText}>Delete</Text>
+                            </>
+                          )}
+                        </TouchableOpacity>
+                      </View>
+                    )}
                     <View style={styles.txnMetaRow}>
                       <Text style={styles.txnDate}>Submitted: {fmtDate(r.createdAt)}</Text>
                       {(r.reviewedAt || r.processedAt) ? (
@@ -1090,13 +1291,23 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
         visible={reqModal}
         transparent
         animationType="slide"
-        onRequestClose={() => setReqModal(false)}
+        onRequestClose={() => {
+          setReqModal(false);
+          setEditingRequest(null);
+        }}
       >
         <View style={styles.modalBackdrop}>
           <View style={styles.modalBox}>
             <View style={styles.modalHeader}>
-              <Text style={styles.modalTitle}>Request Petty Cash Enhancement</Text>
-              <TouchableOpacity onPress={() => setReqModal(false)}>
+              <Text style={styles.modalTitle}>
+                {editingRequest ? "Edit Petty Cash Enhancement" : "Request Petty Cash Enhancement"}
+              </Text>
+              <TouchableOpacity
+                onPress={() => {
+                  setReqModal(false);
+                  setEditingRequest(null);
+                }}
+              >
                 <X size={20} color="#64748b" />
               </TouchableOpacity>
             </View>
@@ -1187,7 +1398,13 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
               />
 
               <View style={styles.modalBtnRow}>
-                <TouchableOpacity style={styles.cancelBtn} onPress={() => setReqModal(false)}>
+                <TouchableOpacity
+                  style={styles.cancelBtn}
+                  onPress={() => {
+                    setReqModal(false);
+                    setEditingRequest(null);
+                  }}
+                >
                   <Text style={styles.cancelBtnText}>Cancel</Text>
                 </TouchableOpacity>
                 <TouchableOpacity
@@ -1199,7 +1416,9 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
                   onPress={handleCreateRequest}
                 >
                   <Text style={styles.submitBtnText}>
-                    {submitting ? "Submitting…" : "Submit Request"}
+                    {submitting
+                      ? (editingRequest ? "Saving…" : "Submitting…")
+                      : (editingRequest ? "Save Changes" : "Submit Request")}
                   </Text>
                 </TouchableOpacity>
               </View>
@@ -1210,22 +1429,26 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
 
       {/* Modal: Return Request */}
       <Modal
-        visible={retModal}
+        visible={retModal && !photoPreviewModal.visible}
         transparent
         animationType="slide"
         onRequestClose={() => {
           setRetConfirmVisible(false);
           setRetModal(false);
+          setEditingReturnRequest(null);
         }}
       >
         <View style={styles.modalBackdrop}>
           <View style={styles.modalBox}>
             <View style={styles.modalHeader}>
-              <Text style={styles.modalTitle}>Petty Cash Return Request</Text>
+              <Text style={styles.modalTitle}>
+                {editingReturnRequest ? "Edit Petty Cash Return Request" : "Petty Cash Return Request"}
+              </Text>
               <TouchableOpacity
                 onPress={() => {
                   setRetConfirmVisible(false);
                   setRetModal(false);
+                  setEditingReturnRequest(null);
                 }}
               >
                 <X size={20} color="#64748b" />
@@ -1250,13 +1473,13 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
               <View style={styles.summaryReadOnlyBox}>
                 <Text style={styles.summaryReadOnlyLabel}>Extra to Return</Text>
                 <Text style={[styles.summaryReadOnlyValue, { color: "#dc2626" }]}>
-                  {fmtINR(availableForReturn)}
+                  {fmtINR(effectiveAvailableForReturn)}
                 </Text>
               </View>
             </View>
             {wallet?.reservedReturn > 0 && (
               <Text style={styles.reservedHint}>
-                Available to return after pending requests: {fmtINR(availableForReturn)}
+                Available to return after pending requests: {fmtINR(effectiveAvailableForReturn)}
               </Text>
             )}
 
@@ -1324,12 +1547,12 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
                   </View>
                 )}
 
-                <Text style={styles.inputLabel}>Return Amount (₹) * (Max {fmtINR(availableForReturn)})</Text>
+                <Text style={styles.inputLabel}>Return Amount (₹) * (Max {fmtINR(effectiveAvailableForReturn)})</Text>
                 <TextInput
                   value={retAmount}
                   onChangeText={setRetAmount}
                   keyboardType="numeric"
-                  placeholder={`Max ${fmtINR(availableForReturn)}`}
+                  placeholder={`Max ${fmtINR(effectiveAvailableForReturn)}`}
                   style={styles.input}
                 />
 
@@ -1343,20 +1566,28 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
                   style={[styles.input, { height: 68, textAlignVertical: "top" }]}
                 />
 
-                <Text style={styles.inputLabel}>Upload Payment Proof Photos *</Text>
+                <Text style={styles.inputLabel}>
+                  Upload Payment Proof Photos * ({retProofs.length}/{MAX_RETURN_PROOF_IMAGES} max)
+                </Text>
                 <View style={styles.proofPickerRow}>
                   <TouchableOpacity
-                    style={styles.proofPickerBtn}
+                    style={[
+                      styles.proofPickerBtn,
+                      (retUploadingProof || retProofs.length >= MAX_RETURN_PROOF_IMAGES) && { opacity: 0.45 },
+                    ]}
                     onPress={() => handlePickReturnProof(true)}
-                    disabled={retUploadingProof}
+                    disabled={retUploadingProof || retProofs.length >= MAX_RETURN_PROOF_IMAGES}
                   >
                     <Camera size={16} color="#4f46e5" />
                     <Text style={styles.proofPickerBtnText}>Camera</Text>
                   </TouchableOpacity>
                   <TouchableOpacity
-                    style={styles.proofPickerBtn}
+                    style={[
+                      styles.proofPickerBtn,
+                      (retUploadingProof || retProofs.length >= MAX_RETURN_PROOF_IMAGES) && { opacity: 0.45 },
+                    ]}
                     onPress={() => handlePickReturnProof(false)}
-                    disabled={retUploadingProof}
+                    disabled={retUploadingProof || retProofs.length >= MAX_RETURN_PROOF_IMAGES}
                   >
                     <ImageIcon size={16} color="#4f46e5" />
                     <Text style={styles.proofPickerBtnText}>Gallery</Text>
@@ -1365,32 +1596,54 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
 
                 {retProofs.length > 0 && (
                   <View style={styles.proofThumbRow}>
-                    {retProofs.map((p) => (
-                      <View key={p.localId} style={styles.proofThumbWrap}>
-                        <Image
-                          source={{ uri: p.uri || resolveProofImageUrl(p.url) }}
-                          style={styles.proofThumbImg}
-                        />
-                        {p.isUploading && (
-                          <View style={styles.proofUploadingOverlay}>
-                            <ActivityIndicator size="small" color="#ffffff" />
-                          </View>
-                        )}
-                        <TouchableOpacity
-                          style={styles.proofRemoveBtn}
-                          onPress={() => handleRemoveReturnProof(p.localId)}
-                        >
-                          <Trash2 size={11} color="#ffffff" />
-                        </TouchableOpacity>
-                      </View>
-                    ))}
+                    {retProofs.map((p, pIdx) => {
+                      const previewUri = resolveProofImageUrl(p.url) || p.uri;
+                      return (
+                        <View key={p.localId} style={styles.proofThumbWrap}>
+                          <TouchableOpacity
+                            style={styles.proofThumbTouch}
+                            activeOpacity={0.8}
+                            disabled={p.isUploading || !previewUri}
+                            onPress={() => {
+                              if (previewUri) {
+                                setPhotoPreviewModal({
+                                  visible: true,
+                                  uri: previewUri,
+                                  title: p.name || `Payment Proof #${pIdx + 1}`,
+                                });
+                              }
+                            }}
+                          >
+                            <Image
+                              source={{ uri: previewUri }}
+                              style={styles.proofThumbImg}
+                              resizeMode="cover"
+                            />
+                          </TouchableOpacity>
+                          {p.isUploading && (
+                            <View style={styles.proofUploadingOverlay}>
+                              <ActivityIndicator size="small" color="#ffffff" />
+                            </View>
+                          )}
+                          <TouchableOpacity
+                            style={styles.proofRemoveBtn}
+                            onPress={() => handleRemoveReturnProof(p.localId)}
+                          >
+                            <Trash2 size={11} color="#ffffff" />
+                          </TouchableOpacity>
+                        </View>
+                      );
+                    })}
                   </View>
                 )}
 
                 <View style={styles.modalBtnRow}>
                   <TouchableOpacity
                     style={styles.cancelBtn}
-                    onPress={() => setRetModal(false)}
+                    onPress={() => {
+                      setRetModal(false);
+                      setEditingReturnRequest(null);
+                    }}
                   >
                     <Text style={styles.cancelBtnText}>Cancel</Text>
                   </TouchableOpacity>
@@ -1403,7 +1656,9 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
                     ]}
                     onPress={handleValidateReturnAndConfirm}
                   >
-                    <Text style={styles.submitBtnText}>Review & Submit</Text>
+                    <Text style={styles.submitBtnText}>
+                      {editingReturnRequest ? "Review & Save" : "Review & Submit"}
+                    </Text>
                   </TouchableOpacity>
                 </View>
               </ScrollView>
@@ -1412,7 +1667,9 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
               <View style={styles.confirmBox}>
                 <View style={styles.confirmHeaderRow}>
                   <CheckCircle2 size={20} color="#dc2626" />
-                  <Text style={styles.confirmTitle}>Confirm Petty Cash Return Request</Text>
+                  <Text style={styles.confirmTitle}>
+                    {editingReturnRequest ? "Confirm Return Request Update" : "Confirm Petty Cash Return Request"}
+                  </Text>
                 </View>
                 <Text style={styles.confirmDesc}>
                   {retRecipientType === "TEAM_LEAD"
@@ -1472,12 +1729,53 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
                     onPress={handleConfirmReturnSubmit}
                   >
                     <Text style={styles.submitBtnText}>
-                      {retSubmitting ? "Submitting…" : "Confirm & Submit"}
+                      {retSubmitting
+                        ? (editingReturnRequest ? "Saving…" : "Submitting…")
+                        : (editingReturnRequest ? "Confirm & Save" : "Confirm & Submit")}
                     </Text>
                   </TouchableOpacity>
                 </View>
               </View>
             )}
+          </View>
+        </View>
+      </Modal>
+
+      {/* Centered Zoomable Image Preview Modal (works from Add/Edit Return Request AND cards) */}
+      <Modal
+        visible={photoPreviewModal.visible}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setPhotoPreviewModal({ visible: false, uri: "", title: "" })}
+      >
+        <View style={styles.photoModalOverlay}>
+          <View style={styles.photoModalContainer}>
+            <View style={styles.photoModalHeader}>
+              <Text style={styles.photoModalTitle} numberOfLines={1}>
+                {photoPreviewModal.title || "Payment Proof"}
+              </Text>
+              <TouchableOpacity
+                style={styles.photoModalCloseBtn}
+                onPress={() => setPhotoPreviewModal({ visible: false, uri: "", title: "" })}
+              >
+                <X size={18} color="#ffffff" />
+              </TouchableOpacity>
+            </View>
+            <View style={styles.photoModalBody}>
+              {photoPreviewModal.uri ? (
+                <ZoomableImage
+                  key={photoPreviewModal.uri}
+                  uri={resolveProofImageUrl(photoPreviewModal.uri) || photoPreviewModal.uri}
+                  style={styles.photoModalImage}
+                  resizeMode="contain"
+                />
+              ) : (
+                <Text style={styles.photoModalNoImgText}>No preview available</Text>
+              )}
+            </View>
+            <View style={styles.photoModalFooter}>
+              <Text style={styles.photoModalHint}>Pinch or double-tap image to zoom</Text>
+            </View>
           </View>
         </View>
       </Modal>
@@ -1864,13 +2162,17 @@ const styles = StyleSheet.create({
     marginTop: 8,
   },
   proofThumbWrap: {
-    width: 60,
-    height: 60,
+    width: 64,
+    height: 64,
     borderRadius: 10,
     overflow: "hidden",
     borderWidth: 1,
     borderColor: "#cbd5e1",
     position: "relative",
+  },
+  proofThumbTouch: {
+    width: "100%",
+    height: "100%",
   },
   proofThumbItem: {
     width: 52,
@@ -1898,9 +2200,11 @@ const styles = StyleSheet.create({
     width: 18,
     height: 18,
     borderRadius: 9,
-    backgroundColor: "rgba(220,38,38,0.9)",
+    backgroundColor: "rgba(220,38,38,0.92)",
     alignItems: "center",
     justifyContent: "center",
+    zIndex: 5,
+    elevation: 5,
   },
   cancelBtn: {
     flex: 1,
@@ -2000,6 +2304,79 @@ const styles = StyleSheet.create({
   tlRadioInner: { width: 9, height: 9, borderRadius: 5, backgroundColor: "#4f46e5" },
   tlOptionName: { fontSize: 12.5, fontWeight: "800", color: "#0f172a" },
   tlOptionMeta: { fontSize: 10.5, color: "#64748b", marginTop: 1 },
+  pendingActionRow: {
+    flexDirection: "row",
+    gap: 8,
+    marginTop: 10,
+  },
+  editReqBtn: {
+    flex: 1,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 6,
+    paddingVertical: 8,
+    borderRadius: 10,
+    backgroundColor: "#eef2ff",
+    borderWidth: 1,
+    borderColor: "#c7d2fe",
+  },
+  editReqBtnText: { fontSize: 12, fontWeight: "700", color: "#4338ca" },
+  deleteReqBtn: {
+    flex: 1,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 6,
+    paddingVertical: 8,
+    borderRadius: 10,
+    backgroundColor: "#fef2f2",
+    borderWidth: 1,
+    borderColor: "#fecaca",
+  },
+  deleteReqBtnText: { fontSize: 12, fontWeight: "700", color: "#dc2626" },
+  photoModalOverlay: {
+    flex: 1,
+    backgroundColor: "rgba(0,0,0,0.88)",
+    justifyContent: "center",
+    alignItems: "center",
+    padding: 16,
+  },
+  photoModalContainer: {
+    width: "100%",
+    maxHeight: "85%",
+    backgroundColor: "#0f172a",
+    borderRadius: 20,
+    overflow: "hidden",
+  },
+  photoModalHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    paddingHorizontal: 16,
+    paddingVertical: 12,
+    borderBottomWidth: 1,
+    borderBottomColor: "rgba(255,255,255,0.1)",
+  },
+  photoModalTitle: { fontSize: 13, fontWeight: "800", color: "#ffffff", flex: 1, marginRight: 8 },
+  photoModalCloseBtn: { padding: 6, borderRadius: 8, backgroundColor: "rgba(255,255,255,0.12)" },
+  photoModalBody: {
+    width: "100%",
+    height: 380,
+    backgroundColor: "#020617",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  photoModalImage: { width: "100%", height: "100%" },
+  photoModalNoImgText: { fontSize: 12, color: "#94a3b8" },
+  photoModalFooter: {
+    paddingVertical: 8,
+    paddingHorizontal: 14,
+    alignItems: "center",
+    borderTopWidth: 1,
+    borderTopColor: "rgba(255,255,255,0.08)",
+  },
+  photoModalHint: { fontSize: 11, color: "#94a3b8", fontWeight: "600" },
 });
 
 export default PettyCashWalletScreen;

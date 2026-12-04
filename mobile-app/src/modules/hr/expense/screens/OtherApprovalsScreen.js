@@ -971,8 +971,17 @@ const OtherApprovalsScreen = ({ navigation }) => {
     // 1st & 2nd approval status summary
     const maStatus = String(ma.status || "").toUpperCase();
     const faStatus = String(fa.status || "").toUpperCase();
+    const maRoleUpper = String(ma.approverRole || "").toUpperCase();
+    const maRoleLabel =
+      maRoleUpper === "DEPARTMENTAL_VP"
+        ? "Departmental VP"
+        : maRoleUpper === "CEO"
+          ? "CEO"
+          : maRoleUpper === "MANAGEMENT"
+            ? "Management"
+            : "Reporting Manager";
     const mgrApproverObj = typeof ma.approver === "object" && ma.approver ? ma.approver : null;
-    const mgrName = mgrApproverObj?.name || ma.approverName || "Reporting Manager";
+    const mgrName = mgrApproverObj?.name || ma.approverName || maRoleLabel;
     const mgrCode = mgrApproverObj?.employeeIdCode ? ` (${mgrApproverObj.employeeIdCode})` : "";
     const mgrRoleSub = [mgrApproverObj?.designation, mgrApproverObj?.department].filter(Boolean).join(" • ");
     const mgrBadge = maStatus === "APPROVED"
@@ -1177,11 +1186,11 @@ const OtherApprovalsScreen = ({ navigation }) => {
               </Text>
             </View>
 
-            {/* 1st Approval: Reporting Manager */}
+            {/* 1st Approval: Departmental VP / CEO / Reporting Manager */}
             <View style={{ backgroundColor: "#ffffff", borderRadius: 8, padding: 8, borderWidth: 1, borderColor: "#e2e8f0", gap: 3 }}>
               <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
                 <Text style={{ fontSize: 10.5, fontWeight: "800", color: "#475569" }}>
-                  1st Approval • Reporting Manager
+                  {hasSecondApproval ? `1st Approval • ${maRoleLabel}` : maRoleLabel}
                 </Text>
                 <View style={{ paddingHorizontal: 7, paddingVertical: 2, borderRadius: 6, backgroundColor: mgrBadge.bg }}>
                   <Text style={{ fontSize: 9.5, fontWeight: "800", color: mgrBadge.color }}>{mgrBadge.label}</Text>

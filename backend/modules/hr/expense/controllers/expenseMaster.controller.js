@@ -252,6 +252,74 @@ async function syncPolicyFromTypeRuleFlags(companyId, typeDoc, body = {}) {
 const RATE_KEYS = ['', 'twoWheeler', 'car', 'eBike', 'eCar'];
 const toCode = (v) => String(v || '').trim().toUpperCase().replace(/[^A-Z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 50);
 
+function parseDailyKmLimit(v) {
+  if (v === null || v === undefined || v === '') return null;
+  const n = Number(v);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  return Math.min(10000, Math.round(n * 100) / 100);
+}
+
+function sanitizeConveyanceDailyKmLimits(raw) {
+  if (!raw || typeof raw !== 'object') return undefined;
+  return {
+    twoWheeler: parseDailyKmLimit(raw.twoWheeler),
+    car: parseDailyKmLimit(raw.car),
+    eBike: parseDailyKmLimit(raw.eBike),
+    eCar: parseDailyKmLimit(raw.eCar),
+  };
+}
+
+function sanitizeConveyanceOptions(rawList) {
+  if (!Array.isArray(rawList)) return undefined;
+  const out = [];
+  const usedKeys = new Set();
+  for (const item of rawList.slice(0, 30)) {
+    const label = String(item?.label || item?.name || '').trim().slice(0, 80);
+    if (!label) continue;
+    let key = String(item?.key || '').trim().replace(/[^A-Za-z0-9_-]/g, '').slice(0, 50);
+    if (!key) {
+      key = label
+        .toLowerCase()
+        .replace(/[^a-z0-9]+(.)/g, (_, ch) => ch.toUpperCase())
+        .replace(/[^a-zA-Z0-9]/g, '')
+        .slice(0, 40) || `opt${out.length + 1}`;
+    }
+    let uniqueKey = key;
+    let suffix = 2;
+    while (usedKeys.has(uniqueKey.toLowerCase())) {
+      uniqueKey = `${key}${suffix++}`;
+    }
+    usedKeys.add(uniqueKey.toLowerCase());
+    const rawRate = Number(item?.ratePerKm);
+    const ratePerKm = Number.isFinite(rawRate) && rawRate >= 0 ? Math.round(rawRate * 100) / 100 : 0;
+    const maxKmPerDay = parseDailyKmLimit(item?.maxKmPerDay);
+    out.push({ key: uniqueKey, label, ratePerKm, maxKmPerDay });
+  }
+  return out;
+}
+
+function syncConveyanceFieldsFromOptions(options, baseRates = {}, baseLimits = {}) {
+  const rates = {
+    twoWheeler: baseRates?.twoWheeler !== undefined && baseRates?.twoWheeler !== '' ? Number(baseRates.twoWheeler) : 3.5,
+    car: baseRates?.car !== undefined && baseRates?.car !== '' ? Number(baseRates.car) : 5.0,
+    eBike: baseRates?.eBike !== undefined && baseRates?.eBike !== '' ? Number(baseRates.eBike) : 1.0,
+    eCar: baseRates?.eCar !== undefined && baseRates?.eCar !== '' ? Number(baseRates.eCar) : 1.75,
+  };
+  const limits = {
+    twoWheeler: parseDailyKmLimit(baseLimits?.twoWheeler),
+    car: parseDailyKmLimit(baseLimits?.car),
+    eBike: parseDailyKmLimit(baseLimits?.eBike),
+    eCar: parseDailyKmLimit(baseLimits?.eCar),
+  };
+  for (const opt of (options || [])) {
+    if (['twoWheeler', 'car', 'eBike', 'eCar'].includes(opt.key)) {
+      rates[opt.key] = opt.ratePerKm;
+      limits[opt.key] = opt.maxKmPerDay;
+    }
+  }
+  return { conveyanceRates: rates, conveyanceDailyKmLimits: limits };
+}
+
 /**
  * Vehicle Type configuration: the subtypes of a travel mode. Ids are preserved (matched by _id,
  * then by code). Subtypes removed by the Admin are deleted from the mode's subtype list.
@@ -275,6 +343,7 @@ function sanitizeSubtypes(list, existing = []) {
     const conveyanceRateKey = RATE_KEYS.includes(rawRateKey) ? rawRateKey : '';
     const rawRate = s.ratePerKm !== undefined && s.ratePerKm !== null && s.ratePerKm !== '' ? Number(s.ratePerKm) : null;
     const ratePerKm = Number.isFinite(rawRate) && rawRate > 0 ? Math.round(rawRate * 100) / 100 : null;
+    const maxKmPerDay = s.maxKmPerDay !== undefined ? parseDailyKmLimit(s.maxKmPerDay) : (prev?.maxKmPerDay ?? null);
     out.push({
       ...(prev ? { _id: prev._id } : {}),
       code,
@@ -283,6 +352,7 @@ function sanitizeSubtypes(list, existing = []) {
       photosRequired: workflow === 'KM_RATE' ? s.photosRequired !== false : false,
       conveyanceRateKey,
       ratePerKm,
+      maxKmPerDay: workflow === 'KM_RATE' ? maxKmPerDay : null,
       status: s.status === 'inactive' ? 'inactive' : 'active',
       order: Number.isFinite(Number(s.order)) ? Number(s.order) : i + 1,
     });
@@ -517,6 +587,14 @@ exports.createPolicy = async (req, res) => {
       }
       relativeStayPercent = pct;
     }
+    let dayAllowancePercent = 50;
+    if (body.dayAllowancePercent !== undefined && body.dayAllowancePercent !== '') {
+      const pct = parseRelativeStayPercent(body.dayAllowancePercent);
+      if (pct === null) {
+        return res.status(400).json({ success: false, message: 'Day Allowance Percentage must be a number from 0 to 100.' });
+      }
+      dayAllowancePercent = pct;
+    }
 
     // Only one active policy can apply per company
     if (body.status === 'active') {
@@ -525,6 +603,11 @@ exports.createPolicy = async (req, res) => {
         { $set: { status: 'inactive' } }
       );
     }
+
+    const cleanConveyanceOptions = body.conveyanceOptions !== undefined ? sanitizeConveyanceOptions(body.conveyanceOptions) : undefined;
+    const syncedConv = cleanConveyanceOptions && cleanConveyanceOptions.length > 0
+      ? syncConveyanceFieldsFromOptions(cleanConveyanceOptions, body.conveyanceRates, body.conveyanceDailyKmLimits)
+      : null;
 
     const policy = await ExpensePolicy.create({
       companyId,
@@ -542,8 +625,13 @@ exports.createPolicy = async (req, res) => {
       sharedLodgingRule: body.sharedLodgingRule || 'HIGHER_PLUS_LOWER',
       sharedLodgingPercent: body.sharedLodgingPercent !== undefined && body.sharedLodgingPercent !== '' ? Number(body.sharedLodgingPercent) : 75,
       relativeStayPercent,
+      dayAllowancePercent,
       lodgingRules: body.lodgingRules,
-      conveyanceRates: body.conveyanceRates,
+      conveyanceRates: syncedConv ? syncedConv.conveyanceRates : body.conveyanceRates,
+      ...(syncedConv
+        ? { conveyanceDailyKmLimits: syncedConv.conveyanceDailyKmLimits }
+        : (body.conveyanceDailyKmLimits !== undefined ? { conveyanceDailyKmLimits: sanitizeConveyanceDailyKmLimits(body.conveyanceDailyKmLimits) } : {})),
+      ...(cleanConveyanceOptions !== undefined ? { conveyanceOptions: cleanConveyanceOptions } : {}),
       localTravelFoodAllowed: body.localTravelFoodAllowed,
       deadlineRules: body.deadlineRules || [],
       sharedLodgingConfig: body.sharedLodgingConfig,
@@ -575,6 +663,20 @@ exports.updatePolicy = async (req, res) => {
     allowed.forEach(k => {
       if (req.body[k] !== undefined) policy[k] = req.body[k];
     });
+    if (req.body.conveyanceDailyKmLimits !== undefined) {
+      policy.conveyanceDailyKmLimits = sanitizeConveyanceDailyKmLimits(req.body.conveyanceDailyKmLimits);
+    }
+    if (req.body.conveyanceOptions !== undefined) {
+      const cleanOpts = sanitizeConveyanceOptions(req.body.conveyanceOptions);
+      if (cleanOpts !== undefined) {
+        policy.conveyanceOptions = cleanOpts;
+        if (cleanOpts.length > 0) {
+          const synced = syncConveyanceFieldsFromOptions(cleanOpts, policy.conveyanceRates, policy.conveyanceDailyKmLimits);
+          policy.conveyanceRates = synced.conveyanceRates;
+          policy.conveyanceDailyKmLimits = synced.conveyanceDailyKmLimits;
+        }
+      }
+    }
     Object.assign(policy, sanitizePolicyRules(req.body || {}, policy.claimRules, access.isSuperAdmin(req.user)));
     // Lodging Policy — Stay with Relative (strictly validated, never clamped)
     let relativeStayChange = null;
@@ -585,6 +687,16 @@ exports.updatePolicy = async (req, res) => {
       }
       if (pct !== policy.relativeStayPercent) relativeStayChange = { relativeStayPercent: policy.relativeStayPercent ?? null };
       policy.relativeStayPercent = pct;
+    }
+    // Lodging Policy — Day Allowance (strictly validated, never clamped)
+    let dayAllowanceChange = null;
+    if (req.body.dayAllowancePercent !== undefined) {
+      const pct = parseRelativeStayPercent(req.body.dayAllowancePercent);
+      if (pct === null) {
+        return res.status(400).json({ success: false, message: 'Day Allowance Percentage must be a number from 0 to 100.' });
+      }
+      if (pct !== policy.dayAllowancePercent) dayAllowanceChange = { dayAllowancePercent: policy.dayAllowancePercent ?? null };
+      policy.dayAllowancePercent = pct;
     }
     if (req.body.approvalRequired !== undefined) {
       policy.approvalEngine = req.body.approvalRequired ? 'HR' : 'NONE';
@@ -613,6 +725,19 @@ exports.updatePolicy = async (req, res) => {
         description: `Relative Stay Allowance Percentage changed from ${relativeStayChange.relativeStayPercent != null ? `${relativeStayChange.relativeStayPercent}%` : 'not set'} to ${policy.relativeStayPercent}% (policy ${policy.code} v${policy.version}).`,
         before: relativeStayChange,
         after: { relativeStayPercent: policy.relativeStayPercent },
+        metadata: { policyId: String(policy._id), policyCode: policy.code, policyVersion: policy.version },
+      });
+    }
+    if (dayAllowanceChange) {
+      await access.audit({
+        req,
+        action: 'POLICY_DAY_ALLOWANCE_PERCENT_UPDATED',
+        entity: 'ExpensePolicy',
+        entityId: String(policy._id),
+        claim: { companyId: policy.companyId },
+        description: `Day Allowance Percentage changed from ${dayAllowanceChange.dayAllowancePercent != null ? `${dayAllowanceChange.dayAllowancePercent}%` : 'not set'} to ${policy.dayAllowancePercent}% (policy ${policy.code} v${policy.version}).`,
+        before: dayAllowanceChange,
+        after: { dayAllowancePercent: policy.dayAllowancePercent },
         metadata: { policyId: String(policy._id), policyCode: policy.code, policyVersion: policy.version },
       });
     }
@@ -1738,7 +1863,8 @@ exports.createTravelMode = async (req, res) => {
     if (!body.name) {
       return res.status(400).json({ success: false, message: 'Travel mode name is required.' });
     }
-    const code = String(body.code || body.name).trim().toUpperCase();
+    const code = toCode(body.code || body.name);
+    if (!code) return res.status(400).json({ success: false, message: 'Travel mode code is required.' });
     const existing = await TravelMode.findOne({ companyId, code });
     if (existing) return res.status(400).json({ success: false, message: `Travel mode ${code} already exists.` });
     const { subtypes, error } = sanitizeSubtypes(body.subtypes || [], []);
@@ -1761,6 +1887,18 @@ exports.createTravelMode = async (req, res) => {
       conveyanceRateKey = subWithRateKey?.conveyanceRateKey || (code.includes('TWO') || code.includes('2W') || code.includes('BIKE') ? 'twoWheeler' : 'car');
     }
 
+    let maxKmPerDay = parseDailyKmLimit(body.maxKmPerDay);
+    if (maxKmPerDay !== null && Array.isArray(subtypes)) {
+      subtypes.forEach((s) => {
+        if (s.workflow === 'KM_RATE' && !(Number(s.maxKmPerDay) > 0)) {
+          s.maxKmPerDay = maxKmPerDay;
+        }
+      });
+    } else if (maxKmPerDay === null && Array.isArray(subtypes)) {
+      const kmSubWithCap = subtypes.find((s) => s.workflow === 'KM_RATE' && Number(s.maxKmPerDay) > 0);
+      if (kmSubWithCap) maxKmPerDay = kmSubWithCap.maxKmPerDay;
+    }
+
     const mode = await TravelMode.create({
       companyId,
       company: companyId,
@@ -1771,6 +1909,7 @@ exports.createTravelMode = async (req, res) => {
       order: Number(body.order) || 0,
       subtypes,
       ratePerKm,
+      maxKmPerDay,
       conveyanceRateKey,
     });
     res.status(201).json({ success: true, data: mode });
@@ -1786,7 +1925,6 @@ exports.updateTravelMode = async (req, res) => {
   try {
     const mode = await TravelMode.findById(req.params.id);
     if (!mode || !(await ownsDoc(req, mode))) return res.status(404).json({ success: false, message: 'Travel mode not found' });
-    const previousCode = mode.code;
     const before = {
       subtypes: (mode.subtypes || []).map((s) => ({ _id: String(s._id), code: s.code, name: s.name, status: s.status, ratePerKm: s.ratePerKm })),
       ratePerKm: mode.ratePerKm,
@@ -1816,6 +1954,13 @@ exports.updateTravelMode = async (req, res) => {
       }
       mode.ratePerKm = rawModeRate !== null && rawModeRate > 0 ? Math.round(rawModeRate * 100) / 100 : null;
     }
+    const hasExplicitModeCap = req.body.maxKmPerDay !== undefined;
+    if (hasExplicitModeCap) {
+      if (req.body.maxKmPerDay !== null && req.body.maxKmPerDay !== '' && (!Number.isFinite(Number(req.body.maxKmPerDay)) || Number(req.body.maxKmPerDay) < 0)) {
+        return res.status(400).json({ success: false, message: 'Invalid daily KM cap.' });
+      }
+      mode.maxKmPerDay = parseDailyKmLimit(req.body.maxKmPerDay);
+    }
     if (req.body.subtypes !== undefined) {
       const { subtypes, error } = sanitizeSubtypes(req.body.subtypes, (mode.subtypes || []).map((s) => (s.toObject ? s.toObject() : s)));
       if (error) return res.status(400).json({ success: false, message: error });
@@ -1833,11 +1978,30 @@ exports.updateTravelMode = async (req, res) => {
         // Subtype ratePerKm in payload takes precedence if edited, or sync both
         mode.ratePerKm = kmSubWithRate.ratePerKm;
       }
+      if (hasExplicitModeCap && mode.maxKmPerDay > 0) {
+        subtypes.forEach((s) => {
+          if (s.workflow === 'KM_RATE' && s.maxKmPerDay === undefined) {
+            s.maxKmPerDay = mode.maxKmPerDay;
+          }
+        });
+      }
+      const kmSubWithCap = subtypes.find((s) => s.workflow === 'KM_RATE' && Number(s.maxKmPerDay) > 0);
+      if (kmSubWithCap && !hasExplicitModeCap) {
+        mode.maxKmPerDay = kmSubWithCap.maxKmPerDay;
+      } else if (kmSubWithCap && hasExplicitModeCap && kmSubWithCap.maxKmPerDay !== mode.maxKmPerDay) {
+        mode.maxKmPerDay = kmSubWithCap.maxKmPerDay;
+      }
       mode.subtypes = subtypes;
     } else if (hasExplicitModeRate && Array.isArray(mode.subtypes)) {
       mode.subtypes.forEach((s) => {
         if (s.workflow === 'KM_RATE' || String(s.code || '').toUpperCase() === 'OWN_VEHICLE') {
           s.ratePerKm = mode.ratePerKm;
+        }
+      });
+    } else if (hasExplicitModeCap && Array.isArray(mode.subtypes)) {
+      mode.subtypes.forEach((s) => {
+        if (s.workflow === 'KM_RATE' || String(s.code || '').toUpperCase() === 'OWN_VEHICLE') {
+          s.maxKmPerDay = mode.maxKmPerDay;
         }
       });
     }
@@ -1846,50 +2010,6 @@ exports.updateTravelMode = async (req, res) => {
       mode.conveyanceRateKey = subWithRateKey?.conveyanceRateKey || (mode.code.includes('TWO') || mode.code.includes('2W') || mode.code.includes('BIKE') ? 'twoWheeler' : 'car');
     }
     await mode.save();
-
-    // Keep linked Level Entitlement rows synchronized with updated mode code/name and subtype list
-    const validSubtypeById = new Map((mode.subtypes || []).map((s) => [String(s._id), s]));
-    const validSubtypeByCode = new Map(
-      (mode.subtypes || [])
-        .filter((s) => s.code)
-        .map((s) => [String(s.code).trim().toUpperCase(), s])
-    );
-    const modeOrFilters = [{ travelModeId: mode._id }];
-    if (previousCode) modeOrFilters.push({ travelModeCode: previousCode });
-    if (mode.code && mode.code !== previousCode) modeOrFilters.push({ travelModeCode: mode.code });
-    const linkedEnts = await ExpenseEntitlement.find({
-      companyId: mode.companyId,
-      expenseTypeCode: 'TRAVEL',
-      $or: modeOrFilters,
-    });
-    for (const entDoc of linkedEnts) {
-      entDoc.travelModeId = mode._id;
-      entDoc.travelModeCode = mode.code;
-      entDoc.travelModeName = mode.name;
-      if (Array.isArray(entDoc.allowedSubtypes) && entDoc.allowedSubtypes.length > 0) {
-        const seenSubIds = new Set();
-        const syncedSubs = [];
-        for (const as of entDoc.allowedSubtypes) {
-          const subObj =
-            validSubtypeById.get(String(as.subtypeId)) ||
-            validSubtypeByCode.get(String(as.code || as.subtypeCode || '').trim().toUpperCase());
-          if (!subObj) continue;
-          const sidStr = String(subObj._id);
-          if (seenSubIds.has(sidStr)) continue;
-          seenSubIds.add(sidStr);
-          syncedSubs.push({
-            subtypeId: subObj._id,
-            code: subObj.code,
-            name: subObj.name,
-            maxAmount: as.maxAmount === undefined ? null : as.maxAmount,
-          });
-        }
-        entDoc.allowedSubtypes = syncedSubs;
-        entDoc.markModified('allowedSubtypes');
-      }
-      // eslint-disable-next-line no-await-in-loop
-      await entDoc.save().catch(() => {});
-    }
 
     if (req.body.subtypes !== undefined || req.body.conveyanceRateKey !== undefined || req.body.ratePerKm !== undefined) {
       await access.audit({
@@ -1910,13 +2030,12 @@ exports.updateTravelMode = async (req, res) => {
 };
 
 /**
- * DELETE /api/expense/travel-modes/:id — delete travel mode and its linked travel entitlements
+ * DELETE /api/expense/travel-modes/:id — delete travel mode without touching Level Entitlements
  */
 exports.deleteTravelMode = async (req, res) => {
   try {
     const mode = await TravelMode.findById(req.params.id);
     if (!mode || !(await ownsDoc(req, mode))) return res.status(404).json({ success: false, message: 'Travel mode not found' });
-    await ExpenseEntitlement.deleteMany({ companyId: mode.companyId, travelModeId: mode._id });
     await TravelMode.findByIdAndDelete(mode._id);
     res.json({ success: true, data: mode });
   } catch (err) {

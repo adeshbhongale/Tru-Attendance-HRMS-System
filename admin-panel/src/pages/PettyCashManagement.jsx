@@ -168,16 +168,16 @@ const StatCard = ({ title, value, sub, icon, tone = 'indigo' }) => {
     teal: 'bg-teal-50 text-teal-600 border-teal-100',
   };
   return (
-    <div className="bg-white border border-slate-200 p-4 rounded-2xl flex items-center gap-3.5 shadow-xs">
-      <div className={`w-11 h-11 rounded-2xl border flex items-center justify-center flex-shrink-0 ${tones[tone] || tones.indigo}`}>
+    <div className="bg-white border border-slate-200 p-3.5 sm:p-4 rounded-2xl flex items-center gap-3 shadow-xs min-w-0">
+      <div className={`w-10 h-10 sm:w-11 sm:h-11 rounded-2xl border flex items-center justify-center shrink-0 ${tones[tone] || tones.indigo}`}>
         {icon}
       </div>
-      <div className="min-w-0">
-        <p className="text-[11px] font-extrabold tracking-wider text-slate-400">{title}</p>
-        <p className={`text-lg md:text-xl font-extrabold tracking-tight truncate ${tone === 'rose' ? 'text-rose-600' : 'text-slate-900'}`}>
+      <div className="min-w-0 flex-1">
+        <p className="text-[11px] font-extrabold tracking-wider text-slate-400 leading-tight">{title}</p>
+        <p className={`text-base sm:text-lg xl:text-base 2xl:text-lg font-extrabold tracking-tight break-words leading-snug mt-0.5 ${tone === 'rose' ? 'text-rose-600' : 'text-slate-900'}`}>
           {value}
         </p>
-        {sub && <p className="text-[11px] font-bold text-slate-500 truncate">{sub}</p>}
+        {sub && <p className="text-[11px] font-bold text-slate-500 leading-snug break-words">{sub}</p>}
       </div>
     </div>
   );
@@ -255,6 +255,9 @@ const PettyCashManagement = () => {
   const [returnModal, setReturnModal] = useState(null); // { req, mode: 'view'|'approve'|'reject', approvedAmount, remarks }
   const [reverseModal, setReverseModal] = useState(null); // { txn, reason }
   const [submitting, setSubmitting] = useState(false);
+  const [exportingDashboard, setExportingDashboard] = useState(false);
+  const [exportingLedgers, setExportingLedgers] = useState(false);
+  const [exportingEmpLedgerId, setExportingEmpLedgerId] = useState(null);
 
   const loadSummary = useCallback(async () => {
     try {
@@ -579,20 +582,87 @@ const PettyCashManagement = () => {
     }
   };
 
+  const triggerExcelDownload = (blobData, filename) => {
+    const url = window.URL.createObjectURL(
+      new Blob([blobData], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' })
+    );
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.URL.revokeObjectURL(url);
+  };
+
+  const handleExportDashboardExcel = async () => {
+    try {
+      setExportingDashboard(true);
+      const res = await api.get('/expense/petty-cash/admin/wallets/export-excel', {
+        params: {
+          search: walletSearch.trim() || undefined,
+          balance: balanceFilter || undefined,
+          enabled: enabledFilter || undefined,
+        },
+        responseType: 'blob',
+      });
+      triggerExcelDownload(res.data, `petty-cash-dashboard-${new Date().toISOString().slice(0, 10)}.xlsx`);
+      toast.success('Petty cash dashboard Excel downloaded');
+    } catch (err) {
+      toast.error(err.response?.data?.message || 'Failed to download dashboard Excel');
+    } finally {
+      setExportingDashboard(false);
+    }
+  };
+
+  const handleExportEmployeeLedgerExcel = async (walletObj = null) => {
+    const empId = walletObj ? String(walletObj.employee?._id || walletObj.employeeId || '') : '';
+    try {
+      if (empId) setExportingEmpLedgerId(empId);
+      else setExportingLedgers(true);
+
+      const res = await api.get('/expense/petty-cash/admin/ledgers/export-excel', {
+        params: empId
+          ? { employeeId: empId }
+          : {
+              search: walletSearch.trim() || undefined,
+              balance: balanceFilter || undefined,
+              enabled: enabledFilter || undefined,
+            },
+        responseType: 'blob',
+      });
+      const dateTag = new Date().toISOString().slice(0, 10);
+      const safeName = String(walletObj?.employee?.name || 'employee')
+        .replace(/[^a-zA-Z0-9_-]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .slice(0, 40) || 'employee';
+      const filename = empId
+        ? `petty-cash-ledger-${safeName}-${dateTag}.xlsx`
+        : `all-employee-petty-cash-ledgers-${dateTag}.xlsx`;
+      triggerExcelDownload(res.data, filename);
+      toast.success(empId ? `${walletObj?.employee?.name || 'Employee'} ledger Excel downloaded` : 'All employee ledgers Excel downloaded');
+    } catch (err) {
+      toast.error(err.response?.data?.message || 'Failed to download ledger Excel');
+    } finally {
+      if (empId) setExportingEmpLedgerId(null);
+      else setExportingLedgers(false);
+    }
+  };
+
   return (
-    <div className="space-y-5 animate-fade-up">
+    <div className="w-full max-w-full min-w-0 space-y-4 sm:space-y-5 animate-fade-up">
       {/* Header */}
-      <div className="flex flex-col lg:flex-row justify-between items-start lg:items-center gap-4 bg-white p-5 rounded-3xl border border-slate-200 shadow-xs">
-        <div>
-          <h1 className="text-xl font-bold text-slate-900 tracking-tight flex items-center gap-2">
-            <Wallet className="text-indigo-600" size={24} />
-            Petty Cash Wallet & Base Limit Management
+      <div className="flex flex-col lg:flex-row justify-between items-start lg:items-center gap-3.5 sm:gap-4 bg-white p-4 sm:p-5 rounded-2xl sm:rounded-3xl border border-slate-200 shadow-xs">
+        <div className="min-w-0">
+          <h1 className="text-lg sm:text-xl font-bold text-slate-900 tracking-tight flex items-center gap-2 leading-snug">
+            <Wallet className="text-indigo-600 shrink-0" size={22} />
+            <span className="break-words">Petty Cash Wallet & Base Limit Management</span>
           </h1>
-          <p className="text-xs font-bold text-slate-400 mt-0.5">
+          <p className="text-xs font-bold text-slate-400 mt-0.5 leading-relaxed">
             Authorized Base Limits, actual petty cash balances, employee enhancement requests, return requests & auditable ledger
           </p>
         </div>
-        <div className="flex flex-wrap items-center gap-2.5">
+        <div className="w-full lg:w-auto flex flex-wrap items-center gap-2">
           <button
             onClick={() => {
               loadSummary();
@@ -602,21 +672,21 @@ const PettyCashManagement = () => {
               if (tab === 'ledger') loadLedger(ledgerPage.page);
               if (tab === 'advance_providers') loadProviders();
             }}
-            className="p-2.5 bg-slate-50 border border-slate-200 rounded-xl text-slate-600 hover:text-indigo-600 hover:bg-indigo-50 transition-all cursor-pointer"
+            className="p-2.5 bg-slate-50 border border-slate-200 rounded-xl text-slate-600 hover:text-indigo-600 hover:bg-indigo-50 transition-all cursor-pointer shrink-0"
             title="Refresh"
           >
             <RefreshCw size={15} className={loadingSummary ? 'animate-spin text-indigo-600' : ''} />
           </button>
           <button
             onClick={() => navigate('/expense-dashboard')}
-            className="flex items-center gap-1.5 px-3.5 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl font-bold text-xs transition-all cursor-pointer"
+            className="flex-1 sm:flex-none flex items-center justify-center gap-1.5 px-3.5 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl font-bold text-xs transition-all cursor-pointer whitespace-nowrap"
           >
-            <ArrowLeft size={14} />
+            <ArrowLeft size={14} className="shrink-0" />
             <span>Expense Dashboard</span>
           </button>
           <button
             onClick={() => navigate('/expense-reports')}
-            className="flex items-center gap-1.5 px-3.5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl font-extrabold text-xs shadow-sm transition-all cursor-pointer"
+            className="flex-1 sm:flex-none flex items-center justify-center gap-1.5 px-3.5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl font-extrabold text-xs shadow-sm transition-all cursor-pointer whitespace-nowrap"
           >
             <span>Expense Claims Report</span>
           </button>
@@ -624,7 +694,7 @@ const PettyCashManagement = () => {
       </div>
 
       {/* KPI Summary Cards */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3.5">
+      <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 xl:grid-cols-5 gap-3">
         <StatCard
           title="Total Base Limit"
           value={loadingSummary ? '…' : fmtINR(summary?.totalBaseLimit)}
@@ -660,42 +730,42 @@ const PettyCashManagement = () => {
       </div>
 
       {/* Navigation Tabs */}
-      <div className="grid grid-cols-2 lg:grid-cols-5 gap-2 bg-white p-2 rounded-2xl border border-slate-200 shadow-xs">
+      <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-5 gap-1.5 sm:gap-2 bg-white p-1.5 sm:p-2 rounded-2xl border border-slate-200 shadow-xs">
         {[
           {
             id: 'wallets',
             label: 'Employee Wallets',
             badge: summary?.wallets ? String(summary.wallets) : null,
             badgeTone: 'slate',
-            icon: <Wallet size={15} />,
+            icon: <Wallet size={15} className="shrink-0" />,
           },
           {
             id: 'requests',
             label: 'Enhancement Requests',
             badge: summary?.pendingRequests ? String(summary.pendingRequests) : null,
             badgeTone: 'amber',
-            icon: <ArrowUpRight size={15} />,
+            icon: <ArrowUpRight size={15} className="shrink-0" />,
           },
           {
             id: 'return_requests',
             label: 'Return Requests',
             badge: summary?.pendingReturnRequests ? String(summary.pendingReturnRequests) : null,
             badgeTone: 'rose',
-            icon: <CornerUpLeft size={15} />,
+            icon: <CornerUpLeft size={15} className="shrink-0" />,
           },
           {
             id: 'ledger',
             label: 'Ledger & Reports',
             badge: null,
             badgeTone: 'slate',
-            icon: <History size={15} />,
+            icon: <History size={15} className="shrink-0" />,
           },
           {
             id: 'advance_providers',
             label: 'Advance Providers',
             badge: summary?.advanceProvidersCount ? String(summary.advanceProvidersCount) : null,
             badgeTone: 'indigo',
-            icon: <UserCheck size={15} />,
+            icon: <UserCheck size={15} className="shrink-0" />,
           },
         ].map((t) => {
           const isActive = tab === t.id;
@@ -703,7 +773,7 @@ const PettyCashManagement = () => {
             <button
               key={t.id}
               onClick={() => setTab(t.id)}
-              className={`flex items-center justify-center gap-2 px-3.5 py-2.5 rounded-xl text-xs font-extrabold transition-all cursor-pointer ${isActive
+              className={`min-w-0 flex items-center justify-center gap-1.5 sm:gap-2 px-2.5 sm:px-3.5 py-2 sm:py-2.5 rounded-xl text-[11px] sm:text-xs font-extrabold transition-all cursor-pointer ${isActive
                   ? 'bg-indigo-600 text-white shadow-sm'
                   : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
                 }`}
@@ -712,7 +782,7 @@ const PettyCashManagement = () => {
               <span className="truncate">{t.label}</span>
               {t.badge && (
                 <span
-                  className={`px-2 py-0.5 rounded-full text-[10px] font-extrabold leading-none ${isActive
+                  className={`px-1.5 sm:px-2 py-0.5 rounded-full text-[10px] font-extrabold leading-none shrink-0 ${isActive
                       ? 'bg-white/20 text-white'
                       : t.badgeTone === 'amber'
                         ? 'bg-amber-100 text-amber-700'
@@ -733,9 +803,9 @@ const PettyCashManagement = () => {
 
       {/* TAB 1: EMPLOYEE WALLETS */}
       {tab === 'wallets' && (
-        <div className="bg-white rounded-3xl border border-slate-200 p-5 space-y-4 shadow-xs">
-          <div className="flex flex-col md:flex-row items-stretch md:items-center justify-between gap-3">
-            <div className="relative flex-1 max-w-md">
+        <div className="bg-white rounded-2xl sm:rounded-3xl border border-slate-200 p-3.5 sm:p-5 space-y-4 shadow-xs min-w-0">
+          <div className="flex flex-col xl:flex-row items-stretch xl:items-center justify-between gap-3">
+            <div className="relative w-full xl:flex-1 xl:max-w-sm">
               <Search size={15} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400" />
               <input
                 type="text"
@@ -745,11 +815,11 @@ const PettyCashManagement = () => {
                 className="w-full pl-9 pr-4 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold focus:outline-none focus:border-indigo-500"
               />
             </div>
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:flex lg:flex-wrap items-center gap-2">
               <select
                 value={balanceFilter}
                 onChange={(e) => setBalanceFilter(e.target.value)}
-                className="px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-700"
+                className="w-full lg:w-auto px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-700"
               >
                 <option value="">All Balances</option>
                 <option value="negative">Negative Balance (&lt; ₹0)</option>
@@ -759,51 +829,177 @@ const PettyCashManagement = () => {
               <select
                 value={enabledFilter}
                 onChange={(e) => setEnabledFilter(e.target.value)}
-                className="px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-700"
+                className="w-full lg:w-auto px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-700"
               >
                 <option value="">All Employees</option>
                 <option value="true">Petty Cash Enabled</option>
                 <option value="false">Petty Cash Disabled</option>
               </select>
+              <button
+                onClick={handleExportDashboardExcel}
+                disabled={exportingDashboard}
+                className="w-full lg:w-auto flex items-center justify-center gap-1.5 px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white rounded-xl font-extrabold text-xs cursor-pointer whitespace-nowrap shadow-xs transition-colors"
+                title="Download Petty Cash Dashboard in Excel format"
+              >
+                {exportingDashboard ? <Loader2 size={14} className="animate-spin shrink-0" /> : <Download size={14} className="shrink-0" />}
+                <span>Dashboard Excel</span>
+              </button>
+              <button
+                onClick={() => handleExportEmployeeLedgerExcel(null)}
+                disabled={exportingLedgers}
+                className="w-full lg:w-auto flex items-center justify-center gap-1.5 px-3.5 py-2 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white rounded-xl font-extrabold text-xs cursor-pointer whitespace-nowrap shadow-xs transition-colors"
+                title="Download Excel workbook containing all employee ledgers"
+              >
+                {exportingLedgers ? <Loader2 size={14} className="animate-spin shrink-0" /> : <Download size={14} className="shrink-0" />}
+                <span>All Ledgers Excel</span>
+              </button>
             </div>
           </div>
 
-          <div className="overflow-x-auto rounded-2xl border border-slate-200">
+          {/* Mobile Stacked Wallet Cards (< md) */}
+          <div className="md:hidden space-y-3">
+            {loadingWallets ? (
+              <div className="py-10 text-center text-slate-400 text-xs rounded-2xl border border-slate-200">
+                <Loader2 className="animate-spin inline mr-2" size={18} /> Loading employee wallets…
+              </div>
+            ) : wallets.length === 0 ? (
+              <div className="py-10 text-center text-slate-400 font-bold text-xs rounded-2xl border border-slate-200">
+                No employee wallets match the filter.
+              </div>
+            ) : (
+              wallets.map((w) => (
+                <div key={`m_${w._id}`} className="rounded-2xl border border-slate-200 p-3.5 space-y-3 bg-slate-50/40">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="font-extrabold text-sm text-slate-900 break-words">{w.employee?.name || '—'}</div>
+                      <div className="text-[11px] font-semibold text-slate-500 break-words">
+                        {w.employee?.employeeIdCode || '—'}{w.employee?.department ? ` · ${w.employee.department}` : ''}
+                      </div>
+                    </div>
+                    <button
+                      onClick={() => handleToggleEnabled(w)}
+                      className={`shrink-0 px-2.5 py-1 rounded-full text-[11px] font-extrabold cursor-pointer transition-all whitespace-nowrap ${w.enabled
+                          ? 'bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100'
+                          : 'bg-slate-100 text-slate-500 border border-slate-200 hover:bg-slate-200'
+                        }`}
+                      title="Click to toggle whether this employee's claims are deducted from petty cash"
+                    >
+                      {w.enabled ? 'ON (Active)' : 'OFF'}
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2">
+                    <div className="bg-white rounded-xl border border-slate-200 p-2.5">
+                      <div className="text-[10px] font-bold text-slate-400">Base Limit</div>
+                      <button
+                        onClick={() =>
+                          setBaseLimitModal({
+                            wallet: w,
+                            baseLimit: String(w.baseLimit ?? 0),
+                            reason: '',
+                          })
+                        }
+                        className="mt-1 font-extrabold text-xs text-teal-700 bg-teal-50 hover:bg-teal-100 border border-teal-200 px-2 py-0.5 rounded-lg cursor-pointer"
+                      >
+                        {fmtINR(w.baseLimit)}
+                      </button>
+                    </div>
+                    <div className="bg-white rounded-xl border border-slate-200 p-2.5">
+                      <div className="text-[10px] font-bold text-slate-400">Petty Cash Balance</div>
+                      <div className={`mt-1 font-extrabold text-sm ${w.negative ? 'text-rose-600' : 'text-slate-900'}`}>
+                        {fmtINR(w.balance)}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+                    <button
+                      onClick={() =>
+                        setBaseLimitModal({
+                          wallet: w,
+                          baseLimit: String(w.baseLimit ?? 0),
+                          reason: '',
+                        })
+                      }
+                      className="px-2.5 py-1.5 bg-teal-600 hover:bg-teal-700 text-white rounded-lg font-extrabold text-[11px] cursor-pointer text-center"
+                    >
+                      Base Limit
+                    </button>
+                    <button
+                      onClick={() =>
+                        setAdjustModal({
+                          wallet: w,
+                          direction: 'CR',
+                          amount: '',
+                          reason: '',
+                          confirmStep: false,
+                          key: newKey('adj'),
+                        })
+                      }
+                      className="px-2.5 py-1.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 rounded-lg font-extrabold text-[11px] cursor-pointer text-center"
+                    >
+                      Adjust
+                    </button>
+                    <button
+                      onClick={() => openEmployeeHistory(w)}
+                      className="px-2.5 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 rounded-lg font-bold text-[11px] cursor-pointer text-center"
+                    >
+                      Ledger
+                    </button>
+                    <button
+                      onClick={() => handleExportEmployeeLedgerExcel(w)}
+                      disabled={exportingEmpLedgerId === String(w.employee?._id || w.employeeId)}
+                      title={`Download ${w.employee?.name || 'Employee'} Ledger Excel`}
+                      className="inline-flex items-center justify-center gap-1 px-2.5 py-1.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 rounded-lg font-extrabold text-[11px] cursor-pointer disabled:opacity-50"
+                    >
+                      {exportingEmpLedgerId === String(w.employee?._id || w.employeeId) ? (
+                        <Loader2 size={12} className="animate-spin" />
+                      ) : (
+                        <Download size={12} />
+                      )}
+                      <span>Excel</span>
+                    </button>
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+
+          {/* Desktop / Tablet Table (md+) */}
+          <div className="hidden md:block w-full max-w-full overflow-x-auto rounded-2xl border border-slate-200">
             <table className="w-full text-left border-collapse">
               <thead>
                 <tr className="bg-slate-50/90 border-b border-slate-200 text-[11px] font-extrabold tracking-wider text-slate-500">
-                  <th className="py-3 px-3.5 whitespace-nowrap">Employee</th>
-                  <th className="py-3 px-3 whitespace-nowrap">Department</th>
-                  <th className="py-3 px-3 text-center whitespace-nowrap">Wallet Status</th>
-                  <th className="py-3 px-3 text-right whitespace-nowrap">Base Limit</th>
-                  <th className="py-3 px-3 text-right whitespace-nowrap">Petty Cash Balance</th>
-                  <th className="py-3 px-3 text-right whitespace-nowrap">Allocations</th>
-                  <th className="py-3 px-3 text-right whitespace-nowrap">Returns</th>
-                  <th className="py-3 px-3.5 text-right whitespace-nowrap">Actions</th>
+                  <th className="py-3 px-2.5 lg:px-3.5 whitespace-nowrap">Employee</th>
+                  <th className="py-3 px-2.5 lg:px-3 whitespace-nowrap">Department</th>
+                  <th className="py-3 px-2.5 lg:px-3 text-center whitespace-nowrap">Wallet Status</th>
+                  <th className="py-3 px-2.5 lg:px-3 text-right whitespace-nowrap">Base Limit</th>
+                  <th className="py-3 px-2.5 lg:px-3 text-right whitespace-nowrap">Petty Cash Balance</th>
+                  <th className="py-3 px-2.5 lg:px-3.5 text-right whitespace-nowrap">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 text-xs">
                 {loadingWallets ? (
                   <tr>
-                    <td colSpan={8} className="py-10 text-center text-slate-400">
+                    <td colSpan={6} className="py-10 text-center text-slate-400">
                       <Loader2 className="animate-spin inline mr-2" size={18} /> Loading employee wallets…
                     </td>
                   </tr>
                 ) : wallets.length === 0 ? (
                   <tr>
-                    <td colSpan={8} className="py-10 text-center text-slate-400 font-bold">No employee wallets match the filter.</td>
+                    <td colSpan={6} className="py-10 text-center text-slate-400 font-bold">No employee wallets match the filter.</td>
                   </tr>
                 ) : (
                   wallets.map((w) => (
                     <tr key={w._id} className="hover:bg-slate-50/80 transition-colors">
-                      <td className="py-3 px-3.5 whitespace-nowrap">
+                      <td className="py-2.5 lg:py-3 px-2.5 lg:px-3.5 whitespace-nowrap">
                         <div className="font-extrabold text-slate-900">{w.employee?.name || '—'}</div>
                         <div className="text-[11px] font-semibold text-slate-400">{w.employee?.employeeIdCode || '—'}</div>
                       </td>
-                      <td className="py-3 px-3 font-semibold text-slate-600 whitespace-nowrap">
+                      <td className="py-2.5 lg:py-3 px-2.5 lg:px-3 font-semibold text-slate-600 whitespace-nowrap">
                         {w.employee?.department || '—'}
                       </td>
-                      <td className="py-3 px-3 text-center whitespace-nowrap">
+                      <td className="py-2.5 lg:py-3 px-2.5 lg:px-3 text-center whitespace-nowrap">
                         <button
                           onClick={() => handleToggleEnabled(w)}
                           className={`px-2.5 py-1 rounded-full text-[11px] font-extrabold cursor-pointer transition-all whitespace-nowrap ${w.enabled
@@ -815,7 +1011,7 @@ const PettyCashManagement = () => {
                           {w.enabled ? 'ON (Active)' : 'OFF'}
                         </button>
                       </td>
-                      <td className="py-3 px-3 text-right whitespace-nowrap">
+                      <td className="py-2.5 lg:py-3 px-2.5 lg:px-3 text-right whitespace-nowrap">
                         <button
                           onClick={() =>
                             setBaseLimitModal({
@@ -830,19 +1026,13 @@ const PettyCashManagement = () => {
                           {fmtINR(w.baseLimit)}
                         </button>
                       </td>
-                      <td className="py-3 px-3 text-right whitespace-nowrap">
+                      <td className="py-2.5 lg:py-3 px-2.5 lg:px-3 text-right whitespace-nowrap">
                         <span className={`font-extrabold text-sm ${w.negative ? 'text-rose-600' : 'text-slate-900'}`}>
                           {fmtINR(w.balance)}
                         </span>
                       </td>
-                      <td className="py-3 px-3 text-right font-bold text-emerald-600 whitespace-nowrap">
-                        +{fmtINR(w.totalAllocation ?? w.baseLimit)}
-                      </td>
-                      <td className="py-3 px-3 text-right font-bold text-rose-600 whitespace-nowrap">
-                        -{fmtINR(w.totalReturn || 0)}
-                      </td>
-                      <td className="py-3 px-3.5 text-right whitespace-nowrap">
-                        <div className="inline-flex items-center gap-1.5">
+                      <td className="py-2.5 lg:py-3 px-2.5 lg:px-3.5 text-right whitespace-nowrap">
+                        <div className="inline-flex items-center gap-1 lg:gap-1.5">
                           <button
                             onClick={() =>
                               setBaseLimitModal({
@@ -851,7 +1041,7 @@ const PettyCashManagement = () => {
                                 reason: '',
                               })
                             }
-                            className="px-2.5 py-1.5 bg-teal-600 hover:bg-teal-700 text-white rounded-lg font-extrabold text-[11px] cursor-pointer whitespace-nowrap transition-colors"
+                            className="px-2 lg:px-2.5 py-1.5 bg-teal-600 hover:bg-teal-700 text-white rounded-lg font-extrabold text-[11px] cursor-pointer whitespace-nowrap transition-colors"
                           >
                             Base Limit
                           </button>
@@ -866,15 +1056,28 @@ const PettyCashManagement = () => {
                                 key: newKey('adj'),
                               })
                             }
-                            className="px-2.5 py-1.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 rounded-lg font-extrabold text-[11px] cursor-pointer whitespace-nowrap transition-colors"
+                            className="px-2 lg:px-2.5 py-1.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 rounded-lg font-extrabold text-[11px] cursor-pointer whitespace-nowrap transition-colors"
                           >
                             Adjust
                           </button>
                           <button
                             onClick={() => openEmployeeHistory(w)}
-                            className="px-2.5 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 rounded-lg font-bold text-[11px] cursor-pointer whitespace-nowrap transition-colors"
+                            className="px-2 lg:px-2.5 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 rounded-lg font-bold text-[11px] cursor-pointer whitespace-nowrap transition-colors"
                           >
                             Ledger
+                          </button>
+                          <button
+                            onClick={() => handleExportEmployeeLedgerExcel(w)}
+                            disabled={exportingEmpLedgerId === String(w.employee?._id || w.employeeId)}
+                            title={`Download ${w.employee?.name || 'Employee'} Ledger Excel`}
+                            className="inline-flex items-center gap-1 px-2 lg:px-2.5 py-1.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 rounded-lg font-extrabold text-[11px] cursor-pointer whitespace-nowrap transition-colors disabled:opacity-50"
+                          >
+                            {exportingEmpLedgerId === String(w.employee?._id || w.employeeId) ? (
+                              <Loader2 size={12} className="animate-spin" />
+                            ) : (
+                              <Download size={12} />
+                            )}
+                            <span>Excel</span>
                           </button>
                         </div>
                       </td>
@@ -886,7 +1089,7 @@ const PettyCashManagement = () => {
           </div>
 
           {walletPage.pages > 1 && (
-            <div className="flex items-center justify-between pt-2 text-xs font-bold text-slate-500">
+            <div className="flex flex-col sm:flex-row items-center justify-between gap-2 pt-2 text-xs font-bold text-slate-500">
               <span>Page {walletPage.page} of {walletPage.pages} ({walletPage.total} employees)</span>
               <div className="flex items-center gap-1.5">
                 <button
@@ -911,8 +1114,8 @@ const PettyCashManagement = () => {
 
       {/* TAB 2: ENHANCEMENT REQUESTS */}
       {tab === 'requests' && (
-        <div className="bg-white rounded-3xl border border-slate-200 p-5 space-y-4 shadow-xs">
-          <div className="flex flex-col md:flex-row md:items-center justify-between gap-2">
+        <div className="bg-white rounded-2xl sm:rounded-3xl border border-slate-200 p-3.5 sm:p-5 space-y-4 shadow-xs min-w-0">
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
             <div className="flex flex-wrap items-center gap-1.5">
               {[
                 { key: 'ALL', label: 'ALL' },
@@ -924,7 +1127,7 @@ const PettyCashManagement = () => {
                 <button
                   key={s.key}
                   onClick={() => setRequestStatus(s.key)}
-                  className={`px-3 py-1.5 rounded-xl text-xs font-extrabold cursor-pointer transition-colors ${requestStatus === s.key ? 'bg-indigo-600 text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                  className={`px-2.5 sm:px-3 py-1.5 rounded-xl text-[11px] sm:text-xs font-extrabold cursor-pointer transition-colors ${requestStatus === s.key ? 'bg-indigo-600 text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
                     }`}
                 >
                   {s.label}
@@ -935,7 +1138,7 @@ const PettyCashManagement = () => {
               <select
                 value={requestProviderFilter}
                 onChange={(e) => setRequestProviderFilter(e.target.value)}
-                className="px-3 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-700"
+                className="w-full sm:w-auto px-3 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-700"
               >
                 <option value="ALL">All Providers</option>
                 <option value="COMPANY">Company (Accounts)</option>
@@ -944,7 +1147,7 @@ const PettyCashManagement = () => {
             </div>
           </div>
 
-          <div className="overflow-x-auto rounded-2xl border border-slate-200">
+          <div className="w-full max-w-full overflow-x-auto rounded-2xl border border-slate-200">
             <table className="w-full text-left border-collapse">
               <thead>
                 <tr className="bg-slate-50/90 border-b border-slate-200 text-[11px] font-extrabold tracking-wider text-slate-500">
@@ -1083,31 +1286,31 @@ const PettyCashManagement = () => {
 
       {/* TAB 3: PETTY CASH RETURN REQUESTS */}
       {tab === 'return_requests' && (
-        <div className="bg-white rounded-3xl border border-slate-200 p-5 space-y-4 shadow-xs">
-          <div className="flex flex-col md:flex-row items-stretch md:items-center justify-between gap-3">
+        <div className="bg-white rounded-2xl sm:rounded-3xl border border-slate-200 p-3.5 sm:p-5 space-y-4 shadow-xs min-w-0">
+          <div className="flex flex-col lg:flex-row items-stretch lg:items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-1.5">
               {['ALL', 'PENDING', 'APPROVED', 'REJECTED'].map((s) => (
                 <button
                   key={s}
                   onClick={() => setReturnRequestStatus(s)}
-                  className={`px-3 py-1.5 rounded-xl text-xs font-extrabold cursor-pointer transition-colors ${returnRequestStatus === s ? 'bg-indigo-600 text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                  className={`px-2.5 sm:px-3 py-1.5 rounded-xl text-[11px] sm:text-xs font-extrabold cursor-pointer transition-colors ${returnRequestStatus === s ? 'bg-indigo-600 text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
                     }`}
                 >
                   {s}
                 </button>
               ))}
             </div>
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
               <select
                 value={returnRecipientFilter}
                 onChange={(e) => setReturnRecipientFilter(e.target.value)}
-                className="px-3 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-700"
+                className="w-full sm:w-auto px-3 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-700"
               >
                 <option value="ALL">All Recipients</option>
                 <option value="COMPANY">Company (Accounts)</option>
                 <option value="TEAM_LEAD">Team Lead</option>
               </select>
-              <div className="relative w-full md:w-64">
+              <div className="relative w-full sm:w-64">
                 <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
                 <input
                   type="text"
@@ -1120,7 +1323,7 @@ const PettyCashManagement = () => {
             </div>
           </div>
 
-          <div className="overflow-x-auto rounded-2xl border border-slate-200">
+          <div className="w-full max-w-full overflow-x-auto rounded-2xl border border-slate-200">
             <table className="w-full text-left border-collapse">
               <thead>
                 <tr className="bg-slate-50/90 border-b border-slate-200 text-[11px] font-extrabold tracking-wider text-slate-500">
@@ -1288,13 +1491,13 @@ const PettyCashManagement = () => {
 
       {/* TAB 4: LEDGER & REPORTS */}
       {tab === 'ledger' && (
-        <div className="bg-white rounded-3xl border border-slate-200 p-5 space-y-4 shadow-xs">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex flex-wrap items-center gap-2">
+        <div className="bg-white rounded-2xl sm:rounded-3xl border border-slate-200 p-3.5 sm:p-5 space-y-4 shadow-xs min-w-0">
+          <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:flex lg:flex-wrap items-center gap-2">
               <select
                 value={ledgerFilter.category}
                 onChange={(e) => setLedgerFilter({ ...ledgerFilter, category: e.target.value })}
-                className="px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-700"
+                className="w-full lg:w-auto px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-700"
               >
                 <option value="ALL">All Categories</option>
                 <option value="INITIAL_ALLOCATION">Initial Allocation</option>
@@ -1309,7 +1512,7 @@ const PettyCashManagement = () => {
               <select
                 value={ledgerFilter.type}
                 onChange={(e) => setLedgerFilter({ ...ledgerFilter, type: e.target.value })}
-                className="px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-700"
+                className="w-full lg:w-auto px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-700"
               >
                 <option value="ALL">All Types</option>
                 <option value="CREDIT">Credit</option>
@@ -1320,7 +1523,7 @@ const PettyCashManagement = () => {
               <select
                 value={ledgerFilter.source}
                 onChange={(e) => setLedgerFilter({ ...ledgerFilter, source: e.target.value })}
-                className="px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-700"
+                className="w-full lg:w-auto px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-700"
               >
                 <option value="ALL">All Sources</option>
                 <option value="TOPUP">Initial Allocation</option>
@@ -1339,15 +1542,15 @@ const PettyCashManagement = () => {
                 type="date"
                 value={ledgerFilter.from}
                 onChange={(e) => setLedgerFilter({ ...ledgerFilter, from: e.target.value })}
-                className="px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-700"
+                className="w-full lg:w-auto px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-700"
               />
               <input
                 type="date"
                 value={ledgerFilter.to}
                 onChange={(e) => setLedgerFilter({ ...ledgerFilter, to: e.target.value })}
-                className="px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-700"
+                className="w-full lg:w-auto px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-700"
               />
-              <label className="flex items-center gap-1.5 text-xs font-bold text-slate-600 px-2 cursor-pointer">
+              <label className="flex items-center gap-1.5 text-xs font-bold text-slate-600 px-2 py-1 cursor-pointer whitespace-nowrap">
                 <input
                   type="checkbox"
                   checked={ledgerFilter.claimLinked}
@@ -1356,21 +1559,31 @@ const PettyCashManagement = () => {
                 Claim-linked only
               </label>
             </div>
-            <button
-              onClick={handleExportCSV}
-              className="flex items-center gap-1.5 px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl font-extrabold text-xs cursor-pointer whitespace-nowrap"
-            >
-              <Download size={14} /> Export CSV
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                onClick={() => handleExportEmployeeLedgerExcel(null)}
+                disabled={exportingLedgers}
+                className="flex-1 sm:flex-none flex items-center justify-center gap-1.5 px-3.5 py-2 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white rounded-xl font-extrabold text-xs cursor-pointer whitespace-nowrap"
+              >
+                {exportingLedgers ? <Loader2 size={14} className="animate-spin shrink-0" /> : <Download size={14} className="shrink-0" />}
+                <span>All Ledgers Excel</span>
+              </button>
+              <button
+                onClick={handleExportCSV}
+                className="flex-1 sm:flex-none flex items-center justify-center gap-1.5 px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl font-extrabold text-xs cursor-pointer whitespace-nowrap"
+              >
+                <Download size={14} className="shrink-0" /> Export CSV
+              </button>
+            </div>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 bg-slate-50 p-3.5 rounded-2xl border border-slate-200 text-xs">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 sm:gap-3 bg-slate-50 p-3.5 rounded-2xl border border-slate-200 text-xs">
             <div><span className="font-bold text-slate-500">Filtered Credits:</span> <span className="font-extrabold text-emerald-600 ml-1">{fmtINR(ledgerTotals.credit)}</span></div>
             <div><span className="font-bold text-slate-500">Filtered Debits:</span> <span className="font-extrabold text-rose-600 ml-1">{fmtINR(ledgerTotals.debit)}</span></div>
             <div><span className="font-bold text-slate-500">Filtered Net Change:</span> <span className="font-extrabold text-slate-900 ml-1">{fmtINR(ledgerTotals.net)}</span></div>
           </div>
 
-          <div className="overflow-x-auto rounded-2xl border border-slate-200">
+          <div className="w-full max-w-full overflow-x-auto rounded-2xl border border-slate-200">
             <table className="w-full text-left border-collapse">
               <thead>
                 <tr className="bg-slate-50/90 border-b border-slate-200 text-[11px] font-extrabold tracking-wider text-slate-500">
@@ -1463,7 +1676,7 @@ const PettyCashManagement = () => {
           </div>
 
           {ledgerPage.pages > 1 && (
-            <div className="flex items-center justify-between pt-2 text-xs font-bold text-slate-500">
+            <div className="flex flex-col sm:flex-row items-center justify-between gap-2 pt-2 text-xs font-bold text-slate-500">
               <span>Page {ledgerPage.page} of {ledgerPage.pages} ({ledgerPage.total} entries)</span>
               <div className="flex items-center gap-1.5">
                 <button disabled={ledgerPage.page <= 1} onClick={() => loadLedger(ledgerPage.page - 1)} className="p-1.5 rounded-lg border border-slate-200 disabled:opacity-40 cursor-pointer"><ChevronLeft size={14} /></button>
@@ -1476,18 +1689,18 @@ const PettyCashManagement = () => {
 
       {/* TAB 5: ADVANCE PROVIDERS (TEAM LEADS) */}
       {tab === 'advance_providers' && (
-        <div className="bg-white rounded-3xl border border-slate-200 p-5 space-y-4 shadow-xs">
+        <div className="bg-white rounded-2xl sm:rounded-3xl border border-slate-200 p-3.5 sm:p-5 space-y-4 shadow-xs min-w-0">
           <div className="flex flex-col md:flex-row items-stretch md:items-center justify-between gap-3">
-            <div>
+            <div className="min-w-0">
               <h2 className="text-sm font-extrabold text-slate-900">Petty Cash Advance Providers (Team Leads)</h2>
-              <p className="text-xs font-semibold text-slate-500 mt-0.5">
+              <p className="text-xs font-semibold text-slate-500 mt-0.5 leading-relaxed">
                 Select employees who can provide petty cash advances to other employees (and to other Team Leads) from their own petty cash balance. Selected providers appear in the mobile Enhancement Request form and in the Enhancement Requests tab.
               </p>
             </div>
           </div>
 
           <div className="flex flex-col md:flex-row items-stretch md:items-center justify-between gap-3">
-            <div className="relative flex-1 max-w-md">
+            <div className="relative flex-1 md:max-w-md">
               <Search size={15} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400" />
               <input
                 type="text"
@@ -1497,23 +1710,23 @@ const PettyCashManagement = () => {
                 className="w-full pl-9 pr-4 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold focus:outline-none focus:border-indigo-500"
               />
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <button
                 onClick={() => setProviderOnlySelected(false)}
-                className={`px-3 py-2 rounded-xl text-xs font-extrabold cursor-pointer transition-colors ${!providerOnlySelected ? 'bg-indigo-600 text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'}`}
+                className={`flex-1 sm:flex-none px-3 py-2 rounded-xl text-xs font-extrabold cursor-pointer transition-colors whitespace-nowrap ${!providerOnlySelected ? 'bg-indigo-600 text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'}`}
               >
                 All Employees
               </button>
               <button
                 onClick={() => setProviderOnlySelected(true)}
-                className={`px-3 py-2 rounded-xl text-xs font-extrabold cursor-pointer transition-colors ${providerOnlySelected ? 'bg-indigo-600 text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'}`}
+                className={`flex-1 sm:flex-none px-3 py-2 rounded-xl text-xs font-extrabold cursor-pointer transition-colors whitespace-nowrap ${providerOnlySelected ? 'bg-indigo-600 text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'}`}
               >
                 Selected Providers ({summary?.advanceProvidersCount || 0})
               </button>
             </div>
           </div>
 
-          <div className="overflow-x-auto rounded-2xl border border-slate-200">
+          <div className="w-full max-w-full overflow-x-auto rounded-2xl border border-slate-200">
             <table className="w-full text-left border-collapse">
               <thead>
                 <tr className="bg-slate-50/90 border-b border-slate-200 text-[11px] font-extrabold tracking-wider text-slate-500">
@@ -1590,8 +1803,8 @@ const PettyCashManagement = () => {
 
       {/* MODAL: UPDATE BASE LIMIT (Accounts Admin & Super Admin only) */}
       {baseLimitModal && (
-        <div className="fixed inset-0 z-[200] bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-3xl max-w-md w-full p-6 space-y-4 shadow-2xl text-xs">
+        <div className="fixed inset-0 z-[200] bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4">
+          <div className="bg-white rounded-2xl sm:rounded-3xl max-w-md w-full max-h-[90vh] overflow-y-auto p-4 sm:p-6 space-y-4 shadow-2xl text-xs">
             <div className="flex items-center justify-between">
               <h3 className="text-base font-extrabold text-slate-900">Update Base Limit</h3>
               <button onClick={() => setBaseLimitModal(null)} className="text-slate-400 hover:text-slate-600 cursor-pointer"><X size={18} /></button>
@@ -1643,8 +1856,8 @@ const PettyCashManagement = () => {
 
       {/* MODAL: AUTHORIZED ACCOUNT ADJUSTMENT (Balance Only — Base Limit Unchanged) */}
       {adjustModal && (
-        <div className="fixed inset-0 z-[200] bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-3xl max-w-md w-full p-6 space-y-4 shadow-2xl text-xs">
+        <div className="fixed inset-0 z-[200] bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4">
+          <div className="bg-white rounded-2xl sm:rounded-3xl max-w-md w-full max-h-[90vh] overflow-y-auto p-4 sm:p-6 space-y-4 shadow-2xl text-xs">
             <div className="flex items-center justify-between">
               <h3 className="text-base font-extrabold text-slate-900">Account Balance Adjustment</h3>
               <button onClick={() => setAdjustModal(null)} className="text-slate-400 hover:text-slate-600 cursor-pointer"><X size={18} /></button>
@@ -1734,8 +1947,8 @@ const PettyCashManagement = () => {
 
       {/* MODAL: ENHANCEMENT REQUEST REVIEW / FULFIL */}
       {requestModal && (
-        <div className="fixed inset-0 z-[200] bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-3xl max-w-md w-full p-6 space-y-4 shadow-2xl text-xs">
+        <div className="fixed inset-0 z-[200] bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4">
+          <div className="bg-white rounded-2xl sm:rounded-3xl max-w-md w-full max-h-[90vh] overflow-y-auto p-4 sm:p-6 space-y-4 shadow-2xl text-xs">
             <div className="flex items-center justify-between">
               <h3 className="text-base font-extrabold text-slate-900">
                 {requestModal.mode === 'approve' ? 'Approve Enhancement Request' : 'Reject Enhancement Request'}
@@ -1800,8 +2013,8 @@ const PettyCashManagement = () => {
 
       {/* MODAL: RETURN REQUEST DETAILS / APPROVE / REJECT */}
       {returnModal && (
-        <div className="fixed inset-0 z-[200] bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-3xl max-w-lg w-full p-6 space-y-4 shadow-2xl text-xs">
+        <div className="fixed inset-0 z-[200] bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4">
+          <div className="bg-white rounded-2xl sm:rounded-3xl max-w-lg w-full max-h-[90vh] overflow-y-auto p-4 sm:p-6 space-y-4 shadow-2xl text-xs">
             <div className="flex items-center justify-between">
               <h3 className="text-base font-extrabold text-slate-900">
                 {returnModal.mode === 'view'
@@ -1836,7 +2049,7 @@ const PettyCashManagement = () => {
                 })()}
               </div>
 
-              <div className="grid grid-cols-2 gap-2 pt-2 border-t border-slate-200">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-2 border-t border-slate-200">
                 <div className="bg-white p-2.5 rounded-xl border border-slate-200">
                   <div className="text-[10px] font-bold text-slate-400">Current Base Limit</div>
                   <div className="text-sm font-extrabold text-teal-700">{fmtINR(returnModal.req.walletBaseLimit)}</div>
@@ -1989,8 +2202,8 @@ const PettyCashManagement = () => {
 
       {/* MODAL: REVERSE TRANSACTION */}
       {reverseModal && (
-        <div className="fixed inset-0 z-[200] bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-3xl max-w-md w-full p-6 space-y-4 shadow-2xl text-xs">
+        <div className="fixed inset-0 z-[200] bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4">
+          <div className="bg-white rounded-2xl sm:rounded-3xl max-w-md w-full max-h-[90vh] overflow-y-auto p-4 sm:p-6 space-y-4 shadow-2xl text-xs">
             <div className="flex items-center justify-between">
               <h3 className="text-base font-extrabold text-slate-900">Reverse Transaction</h3>
               <button onClick={() => setReverseModal(null)} className="text-slate-400 hover:text-slate-600 cursor-pointer"><X size={18} /></button>
@@ -2020,22 +2233,36 @@ const PettyCashManagement = () => {
 
       {/* MODAL: EMPLOYEE WALLET LEDGER */}
       {historyModal && (
-        <div className="fixed inset-0 z-[200] bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-3xl max-w-4xl w-full max-h-[85vh] flex flex-col p-6 space-y-4 shadow-2xl text-xs">
-            <div className="flex items-center justify-between">
-              <div>
-                <h3 className="text-base font-extrabold text-slate-900">
+        <div className="fixed inset-0 z-[200] bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4">
+          <div className="bg-white rounded-2xl sm:rounded-3xl max-w-4xl w-full max-h-[90vh] flex flex-col p-4 sm:p-6 space-y-4 shadow-2xl text-xs">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+              <div className="min-w-0">
+                <h3 className="text-sm sm:text-base font-extrabold text-slate-900 break-words">
                   {historyModal.wallet.employee?.name} — Petty Cash Wallet Ledger
                 </h3>
-                <p className="text-slate-500 font-bold mt-0.5">
+                <p className="text-slate-500 font-bold mt-0.5 break-words">
                   Base Limit: <span className="text-teal-700 font-extrabold">{fmtINR(historyModal.wallet.baseLimit)}</span>
                   {' · '}
                   Current Balance: <span className={historyModal.wallet.negative ? 'text-rose-600 font-extrabold' : 'text-slate-900 font-extrabold'}>{fmtINR(historyModal.wallet.balance)}</span>
                 </p>
               </div>
-              <button onClick={() => setHistoryModal(null)} className="text-slate-400 hover:text-slate-600 cursor-pointer"><X size={18} /></button>
+              <div className="flex items-center justify-end gap-2 shrink-0">
+                <button
+                  onClick={() => handleExportEmployeeLedgerExcel(historyModal.wallet)}
+                  disabled={exportingEmpLedgerId === String(historyModal.wallet.employee?._id || historyModal.wallet.employeeId)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white rounded-xl font-extrabold text-xs cursor-pointer whitespace-nowrap"
+                >
+                  {exportingEmpLedgerId === String(historyModal.wallet.employee?._id || historyModal.wallet.employeeId) ? (
+                    <Loader2 size={13} className="animate-spin" />
+                  ) : (
+                    <Download size={13} />
+                  )}
+                  <span>Download Excel</span>
+                </button>
+                <button onClick={() => setHistoryModal(null)} className="p-1 text-slate-400 hover:text-slate-600 cursor-pointer"><X size={18} /></button>
+              </div>
             </div>
-            <div className="overflow-y-auto flex-1">
+            <div className="overflow-auto flex-1 rounded-xl border border-slate-100">
               {historyModal.loading ? (
                 <div className="py-10 text-center text-slate-400"><Loader2 className="animate-spin inline mr-2" size={18} /> Loading…</div>
               ) : historyModal.transactions.length === 0 ? (

@@ -124,6 +124,8 @@ router.post('/petty-cash/team-lead/return-requests/:id/reject', petty.rejectTeam
 // Petty cash wallet: Accounts Admin (role checked in every handler)
 router.get('/petty-cash/admin/summary', petty.adminSummary);
 router.get('/petty-cash/admin/wallets', petty.adminWallets);
+router.get('/petty-cash/admin/wallets/export-excel', petty.exportDashboardExcel);
+router.get('/petty-cash/admin/ledgers/export-excel', petty.exportEmployeeLedgersExcel);
 router.get('/petty-cash/admin/wallets/:employeeId', petty.adminWalletDetail);
 router.post('/petty-cash/admin/wallets/:employeeId/enable', petty.setEnabled);
 router.post('/petty-cash/admin/wallets/:employeeId/advance-provider', petty.setAdvanceProvider);

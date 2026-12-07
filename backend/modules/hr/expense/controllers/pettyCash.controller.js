@@ -1,5 +1,7 @@
 const mongoose = require('mongoose');
 const User = require('../../../../models/User');
+const Company = require('../../../../models/Company');
+const ExpenseClaim = require('../models/ExpenseClaim');
 const {
   PettyCashWallet,
   PettyCashTransaction,
@@ -13,6 +15,7 @@ const {
   RETURN_REQUEST_STATUSES,
 } = require('../models/PettyCash');
 const svc = require('../services/pettyCashService');
+const excelSvc = require('../services/pettyCashExcelService');
 const access = require('../services/expenseAccess');
 const claimNotifications = require('../services/claimNotifications');
 
@@ -1507,6 +1510,187 @@ exports.exportReport = handle(async (req, res) => {
   res.setHeader('Content-Type', 'text/csv; charset=utf-8');
   res.setHeader('Content-Disposition', `attachment; filename="petty-cash-ledger-${new Date().toISOString().slice(0, 10)}.csv"`);
   res.send(`\uFEFF${[header.join(','), ...lines].join('\n')}`);
+});
+
+const sanitizeFilenamePart = (s) => String(s || 'employee')
+  .replace(/[^a-zA-Z0-9_-]+/g, '-')
+  .replace(/^-+|-+$/g, '')
+  .slice(0, 40) || 'employee';
+
+async function queryFilteredAdminWallets(companyId, query = {}) {
+  const match = { companyId: oid(companyId) };
+  const bal = str(query.balance, 10).toLowerCase();
+  if (bal === 'negative') match.balancePaise = { $lt: 0 };
+  else if (bal === 'positive') match.balancePaise = { $gt: 0 };
+  else if (bal === 'zero') match.balancePaise = 0;
+  if (query.enabled === 'true') match.enabled = true;
+  if (query.enabled === 'false') match.enabled = false;
+  if (query.advanceProvider === 'true') match.isAdvanceProvider = true;
+  if (query.advanceProvider === 'false') match.isAdvanceProvider = { $ne: true };
+
+  const pipeline = [
+    { $match: match },
+    {
+      $lookup: {
+        from: User.collection.name,
+        localField: 'employeeId',
+        foreignField: '_id',
+        as: 'employee',
+        pipeline: [
+          { $match: svc.ACTIVE_EMPLOYEE_FILTER },
+          { $project: { name: 1, employeeIdCode: 1, department: 1, designation: 1, status: 1 } },
+        ],
+      },
+    },
+    { $unwind: '$employee' },
+  ];
+  const search = str(query.search, 100);
+  if (search) {
+    const rx = { $regex: escapeRegex(search), $options: 'i' };
+    pipeline.push({ $match: { $or: [{ 'employee.name': rx }, { 'employee.employeeIdCode': rx }, { 'employee.department': rx }] } });
+  }
+  const sortMap = {
+    balance: { balancePaise: 1 },
+    '-balance': { balancePaise: -1 },
+    baseLimit: { baseLimitPaise: 1 },
+    '-baseLimit': { baseLimitPaise: -1 },
+  };
+  const sortKey = sortMap[str(query.sort, 20)] || { 'employee.name': 1 };
+  pipeline.push({ $sort: sortKey });
+  return PettyCashWallet.aggregate(pipeline);
+}
+
+/** GET /petty-cash/admin/wallets/export-excel — Petty Cash Dashboard Excel (without Allocations & Returns columns). */
+exports.exportDashboardExcel = handle(async (req, res) => {
+  requireAccounts(req);
+  const companyId = companyOf(req);
+  await svc.ensureCompanyWallets(companyId);
+
+  const [rows, companyDoc] = await Promise.all([
+    queryFilteredAdminWallets(companyId, req.query),
+    Company.findById(companyId).select('name').lean().catch(() => null),
+  ]);
+
+  const wallets = rows.map((w) => walletOut(w, { employee: w.employee }));
+  let totalBaseLimit = 0;
+  let totalBalance = 0;
+  let totalPositive = 0;
+  let totalNegative = 0;
+  for (const w of wallets) {
+    totalBaseLimit += Number(w.baseLimit) || 0;
+    totalBalance += Number(w.balance) || 0;
+    if ((Number(w.balance) || 0) > 0) totalPositive += Number(w.balance);
+    if ((Number(w.balance) || 0) < 0) totalNegative += Number(w.balance);
+  }
+
+  const wb = await excelSvc.buildDashboardWorkbook({
+    companyName: companyDoc?.name || '',
+    summary: { totalBaseLimit, totalBalance, totalPositive, totalNegative },
+    wallets,
+  });
+
+  const buffer = await wb.xlsx.writeBuffer();
+  const dateTag = new Date().toISOString().slice(0, 10);
+  res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+  res.setHeader('Content-Disposition', `attachment; filename="petty-cash-dashboard-${dateTag}.xlsx"`);
+  res.send(Buffer.from(buffer));
+});
+
+/**
+ * GET /petty-cash/admin/ledgers/export-excel?employeeId=&search=&balance=&enabled=
+ * Exports either one employee's ledger or all matching employees' ledgers in the exact spreadsheet format
+ * (Sr No, Customer, From, To, No of Days, Claim date, Within, Claim amt, Rejection, Approved, Paid Amt, Diff, Pmt Date, Balance).
+ */
+exports.exportEmployeeLedgersExcel = handle(async (req, res) => {
+  requireAccounts(req);
+  const companyId = companyOf(req);
+  await svc.ensureCompanyWallets(companyId);
+
+  let targetWallets = [];
+  let singleEmployeeName = null;
+
+  if (req.query.employeeId) {
+    const emp = await companyEmployee(companyId, req.query.employeeId);
+    const wallet = await svc.ensureWallet(companyId, emp._id);
+    singleEmployeeName = emp.name || 'employee';
+    targetWallets = [{
+      ...(wallet?.toObject ? wallet.toObject() : wallet),
+      employee: {
+        _id: emp._id,
+        name: emp.name,
+        employeeIdCode: emp.employeeIdCode || '',
+        department: emp.department || '',
+        designation: emp.designation || '',
+      },
+    }];
+  } else {
+    const allMatching = await queryFilteredAdminWallets(companyId, req.query);
+    const hasExplicitFilter = Boolean(str(req.query.search, 100) || str(req.query.balance, 10) || req.query.enabled === 'true' || req.query.enabled === 'false');
+    if (hasExplicitFilter) {
+      targetWallets = allMatching;
+    } else {
+      const claimTxnEmpIds = new Set(
+        (await PettyCashTransaction.distinct('employeeId', { companyId: oid(companyId), claimId: { $ne: null } })).map((id) => String(id))
+      );
+      const activeOnly = allMatching.filter((w) => (
+        w.enabled
+        || claimTxnEmpIds.has(String(w.employeeId))
+      ));
+      targetWallets = activeOnly.length > 0 ? activeOnly : allMatching;
+    }
+  }
+
+  const empOids = targetWallets.map((w) => oid(w.employeeId || w.employee?._id)).filter(Boolean);
+  const txns = empOids.length > 0
+    ? await PettyCashTransaction.find({ companyId: oid(companyId), employeeId: { $in: empOids }, claimId: { $ne: null } })
+      .sort({ createdAt: 1, _id: 1 })
+      .lean()
+    : [];
+
+  const claimIdSet = new Set();
+  const txnsByEmp = new Map();
+  for (const t of txns) {
+    const eid = String(t.employeeId);
+    if (!txnsByEmp.has(eid)) txnsByEmp.set(eid, []);
+    txnsByEmp.get(eid).push(t);
+    if (t.claimId) claimIdSet.add(String(t.claimId));
+  }
+
+  const claimsById = new Map();
+  if (claimIdSet.size > 0) {
+    const claims = await ExpenseClaim.find({ _id: { $in: Array.from(claimIdSet).map(oid) } })
+      .select('claimNumber claimType claimMode status trip fromDate toDate claimDate submittedAt createdAt grandRequested grandAllowed grandExcess payableAmount paidAmount disbursedAt disbursement employeeClaims.items.customerName employeeClaims.items.expenseDate entries')
+      .lean();
+    for (const c of claims) claimsById.set(String(c._id), c);
+  }
+
+  const employeesData = targetWallets.map((w) => {
+    const eid = String(w.employeeId || w.employee?._id);
+    const empTxns = txnsByEmp.get(eid) || [];
+    const openingBalance = fromPaise(w.baseLimitPaise);
+    const rows = excelSvc.buildEmployeeLedgerRows({
+      transactions: empTxns,
+      claimsById,
+      openingBalance,
+    });
+    return {
+      employee: w.employee,
+      openingBalance,
+      walletBalance: fromPaise(w.balancePaise),
+      rows,
+    };
+  });
+
+  const wb = await excelSvc.buildEmployeeLedgersWorkbook({ employeesData });
+  const buffer = await wb.xlsx.writeBuffer();
+  const dateTag = new Date().toISOString().slice(0, 10);
+  const filename = singleEmployeeName
+    ? `petty-cash-ledger-${sanitizeFilenamePart(singleEmployeeName)}-${dateTag}.xlsx`
+    : `all-employee-petty-cash-ledgers-${dateTag}.xlsx`;
+
+  res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+  res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+  res.send(Buffer.from(buffer));
 });
 
 exports._internal = { parseAmount, ledgerFilter, txnOut, walletOut, returnRequestOut };

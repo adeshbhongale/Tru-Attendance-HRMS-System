@@ -2565,53 +2565,81 @@ test('5b. 0% with 2 employees: both get zero', async () => {
   r.employeeClaims.forEach((ec) => assert.equal(ec.allowedTotal, 0));
 });
 
-test('6. Multi-employee With Relative uses days * (pct of emp1 1-day + pct of emp2 1-day), without hotel sharing rules', async () => {
+test('6. Multi-employee With Relative applies the 2-employee sharing rule (75% combined) first, then relative stay % (50%)', async () => {
   const policy = { relativeStayPercent: 50, lodgingRules: { twoEmployees: { ruleType: 'COMBINED_PERCENT', percent: 75 } } };
   const employees = [emp(EMP1, 8, 'Me'), emp(EMP2, 1, 'TL')]; // ₹2,000/day + ₹4,000/day
   const base = lodgingInput({ requestedAmount: 5000, numberOfEmployees: 2, employeeIds: [EMP1, EMP2] });
   const hotel = await calc({ ...base, stayType: 'IN_HOTEL' }, { employees, policy });
   const rel = await calc({ ...base, stayType: 'WITH_RELATIVE' }, { employees, policy });
-  // Hotel still uses 75% of (2000 + 4000) = 4500
+  // Hotel uses 75% of (2000 + 4000) = 4500
   assert.equal(hotel.grandPolicyLimit, 4500);
   assert.equal(hotel.grandAllowed, 4500);
   assert.equal(hotel.grandRequested, 5000, 'hotel claims still use the typed bill amount');
-  // With Relative: 1 day * (50% of 2000 + 50% of 4000) = 1 * (1000 + 2000) = 3000
-  assert.equal(rel.grandPolicyLimit, 3000);
-  assert.equal(rel.grandAllowed, 3000);
-  assert.equal(rel.grandRequested, 3000);
+  // With Relative: 50% of 4500 = 2250 (750 + 1500)
+  assert.equal(rel.grandPolicyLimit, 2250);
+  assert.equal(rel.grandAllowed, 2250);
+  assert.equal(rel.grandRequested, 2250);
   assert.equal(rel.grandExcess, 0);
-  assert.equal(rel.employeeClaims[0].items[0].policyLimit, 1000);
-  assert.equal(rel.employeeClaims[1].items[0].policyLimit, 2000);
+  assert.equal(rel.employeeClaims[0].items[0].policyLimit, 750);
+  assert.equal(rel.employeeClaims[1].items[0].policyLimit, 1500);
   rel.employeeClaims.forEach((ec) => assert.equal(ec.excessTotal, 0));
   assert.match(rel.plainExplanation, /Stay (with|at) relative/);
 
-  // 3 days: 3 * (50% of 2000 + 50% of 4000) = 3 * (1000 + 2000) = 9000
+  // 3 nights: 75% of (6000 + 12000) = 13500 -> 50% = 6750 (2250 + 4500)
   const rel3Days = await calc({ ...base, toDate: '2026-10-04', stayType: 'WITH_RELATIVE' }, { employees, policy });
   assert.equal(rel3Days.numberOfNights, 3);
-  assert.equal(rel3Days.grandPolicyLimit, 9000);
-  assert.equal(rel3Days.grandAllowed, 9000);
-  assert.equal(rel3Days.employeeClaims[0].items[0].policyLimit, 3000);
-  assert.equal(rel3Days.employeeClaims[1].items[0].policyLimit, 6000);
+  assert.equal(rel3Days.grandPolicyLimit, 6750);
+  assert.equal(rel3Days.grandAllowed, 6750);
+  assert.equal(rel3Days.employeeClaims[0].items[0].policyLimit, 2250);
+  assert.equal(rel3Days.employeeClaims[1].items[0].policyLimit, 4500);
 });
 
-test('6b. 2, 3 and 4+ employee With Relative claims ignore hotel sharing rules and sum each employee percentage of 1-day allowed * days', async () => {
+test('6b. 2, 3 and 4+ employee With Relative claims take 50% of the eligible amount calculated per all 4 lodging scenarios', async () => {
   const cases = [
-    // 2 employees (2000 + 4000): hotel HIGHER_ONLY = 4000/day; relative 50% = (1000 + 2000)/day = 3000/day
-    { ids: [EMP1, EMP2], emps: [emp(EMP1, 8), emp(EMP2, 1)], lr: { twoEmployees: { ruleType: 'HIGHER_ONLY' } }, hotel1Day: 4000, rel1Day: 3000 },
-    // 3 employees (2000 + 4000 + 3000): hotel HIGHEST_PLUS_LOWEST = 6000/day; relative 50% = (1000 + 2000 + 1500)/day = 4500/day
-    { ids: [EMP1, EMP2, EMP3], emps: [emp(EMP1, 8), emp(EMP2, 1), emp(EMP3, 5)], lr: {}, hotel1Day: 6000, rel1Day: 4500 },
-    // 4 employees (2000 + 4000 + 3000 + 1500): hotel SPLIT_IN_PAIRS_75 = 7875/day; relative 50% = (1000 + 2000 + 1500 + 750)/day = 5250/day
-    { ids: [EMP1, EMP2, EMP3, EMP4], emps: [emp(EMP1, 8), emp(EMP2, 1), emp(EMP3, 5), emp(EMP4, 10)], lr: {}, hotel1Day: 7875, rel1Day: 5250 },
+    // 2 employees (2000 + 4000): hotel 75% combined = 4500/night -> relative 50% = 2250/night
+    { ids: [EMP1, EMP2], emps: [emp(EMP1, 8), emp(EMP2, 1)], lr: { twoEmployees: { ruleType: 'COMBINED_PERCENT', percent: 75 } }, hotel1Day: 4500, rel1Day: 2250 },
+    // 2 employees (2000 + 4000): hotel HIGHER_ONLY = 4000/night -> relative 50% = 2000/night
+    { ids: [EMP1, EMP2], emps: [emp(EMP1, 8), emp(EMP2, 1)], lr: { twoEmployees: { ruleType: 'HIGHER_ONLY' } }, hotel1Day: 4000, rel1Day: 2000 },
+    // 3 employees (2000 + 4000 + 3000): hotel HIGHEST_PLUS_LOWEST = 6000/night -> relative 50% = 3000/night
+    { ids: [EMP1, EMP2, EMP3], emps: [emp(EMP1, 8), emp(EMP2, 1), emp(EMP3, 5)], lr: {}, hotel1Day: 6000, rel1Day: 3000 },
+    // 4 employees (2000 + 4000 + 3000 + 1500): hotel SPLIT_IN_PAIRS_75 = 7875/night -> relative 50% = 3937.5/night
+    { ids: [EMP1, EMP2, EMP3, EMP4], emps: [emp(EMP1, 8), emp(EMP2, 1), emp(EMP3, 5), emp(EMP4, 10)], lr: {}, hotel1Day: 7875, rel1Day: 3937.5 },
   ];
   for (const c of cases) {
     const base = lodgingInput({ requestedAmount: 50000, numberOfEmployees: c.ids.length, employeeIds: c.ids, toDate: '2026-10-03' }); // 2 nights
     const policy = { relativeStayPercent: 50, lodgingRules: c.lr };
     const hotel = await calc({ ...base, stayType: 'IN_HOTEL' }, { employees: c.emps, policy });
     const rel = await calc({ ...base, stayType: 'WITH_RELATIVE' }, { employees: c.emps, policy });
-    assert.equal(hotel.grandPolicyLimit, c.hotel1Day * 2, `hotel limit for ${c.ids.length} employees (2 days)`);
-    assert.equal(rel.grandPolicyLimit, c.rel1Day * 2, `relative limit for ${c.ids.length} employees (2 days)`);
+    assert.equal(hotel.grandPolicyLimit, c.hotel1Day * 2, `hotel limit for ${c.ids.length} employees (2 nights)`);
+    assert.equal(rel.grandPolicyLimit, c.rel1Day * 2, `relative limit for ${c.ids.length} employees (2 nights)`);
     assert.equal(rel.grandAllowed, c.rel1Day * 2);
   }
+});
+
+test('6c. Policy example: 3 employees (₹1200, ₹1500, ₹1650) -> H+L ₹2850 -> Stay at relative 50% = ₹1425', async () => {
+  const customEnts = [
+    { expenseTypeCode: 'LODGING', levelNumber: 8, cityClass: 'A', amount: 1200, status: 'active' },
+    { expenseTypeCode: 'LODGING', levelNumber: 5, cityClass: 'A', amount: 1500, status: 'active' },
+    { expenseTypeCode: 'LODGING', levelNumber: 1, cityClass: 'A', amount: 1650, status: 'active' },
+  ];
+  const employees = [emp(EMP1, 8, 'Engg 1'), emp(EMP2, 5, 'Engg 2'), emp(EMP3, 1, 'Engg 3')];
+  const base = lodgingInput({ numberOfEmployees: 3, employeeIds: [EMP1, EMP2, EMP3], fromDate: '2026-10-01', toDate: '2026-10-02' });
+  const policy = { relativeStayPercent: 50, lodgingRules: {} };
+  const hotel = await rules.calculateAmounts({
+    input: rules.normalizeInput({ ...base, stayType: 'IN_HOTEL', requestedAmount: 3000 }),
+    typeConfig: LODGING, employees, policy, entitlements: customEnts, destinationClass: 'A', actor: EMP1,
+  });
+  const rel = await rules.calculateAmounts({
+    input: rules.normalizeInput({ ...base, stayType: 'WITH_RELATIVE' }),
+    typeConfig: LODGING, employees, policy, entitlements: customEnts, destinationClass: 'A', actor: EMP1,
+  });
+  assert.equal(hotel.grandPolicyLimit, 2850, '3 employees H+L = 1650 + 1200 = 2850');
+  assert.equal(rel.grandPolicyLimit, 1425, '50% of 2850 = 1425');
+  assert.equal(rel.grandAllowed, 1425);
+  assert.equal(rel.grandRequested, 1425);
+  assert.equal(rel.grandExcess, 0);
+  assert.match(rel.plainExplanation, /1,650.*1,200.*2,850/);
+  assert.match(rel.plainExplanation, /50% × ₹2,850 = ₹1,425/);
 });
 
 test('7. Multiple days use the existing day calculation (3 days x ₹2000 = ₹6000 -> 50% = ₹3000)', async () => {
@@ -2868,7 +2896,7 @@ test('PDF generation: Lodging claim with Stay Type (IN_HOTEL and WITH_RELATIVE) 
     }).join(' ');
   }
 
-  // 1. Multi-employee WITH_RELATIVE claim (2 days, 50% allowance: Emp1 2000/day -> 1000/day, Emp2 4000/day -> 2000/day, Total = 6000)
+  // 1. Multi-employee WITH_RELATIVE claim (2 nights, 75% combined = 9000 -> 50% relative = 4500; Emp1 750/night -> 1500, Emp2 1500/night -> 3000)
   const employees = [emp(EMP1, 8, 'Adesh Bhongale'), emp(EMP2, 1, 'Rahul Patil')];
   const policy = { relativeStayPercent: 50, lodgingRules: { twoEmployees: { ruleType: 'COMBINED_PERCENT', percent: 75 } } };
   const relCalc = await calc(
@@ -2887,7 +2915,8 @@ test('PDF generation: Lodging claim with Stay Type (IN_HOTEL and WITH_RELATIVE) 
     relativeStayPercent: 50,
     fromDate: '2026-10-01',
     toDate: '2026-10-03',
-    numberOfNights: relCalc.numberOfDays,
+    numberOfNights: relCalc.numberOfNights,
+    lodgingNights: relCalc.lodgingNights,
     numberOfEmployees: 2,
     submittedBy: { name: 'Adesh Bhongale', employeeIdCode: 'EMP1001', department: 'Engineering', designation: 'Engineer' },
     trip: { customerName: 'Client Corp', destination: 'Pune', destinationClass: 'A', purpose: 'Official stay with relative' },
@@ -2908,11 +2937,11 @@ test('PDF generation: Lodging claim with Stay Type (IN_HOTEL and WITH_RELATIVE) 
 
   assert.ok(relText.includes('Stay Type:'), 'PDF must show Stay Type label');
   assert.ok(relText.includes('At Relative (50% Allowance)') || relText.includes('With Relative (50% Allowance)'), 'PDF must show At/With Relative (50% Allowance)');
-  assert.ok(relText.includes('1,000.00/day') || relText.includes('1,000.00/night'), 'PDF must show Emp1 relative daily limit');
-  assert.ok(relText.includes('2,000.00/day') || relText.includes('2,000.00/night'), 'PDF must show Emp2 relative daily limit');
-  assert.ok(relText.includes('2,000.00 (2 Days)') || relText.includes('2,000.00 (2 Nights)'), 'PDF must show Emp1 relative 2-day total');
-  assert.ok(relText.includes('4,000.00 (2 Days)') || relText.includes('4,000.00 (2 Nights)'), 'PDF must show Emp2 relative 2-day total');
-  assert.ok(relText.includes('6,000.00'), 'PDF must show total allowed Rs. 6,000.00');
+  assert.ok(relText.includes('750.00/day') || relText.includes('750.00/night'), 'PDF must show Emp1 relative daily limit');
+  assert.ok(relText.includes('1,500.00/day') || relText.includes('1,500.00/night'), 'PDF must show Emp2 relative daily limit');
+  assert.ok(relText.includes('1,500.00 (2 Days)') || relText.includes('1,500.00 (2 Nights)'), 'PDF must show Emp1 relative 2-night total');
+  assert.ok(relText.includes('3,000.00 (2 Days)') || relText.includes('3,000.00 (2 Nights)'), 'PDF must show Emp2 relative 2-night total');
+  assert.ok(relText.includes('4,500.00'), 'PDF must show total allowed Rs. 4,500.00');
 
   // 2. Single-employee IN_HOTEL claim
   const hotelClaimDoc = {

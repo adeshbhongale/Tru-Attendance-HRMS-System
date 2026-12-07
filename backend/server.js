@@ -460,6 +460,18 @@ const notificationLogCleanupService = require('./services/notificationLogCleanup
 })();
 notificationLogCleanupService.scheduleDailyCleanup();
 
+// Enhanced Petty Cash Daily Penalty & Deadline Reminder Cycle (runs on startup, then every 30 minutes).
+const enhancedPettyCashService = require('./modules/hr/expense/services/enhancedPettyCashService');
+const runEnhancedPenaltySafe = async () => {
+  try {
+    await enhancedPettyCashService.runDailyPenaltyCycle({ now: new Date(), io });
+  } catch (err) {
+    console.error('[Server] Enhanced Petty Cash penalty cycle failed:', err.message);
+  }
+};
+setTimeout(runEnhancedPenaltySafe, 15000);
+setInterval(runEnhancedPenaltySafe, 30 * 60 * 1000);
+
 server.listen(PORT, '0.0.0.0', () => {
   console.log(`Server running on port ${PORT}`);
 });

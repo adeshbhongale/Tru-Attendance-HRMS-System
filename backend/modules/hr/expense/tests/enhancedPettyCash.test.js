@@ -1,0 +1,1365 @@
+/**
+ * Enhanced Petty Cash Return, Defer Approval & Daily 10% Penalty integration tests
+ * (real in-memory MongoDB replica set via mongodb-memory-server).
+ */
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const mongoose = require('mongoose');
+const express = require('express');
+const request = require('supertest');
+
+let MongoMemoryReplSet;
+try { ({ MongoMemoryReplSet } = require('mongodb-memory-server')); } catch (_) {}
+
+const ExpenseClaim = require('../models/ExpenseClaim');
+const ExpensePolicy = require('../models/ExpensePolicy');
+const { PettyCashWallet, PettyCashTransaction, PettyCashRequest, PettyCashReturnRequest } = require('../models/PettyCash');
+const {
+  EnhancedPettyCashCredit,
+  EnhancedPettyCashDeferRequest,
+  EnhancedPettyCashPenalty,
+} = require('../models/EnhancedPettyCash');
+const enhancedSvc = require('../services/enhancedPettyCashService');
+const User = require('../../../../models/User');
+
+const companyId = new mongoose.Types.ObjectId();
+const U = {
+  rm: { _id: new mongoose.Types.ObjectId(), name: 'Vikram Manager', role: 'manager', department: 'Service', companyId },
+  vp: { _id: new mongoose.Types.ObjectId(), name: 'Meera DeptVP', role: 'vp', department: 'Service', companyId },
+  emp: { _id: new mongoose.Types.ObjectId(), name: 'Ravi Engineer', role: 'employee', department: 'Service', companyId },
+  emp2: { _id: new mongoose.Types.ObjectId(), name: 'Sita Engineer', role: 'employee', department: 'Service', companyId },
+  empSame: { _id: new mongoose.Types.ObjectId(), name: 'Kiran DirectToVP', role: 'employee', department: 'Service', companyId },
+  accounts: { _id: new mongoose.Types.ObjectId(), name: 'Asha Accounts', role: 'accounts', companyId },
+  hrAdmin: { _id: new mongoose.Types.ObjectId(), name: 'Priya HR Admin', role: 'hr_admin', roleCode: 'HR_ADMIN', companyId },
+  admin: { _id: new mongoose.Types.ObjectId(), name: 'Super Admin', role: 'company_admin', companyId },
+};
+U.emp.reportsTo = U.rm._id;
+U.emp2.reportsTo = U.rm._id;
+U.empSame.reportsTo = U.vp._id; // Reporting Manager AND Dept. VP are the SAME user (U.vp)!
+
+let replSet;
+let app;
+let skipReason = null;
+
+const as = (who) => ({ 'x-test-user': who });
+const key = () => `k-${new mongoose.Types.ObjectId()}`;
+const walletOf = (user = U.emp) => PettyCashWallet.findOne({ companyId, employeeId: user._id }).lean();
+
+async function createLegacyDraft(user, { claimMode = 'LODGING', claimType = 'LODGING', amount = 1000 } = {}) {
+  return ExpenseClaim.create({
+    companyId,
+    company: companyId,
+    submittedBy: user._id,
+    submittedByName: user.name,
+    claimMode,
+    claimType,
+    status: 'DRAFT',
+    paymentStatus: 'PENDING',
+    employeeClaims: [
+      { employee: { employeeId: user._id, name: user.name }, items: [{ expenseType: claimType }], requestedTotal: amount, allowedTotal: amount },
+    ],
+    employeeCount: 1,
+    grandRequested: amount,
+    grandAllowed: amount,
+    grandExcess: 0,
+    payableAmount: amount,
+  });
+}
+
+async function grantEnhancedPettyCash(userKey, amountRupees, reason = 'Site tour extra funds') {
+  const createRes = await request(app)
+    .post('/api/expense/petty-cash/requests')
+    .set(as(userKey))
+    .send({ amount: amountRupees, reason, providerType: 'COMPANY' });
+  assert.equal(createRes.status, 201, `create request failed: ${JSON.stringify(createRes.body)}`);
+  const reqId = createRes.body.data._id;
+  let curStatus = createRes.body.data.status;
+
+  // Clear Step 1 (Reporting Manager) if required
+  if (curStatus === 'PENDING_RM_APPROVAL') {
+    const rmKey = createRes.body.data.sameRmAndVp ? 'vp' : 'rm';
+    const rmApp = await request(app)
+      .post(`/api/expense/petty-cash/enhancement-approvals/${reqId}/approve`)
+      .set(as(rmKey))
+      .send({ remarks: 'RM approved' });
+    assert.equal(rmApp.status, 200, `RM approval failed: ${JSON.stringify(rmApp.body)}`);
+    curStatus = rmApp.body.nextStatus;
+  }
+
+  // Clear Step 2 (Departmental VP) if required
+  if (curStatus === 'PENDING_VP_APPROVAL') {
+    const vpApp = await request(app)
+      .post(`/api/expense/petty-cash/enhancement-approvals/${reqId}/approve`)
+      .set(as('vp'))
+      .send({ remarks: 'Dept VP approved' });
+    assert.equal(vpApp.status, 200, `VP approval failed: ${JSON.stringify(vpApp.body)}`);
+    curStatus = vpApp.body.nextStatus;
+  }
+
+  assert.equal(curStatus, 'PENDING', 'Must reach Accounts Admin PENDING after RM & Dept VP approvals');
+
+  const approveRes = await request(app)
+    .post(`/api/expense/petty-cash/admin/requests/${reqId}/approve`)
+    .set(as('accounts'))
+    .send({ approvedAmount: amountRupees, remarks: 'Approved for tour' });
+  assert.equal(approveRes.status, 200, `approve request failed: ${JSON.stringify(approveRes.body)}`);
+
+  const credit = await EnhancedPettyCashCredit.findOne({ companyId, requestId: reqId }).lean();
+  assert.ok(credit, 'EnhancedPettyCashCredit must be created on enhancement fulfillment');
+  return credit;
+}
+
+async function markClaimPaid(claimId, amount) {
+  const appRes = await request(app)
+    .post(`/api/expense/claims/${claimId}/accounts-approve`)
+    .set(as('accounts'))
+    .send({ remarks: 'Verified OK' });
+  assert.equal(appRes.status, 200, `accounts-approve failed: ${JSON.stringify(appRes.body)}`);
+
+  const payRes = await request(app)
+    .post(`/api/expense/claims/${claimId}/payment`)
+    .set(as('accounts'))
+    .send({
+      paidAmount: amount,
+      paymentDate: new Date().toISOString().slice(0, 10),
+      paymentMethod: 'Bank Transfer',
+      paymentReference: `UTR-${Date.now()}`,
+      remarks: 'Paid via bank transfer',
+      paymentProofs: [{ url: 'https://example.com/pay-proof.jpg', name: 'pay-proof.jpg', type: 'image/jpeg' }],
+    });
+  assert.equal(payRes.status, 200, `payment failed: ${JSON.stringify(payRes.body)}`);
+  return payRes.body.data;
+}
+
+test.before(async () => {
+  if (!MongoMemoryReplSet) { skipReason = 'mongodb-memory-server not installed'; return; }
+  try {
+    replSet = await MongoMemoryReplSet.create({ replSet: { count: 1, storageEngine: 'wiredTiger' } });
+  } catch (err) {
+    skipReason = `could not start in-memory MongoDB: ${err.message}`;
+    return;
+  }
+  await mongoose.connect(replSet.getUri(), { dbName: 'enhanced_pettycash_test' });
+  await Promise.all([
+    ExpenseClaim.init(),
+    PettyCashWallet.init(),
+    PettyCashTransaction.init(),
+    PettyCashRequest.init(),
+    PettyCashReturnRequest.init(),
+    EnhancedPettyCashCredit.init(),
+    EnhancedPettyCashDeferRequest.init(),
+    EnhancedPettyCashPenalty.init(),
+  ]);
+  await User.collection.insertMany(Object.values(U).map((u, idx) => ({
+    ...u,
+    employeeIdCode: `EMP-E0${idx + 1}`,
+    mobile: `987650000${idx}`,
+    email: `${u._id}@test.io`,
+    status: 'active',
+  })));
+
+  app = express();
+  app.use(express.json());
+  app.use((req, res, next) => {
+    const u = U[req.headers['x-test-user']];
+    if (!u) return res.status(401).json({ success: false });
+    req.user = u;
+    req.tenant = { companyId: String(u.companyId) };
+    next();
+  });
+  app.use('/api/expense', require('../routes'));
+
+  // Setup initial normal petty cash wallets (₹5,000 Base Limit & Balance) for emp, emp2, empSame
+  for (const user of [U.emp, U.emp2, U.empSame]) {
+    await request(app).post(`/api/expense/petty-cash/admin/wallets/${user._id}/enable`).set(as('accounts')).send({ enabled: true });
+    await request(app).post(`/api/expense/petty-cash/admin/wallets/${user._id}/topup`).set(as('accounts')).send({
+      amount: 5000, reason: 'Initial normal petty cash', idempotencyKey: key(),
+    });
+  }
+});
+
+test.after(async () => {
+  if (mongoose.connection.readyState) await mongoose.disconnect();
+  if (replSet) await replSet.stop();
+});
+
+const it = (name, fn) => test(name, async (t) => { if (skipReason) return t.skip(skipReason); await fn(t); });
+
+it('1. Enhanced Petty Cash credit tracked separately; Normal Claim NEVER prompts popup; Lodging Claim enforces mandatory Return/Defer on backend', async () => {
+  const credit = await grantEnhancedPettyCash('emp', 3000);
+  assert.equal(credit.creditedAmountPaise, 300000);
+  assert.equal(credit.outstandingAmountPaise, 300000);
+  assert.equal(credit.status, 'AWAITING_LODGING_DECISION');
+
+  const w = await walletOf(U.emp);
+  assert.equal(w.baseLimitPaise, 500000, 'Normal allowable petty cash limit stays ₹5,000');
+  assert.equal(w.balancePaise, 800000, 'Wallet balance is ₹5,000 + ₹3,000 = ₹8,000');
+
+  // Normal Claim submits WITHOUT any enhanced petty cash decision popup/payload
+  const normalDraft = await createLegacyDraft(U.emp, { claimMode: 'NORMAL', claimType: 'FOOD', amount: 400 });
+  const normalSub = await request(app).post(`/api/expense/claims/${normalDraft._id}/submit`).set(as('emp')).send({});
+  assert.equal(normalSub.status, 200, 'Normal claim form must never require Enhanced Petty Cash decision');
+
+  // Lodging Claim WITHOUT decision MUST be blocked by backend with 422
+  const lodgingDraft = await createLegacyDraft(U.emp, { claimMode: 'LODGING', claimType: 'LODGING', amount: 1000 });
+  const blocked = await request(app).post(`/api/expense/claims/${lodgingDraft._id}/submit`).set(as('emp')).send({});
+  assert.equal(blocked.status, 422);
+  assert.equal(blocked.body.code, 'ENHANCED_PETTY_CASH_DECISION_REQUIRED');
+  assert.equal(blocked.body.pendingEnhancedCredits.length, 1);
+
+  // Employee selects Option A: RETURN on Lodging Claim
+  const submitted = await request(app)
+    .post(`/api/expense/claims/${lodgingDraft._id}/submit`)
+    .set(as('emp'))
+    .send({ enhancedPettyCashDecision: { action: 'RETURN' } });
+  assert.equal(submitted.status, 200);
+
+  // Do NOT deduct enhanced amount immediately on submit (only normal claim ₹1,000 debited; ₹400 normal claim also debited)
+  const wAfterSub = await walletOf(U.emp);
+  assert.equal(wAfterSub.balancePaise, 800000 - 40000 - 100000, 'Enhanced ₹3,000 must NOT be deducted on claim submit');
+
+  const creditAfterSub = await EnhancedPettyCashCredit.findById(credit._id).lean();
+  assert.equal(creditAfterSub.status, 'RETURN_AWAITING_CLAIM_PAYMENT');
+  assert.equal(creditAfterSub.returnDeadlineAt, null, 'Deadline must not start before Lodging Claim is Paid');
+
+  // Mark Lodging Claim PAID -> 2-day countdown starts from exact paid timestamp
+  await markClaimPaid(lodgingDraft._id, 1000);
+  const creditAfterPaid = await EnhancedPettyCashCredit.findById(credit._id).lean();
+  assert.equal(creditAfterPaid.status, 'RETURN_DUE');
+  assert.equal(creditAfterPaid.deadlineTrigger, 'CLAIM_PAID');
+  assert.ok(creditAfterPaid.returnDeadlineAt, 'Exact 2-day deadline must be set upon claim payment');
+  const diffMs = new Date(creditAfterPaid.returnDeadlineAt).getTime() - new Date(creditAfterPaid.deadlineTriggeredAt).getTime();
+  assert.equal(diffMs, 2 * 24 * 60 * 60 * 1000, 'Return window must be exactly 2 days (48h)');
+
+  // Employee returns complete enhanced amount WITHIN 2 days
+  const retRes = await request(app)
+    .post('/api/expense/petty-cash/return-requests')
+    .set(as('emp'))
+    .send({
+      amount: 3000,
+      remarks: 'Returning complete enhanced petty cash via UPI',
+      attachments: ['https://example.com/upi-proof.jpg'],
+      enhancedCreditId: String(credit._id),
+    });
+  assert.equal(retRes.status, 201);
+
+  // Accounts confirms receipt -> balance reduced ONCE by ₹3,000, Base Limit unchanged (₹5,000), 0 penalty
+  const confirmRes = await request(app)
+    .post(`/api/expense/petty-cash/admin/return-requests/${retRes.body.data._id}/approve`)
+    .set(as('accounts'))
+    .send({ remarks: 'Received in bank account' });
+  assert.equal(confirmRes.status, 200);
+
+  const creditDone = await EnhancedPettyCashCredit.findById(credit._id).lean();
+  assert.equal(creditDone.status, 'RETURNED');
+  assert.equal(creditDone.outstandingAmountPaise, 0);
+  assert.equal(creditDone.returnedAmountPaise, 300000);
+  assert.equal(creditDone.totalPenaltyPaise, 0);
+
+  const wFinal = await walletOf(U.emp);
+  assert.equal(wFinal.baseLimitPaise, 500000, 'Normal allowable petty cash limit must remain untouched');
+  // ₹5,000 initial + ₹3,000 enhanced - ₹400 pending food - ₹1,000 lodging + ₹1,000 lodging paid - ₹3,000 enhanced returned = ₹4,600
+  assert.equal(wFinal.balancePaise, 460000);
+
+  // Attempting to confirm again must fail with 409 and never deduct twice
+  const dupConfirm = await request(app)
+    .post(`/api/expense/petty-cash/admin/enhanced/${credit._id}/confirm-return`)
+    .set(as('accounts'))
+    .send({ remarks: 'Duplicate attempt' });
+  assert.equal(dupConfirm.status, 409);
+  assert.equal((await walletOf(U.emp)).balancePaise, 460000, 'Wallet balance must never be deducted twice');
+});
+
+it('2. Option A overdue -> 0 penalty before deadline, 10% daily penalty after 2 days, no duplicate same-date penalty, stops when returned', async () => {
+  const credit = await grantEnhancedPettyCash('emp', 2000, 'Overdue test');
+  const draft = await createLegacyDraft(U.emp, { claimMode: 'LODGING', claimType: 'LODGING', amount: 800 });
+  const sub = await request(app)
+    .post(`/api/expense/claims/${draft._id}/submit`)
+    .set(as('emp'))
+    .send({ enhancedPettyCashDecision: { action: 'RETURN' } });
+  assert.equal(sub.status, 200);
+
+  await markClaimPaid(draft._id, 800);
+  const dueCredit = await EnhancedPettyCashCredit.findById(credit._id).lean();
+  const deadline = new Date(dueCredit.returnDeadlineAt);
+
+  // 12 hours BEFORE deadline -> 0 penalty (approaching reminder sent)
+  const beforeRes = await enhancedSvc.runDailyPenaltyCycle({ now: new Date(deadline.getTime() - 12 * 3600 * 1000), companyId });
+  assert.equal(beforeRes.penaltiesApplied, 0);
+  assert.equal(beforeRes.approachingNotified, 1);
+
+  // 1 hour AFTER deadline (Day 1 overdue) -> 10% of ₹2,000 = ₹200
+  const day1 = new Date(deadline.getTime() + 1 * 3600 * 1000);
+  const d1Res = await enhancedSvc.runDailyPenaltyCycle({ now: day1, companyId });
+  assert.equal(d1Res.penaltiesApplied, 1);
+
+  // Running again 2 hours later on SAME date -> 0 duplicate penalty!
+  const sameDayRes = await enhancedSvc.runDailyPenaltyCycle({ now: new Date(day1.getTime() + 60 * 1000), companyId });
+  assert.equal(sameDayRes.penaltiesApplied, 0);
+  assert.equal(sameDayRes.skippedDuplicateDate, 1);
+
+  // Next day (+24h) -> another 10% (₹200) -> total ₹400
+  const day2 = new Date(day1.getTime() + 24 * 3600 * 1000);
+  const d2Res = await enhancedSvc.runDailyPenaltyCycle({ now: day2, companyId });
+  assert.equal(d2Res.penaltiesApplied, 1);
+
+  const afterPen = await EnhancedPettyCashCredit.findById(credit._id).lean();
+  assert.equal(afterPen.totalPenaltyPaise, 40000, '2 overdue days × 10% of ₹2,000 = ₹400');
+  const penRows = await EnhancedPettyCashPenalty.find({ enhancedCreditId: credit._id }).lean();
+  assert.equal(penRows.length, 2);
+
+  // Confirm return via Accounts -> penalties MUST stop completely
+  const confirm = await request(app)
+    .post(`/api/expense/petty-cash/admin/enhanced/${credit._id}/confirm-return`)
+    .set(as('accounts'))
+    .send({ remarks: 'Confirmed full cash return' });
+  assert.equal(confirm.status, 200);
+
+  const day3 = new Date(day2.getTime() + 24 * 3600 * 1000);
+  const d3Res = await enhancedSvc.runDailyPenaltyCycle({ now: day3, companyId });
+  assert.equal(d3Res.penaltiesApplied, 0, 'No further penalties after complete return');
+  assert.equal((await EnhancedPettyCashCredit.findById(credit._id).lean()).totalPenaltyPaise, 40000);
+});
+
+it('3. Option B Defer -> Reporting Manager approves in Other Approvals (stays outstanding, next Lodging Claim prompts again), then RM rejects -> 2-day deadline & penalty', async () => {
+  const credit = await grantEnhancedPettyCash('emp', 4000, 'Defer flow test');
+  const draft1 = await createLegacyDraft(U.emp, { claimMode: 'LODGING', claimType: 'LODGING', amount: 900 });
+
+  // Employee selects DEFER on Lodging Claim #1
+  const sub1 = await request(app)
+    .post(`/api/expense/claims/${draft1._id}/submit`)
+    .set(as('emp'))
+    .send({ enhancedPettyCashDecision: { action: 'DEFER', reason: 'Still on client route' } });
+  assert.equal(sub1.status, 200);
+
+  // Reporting Manager sees it in Other Approvals queue + /approvals count
+  const rmQueue = await request(app).get('/api/expense/petty-cash/defer-requests/approvals?status=PENDING').set(as('rm'));
+  assert.equal(rmQueue.status, 200);
+  assert.equal(rmQueue.body.pendingCount, 1);
+  const deferId1 = rmQueue.body.data[0]._id;
+
+  const myApprovals = await request(app).get('/api/expense/approvals?status=PENDING').set(as('rm'));
+  assert.equal(myApprovals.status, 200);
+  assert.equal(myApprovals.body.enhancedDeferPendingCount, 1);
+  assert.equal(myApprovals.body.isApprover, true);
+
+  // Reporting Manager APPROVES defer request
+  const approveRes = await request(app)
+    .post(`/api/expense/petty-cash/defer-requests/${deferId1}/approve`)
+    .set(as('rm'))
+    .send({ remarks: 'Approved for ongoing trip' });
+  assert.equal(approveRes.status, 200);
+
+  const afterApprove = await EnhancedPettyCashCredit.findById(credit._id).lean();
+  assert.equal(afterApprove.status, 'DEFERRED');
+  assert.equal(afterApprove.outstandingAmountPaise, 400000, 'Defer approval must NOT treat enhanced amount as returned');
+
+  // Admin Accounts overview shows approved defer
+  const adminEnh = await request(app).get('/api/expense/petty-cash/admin/enhanced').set(as('accounts'));
+  assert.equal(adminEnh.status, 200);
+  assert.ok(adminEnh.body.approvedDefers.some((d) => String(d._id) === String(deferId1)));
+
+  // Employee submits Lodging Claim #2 -> MUST prompt mandatory Return/Defer popup AGAIN!
+  const draft2 = await createLegacyDraft(U.emp, { claimMode: 'LODGING', claimType: 'LODGING', amount: 700 });
+  const blocked2 = await request(app).post(`/api/expense/claims/${draft2._id}/submit`).set(as('emp')).send({});
+  assert.equal(blocked2.status, 422);
+  assert.equal(blocked2.body.code, 'ENHANCED_PETTY_CASH_DECISION_REQUIRED');
+
+  // Employee selects DEFER again -> Reporting Manager REJECTS -> 2-day deadline starts!
+  const sub2 = await request(app)
+    .post(`/api/expense/claims/${draft2._id}/submit`)
+    .set(as('emp'))
+    .send({ enhancedPettyCashDecision: { action: 'DEFER', reason: 'Need more days' } });
+  assert.equal(sub2.status, 200);
+
+  const rmQueue2 = await request(app).get('/api/expense/petty-cash/defer-requests/approvals?status=PENDING').set(as('rm'));
+  const deferId2 = rmQueue2.body.data[0]._id;
+
+  const rejRes = await request(app)
+    .post(`/api/expense/petty-cash/defer-requests/${deferId2}/reject`)
+    .set(as('rm'))
+    .send({ remarks: 'Tour completed, return immediately' });
+  assert.equal(rejRes.status, 200);
+
+  const wAtReject = await walletOf(U.emp);
+  const expectedExtraPaise = Math.max(0, wAtReject.balancePaise - wAtReject.baseLimitPaise);
+  assert.equal(expectedExtraPaise, 200000, 'Extra above base limit at defer rejection is ₹2,000 (₹7,000 - ₹5,000)');
+
+  const afterReject = await EnhancedPettyCashCredit.findById(credit._id).lean();
+  assert.equal(afterReject.status, 'RETURN_DUE');
+  assert.equal(afterReject.deadlineTrigger, 'DEFER_REJECTED');
+  assert.equal(afterReject.outstandingAmountPaise, expectedExtraPaise, 'Rejected defer must require ONLY exact extra above Base Limit');
+  assert.ok(afterReject.returnDeadlineAt);
+
+  // Fail to return within 2 days after rejection -> 10% daily penalty on exact extra above Base Limit (10% of ₹2,000 = ₹200)
+  const after2Days = new Date(new Date(afterReject.returnDeadlineAt).getTime() + 2 * 3600 * 1000);
+  const penRes = await enhancedSvc.runDailyPenaltyCycle({ now: after2Days, companyId });
+  assert.equal(penRes.penaltiesApplied, 1);
+  assert.equal((await EnhancedPettyCashCredit.findById(credit._id).lean()).totalPenaltyPaise, 20000);
+
+  // Clean up by returning this credit -> wallet balance settles at exact Base Limit (₹5,000)
+  await request(app)
+    .post(`/api/expense/petty-cash/admin/enhanced/${credit._id}/confirm-return`)
+    .set(as('accounts'))
+    .send({ remarks: 'Returned after rejection' });
+  assert.equal((await walletOf(U.emp)).balancePaise, 500000);
+});
+
+it('4. CRITICAL EXCEPTION: Return request pending with Accounts > 2 days applies ZERO penalty during Accounts pending period', async () => {
+  const credit = await grantEnhancedPettyCash('emp2', 2500, 'Accounts delay test');
+  const draft = await createLegacyDraft(U.emp2, { claimMode: 'LODGING', claimType: 'LODGING', amount: 500 });
+  await request(app)
+    .post(`/api/expense/claims/${draft._id}/submit`)
+    .set(as('emp2'))
+    .send({ enhancedPettyCashDecision: { action: 'RETURN' } });
+  await markClaimPaid(draft._id, 500);
+
+  const dueCredit = await EnhancedPettyCashCredit.findById(credit._id).lean();
+  const deadline = new Date(dueCredit.returnDeadlineAt);
+
+  // Employee submits complete return request BEFORE deadline; Accounts leaves it PENDING for 5 days!
+  const retRes = await request(app)
+    .post('/api/expense/petty-cash/return-requests')
+    .set(as('emp2'))
+    .send({
+      amount: 2500,
+      remarks: 'Transferred ₹2500 to company account',
+      attachments: ['https://example.com/receipt.jpg'],
+      enhancedCreditId: String(credit._id),
+    });
+  assert.equal(retRes.status, 201);
+
+  const pendingCredit = await EnhancedPettyCashCredit.findById(credit._id).lean();
+  assert.equal(pendingCredit.status, 'RETURN_REQUEST_PENDING_ACCOUNTS');
+  assert.ok(pendingCredit.pendingAccountsSince);
+
+  // Simulate Accounts keeping it pending for 5 days PAST the original 2-day deadline
+  for (let dayOffset = 1; dayOffset <= 5; dayOffset++) {
+    const simDate = new Date(deadline.getTime() + dayOffset * 24 * 3600 * 1000);
+    const res = await enhancedSvc.runDailyPenaltyCycle({ now: simDate, companyId });
+    assert.equal(res.penaltiesApplied, 0, `Day +${dayOffset}: ZERO penalty while pending with Accounts`);
+  }
+
+  assert.equal((await EnhancedPettyCashCredit.findById(credit._id).lean()).totalPenaltyPaise, 0);
+  assert.equal(await EnhancedPettyCashPenalty.countDocuments({ enhancedCreditId: credit._id }), 0);
+
+  // Accounts confirms on Day 6 via admin confirm-return endpoint -> approves the SAME pending return request & deducts ONCE
+  const balBefore = (await walletOf(U.emp2)).balancePaise;
+  const confirm = await request(app)
+    .post(`/api/expense/petty-cash/admin/enhanced/${credit._id}/confirm-return`)
+    .set(as('accounts'))
+    .send({ remarks: 'Verified bank credit after delay' });
+  assert.equal(confirm.status, 200);
+
+  const balAfter = (await walletOf(U.emp2)).balancePaise;
+  assert.equal(balBefore - balAfter, 250000, 'Wallet balance reduced exactly once by ₹2,500');
+  const updatedRetReq = await PettyCashReturnRequest.findById(retRes.body.data._id).lean();
+  assert.equal(updatedRetReq.status, 'APPROVED', 'Existing pending return request marked APPROVED');
+  assert.equal((await EnhancedPettyCashCredit.findById(credit._id).lean()).totalPenaltyPaise, 0);
+});
+
+it('5. Multiple Enhanced Petty Cash credits tracked independently — returning one never closes another', async () => {
+  const c1 = await grantEnhancedPettyCash('emp2', 1500, 'Trip 1 enhancement');
+  const c2 = await grantEnhancedPettyCash('emp2', 2200, 'Trip 2 enhancement');
+
+  const summaryBefore = await request(app).get('/api/expense/petty-cash/enhanced').set(as('emp2'));
+  assert.equal(summaryBefore.status, 200);
+  assert.equal(summaryBefore.body.data.requiresDecisionCredits.length, 2);
+  assert.equal(summaryBefore.body.data.enhancedOutstanding, 3700);
+
+  // Return ONLY c1 (₹1,500)
+  const balBefore = (await walletOf(U.emp2)).balancePaise;
+  const r1 = await request(app)
+    .post('/api/expense/petty-cash/return-requests')
+    .set(as('emp2'))
+    .send({
+      amount: 1500,
+      remarks: 'Returning Trip 1 enhancement only',
+      attachments: ['https://example.com/r1.jpg'],
+      enhancedCreditId: String(c1._id),
+    });
+  assert.equal(r1.status, 201);
+
+  const approve1 = await request(app)
+    .post(`/api/expense/petty-cash/admin/return-requests/${r1.body.data._id}/approve`)
+    .set(as('accounts'))
+    .send({ remarks: 'Confirmed Trip 1 return' });
+  assert.equal(approve1.status, 200);
+
+  const c1After = await EnhancedPettyCashCredit.findById(c1._id).lean();
+  const c2After = await EnhancedPettyCashCredit.findById(c2._id).lean();
+  assert.equal(c1After.status, 'RETURNED');
+  assert.equal(c1After.outstandingAmountPaise, 0);
+  assert.equal(c2After.status, 'AWAITING_LODGING_DECISION', 'Credit #2 must remain open and untouched');
+  assert.equal(c2After.outstandingAmountPaise, 220000, 'Credit #2 full ₹2,200 must remain outstanding');
+
+  const balAfter = (await walletOf(U.emp2)).balancePaise;
+  assert.equal(balBefore - balAfter, 150000, 'Balance reduced strictly once by ₹1,500');
+  assert.equal((await walletOf(U.emp2)).baseLimitPaise, 500000, 'Base Limit untouched at ₹5,000');
+});
+
+it('6. Accounts rejects a pending enhanced return request -> employee can resubmit; 0 penalty within 2-day concession, penalty charged once 2-day concession is crossed', async () => {
+  // Use the still-open c2 (₹2,200) on emp2
+  const openCredit = await EnhancedPettyCashCredit.findOne({ companyId, employeeId: U.emp2._id, status: 'AWAITING_LODGING_DECISION' }).lean();
+  assert.ok(openCredit, 'Expected open enhanced credit c2');
+
+  const draft = await createLegacyDraft(U.emp2, { claimMode: 'LODGING', claimType: 'LODGING', amount: 600 });
+  await request(app)
+    .post(`/api/expense/claims/${draft._id}/submit`)
+    .set(as('emp2'))
+    .send({ enhancedPettyCashDecision: { action: 'RETURN' } });
+  await markClaimPaid(draft._id, 600);
+
+  const dueBefore = await EnhancedPettyCashCredit.findById(openCredit._id).lean();
+  const origDeadline = new Date(dueBefore.returnDeadlineAt);
+
+  // 1) Employee submits return request within 2-day concession; Accounts rejects within 2-day concession -> 0 penalty, deadline NOT extended, employee can resubmit
+  const rRes1 = await request(app)
+    .post('/api/expense/petty-cash/return-requests')
+    .set(as('emp2'))
+    .send({
+      amount: 2200,
+      remarks: 'Returning ₹2200 enhancement (attempt 1)',
+      attachments: ['https://example.com/blurry1.jpg'],
+      enhancedCreditId: String(openCredit._id),
+    });
+  assert.equal(rRes1.status, 201);
+
+  const rej1 = await request(app)
+    .post(`/api/expense/petty-cash/admin/return-requests/${rRes1.body.data._id}/reject`)
+    .set(as('accounts'))
+    .send({ remarks: 'Proof photo unclear, please re-upload' });
+  assert.equal(rej1.status, 200);
+
+  const afterRej1 = await EnhancedPettyCashCredit.findById(openCredit._id).lean();
+  assert.equal(afterRej1.status, 'RETURN_DUE');
+  assert.equal(new Date(afterRej1.returnDeadlineAt).getTime(), origDeadline.getTime(), 'Deadline must NOT be extended on rejection');
+  assert.equal(afterRej1.totalPenaltyPaise, 0, '0 penalty while still within 2-day concession limit');
+
+  // 2) Employee resubmits return request; simulate Accounts rejecting it AFTER the 2-day concession limit has already been crossed
+  const rRes2 = await request(app)
+    .post('/api/expense/petty-cash/return-requests')
+    .set(as('emp2'))
+    .send({
+      amount: 2200,
+      remarks: 'Resubmitting ₹2200 enhancement (attempt 2)',
+      attachments: ['https://example.com/blurry2.jpg'],
+      enhancedCreditId: String(openCredit._id),
+    });
+  assert.equal(rRes2.status, 201);
+
+  // Move returnDeadlineAt to 1 day ago so 2-day concession is now crossed at rejection time
+  const pastDeadline = new Date(Date.now() - 24 * 3600 * 1000);
+  await EnhancedPettyCashCredit.updateOne(
+    { _id: openCredit._id },
+    { $set: { returnDeadlineAt: pastDeadline, pendingAccountsSince: new Date(Date.now() - 3 * 24 * 3600 * 1000) } }
+  );
+
+  const rej2 = await request(app)
+    .post(`/api/expense/petty-cash/admin/return-requests/${rRes2.body.data._id}/reject`)
+    .set(as('accounts'))
+    .send({ remarks: 'Still invalid proof after deadline' });
+  assert.equal(rej2.status, 200);
+
+  const afterRej2 = await EnhancedPettyCashCredit.findById(openCredit._id).lean();
+  assert.equal(afterRej2.status, 'RETURN_DUE');
+  assert.equal(new Date(afterRej2.returnDeadlineAt).getTime(), pastDeadline.getTime(), 'Deadline must NOT be pushed forward');
+  assert.equal(afterRej2.totalPenaltyPaise, 22000, '10% daily penalty (₹220) MUST be charged once 2-day concession limit is crossed');
+
+  // 3) Employee can still resubmit a fresh return request immediately after rejection
+  const rRes3 = await request(app)
+    .post('/api/expense/petty-cash/return-requests')
+    .set(as('emp2'))
+    .send({
+      amount: 2200,
+      remarks: 'Resubmitting valid proof (attempt 3)',
+      attachments: ['https://example.com/clear.jpg'],
+      enhancedCreditId: String(openCredit._id),
+    });
+  assert.equal(rRes3.status, 201, 'Employee must be able to resubmit return request after Accounts rejection');
+
+  // Clean up by approving the valid resubmitted return
+  const app3 = await request(app)
+    .post(`/api/expense/petty-cash/admin/return-requests/${rRes3.body.data._id}/approve`)
+    .set(as('accounts'))
+    .send({ remarks: 'Verified clear proof' });
+  assert.equal(app3.status, 200);
+});
+
+it('7. Company Enhancement 2-Level Approval: 1. Reporting Manager -> 2. Dept. VP -> Accounts Admin (Accounts blocked until both approve; rejection stops flow)', async () => {
+  // Employee creates Company enhancement request
+  const createRes = await request(app)
+    .post('/api/expense/petty-cash/requests')
+    .set(as('emp'))
+    .send({ amount: 1800, reason: 'Two-level approval test', providerType: 'COMPANY' });
+  assert.equal(createRes.status, 201);
+  const reqId = createRes.body.data._id;
+  assert.equal(createRes.body.data.status, 'PENDING_RM_APPROVAL');
+  assert.equal(createRes.body.data.sameRmAndVp, false);
+  assert.equal(createRes.body.data.rmApproval.status, 'PENDING');
+  assert.equal(createRes.body.data.vpApproval.status, 'PENDING');
+
+  // Accounts Admin CANNOT approve yet (409)
+  const accEarly = await request(app)
+    .post(`/api/expense/petty-cash/admin/requests/${reqId}/approve`)
+    .set(as('accounts'))
+    .send({ approvedAmount: 1800, remarks: 'Premature attempt' });
+  assert.equal(accEarly.status, 409);
+
+  // Dept. VP CANNOT see it in pending queue or approve before RM approves
+  const vpEarlyQ = await request(app).get('/api/expense/petty-cash/enhancement-approvals?status=PENDING').set(as('vp'));
+  assert.equal(vpEarlyQ.status, 200);
+  assert.equal(vpEarlyQ.body.data.some((r) => String(r._id) === String(reqId)), false);
+
+  const vpEarlyApp = await request(app)
+    .post(`/api/expense/petty-cash/enhancement-approvals/${reqId}/approve`)
+    .set(as('vp'))
+    .send({ remarks: 'Too early' });
+  assert.equal(vpEarlyApp.status, 403);
+
+  // RM sees it in Other Approvals & approves Step 1 -> moves to PENDING_VP_APPROVAL
+  const rmQ = await request(app).get('/api/expense/petty-cash/enhancement-approvals?status=PENDING').set(as('rm'));
+  assert.equal(rmQ.status, 200);
+  assert.ok(rmQ.body.data.some((r) => String(r._id) === String(reqId) && r.myApprovalStage === 'RM'));
+
+  const rmApp = await request(app)
+    .post(`/api/expense/petty-cash/enhancement-approvals/${reqId}/approve`)
+    .set(as('rm'))
+    .send({ remarks: 'Approved by RM' });
+  assert.equal(rmApp.status, 200);
+  assert.equal(rmApp.body.nextStatus, 'PENDING_VP_APPROVAL');
+
+  // Accounts Admin STILL cannot approve while awaiting Dept. VP (409)
+  const accMid = await request(app)
+    .post(`/api/expense/petty-cash/admin/requests/${reqId}/approve`)
+    .set(as('accounts'))
+    .send({ approvedAmount: 1800, remarks: 'Still premature' });
+  assert.equal(accMid.status, 409);
+
+  // Dept. VP now sees it in Other Approvals & approves Step 2 -> moves to PENDING (Accounts Admin)
+  const vpQ = await request(app).get('/api/expense/petty-cash/enhancement-approvals?status=PENDING').set(as('vp'));
+  assert.equal(vpQ.status, 200);
+  assert.ok(vpQ.body.data.some((r) => String(r._id) === String(reqId) && r.myApprovalStage === 'VP'));
+
+  const vpApp = await request(app)
+    .post(`/api/expense/petty-cash/enhancement-approvals/${reqId}/approve`)
+    .set(as('vp'))
+    .send({ remarks: 'Approved by Dept VP' });
+  assert.equal(vpApp.status, 200);
+  assert.equal(vpApp.body.nextStatus, 'PENDING');
+
+  // Now Accounts Admin can approve & credit!
+  const accOk = await request(app)
+    .post(`/api/expense/petty-cash/admin/requests/${reqId}/approve`)
+    .set(as('accounts'))
+    .send({ approvedAmount: 1800, remarks: 'Credited after RM + VP approvals' });
+  assert.equal(accOk.status, 200);
+  assert.equal(accOk.body.data.status, 'FULFILLED');
+
+  // Also test RM Rejection stops the flow before Dept. VP & Accounts
+  const createRej = await request(app)
+    .post('/api/expense/petty-cash/requests')
+    .set(as('emp'))
+    .send({ amount: 900, reason: 'Will be rejected by RM', providerType: 'COMPANY' });
+  assert.equal(createRej.status, 201);
+  const rejId = createRej.body.data._id;
+
+  const rmRej = await request(app)
+    .post(`/api/expense/petty-cash/enhancement-approvals/${rejId}/reject`)
+    .set(as('rm'))
+    .send({ remarks: 'Not required for this trip' });
+  assert.equal(rmRej.status, 200);
+  assert.equal(rmRej.body.nextStatus, 'REJECTED');
+  assert.equal((await PettyCashRequest.findById(rejId).lean()).status, 'REJECTED');
+});
+
+it('8. When Reporting Manager and Dept. VP are the SAME user -> ONLY ONE approval request is shown and one approval sends it directly to Accounts Admin', async () => {
+  // empSame has reportsTo = U.vp, AND U.vp is also the Dept. VP!
+  const createRes = await request(app)
+    .post('/api/expense/petty-cash/requests')
+    .set(as('empSame'))
+    .send({ amount: 1600, reason: 'Same RM and VP test', providerType: 'COMPANY' });
+  assert.equal(createRes.status, 201);
+  const reqId = createRes.body.data._id;
+  assert.equal(createRes.body.data.status, 'PENDING_RM_APPROVAL');
+  assert.equal(createRes.body.data.sameRmAndVp, true, 'Must detect Reporting Manager === Dept. VP');
+  assert.equal(createRes.body.data.rmApproval.status, 'PENDING');
+  assert.equal(createRes.body.data.vpApproval.status, 'NOT_REQUIRED', 'Must NOT create a duplicate 2nd pending approval for the same user');
+
+  // U.vp sees STRICTLY ONE approval request in Other Approvals (with stage RM_AND_VP)
+  const vpQ = await request(app).get('/api/expense/petty-cash/enhancement-approvals?status=PENDING').set(as('vp'));
+  assert.equal(vpQ.status, 200);
+  const matches = vpQ.body.data.filter((r) => String(r._id) === String(reqId));
+  assert.equal(matches.length, 1, 'Same RM & Dept. VP must see strictly ONE request');
+  assert.equal(matches[0].myApprovalStage, 'RM_AND_VP');
+
+  // Approving ONCE clears both RM & VP and moves directly to PENDING (Accounts Admin)
+  const approveOnce = await request(app)
+    .post(`/api/expense/petty-cash/enhancement-approvals/${reqId}/approve`)
+    .set(as('vp'))
+    .send({ remarks: 'Approved once as RM & Dept. VP' });
+  assert.equal(approveOnce.status, 200);
+  assert.equal(approveOnce.body.nextStatus, 'PENDING', 'Must go straight to Accounts Admin after single approval');
+  assert.equal(approveOnce.body.data.rmApproval.status, 'APPROVED');
+  assert.equal(approveOnce.body.data.vpApproval.status, 'APPROVED');
+
+  // Accounts Admin can now immediately credit it
+  const accOk = await request(app)
+    .post(`/api/expense/petty-cash/admin/requests/${reqId}/approve`)
+    .set(as('accounts'))
+    .send({ approvedAmount: 1600, remarks: 'Credited after combined RM/VP approval' });
+  assert.equal(accOk.status, 200);
+  assert.equal(accOk.body.data.status, 'FULFILLED');
+});
+
+it('9. Team Lead advances are NOT enhanced petty cash, cannot be edited/deleted by employee, TL can accept/reject anytime, and returns (Company & TL) never ask for RM/VP approval', async () => {
+  // Designate U.rm as an Advance Provider (Team Lead) and give them balance
+  await request(app).post(`/api/expense/petty-cash/admin/wallets/${U.rm._id}/enable`).set(as('accounts')).send({ enabled: true });
+  await request(app).post(`/api/expense/petty-cash/admin/wallets/${U.rm._id}/topup`).set(as('accounts'))
+    .send({ amount: 10000, reason: 'TL base allocation', idempotencyKey: `tl-init-${new mongoose.Types.ObjectId()}` });
+  const setProv = await request(app)
+    .post(`/api/expense/petty-cash/admin/wallets/${U.rm._id}/advance-provider`)
+    .set(as('accounts'))
+    .send({ isAdvanceProvider: true });
+  assert.equal(setProv.status, 200);
+
+  // Fresh employee wallet for empSame (clear any prior enhanced credits for clean check)
+  await EnhancedPettyCashCredit.deleteMany({ companyId, employeeId: U.empSame._id });
+  await request(app).post(`/api/expense/petty-cash/admin/wallets/${U.empSame._id}/enable`).set(as('accounts')).send({ enabled: true });
+
+  // 1) Employee sends enhancement request to Team Lead (U.rm) -> goes straight to PENDING (NO RM/VP approval!)
+  const tlReq = await request(app)
+    .post('/api/expense/petty-cash/requests')
+    .set(as('empSame'))
+    .send({ amount: 1500, reason: 'Urgent tour advance from Team Lead', providerType: 'TEAM_LEAD', providerEmployeeId: String(U.rm._id) });
+  assert.equal(tlReq.status, 201, JSON.stringify(tlReq.body));
+  assert.equal(tlReq.body.data.status, 'PENDING');
+  const tlReqId = tlReq.body.data._id;
+
+  // 2) Employee CANNOT edit or delete a Team Lead request (409)
+  const editTry = await request(app)
+    .put(`/api/expense/petty-cash/requests/${tlReqId}`)
+    .set(as('empSame'))
+    .send({ amount: 1700, reason: 'Try edit TL request', providerType: 'TEAM_LEAD', providerEmployeeId: String(U.rm._id) });
+  assert.equal(editTry.status, 409);
+
+  const delTry = await request(app)
+    .delete(`/api/expense/petty-cash/requests/${tlReqId}`)
+    .set(as('empSame'));
+  assert.equal(delTry.status, 409);
+
+  // 3) Team Lead submits advance & Employee accepts -> transfers balance, ZERO EnhancedPettyCashCredit created
+  const tlSub = await request(app)
+    .post(`/api/expense/petty-cash/team-lead/requests/${tlReqId}/submit`)
+    .set(as('rm'))
+    .send({ amount: 1500, proofs: ['https://example.com/tl-proof.jpg'], remarks: 'Sent via UPI' });
+  assert.equal(tlSub.status, 200, JSON.stringify(tlSub.body));
+
+  const empAcc = await request(app)
+    .post(`/api/expense/petty-cash/requests/${tlReqId}/accept`)
+    .set(as('empSame'));
+  assert.equal(empAcc.status, 200, JSON.stringify(empAcc.body));
+
+  const enhCountAfterTl = await EnhancedPettyCashCredit.countDocuments({ companyId, employeeId: U.empSame._id });
+  assert.equal(enhCountAfterTl, 0, 'Team Lead advance MUST NOT create an EnhancedPettyCashCredit');
+
+  // Submitting a Lodging Claim after Team Lead advance MUST NOT prompt/require Return/Defer decision
+  const lodgingAfterTl = await createLegacyDraft(U.empSame, { claimMode: 'LODGING', claimType: 'LODGING', amount: 400 });
+  const subLodging = await request(app)
+    .post(`/api/expense/claims/${lodgingAfterTl._id}/submit`)
+    .set(as('empSame'))
+    .send({});
+  assert.equal(subLodging.status, 200, JSON.stringify(subLodging.body));
+
+  // 4) Another Team Lead request -> Team Lead can reject at any time
+  const tlReq2 = await request(app)
+    .post('/api/expense/petty-cash/requests')
+    .set(as('empSame'))
+    .send({ amount: 500, reason: 'Second TL advance test', providerType: 'TEAM_LEAD', providerEmployeeId: String(U.rm._id) });
+  assert.equal(tlReq2.status, 201);
+  const tlRej = await request(app)
+    .post(`/api/expense/petty-cash/team-lead/requests/${tlReq2.body.data._id}/reject`)
+    .set(as('rm'))
+    .send({ remarks: 'Not needed right now' });
+  assert.equal(tlRej.status, 200);
+  assert.equal(tlRej.body.data.status, 'REJECTED');
+
+  // 5) Return Requests (BOTH Company and Team Lead) go straight to PENDING — NEVER ask for RM / Dept. VP approval
+  const retComp = await request(app)
+    .post('/api/expense/petty-cash/return-requests')
+    .set(as('empSame'))
+    .send({ amount: 500, remarks: 'Returning excess to Company', attachments: ['https://example.com/rc.jpg'], recipientType: 'COMPANY' });
+  assert.equal(retComp.status, 201, JSON.stringify(retComp.body));
+  assert.equal(retComp.body.data.status, 'PENDING');
+
+  const retTl = await request(app)
+    .post('/api/expense/petty-cash/return-requests')
+    .set(as('empSame'))
+    .send({ amount: 500, remarks: 'Returning excess to Team Lead', attachments: ['https://example.com/rt.jpg'], recipientType: 'TEAM_LEAD', recipientEmployeeId: String(U.rm._id) });
+  assert.equal(retTl.status, 201, JSON.stringify(retTl.body));
+  assert.equal(retTl.body.data.status, 'PENDING');
+
+  // Verify neither return request appeared in RM/VP enhancement-approvals queue
+  const vpQueue = await request(app).get('/api/expense/petty-cash/enhancement-approvals?status=PENDING').set(as('vp'));
+  assert.equal(vpQueue.status, 200);
+  assert.equal(vpQueue.body.data.length, 0);
+});
+
+it('10. Dynamic Petty Cash Rules: ONLY Super Admin / Company Admin can view & edit rules (Accounts & HR get 403); toggles, penalty %, and concession days work dynamically', async () => {
+  // Accounts Admin & HR Admin are strictly blocked (403) from viewing or editing rules
+  assert.equal((await request(app).get('/api/expense/petty-cash/admin/settings').set(as('accounts'))).status, 403);
+  assert.equal((await request(app).put('/api/expense/petty-cash/admin/settings').set(as('accounts')).send({ penaltyRatePercent: 5 })).status, 403);
+  assert.equal((await request(app).get('/api/expense/petty-cash/admin/settings').set(as('hrAdmin'))).status, 403);
+  assert.equal((await request(app).put('/api/expense/petty-cash/admin/settings').set(as('hrAdmin')).send({ penaltyRatePercent: 5 })).status, 403);
+  assert.equal((await request(app).get('/api/expense/petty-cash/admin/summary').set(as('accounts'))).body.data.canConfigureRules, false);
+  assert.equal((await request(app).get('/api/expense/petty-cash/admin/summary').set(as('admin'))).body.data.canConfigureRules, true);
+
+  // Default settings: RM=ON, VP=ON, penalty=10%, grace=2 days (Company Admin)
+  const getDef = await request(app).get('/api/expense/petty-cash/admin/settings').set(as('admin'));
+  assert.equal(getDef.status, 200);
+  assert.equal(getDef.body.data.requireRmApproval, true);
+  assert.equal(getDef.body.data.requireVpApproval, true);
+  assert.equal(getDef.body.data.penaltyRatePercent, 10);
+  assert.equal(getDef.body.data.gracePeriodDays, 2);
+
+  // A. Only RM ON (VP OFF) -> RM approve goes straight to PENDING (Accounts)
+  let up = await request(app).put('/api/expense/petty-cash/admin/settings').set(as('admin'))
+    .send({ requireRmApproval: true, requireVpApproval: false });
+  assert.equal(up.status, 200);
+  let cr = await request(app).post('/api/expense/petty-cash/requests').set(as('emp'))
+    .send({ amount: 500, reason: 'RM only dynamic test', providerType: 'COMPANY' });
+  assert.equal(cr.status, 201);
+  assert.equal(cr.body.data.status, 'PENDING_RM_APPROVAL');
+  assert.equal(cr.body.data.vpApproval.status, 'NOT_REQUIRED');
+  const rmOk = await request(app).post(`/api/expense/petty-cash/enhancement-approvals/${cr.body.data._id}/approve`).set(as('rm'))
+    .send({ remarks: 'Approved RM only' });
+  assert.equal(rmOk.status, 200);
+  assert.equal(rmOk.body.nextStatus, 'PENDING');
+  await request(app).post(`/api/expense/petty-cash/admin/requests/${cr.body.data._id}/reject`).set(as('accounts')).send({ remarks: 'Cleanup' });
+
+  // B. Only Dept. VP ON (RM OFF) -> starts directly at PENDING_VP_APPROVAL
+  up = await request(app).put('/api/expense/petty-cash/admin/settings').set(as('admin'))
+    .send({ requireRmApproval: false, requireVpApproval: true });
+  assert.equal(up.status, 200);
+  cr = await request(app).post('/api/expense/petty-cash/requests').set(as('emp'))
+    .send({ amount: 500, reason: 'VP only dynamic test', providerType: 'COMPANY' });
+  assert.equal(cr.status, 201);
+  assert.equal(cr.body.data.status, 'PENDING_VP_APPROVAL');
+  assert.equal(cr.body.data.rmApproval.status, 'NOT_REQUIRED');
+  const vpOk = await request(app).post(`/api/expense/petty-cash/enhancement-approvals/${cr.body.data._id}/approve`).set(as('vp'))
+    .send({ remarks: 'Approved VP only' });
+  assert.equal(vpOk.status, 200);
+  assert.equal(vpOk.body.nextStatus, 'PENDING');
+  await request(app).post(`/api/expense/petty-cash/admin/requests/${cr.body.data._id}/reject`).set(as('accounts')).send({ remarks: 'Cleanup' });
+
+  // C. Both OFF -> starts directly at PENDING (Accounts) + dynamic 5% penalty & 4-day concession!
+  up = await request(app).put('/api/expense/petty-cash/admin/settings').set(as('admin'))
+    .send({ requireRmApproval: false, requireVpApproval: false, penaltyRatePercent: 5, gracePeriodDays: 4 });
+  assert.equal(up.status, 200);
+  assert.equal(up.body.data.penaltyRatePercent, 5);
+  assert.equal(up.body.data.gracePeriodDays, 4);
+
+  await EnhancedPettyCashCredit.deleteMany({ companyId, employeeId: U.empSame._id });
+  const directReq = await request(app).post('/api/expense/petty-cash/requests').set(as('empSame'))
+    .send({ amount: 2000, reason: 'Direct to Accounts dynamic test', providerType: 'COMPANY' });
+  assert.equal(directReq.status, 201);
+  assert.equal(directReq.body.data.status, 'PENDING');
+
+  const directAcc = await request(app).post(`/api/expense/petty-cash/admin/requests/${directReq.body.data._id}/approve`).set(as('accounts'))
+    .send({ approvedAmount: 2000, remarks: 'Direct credit' });
+  assert.equal(directAcc.status, 200);
+
+  const lClaim = await createLegacyDraft(U.empSame, { claimMode: 'LODGING', claimType: 'LODGING', amount: 300 });
+  const sub = await request(app).post(`/api/expense/claims/${lClaim._id}/submit`).set(as('empSame'))
+    .send({ enhancedPettyCashDecision: { action: 'RETURN' } });
+  assert.equal(sub.status, 200);
+  await markClaimPaid(lClaim._id, 300);
+  const credit = await EnhancedPettyCashCredit.findOne({ companyId, employeeId: U.empSame._id, status: 'RETURN_DUE' }).lean();
+  assert.ok(credit, 'Credit should be RETURN_DUE after Lodging Claim Paid');
+  const diffDays = Math.round((new Date(credit.returnDeadlineAt).getTime() - new Date(credit.deadlineTriggeredAt).getTime()) / (24 * 3600 * 1000));
+  assert.equal(diffDays, 4, 'Concession deadline must dynamically use 4 days');
+
+  // At trigger + 3 days (within 4-day concession): 0 penalty
+  const withinConcession = await enhancedSvc.runDailyPenaltyCycle({
+    now: new Date(new Date(credit.deadlineTriggeredAt).getTime() + 3 * 24 * 3600 * 1000),
+    companyId,
+  });
+  assert.equal(withinConcession.penaltiesApplied, 0);
+
+  // At trigger + 4 days + 2 hours: 5% penalty on ₹2,000 = ₹100!
+  const afterConcession = await enhancedSvc.runDailyPenaltyCycle({
+    now: new Date(new Date(credit.deadlineTriggeredAt).getTime() + (4 * 24 + 2) * 3600 * 1000),
+    companyId,
+  });
+  assert.equal(afterConcession.penaltiesApplied, 1);
+  const penDoc = await EnhancedPettyCashPenalty.findOne({ enhancedCreditId: credit._id }).lean();
+  assert.equal(penDoc.ratePercent, 5);
+  assert.equal(penDoc.penaltyAmountPaise, 10000); // 5% of ₹2,000 = ₹100
+
+  // Restore defaults
+  await request(app).put('/api/expense/petty-cash/admin/settings').set(as('admin'))
+    .send({ requireRmApproval: true, requireVpApproval: true, penaltyRatePercent: 10, gracePeriodDays: 2 });
+});
+
+it('11. HR Admin can view & export all Petty Cash data (read-only), but gets 403 on approve, reject, adjust, base-limit, and settings', async () => {
+  // All READ & EXPORT endpoints return 200 for HR Admin
+  const sumRes = await request(app).get('/api/expense/petty-cash/admin/summary').set(as('hrAdmin'));
+  assert.equal(sumRes.status, 200);
+  assert.equal(sumRes.body.data.canManage, false, 'HR Admin must be marked read-only (canManage: false)');
+  assert.equal(sumRes.body.data.canConfigureRules, false, 'HR Admin cannot view/edit petty cash rules');
+
+  for (const url of [
+    '/api/expense/petty-cash/admin/wallets',
+    `/api/expense/petty-cash/admin/wallets/${U.emp._id}`,
+    '/api/expense/petty-cash/admin/requests',
+    '/api/expense/petty-cash/admin/return-requests',
+    '/api/expense/petty-cash/admin/enhanced',
+    `/api/expense/petty-cash/admin/enhanced/${U.emp._id}/history`,
+    '/api/expense/petty-cash/admin/reports',
+    '/api/expense/petty-cash/admin/wallets/export-excel',
+    '/api/expense/petty-cash/admin/ledgers/export-excel',
+  ]) {
+    const r = await request(app).get(url).set(as('hrAdmin'));
+    assert.equal(r.status, 200, `Expected HR Admin GET ${url} to succeed, got ${r.status}`);
+  }
+
+  // All WRITE / MUTATION endpoints return 403 for HR Admin
+  const dummyId = new mongoose.Types.ObjectId();
+  for (const [method, url, body] of [
+    ['post', `/api/expense/petty-cash/admin/wallets/${U.emp._id}/enable`, { enabled: true }],
+    ['post', `/api/expense/petty-cash/admin/wallets/${U.emp._id}/base-limit`, { baseLimit: 9000, reason: 'HR attempt' }],
+    ['post', `/api/expense/petty-cash/admin/wallets/${U.emp._id}/adjust`, { direction: 'CR', amount: 100, reason: 'HR attempt', idempotencyKey: key() }],
+    ['post', `/api/expense/petty-cash/admin/wallets/${U.emp._id}/topup`, { amount: 100, reason: 'HR attempt', idempotencyKey: key() }],
+    ['post', `/api/expense/petty-cash/admin/wallets/${U.emp._id}/advance-provider`, { isAdvanceProvider: true }],
+    ['post', `/api/expense/petty-cash/admin/requests/${dummyId}/approve`, { approvedAmount: 100 }],
+    ['post', `/api/expense/petty-cash/admin/requests/${dummyId}/reject`, { remarks: 'HR reject' }],
+    ['post', `/api/expense/petty-cash/admin/return-requests/${dummyId}/approve`, { remarks: 'HR approve' }],
+    ['post', `/api/expense/petty-cash/admin/return-requests/${dummyId}/reject`, { remarks: 'HR reject' }],
+    ['post', `/api/expense/petty-cash/admin/enhanced/${dummyId}/confirm-return`, { remarks: 'HR confirm' }],
+    ['post', '/api/expense/petty-cash/admin/enhanced/run-penalties', {}],
+    ['put', '/api/expense/petty-cash/admin/settings', { penaltyRatePercent: 20 }],
+  ]) {
+    const r = await request(app)[method](url).set(as('hrAdmin')).send(body);
+    assert.equal(r.status, 403, `Expected HR Admin ${method.toUpperCase()} ${url} to be 403, got ${r.status}`);
+  }
+});
+
+it('12. Visibility & Admin Override: AWAITING RM / AWAITING DEPT. VP / TEAM_LEAD requests are hidden from Accounts & HR Admins, visible ONLY to Super/Company Admin who can act on them', async () => {
+  // Ensure default 2-level rules (RM=ON, VP=ON)
+  await request(app).put('/api/expense/petty-cash/admin/settings').set(as('admin'))
+    .send({ requireRmApproval: true, requireVpApproval: true });
+
+  // Create 1) Company request waiting for RM (PENDING_RM_APPROVAL)
+  const compReqRes = await request(app)
+    .post('/api/expense/petty-cash/requests')
+    .set(as('emp'))
+    .send({ amount: 1500, reason: 'Visibility check company RM', providerType: 'COMPANY' });
+  assert.equal(compReqRes.status, 201, JSON.stringify(compReqRes.body));
+  const compReqId = compReqRes.body.data._id;
+  assert.equal(compReqRes.body.data.status, 'PENDING_RM_APPROVAL');
+
+  // Create 2) Team Lead request (PENDING, providerType TEAM_LEAD)
+  const tlReqRes = await request(app)
+    .post('/api/expense/petty-cash/requests')
+    .set(as('emp'))
+    .send({ amount: 700, reason: 'Visibility check TL', providerType: 'TEAM_LEAD', providerEmployeeId: String(U.rm._id) });
+  assert.equal(tlReqRes.status, 201, JSON.stringify(tlReqRes.body));
+  const tlReqId = tlReqRes.body.data._id;
+  assert.equal(tlReqRes.body.data.status, 'PENDING');
+  assert.equal(tlReqRes.body.data.providerType, 'TEAM_LEAD');
+
+  // Accounts Admin MUST NOT see either request (even when filtering explicitly)
+  for (const roleKey of ['accounts', 'hrAdmin']) {
+    const allList = await request(app).get('/api/expense/petty-cash/admin/requests?limit=200').set(as(roleKey));
+    assert.equal(allList.status, 200);
+    const ids = (allList.body.data || []).map((x) => String(x._id));
+    assert.ok(!ids.includes(String(compReqId)), `${roleKey} must NOT see PENDING_RM_APPROVAL request`);
+    assert.ok(!ids.includes(String(tlReqId)), `${roleKey} must NOT see TEAM_LEAD request`);
+
+    const rmFiltered = await request(app).get('/api/expense/petty-cash/admin/requests?status=PENDING_RM_APPROVAL').set(as(roleKey));
+    assert.equal(rmFiltered.status, 200);
+    assert.equal((rmFiltered.body.data || []).length, 0, `${roleKey} querying PENDING_RM_APPROVAL must get 0 rows`);
+
+    const tlFiltered = await request(app).get('/api/expense/petty-cash/admin/requests?providerType=TEAM_LEAD').set(as(roleKey));
+    assert.equal(tlFiltered.status, 200);
+    assert.equal((tlFiltered.body.data || []).length, 0, `${roleKey} querying TEAM_LEAD must get 0 rows`);
+  }
+
+  // Company Admin MUST see BOTH requests
+  const adminList = await request(app).get('/api/expense/petty-cash/admin/requests?limit=200').set(as('admin'));
+  assert.equal(adminList.status, 200);
+  const adminIds = (adminList.body.data || []).map((x) => String(x._id));
+  assert.ok(adminIds.includes(String(compReqId)), 'Company Admin must see PENDING_RM_APPROVAL request');
+  assert.ok(adminIds.includes(String(tlReqId)), 'Company Admin must see TEAM_LEAD request');
+
+  // Company Admin can approve RM step -> advances to PENDING_VP_APPROVAL (still hidden from Accounts & HR!)
+  const adminApproveRm = await request(app)
+    .post(`/api/expense/petty-cash/enhancement-approvals/${compReqId}/approve`)
+    .set(as('admin'))
+    .send({ remarks: 'Admin approved RM step' });
+  assert.equal(adminApproveRm.status, 200, JSON.stringify(adminApproveRm.body));
+  assert.equal(adminApproveRm.body.nextStatus, 'PENDING_VP_APPROVAL');
+
+  const accAfterRm = await request(app).get('/api/expense/petty-cash/admin/requests?limit=200').set(as('accounts'));
+  assert.ok(!(accAfterRm.body.data || []).some((x) => String(x._id) === String(compReqId)), 'Accounts still must NOT see PENDING_VP_APPROVAL');
+
+  // Company Admin approves VP step -> reaches PENDING (Accounts) -> NOW visible to Accounts & HR!
+  const adminApproveVp = await request(app)
+    .post(`/api/expense/petty-cash/enhancement-approvals/${compReqId}/approve`)
+    .set(as('admin'))
+    .send({ remarks: 'Admin approved VP step' });
+  assert.equal(adminApproveVp.status, 200, JSON.stringify(adminApproveVp.body));
+  assert.equal(adminApproveVp.body.nextStatus, 'PENDING');
+
+  const accAfterVp = await request(app).get('/api/expense/petty-cash/admin/requests?limit=200').set(as('accounts'));
+  assert.ok((accAfterVp.body.data || []).some((x) => String(x._id) === String(compReqId)), 'Accounts MUST see request once it reaches PENDING');
+
+  // Accounts Admin cannot act on Team Lead request (403)
+  const accTlFail = await request(app)
+    .post(`/api/expense/petty-cash/team-lead/requests/${tlReqId}/reject`)
+    .set(as('accounts'))
+    .send({ remarks: 'Accounts trying TL reject' });
+  assert.equal(accTlFail.status, 403);
+
+  // Company Admin CAN act on Team Lead request (approve/submit without proof override, or reject)
+  const adminTlApprove = await request(app)
+    .post(`/api/expense/petty-cash/team-lead/requests/${tlReqId}/submit`)
+    .set(as('admin'))
+    .send({ approvedAmount: 700, remarks: 'Company Admin approved TL advance' });
+  assert.equal(adminTlApprove.status, 200, JSON.stringify(adminTlApprove.body));
+  assert.equal(adminTlApprove.body.data.status, 'AWAITING_EMPLOYEE_ACCEPTANCE');
+
+  // Create one more TL request to verify Company Admin can reject it too
+  const tlReq2 = await request(app)
+    .post('/api/expense/petty-cash/requests')
+    .set(as('emp'))
+    .send({ amount: 400, reason: 'Admin TL reject test', providerType: 'TEAM_LEAD', providerEmployeeId: String(U.rm._id) });
+  assert.equal(tlReq2.status, 201);
+  const adminTlRej = await request(app)
+    .post(`/api/expense/petty-cash/team-lead/requests/${tlReq2.body.data._id}/reject`)
+    .set(as('admin'))
+    .send({ remarks: 'Admin rejected TL request' });
+  assert.equal(adminTlRej.status, 200, JSON.stringify(adminTlRej.body));
+  assert.equal(adminTlRej.body.data.status, 'REJECTED');
+});
+
+it('13. Defer Rejected by RM: employee returns ONLY exact extra amount above Base Limit, return request enforces exact extra amount, and penalty applies on exact extra amount', async () => {
+  // Ensure clean defaults (10% penalty, 2-day concession) and clean enhanced credits for emp2
+  await request(app).put('/api/expense/petty-cash/admin/settings').set(as('admin'))
+    .send({ requireRmApproval: true, requireVpApproval: true, penaltyRatePercent: 10, gracePeriodDays: 2 });
+  await EnhancedPettyCashCredit.deleteMany({ companyId, employeeId: U.emp2._id });
+  await PettyCashReturnRequest.deleteMany({ companyId, employeeId: U.emp2._id, status: 'PENDING' });
+
+  // Bring emp2 to exact Base Limit (₹5,000) first if needed
+  const wInit = await walletOf(U.emp2);
+  if (wInit.balancePaise !== wInit.baseLimitPaise) {
+    const diff = wInit.baseLimitPaise - wInit.balancePaise;
+    await request(app)
+      .post(`/api/expense/petty-cash/admin/wallets/${U.emp2._id}/adjust`)
+      .set(as('accounts'))
+      .send({
+        direction: diff > 0 ? 'CR' : 'DR',
+        amount: Math.abs(diff) / 100,
+        reason: 'Reset balance to base limit for Test 13',
+        idempotencyKey: key(),
+      });
+  }
+
+  // Grant ₹5,000 enhanced -> Balance = ₹10,000, Base Limit = ₹5,000
+  const credit = await grantEnhancedPettyCash('emp2', 5000, 'Defer reject extra-above-base test');
+  // Submit Lodging Claim of ₹3,600 choosing DEFER -> Balance = ₹6,400, Exact Extra Above Base Limit = ₹1,400
+  const lodg = await createLegacyDraft(U.emp2, { claimMode: 'LODGING', claimType: 'LODGING', amount: 3600 });
+  const sub = await request(app)
+    .post(`/api/expense/claims/${lodg._id}/submit`)
+    .set(as('emp2'))
+    .send({ enhancedPettyCashDecision: { action: 'DEFER', reason: 'Still on field assignment' } });
+  assert.equal(sub.status, 200, JSON.stringify(sub.body));
+  assert.equal((await walletOf(U.emp2)).balancePaise, 640000);
+
+  // RM rejects defer request
+  const rmQueue = await request(app).get('/api/expense/petty-cash/defer-requests/approvals?status=PENDING').set(as('rm'));
+  assert.equal(rmQueue.status, 200);
+  const deferRow = (rmQueue.body.data || []).find((d) => String(d.enhancedCreditId) === String(credit._id));
+  assert.ok(deferRow, 'Defer request should be in RM queue');
+
+  const rej = await request(app)
+    .post(`/api/expense/petty-cash/defer-requests/${deferRow._id}/reject`)
+    .set(as('rm'))
+    .send({ remarks: 'Please return extra cash above base limit' });
+  assert.equal(rej.status, 200, JSON.stringify(rej.body));
+
+  const credAfterRej = await EnhancedPettyCashCredit.findById(credit._id).lean();
+  assert.equal(credAfterRej.status, 'RETURN_DUE');
+  assert.equal(credAfterRej.deadlineTrigger, 'DEFER_REJECTED');
+  assert.equal(credAfterRej.outstandingAmountPaise, 140000, 'Outstanding must equal exact extra above Base Limit (₹1,400)');
+
+  // Attempting to submit return request with original ₹5,000 or partial ₹1,000 MUST be blocked (422)
+  const wrongFull = await request(app)
+    .post('/api/expense/petty-cash/return-requests')
+    .set(as('emp2'))
+    .send({ amount: 5000, remarks: 'Wrong full amount', attachments: ['https://example.com/p1.jpg'], enhancedCreditId: String(credit._id) });
+  assert.equal(wrongFull.status, 422);
+
+  const wrongPartial = await request(app)
+    .post('/api/expense/petty-cash/return-requests')
+    .set(as('emp2'))
+    .send({ amount: 1000, remarks: 'Wrong partial amount', attachments: ['https://example.com/p2.jpg'] });
+  assert.equal(wrongPartial.status, 422, 'Even without passing enhancedCreditId, Company return must enforce exact extra ₹1,400');
+
+  // Penalty after 2-day deadline applies 10% on exact extra above Base Limit (₹1,400 -> ₹140/day, NOT ₹500!)
+  const overdueDay1 = new Date(new Date(credAfterRej.returnDeadlineAt).getTime() + 2 * 3600 * 1000);
+  const penRes = await enhancedSvc.runDailyPenaltyCycle({ now: overdueDay1, companyId });
+  assert.equal(penRes.penaltiesApplied, 1);
+  const penDoc = await EnhancedPettyCashPenalty.findOne({ enhancedCreditId: credit._id }).lean();
+  assert.equal(penDoc.outstandingAmountPaise, 140000);
+  assert.equal(penDoc.penaltyAmountPaise, 14000, '10% daily penalty on ₹1,400 = ₹140');
+
+  // Submitting return request with exact extra above Base Limit (₹1,400) succeeds and pauses penalty
+  const exactRet = await request(app)
+    .post('/api/expense/petty-cash/return-requests')
+    .set(as('emp2'))
+    .send({ amount: 1400, remarks: 'Returning exact extra above base limit', attachments: ['https://example.com/p3.jpg'], enhancedCreditId: String(credit._id) });
+  assert.equal(exactRet.status, 201, JSON.stringify(exactRet.body));
+  assert.equal(exactRet.body.data.requestedAmount, 1400);
+
+  // While pending with Accounts, next day penalty MUST be paused (0 applied)
+  const overdueDay2 = new Date(overdueDay1.getTime() + 24 * 3600 * 1000);
+  const pausedPen = await enhancedSvc.runDailyPenaltyCycle({ now: overdueDay2, companyId });
+  assert.equal(pausedPen.penaltiesApplied, 0);
+
+  // Accounts approves the ₹1,400 return -> wallet returns to EXACT Base Limit (₹5,000), credit closes as RETURNED
+  const accApprove = await request(app)
+    .post(`/api/expense/petty-cash/admin/return-requests/${exactRet.body.data._id}/approve`)
+    .set(as('accounts'))
+    .send({ approvedAmount: 1400, remarks: 'Confirmed exact extra return' });
+  assert.equal(accApprove.status, 200, JSON.stringify(accApprove.body));
+
+  const wAfter = await walletOf(U.emp2);
+  assert.equal(wAfter.balancePaise, 500000, 'Wallet balance must return to exact Base Limit (₹5,000)');
+  const credDone = await EnhancedPettyCashCredit.findById(credit._id).lean();
+  assert.equal(credDone.status, 'RETURNED');
+  assert.equal(credDone.outstandingAmountPaise, 0);
+
+  // Edge case: if balance <= Base Limit at defer rejection (₹0 extra), credit closes immediately with ₹0 return & ₹0 penalty
+  const credit2 = await grantEnhancedPettyCash('emp2', 2000, 'Zero extra edge test'); // balance ₹7,000
+  const lodg2 = await createLegacyDraft(U.emp2, { claimMode: 'LODGING', claimType: 'LODGING', amount: 2500 }); // balance ₹4,500 <= ₹5,000
+  const sub2 = await request(app)
+    .post(`/api/expense/claims/${lodg2._id}/submit`)
+    .set(as('emp2'))
+    .send({ enhancedPettyCashDecision: { action: 'DEFER', reason: 'Spent full amount on hotel' } });
+  assert.equal(sub2.status, 200);
+  const rmQueue2 = await request(app).get('/api/expense/petty-cash/defer-requests/approvals?status=PENDING').set(as('rm'));
+  const deferRow2 = (rmQueue2.body.data || []).find((d) => String(d.enhancedCreditId) === String(credit2._id));
+  const rej2 = await request(app)
+    .post(`/api/expense/petty-cash/defer-requests/${deferRow2._id}/reject`)
+    .set(as('rm'))
+    .send({ remarks: 'Rejecting defer when balance <= base limit' });
+  assert.equal(rej2.status, 200);
+  const cred2After = await EnhancedPettyCashCredit.findById(credit2._id).lean();
+  assert.equal(cred2After.status, 'RETURNED');
+  assert.equal(cred2After.outstandingAmountPaise, 0);
+  assert.equal(cred2After.returnDeadlineAt, null);
+});
+
+it('14. When Accounts 1st Approval is OFF: user CANNOT edit/delete SUBMITTED claims at Accounts, but CAN edit/delete APPROVAL_PENDING claims awaiting RM / Dept. VP', async () => {
+  // Turn OFF Accounts 1st Approval in active ExpensePolicy
+  const policy = await ExpensePolicy.create({
+    companyId,
+    name: 'Direct Pay Policy Test',
+    code: `DIRECT_PAY_${Date.now()}`,
+    status: 'active',
+    effectiveFrom: new Date(Date.now() - 24 * 3600 * 1000),
+    claimRules: { accountsApprovalRequired: false },
+  });
+
+  try {
+    // 1) Claim pending at Accounts (SUBMITTED)
+    const submittedClaim = await ExpenseClaim.create({
+      companyId,
+      claimNumber: `CLM-ACC-OFF-${Date.now()}`,
+      claimMode: 'NORMAL',
+      claimType: 'FOOD',
+      submittedBy: U.emp._id,
+      submittedByName: U.emp.name,
+      employeeCount: 1,
+      employeeClaims: [{ employee: { employeeId: U.emp._id, name: U.emp.name }, items: [{ expenseType: 'FOOD', requestedAmount: 250, allowedAmount: 250 }], requestedTotal: 250, allowedTotal: 250 }],
+      grandRequested: 250,
+      grandAllowed: 250,
+      grandExcess: 0,
+      status: 'SUBMITTED',
+      submittedAt: new Date(),
+      calcVersion: 2,
+    });
+
+    // 2) Claim awaiting Reporting Manager / Dept. VP approval (APPROVAL_PENDING)
+    const approvalPendingClaim = await ExpenseClaim.create({
+      companyId,
+      claimNumber: `CLM-RM-VP-${Date.now()}`,
+      claimMode: 'NORMAL',
+      claimType: 'FOOD',
+      submittedBy: U.emp._id,
+      submittedByName: U.emp.name,
+      employeeCount: 1,
+      employeeClaims: [{ employee: { employeeId: U.emp._id, name: U.emp.name }, items: [{ expenseType: 'FOOD', requestedAmount: 500, allowedAmount: 300 }], requestedTotal: 500, allowedTotal: 300 }],
+      grandRequested: 500,
+      grandAllowed: 300,
+      grandExcess: 200,
+      status: 'APPROVAL_PENDING',
+      submittedAt: new Date(),
+      managerApproval: { status: 'PENDING', approver: U.rm._id, approverName: U.rm.name, approverRole: 'REPORTING_MANAGER' },
+      calcVersion: 2,
+    });
+
+    // Verify permissions via GET /api/expense/claims/:id
+    const getSub = await request(app).get(`/api/expense/claims/${submittedClaim._id}`).set(as('emp'));
+    assert.equal(getSub.status, 200);
+    assert.equal(getSub.body.data.permissions.accountsApprovalRequired, false);
+    assert.equal(getSub.body.data.permissions.canEdit, false, 'SUBMITTED claim must NOT be editable when Accounts 1st approval is OFF');
+    assert.equal(getSub.body.data.permissions.canDelete, false, 'SUBMITTED claim must NOT be deletable when Accounts 1st approval is OFF');
+
+    const getAppr = await request(app).get(`/api/expense/claims/${approvalPendingClaim._id}`).set(as('emp'));
+    assert.equal(getAppr.status, 200);
+    assert.equal(getAppr.body.data.permissions.canEdit, true, 'APPROVAL_PENDING (RM/Dept. VP) claim MUST remain editable');
+    assert.equal(getAppr.body.data.permissions.canDelete, true, 'APPROVAL_PENDING (RM/Dept. VP) claim MUST remain deletable');
+
+    // Enforce on PUT & DELETE endpoints directly
+    const putSub = await request(app)
+      .put(`/api/expense/claims/${submittedClaim._id}`)
+      .set(as('emp'))
+      .send({ claimMode: 'NORMAL', remarks: 'Trying to edit' });
+    assert.equal(putSub.status, 409, 'PUT on SUBMITTED claim must fail with 409 when Accounts 1st approval is OFF');
+
+    const delSub = await request(app)
+      .delete(`/api/expense/claims/${submittedClaim._id}`)
+      .set(as('emp'));
+    assert.equal(delSub.status, 409, 'DELETE on SUBMITTED claim must fail with 409 when Accounts 1st approval is OFF');
+
+    // APPROVAL_PENDING claim CAN be deleted by employee
+    const delAppr = await request(app)
+      .delete(`/api/expense/claims/${approvalPendingClaim._id}`)
+      .set(as('emp'));
+    assert.equal(delAppr.status, 200, 'DELETE on APPROVAL_PENDING (RM/Dept. VP) claim MUST succeed');
+
+    // Turn Accounts 1st Approval back ON -> SUBMITTED claim becomes editable/deletable again
+    await ExpensePolicy.updateOne({ _id: policy._id }, { $set: { 'claimRules.accountsApprovalRequired': true } });
+    const getSubOn = await request(app).get(`/api/expense/claims/${submittedClaim._id}`).set(as('emp'));
+    assert.equal(getSubOn.status, 200);
+    assert.equal(getSubOn.body.data.permissions.canEdit, true);
+    assert.equal(getSubOn.body.data.permissions.canDelete, true);
+  } finally {
+    await ExpensePolicy.deleteOne({ _id: policy._id });
+  }
+});
+
+it('15. Expired Normal Draft (> normalClaimMaxPastDays) is strictly blocked on submit (v2, legacy, and draft with stale submittedAt), while recent drafts still submit', async () => {
+  const policy = await ExpensePolicy.create({
+    companyId,
+    name: 'Past-Days Draft Guard Policy',
+    code: `PAST_DRAFT_${Date.now()}`,
+    status: 'active',
+    effectiveFrom: new Date(Date.now() - 30 * 24 * 3600 * 1000),
+    claimRules: { normalClaimMaxPastDays: 2, accountsApprovalRequired: true },
+  });
+
+  try {
+    const today = new Date();
+    const fiveDaysAgo = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate() - 5));
+    const fiveDaysAgoIso = fiveDaysAgo.toISOString().slice(0, 10);
+    const yesterday = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate() - 1));
+
+    // 1) v2 Normal Draft saved 5 days ago (beyond 2-day limit), even with stale submittedAt set
+    const oldDraftV2 = await ExpenseClaim.create({
+      companyId,
+      claimNumber: `CLM-OLD-DRAFT-V2-${Date.now()}`,
+      claimMode: 'NORMAL',
+      claimType: 'FOOD',
+      claimDate: fiveDaysAgo,
+      submittedBy: U.emp._id,
+      submittedByName: U.emp.name,
+      employeeCount: 1,
+      employeeClaims: [{ employee: { employeeId: U.emp._id, name: U.emp.name }, items: [{ expenseType: 'FOOD', requestedAmount: 200, allowedAmount: 200 }], requestedTotal: 200, allowedTotal: 200 }],
+      grandRequested: 200,
+      grandAllowed: 200,
+      grandExcess: 0,
+      trip: { customerName: 'Acme Corp', destination: 'Pune', purpose: 'Client visit meal' },
+      receipts: [{ name: 'r.jpg', url: 'https://example.com/r.jpg' }],
+      status: 'DRAFT',
+      submittedAt: fiveDaysAgo, // stale submittedAt must NEVER bypass past-date limit for a DRAFT!
+      calcVersion: 2,
+    });
+
+    // GET /claims/:id flags draftDateExpired = true and canSubmit = false
+    const getOld = await request(app).get(`/api/expense/claims/${oldDraftV2._id}`).set(as('emp'));
+    assert.equal(getOld.status, 200);
+    assert.equal(getOld.body.data.permissions.draftDateExpired, true);
+    assert.equal(getOld.body.data.permissions.canSubmit, false);
+
+    // POST /claims/:id/submit MUST reject with 422 PAST_DATE_LIMIT_EXCEEDED
+    const subOld = await request(app).post(`/api/expense/claims/${oldDraftV2._id}/submit`).set(as('emp')).send({});
+    assert.equal(subOld.status, 422, `Expected 422 for expired draft submit, got ${subOld.status}: ${JSON.stringify(subOld.body)}`);
+    assert.ok((subOld.body.errors || []).some((e) => e.code === 'PAST_DATE_LIMIT_EXCEEDED'));
+
+    // PUT /claims/:id with submit: true MUST also reject with 422 PAST_DATE_LIMIT_EXCEEDED
+    const putOld = await request(app)
+      .put(`/api/expense/claims/${oldDraftV2._id}`)
+      .set(as('emp'))
+      .send({
+        claimMode: 'NORMAL',
+        claimDate: fiveDaysAgoIso,
+        expenseType: 'FOOD',
+        customerName: 'Acme Corp',
+        destinationCity: 'Pune',
+        requestedAmount: 200,
+        remark: 'Client visit meal',
+        receipts: [{ name: 'r.jpg', url: 'https://example.com/r.jpg' }],
+        submit: true,
+      });
+    assert.equal(putOld.status, 422, `Expected 422 for PUT submit on expired draft, got ${putOld.status}: ${JSON.stringify(putOld.body)}`);
+    assert.ok((putOld.body.errors || []).some((e) => e.code === 'PAST_DATE_LIMIT_EXCEEDED'));
+
+    // 2) Legacy Draft (calcVersion: 1, claimDate: null, created 5 days ago) MUST ALSO be blocked on submit!
+    const oldLegacyDraft = await ExpenseClaim.create({
+      companyId,
+      claimNumber: `CLM-OLD-LEGACY-${Date.now()}`,
+      claimMode: 'NORMAL',
+      claimType: 'CONVEYANCE',
+      submittedBy: U.emp._id,
+      submittedByName: U.emp.name,
+      employeeCount: 1,
+      employeeClaims: [{ employee: { employeeId: U.emp._id, name: U.emp.name }, items: [{ expenseType: 'CONVEYANCE', expenseDate: fiveDaysAgo, requestedAmount: 150, allowedAmount: 150 }], requestedTotal: 150, allowedTotal: 150 }],
+      grandRequested: 150,
+      grandAllowed: 150,
+      grandExcess: 0,
+      status: 'DRAFT',
+      calcVersion: 1,
+      createdAt: fiveDaysAgo,
+    });
+    const subLegacy = await request(app).post(`/api/expense/claims/${oldLegacyDraft._id}/submit`).set(as('emp')).send({});
+    assert.equal(subLegacy.status, 422, `Expected 422 for expired legacy draft submit, got ${subLegacy.status}`);
+    assert.ok((subLegacy.body.errors || []).some((e) => e.code === 'PAST_DATE_LIMIT_EXCEEDED'));
+
+    // 3) Recent Draft (yesterday, within 2-day limit) has draftDateExpired = false & canSubmit = true
+    const freshDraft = await ExpenseClaim.create({
+      companyId,
+      claimNumber: `CLM-FRESH-DRAFT-${Date.now()}`,
+      claimMode: 'NORMAL',
+      claimType: 'FOOD',
+      claimDate: yesterday,
+      submittedBy: U.emp._id,
+      submittedByName: U.emp.name,
+      employeeCount: 1,
+      employeeClaims: [{ employee: { employeeId: U.emp._id, name: U.emp.name }, items: [{ expenseType: 'FOOD', requestedAmount: 200, allowedAmount: 200 }], requestedTotal: 200, allowedTotal: 200 }],
+      grandRequested: 200,
+      grandAllowed: 200,
+      grandExcess: 0,
+      status: 'DRAFT',
+      calcVersion: 2,
+    });
+    const getFresh = await request(app).get(`/api/expense/claims/${freshDraft._id}`).set(as('emp'));
+    assert.equal(getFresh.status, 200);
+    assert.equal(getFresh.body.data.permissions.draftDateExpired, false);
+    assert.equal(getFresh.body.data.permissions.canSubmit, true);
+  } finally {
+    await ExpensePolicy.deleteOne({ _id: policy._id });
+  }
+});

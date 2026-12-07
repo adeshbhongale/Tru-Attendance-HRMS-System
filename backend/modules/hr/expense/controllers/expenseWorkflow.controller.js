@@ -11,6 +11,7 @@ const access = require('../services/expenseAccess');
 const { computePayable, formatINR, approvalKindFor } = require('../services/claimRules');
 const { round2, roundRupee } = require('../services/calculationEngine');
 const pettyCash = require('../services/pettyCashService');
+const enhancedPettyCash = require('../services/enhancedPettyCashService');
 
 /**
  * Conditional claim update + petty cash wallet effect in ONE transaction.
@@ -62,7 +63,7 @@ const POPULATE_QUEUE = [
   { path: 'rejection.rejectedBy', select: 'name employeeIdCode department designation' },
 ];
 
-const withPermissions = (req, claim) => {
+const withPermissions = (req, claim, opts = {}) => {
   const c = claim.toObject ? claim.toObject() : claim;
   const pc = c.pettyCash || {};
   const isPaid = access.businessStatus(c) === 'PAID';
@@ -71,7 +72,12 @@ const withPermissions = (req, claim) => {
     creditedAmount: isPaid ? pettyCash.fromPaise(pc.creditedPaise || 0) : 0,
     ...(claim._walletBalancePaise !== undefined ? { walletBalance: pettyCash.fromPaise(claim._walletBalancePaise) } : {}),
   };
-  return { ...c, pettyCashSummary, permissions: access.claimPermissions(req, c) };
+  return { ...c, pettyCashSummary, permissions: access.claimPermissions(req, c, opts) };
+};
+
+const flagForClaim = (map, c) => {
+  const cid = String(c?.companyId?._id || c?.companyId || c?.company?._id || c?.company || '');
+  return map && map.has(cid) ? map.get(cid) : true;
 };
 
 /**
@@ -92,7 +98,8 @@ exports.pendingQueue = async (req, res) => {
       return res.json({ success: true, count });
     }
     const claims = await ExpenseClaim.find(filter).populate(POPULATE_QUEUE).sort({ submittedAt: 1, createdAt: 1 }).lean();
-    res.json({ success: true, data: claims.map((c) => withPermissions(req, c)) });
+    const accReqMap = await access.getAccountsApprovalRequiredMap(claims);
+    res.json({ success: true, data: claims.map((c) => withPermissions(req, c, { accountsApprovalRequired: flagForClaim(accReqMap, c) })) });
   } catch (err) {
     res.status(err.status || 500).json({ success: false, message: err.message });
   }
@@ -111,10 +118,13 @@ function denyReason(req, perms, action) {
   if ((action === 'accounts_approve' || action === 'pay' || action === 'reject') && perms.awaitingApproval && !isAdm) {
     return [409, 'This claim is still waiting for approval from the selected Management user / Reporting Manager.'];
   }
+  if (action === 'accounts_approve' && perms.accountsApprovalRequired === false) {
+    return [409, 'Accounts approval step is disabled — mark the claim as Paid directly.'];
+  }
   if (action === 'accounts_approve' && perms.isAccountsApproved) {
     return [409, 'This claim has already been approved by Accounts and is awaiting payment.'];
   }
-  if (action === 'pay' && !perms.isAccountsApproved) {
+  if (action === 'pay' && !perms.isAccountsApproved && perms.accountsApprovalRequired !== false) {
     return [409, 'Claim must be approved by Accounts Admin first before recording payment.'];
   }
   if (action === 'reject' && perms.isAccountsApproved && !access.isSuperAdmin(req.user)) {
@@ -157,7 +167,8 @@ exports.accountsApproveClaim = async (req, res) => {
   try {
     const claim = await loadClaim(req, res);
     if (!claim) return;
-    const perms = access.claimPermissions(req, claim);
+    const accountsApprovalRequired = await access.isAccountsApprovalRequired(claim.companyId);
+    const perms = access.claimPermissions(req, claim, { accountsApprovalRequired });
     if (!perms.canAccountsApprove) {
       const [code, msg] = denyReason(req, perms, 'accounts_approve');
       return fail(res, code, msg);
@@ -257,7 +268,7 @@ exports.accountsApproveClaim = async (req, res) => {
       metadata: { payableAmount: updated.payableAmount || payable, remarks },
     });
 
-    res.json({ success: true, data: withPermissions(req, updated) });
+    res.json({ success: true, data: withPermissions(req, updated, { accountsApprovalRequired }) });
   } catch (err) {
     res.status(err.status || 500).json({ success: false, message: err.message });
   }
@@ -271,7 +282,8 @@ exports.markPaid = async (req, res) => {
   try {
     const claim = await loadClaim(req, res);
     if (!claim) return;
-    const perms = access.claimPermissions(req, claim);
+    const accountsApprovalRequired = await access.isAccountsApprovalRequired(claim.companyId);
+    const perms = access.claimPermissions(req, claim, { accountsApprovalRequired });
     if (!perms.canMarkPaid) { const [code, msg] = denyReason(req, perms, 'pay'); return fail(res, code, msg); }
 
     const body = req.body || {};
@@ -376,14 +388,25 @@ exports.markPaid = async (req, res) => {
       }
     }
 
-    // Atomic: only an Accounts-Approved, not-yet-paid claim can be updated -> no duplicate or unapproved payments.
+    if (!perms.isAccountsApproved && !accountsApprovalRequired) {
+      updateSet.approvalStatus = 'APPROVED';
+      updateSet['accountsApproval.status'] = 'NOT_REQUIRED';
+    }
+
+    // Atomic: only an Accounts-Approved (or pending Accounts claim when Accounts Approval is OFF) and not-yet-paid claim can be updated.
+    const payMatchOr = !accountsApprovalRequired
+      ? [
+          { status: { $in: isApprovalPending ? [...access.PENDING_STATUSES, 'APPROVAL_PENDING'] : access.PENDING_STATUSES } },
+          { paymentStatus: 'AWAITING_DISBURSEMENT' },
+        ]
+      : [
+          { status: 'ACCOUNTS_APPROVED' },
+          { paymentStatus: 'AWAITING_DISBURSEMENT' },
+        ];
     const updated = await updateWithWallet(
       {
         _id: claim._id,
-        $or: [
-          { status: 'ACCOUNTS_APPROVED' },
-          { paymentStatus: 'AWAITING_DISBURSEMENT' },
-        ],
+        $or: payMatchOr,
         paymentStatus: { $nin: ['PAID', 'DISBURSED'] },
       },
       {
@@ -403,6 +426,13 @@ exports.markPaid = async (req, res) => {
     );
     if (!updated) return fail(res, 409, 'This claim was already processed by someone else.');
 
+    // If this paid claim is a Lodging Claim with a linked Enhanced Petty Cash Return decision, start the 2-day countdown
+    if (String(updated.claimMode || '').toUpperCase() === 'LODGING') {
+      await enhancedPettyCash.onLodgingClaimPaid(updated, { paidAt: now, req, io: req.app?.get?.('io') || null }).catch((err) => {
+        console.error('[EnhancedPettyCash] onLodgingClaimPaid failed:', err.message);
+      });
+    }
+
     await access.audit({
       req,
       action: 'PAYMENT_COMPLETED',
@@ -421,7 +451,7 @@ exports.markPaid = async (req, res) => {
         metadata: { paidAmount, payableAmount: payable, claimedAmount: updated.grandRequested },
       });
     }
-    res.json({ success: true, data: withPermissions(req, updated) });
+    res.json({ success: true, data: withPermissions(req, updated, { accountsApprovalRequired }) });
   } catch (err) {
     res.status(err.status || 500).json({ success: false, message: err.message });
   }
@@ -432,7 +462,8 @@ exports.rejectClaim = async (req, res) => {
   try {
     const claim = await loadClaim(req, res);
     if (!claim) return;
-    const perms = access.claimPermissions(req, claim);
+    const accountsApprovalRequired = await access.isAccountsApprovalRequired(claim.companyId);
+    const perms = access.claimPermissions(req, claim, { accountsApprovalRequired });
     if (!perms.canReject) { const [code, msg] = denyReason(req, perms, 'reject'); return fail(res, code, msg); }
     const rawReason = str(
       req.body?.reason ||
@@ -501,6 +532,10 @@ exports.rejectClaim = async (req, res) => {
     );
     if (!updated) return fail(res, 409, 'This claim was already processed by someone else.');
 
+    if (String(updated.claimMode || '').toUpperCase() === 'LODGING') {
+      await enhancedPettyCash.onLodgingClaimRejectedOrDeleted(updated, { now, actorId: req.user?._id, actorName: rejectedByName }).catch(() => {});
+    }
+
     await access.audit({
       req,
       action: 'CLAIM_REJECTED',
@@ -510,7 +545,7 @@ exports.rejectClaim = async (req, res) => {
       after: access.snapshot(updated),
       metadata: { reason },
     });
-    res.json({ success: true, data: withPermissions(req, updated) });
+    res.json({ success: true, data: withPermissions(req, updated, { accountsApprovalRequired }) });
   } catch (err) {
     res.status(err.status || 500).json({ success: false, message: err.message });
   }
@@ -521,7 +556,8 @@ exports.reopenClaim = async (req, res) => {
   try {
     const claim = await loadClaim(req, res);
     if (!claim) return;
-    const perms = access.claimPermissions(req, claim);
+    const accountsApprovalRequired = await access.isAccountsApprovalRequired(claim.companyId);
+    const perms = access.claimPermissions(req, claim, { accountsApprovalRequired });
     if (!perms.canReopen) { const [code, msg] = denyReason(req, perms, 'reopen'); return fail(res, code, msg); }
     const rawReason = str(req.body?.reason || req.body?.rejectionReason || req.body?.remarks || req.body?.adminNote || '', 500);
     const reason = rawReason.length >= 3 ? rawReason : (rawReason ? `${rawReason} - Reopened by Admin` : 'Reopened by Admin');
@@ -584,7 +620,7 @@ exports.reopenClaim = async (req, res) => {
       after: access.snapshot(updated),
       metadata: { reason, previousRejection, previousStatus: claim.status },
     });
-    res.json({ success: true, data: withPermissions(req, updated) });
+    res.json({ success: true, data: withPermissions(req, updated, { accountsApprovalRequired }) });
   } catch (err) {
     res.status(err.status || 500).json({ success: false, message: err.message });
   }
@@ -1282,9 +1318,13 @@ exports.getExpenseReports = async (req, res) => {
       ExpenseClaim.countDocuments(filter),
     ]);
 
+    const accReqMap = await access.getAccountsApprovalRequiredMap(claims);
     res.json({
       success: true,
-      data: claims.map((c) => ({ ...normalizeClaimForReport(c), permissions: access.claimPermissions(req, c) })),
+      data: claims.map((c) => ({
+        ...normalizeClaimForReport(c),
+        permissions: access.claimPermissions(req, c, { accountsApprovalRequired: flagForClaim(accReqMap, c) }),
+      })),
       pagination: { page, limit, total, totalPages: Math.ceil(total / limit) || 1 },
     });
   } catch (err) {

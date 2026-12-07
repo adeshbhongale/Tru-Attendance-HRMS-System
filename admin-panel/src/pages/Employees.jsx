@@ -218,6 +218,9 @@ const Employees = () => {
   const [assignedSubordinates, setAssignedSubordinates] = useState([]);
   const [managerSearchQuery, setManagerSearchQuery] = useState('');
   const [subordinateSearchQuery, setSubordinateSearchQuery] = useState('');
+  const [workingPlaceSearchQuery, setWorkingPlaceSearchQuery] = useState('');
+  const [departmentSearchQuery, setDepartmentSearchQuery] = useState('');
+  const [designationSearchQuery, setDesignationSearchQuery] = useState('');
 
   const systemAccessRoles = levels.length > 0
     ? levels
@@ -1507,7 +1510,10 @@ const Employees = () => {
                         </label>
                         <div className="relative">
                           <div
-                            onClick={() => setActiveModalDropdown(activeModalDropdown === 'workingPlace' ? null : 'workingPlace')}
+                            onClick={() => {
+                              setActiveModalDropdown(activeModalDropdown === 'workingPlace' ? null : 'workingPlace');
+                              setWorkingPlaceSearchQuery('');
+                            }}
                             className="w-full bg-slate-50 border-2 border-transparent hover:border-indigo-100 px-5 py-4 rounded-2xl cursor-pointer flex justify-between items-center transition-all"
                           >
                             <span className="text-sm font-bold text-slate-800">
@@ -1517,13 +1523,38 @@ const Employees = () => {
                           </div>
                           <AnimatePresence>
                             {activeModalDropdown === 'workingPlace' && (
-                              <motion.div initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: 10 }} className="absolute z-[2100] top-full left-0 right-0 mt-2 bg-white border border-slate-100 rounded-2xl shadow-2xl p-2 max-h-48 overflow-y-auto no-scrollbar">
-                                {locations.map(l => (
-                                  <div key={l._id} onClick={() => { setFormData({ ...formData, workingPlace: l._id }); setActiveModalDropdown(null); }} className="p-3 rounded-xl hover:bg-indigo-50 text-xs font-bold text-slate-600 hover:text-indigo-600 cursor-pointer transition-all flex items-center justify-between">
-                                    <span>{l.name}</span>
-                                    {formData.workingPlace === l._id && <div className="w-1.5 h-1.5 rounded-full bg-indigo-600" />}
+                              <motion.div initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: 10 }} className="absolute z-[2100] top-full left-0 right-0 mt-2 bg-white border border-slate-100 rounded-2xl shadow-2xl p-2 max-h-60 overflow-y-auto no-scrollbar">
+                                <div className="p-1.5 sticky top-0 bg-white z-10 border-b border-slate-100 mb-1">
+                                  <div className="relative">
+                                    <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+                                    <input
+                                      type="text"
+                                      autoFocus
+                                      placeholder="Search working place..."
+                                      value={workingPlaceSearchQuery}
+                                      onChange={(e) => setWorkingPlaceSearchQuery(e.target.value)}
+                                      onClick={(e) => e.stopPropagation()}
+                                      className="w-full pl-8 pr-3 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                                    />
                                   </div>
-                                ))}
+                                </div>
+                                {(() => {
+                                  const q = workingPlaceSearchQuery.trim().toLowerCase();
+                                  const filtered = locations.filter(l =>
+                                    !q ||
+                                    (l.name || '').toLowerCase().includes(q) ||
+                                    (l.address || '').toLowerCase().includes(q)
+                                  );
+                                  if (filtered.length === 0) {
+                                    return <div className="p-3 text-center text-xs font-semibold text-slate-400">No working place found</div>;
+                                  }
+                                  return filtered.map(l => (
+                                    <div key={l._id} onClick={() => { setFormData({ ...formData, workingPlace: l._id }); setActiveModalDropdown(null); setWorkingPlaceSearchQuery(''); }} className="p-3 rounded-xl hover:bg-indigo-50 text-xs font-bold text-slate-600 hover:text-indigo-600 cursor-pointer transition-all flex items-center justify-between">
+                                      <span>{l.name}</span>
+                                      {formData.workingPlace === l._id && <div className="w-1.5 h-1.5 rounded-full bg-indigo-600" />}
+                                    </div>
+                                  ));
+                                })()}
                               </motion.div>
                             )}
                           </AnimatePresence>
@@ -1536,7 +1567,10 @@ const Employees = () => {
                         </label>
                         <div className="relative">
                           <div
-                            onClick={() => setActiveModalDropdown(activeModalDropdown === 'department' ? null : 'department')}
+                            onClick={() => {
+                              setActiveModalDropdown(activeModalDropdown === 'department' ? null : 'department');
+                              setDepartmentSearchQuery('');
+                            }}
                             className="w-full bg-slate-50 border-2 border-transparent hover:border-indigo-100 px-5 py-4 rounded-2xl cursor-pointer flex justify-between items-center transition-all"
                           >
                             <span className="text-sm font-bold text-slate-800">
@@ -1546,13 +1580,38 @@ const Employees = () => {
                           </div>
                           <AnimatePresence>
                             {activeModalDropdown === 'department' && (
-                              <motion.div initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: 10 }} className="absolute z-[2100] top-full left-0 right-0 mt-2 bg-white border border-slate-100 rounded-2xl shadow-2xl p-2 max-h-48 overflow-y-auto no-scrollbar">
-                                {departments.map(d => (
-                                  <div key={d._id} onClick={() => { setFormData({ ...formData, department: d.name }); setActiveModalDropdown(null); }} className="p-3 rounded-xl hover:bg-indigo-50 text-xs font-bold text-slate-600 hover:text-indigo-600 cursor-pointer transition-all flex items-center justify-between">
-                                    <span>{d.name}</span>
-                                    {formData.department === d.name && <div className="w-1.5 h-1.5 rounded-full bg-indigo-600" />}
+                              <motion.div initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: 10 }} className="absolute z-[2100] top-full left-0 right-0 mt-2 bg-white border border-slate-100 rounded-2xl shadow-2xl p-2 max-h-60 overflow-y-auto no-scrollbar">
+                                <div className="p-1.5 sticky top-0 bg-white z-10 border-b border-slate-100 mb-1">
+                                  <div className="relative">
+                                    <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+                                    <input
+                                      type="text"
+                                      autoFocus
+                                      placeholder="Search department..."
+                                      value={departmentSearchQuery}
+                                      onChange={(e) => setDepartmentSearchQuery(e.target.value)}
+                                      onClick={(e) => e.stopPropagation()}
+                                      className="w-full pl-8 pr-3 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                                    />
                                   </div>
-                                ))}
+                                </div>
+                                {(() => {
+                                  const q = departmentSearchQuery.trim().toLowerCase();
+                                  const filtered = departments.filter(d =>
+                                    !q ||
+                                    (d.name || '').toLowerCase().includes(q) ||
+                                    (d.prefix || '').toLowerCase().includes(q)
+                                  );
+                                  if (filtered.length === 0) {
+                                    return <div className="p-3 text-center text-xs font-semibold text-slate-400">No department found</div>;
+                                  }
+                                  return filtered.map(d => (
+                                    <div key={d._id} onClick={() => { setFormData({ ...formData, department: d.name }); setActiveModalDropdown(null); setDepartmentSearchQuery(''); }} className="p-3 rounded-xl hover:bg-indigo-50 text-xs font-bold text-slate-600 hover:text-indigo-600 cursor-pointer transition-all flex items-center justify-between">
+                                      <span>{d.name}</span>
+                                      {formData.department === d.name && <div className="w-1.5 h-1.5 rounded-full bg-indigo-600" />}
+                                    </div>
+                                  ));
+                                })()}
                               </motion.div>
                             )}
                           </AnimatePresence>
@@ -1564,7 +1623,10 @@ const Employees = () => {
                         </label>
                         <div className="relative">
                           <div
-                            onClick={() => setActiveModalDropdown(activeModalDropdown === 'designation' ? null : 'designation')}
+                            onClick={() => {
+                              setActiveModalDropdown(activeModalDropdown === 'designation' ? null : 'designation');
+                              setDesignationSearchQuery('');
+                            }}
                             className="w-full bg-slate-50 border-2 border-transparent hover:border-indigo-100 px-5 py-4 rounded-2xl cursor-pointer flex justify-between items-center transition-all"
                           >
                             <span className="text-sm font-bold text-slate-800">
@@ -1574,13 +1636,36 @@ const Employees = () => {
                           </div>
                           <AnimatePresence>
                             {activeModalDropdown === 'designation' && (
-                              <motion.div initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: 10 }} className="absolute z-[2100] top-full left-0 right-0 mt-2 bg-white border border-slate-100 rounded-2xl shadow-2xl p-2 max-h-48 overflow-y-auto no-scrollbar">
-                                {designations.map(d => (
-                                  <div key={d._id} onClick={() => { setFormData({ ...formData, designation: d.name }); setActiveModalDropdown(null); }} className="p-3 rounded-xl hover:bg-indigo-50 text-xs font-bold text-slate-600 hover:text-indigo-600 cursor-pointer transition-all flex items-center justify-between">
-                                    <span>{d.name}</span>
-                                    {formData.designation === d.name && <div className="w-1.5 h-1.5 rounded-full bg-indigo-600" />}
+                              <motion.div initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: 10 }} className="absolute z-[2100] top-full left-0 right-0 mt-2 bg-white border border-slate-100 rounded-2xl shadow-2xl p-2 max-h-60 overflow-y-auto no-scrollbar">
+                                <div className="p-1.5 sticky top-0 bg-white z-10 border-b border-slate-100 mb-1">
+                                  <div className="relative">
+                                    <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+                                    <input
+                                      type="text"
+                                      autoFocus
+                                      placeholder="Search designation..."
+                                      value={designationSearchQuery}
+                                      onChange={(e) => setDesignationSearchQuery(e.target.value)}
+                                      onClick={(e) => e.stopPropagation()}
+                                      className="w-full pl-8 pr-3 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                                    />
                                   </div>
-                                ))}
+                                </div>
+                                {(() => {
+                                  const q = designationSearchQuery.trim().toLowerCase();
+                                  const filtered = designations.filter(d =>
+                                    !q || (d.name || '').toLowerCase().includes(q)
+                                  );
+                                  if (filtered.length === 0) {
+                                    return <div className="p-3 text-center text-xs font-semibold text-slate-400">No designation found</div>;
+                                  }
+                                  return filtered.map(d => (
+                                    <div key={d._id} onClick={() => { setFormData({ ...formData, designation: d.name }); setActiveModalDropdown(null); setDesignationSearchQuery(''); }} className="p-3 rounded-xl hover:bg-indigo-50 text-xs font-bold text-slate-600 hover:text-indigo-600 cursor-pointer transition-all flex items-center justify-between">
+                                      <span>{d.name}</span>
+                                      {formData.designation === d.name && <div className="w-1.5 h-1.5 rounded-full bg-indigo-600" />}
+                                    </div>
+                                  ));
+                                })()}
                               </motion.div>
                             )}
                           </AnimatePresence>

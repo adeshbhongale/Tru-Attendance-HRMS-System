@@ -639,8 +639,11 @@ export default function ExpenseClaimDetailContent({ claim }) {
   const accApprovedByCode = accObj?.employeeIdCode || '';
   const accApprovedAt = acc.approvedAt || (isPaid ? disb.paymentDate || claim.disbursedAt : null);
   const accStep1Remarks = acc.remarks || '';
+  const isAccountsApprovalSkipped = Boolean(
+    claim?.permissions?.accountsApprovalRequired === false || String(acc.status || '').toUpperCase() === 'NOT_REQUIRED'
+  );
   const isAccountsStep1Approved = Boolean(
-    acc.status === 'APPROVED' || statusUpper === 'ACCOUNTS_APPROVED' || isPaid
+    acc.status === 'APPROVED' || statusUpper === 'ACCOUNTS_APPROVED' || (isPaid && !isAccountsApprovalSkipped)
   );
   const isAccountsRejected =
     acc.status === 'REJECTED' || (isRejected && !isMgrRejected && !isFinRejected);
@@ -749,38 +752,46 @@ export default function ExpenseClaimDetailContent({ claim }) {
     const aWho = accApprovedByName
       ? `${accApprovedByName}${accApprovedByCode ? ` (${accApprovedByCode})` : ''}`
       : 'Accounts Admin';
-    steps.push({
-      num: stepNum++,
-      title: 'Accounts Admin Approval (Step 1)',
-      badge: isAccountsStep1Approved
-        ? 'Approved'
-        : isAccountsRejected
-          ? 'Rejected'
-          : isMgrRejected || isFinRejected
-            ? 'Cancelled'
-            : 'Pending',
-      tone: isAccountsStep1Approved
-        ? 'emerald'
-        : isAccountsRejected || isMgrRejected || isFinRejected
-          ? 'rose'
-          : 'amber',
-      desc: isAccountsStep1Approved
-        ? `Verified & approved by ${aWho}${accApprovedAt ? ` on ${formatDateTime(accApprovedAt)}` : ''}.${accStep1Remarks ? ` Remark: "${accStep1Remarks}"` : ''
-        }`
-        : isAccountsRejected
-          ? `Rejected by ${rej.rejectedByName || aWho}${rej.rejectedAt ? ` on ${formatDateTime(rej.rejectedAt)}` : ''
-          }.${rej.reason ? ` Reason: "${rej.reason}"` : ''}`
-          : isMgrRejected || isFinRejected
-            ? 'Cancelled due to prior approval rejection.'
-            : statusUpper === 'SUBMITTED'
-              ? 'Awaiting Accounts Admin Step 1 verification & approval.'
-              : 'Will be routed to Accounts Admin after prior approvals complete.',
-    });
+    if (!isAccountsApprovalSkipped || isAccountsStep1Approved) {
+      steps.push({
+        num: stepNum++,
+        title: 'Accounts Admin Approval (Step 1)',
+        badge: isAccountsStep1Approved
+          ? 'Approved'
+          : isAccountsRejected
+            ? 'Rejected'
+            : isMgrRejected || isFinRejected
+              ? 'Cancelled'
+              : 'Pending',
+        tone: isAccountsStep1Approved
+          ? 'emerald'
+          : isAccountsRejected || isMgrRejected || isFinRejected
+            ? 'rose'
+            : 'amber',
+        desc: isAccountsStep1Approved
+          ? `Verified & approved by ${aWho}${accApprovedAt ? ` on ${formatDateTime(accApprovedAt)}` : ''}.${accStep1Remarks ? ` Remark: "${accStep1Remarks}"` : ''
+          }`
+          : isAccountsRejected
+            ? `Rejected by ${rej.rejectedByName || aWho}${rej.rejectedAt ? ` on ${formatDateTime(rej.rejectedAt)}` : ''
+            }.${rej.reason ? ` Reason: "${rej.reason}"` : ''}`
+            : isMgrRejected || isFinRejected
+              ? 'Cancelled due to prior approval rejection.'
+              : statusUpper === 'SUBMITTED'
+                ? 'Awaiting Accounts Admin Step 1 verification & approval.'
+                : 'Will be routed to Accounts Admin after prior approvals complete.',
+      });
+    }
 
     steps.push({
       num: stepNum++,
-      title: 'Payment & Settlement (Step 2)',
-      badge: isPaid ? 'Paid' : isRejected ? 'Cancelled' : isAccountsStep1Approved ? 'Awaiting Payment' : 'Pending',
+      title: isAccountsApprovalSkipped && !isAccountsStep1Approved ? 'Accounts Payment & Settlement' : 'Payment & Settlement (Step 2)',
+      badge: isPaid
+        ? 'Paid'
+        : isRejected
+          ? 'Cancelled'
+          : isAccountsStep1Approved
+            ? 'Awaiting Payment'
+            : (isAccountsApprovalSkipped && statusUpper === 'SUBMITTED' ? 'Accounts Pending' : 'Pending'),
       tone: isPaid ? 'emerald' : isRejected ? 'rose' : 'amber',
       desc: isPaid
         ? `Disbursed ${fmtINR(paidAmount)} via ${paymentMethod || 'Bank Transfer'}${paymentRef ? ` (UTR/Ref: ${paymentRef})` : ''
@@ -790,7 +801,11 @@ export default function ExpenseClaimDetailContent({ claim }) {
           ? 'Payment cancelled because the claim was rejected.'
           : isAccountsStep1Approved
             ? `Approved for ${fmtINR(payable)} — awaiting disbursement & UTR recording by Accounts Admin.`
-            : 'Payment will be processed after Accounts Admin Step 1 approval.',
+            : isAccountsApprovalSkipped
+              ? (statusUpper === 'SUBMITTED'
+                ? `Accounts Pending — ready for direct payment (${fmtINR(payable)}) by Accounts Admin.`
+                : 'Will be routed directly to Accounts Pending after prior approvals complete.')
+              : 'Payment will be processed after Accounts Admin Step 1 approval.',
     });
 
     return steps;
@@ -1710,7 +1725,11 @@ export default function ExpenseClaimDetailContent({ claim }) {
       {statusUpper !== 'DRAFT' && (
         <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-sm space-y-2">
           <div className="flex items-center justify-between gap-2 mb-2">
-            <h4 className="text-sm font-extrabold text-slate-900">Accounts Admin Approval & Payment</h4>
+            <h4 className="text-sm font-extrabold text-slate-900">
+              {isAccountsApprovalSkipped && !isAccountsStep1Approved
+                ? 'Accounts Payment & Settlement'
+                : 'Accounts Admin Approval & Payment'}
+            </h4>
             <span
               className={`px-2.5 py-0.5 rounded-full text-xs font-bold border ${isPaid
                   ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
@@ -1730,7 +1749,7 @@ export default function ExpenseClaimDetailContent({ claim }) {
                     : isRejected
                       ? 'Cancelled'
                       : statusUpper === 'SUBMITTED'
-                        ? 'Awaiting Approval'
+                        ? (isAccountsApprovalSkipped ? 'Accounts Pending' : 'Awaiting Approval')
                         : 'After Prior Approvals'}
             </span>
           </div>
@@ -1739,7 +1758,7 @@ export default function ExpenseClaimDetailContent({ claim }) {
             label="Accounts Status"
             value={
               isPaid
-                ? 'APPROVED & PAID'
+                ? (isAccountsApprovalSkipped ? 'PAID' : 'APPROVED & PAID')
                 : isAccountsStep1Approved
                   ? 'APPROVED BY ACCOUNTS (AWAITING PAYMENT)'
                   : isAccountsRejected
@@ -1747,7 +1766,7 @@ export default function ExpenseClaimDetailContent({ claim }) {
                     : isRejected
                       ? 'CANCELLED (PRIOR APPROVAL REJECTED)'
                       : statusUpper === 'SUBMITTED'
-                        ? 'PENDING ACCOUNTS APPROVAL'
+                        ? (isAccountsApprovalSkipped ? 'ACCOUNTS PENDING' : 'PENDING ACCOUNTS APPROVAL')
                         : 'AWAITING PRIOR APPROVALS'
             }
             valueClass={
@@ -1779,7 +1798,12 @@ export default function ExpenseClaimDetailContent({ claim }) {
               />
               {paymentMethod ? <DetailRow label="Payment Method" value={paymentMethod} /> : null}
               {paymentRef ? <DetailRow label="Transaction Ref / UTR" value={paymentRef} /> : null}
-              {paidByName ? <DetailRow label="Paid / Recorded By (Step 2)" value={paidByName} /> : null}
+              {paidByName ? (
+                <DetailRow
+                  label={isAccountsApprovalSkipped && !isAccountsStep1Approved ? 'Paid / Recorded By' : 'Paid / Recorded By (Step 2)'}
+                  value={paidByName}
+                />
+              ) : null}
               {paidAt ? <DetailRow label="Paid On" value={formatDateTime(paidAt)} /> : null}
             </>
           )}
@@ -1794,7 +1818,13 @@ export default function ExpenseClaimDetailContent({ claim }) {
             </>
           )}
 
-          {paymentRemarks ? <DetailRow label="Payment Remark (Step 2)" value={paymentRemarks} valueClass="text-sm text-slate-900 font-semibold" /> : null}
+          {paymentRemarks ? (
+            <DetailRow
+              label={isAccountsApprovalSkipped && !isAccountsStep1Approved ? 'Payment Remark' : 'Payment Remark (Step 2)'}
+              value={paymentRemarks}
+              valueClass="text-sm text-slate-900 font-semibold"
+            />
+          ) : null}
 
           {paymentProofsList.length > 0 && (
             <div className="pt-2 border-t border-slate-100">
@@ -2010,7 +2040,7 @@ export default function ExpenseClaimDetailContent({ claim }) {
               }
             />
           )}
-          {statusUpper !== 'DRAFT' && (
+          {statusUpper !== 'DRAFT' && (!isAccountsApprovalSkipped || isAccountsStep1Approved) && (
             <DetailRow
               label="Accounts Admin Approval"
               value={

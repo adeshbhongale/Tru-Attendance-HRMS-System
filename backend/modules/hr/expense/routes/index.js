@@ -121,8 +121,10 @@ router.get('/petty-cash/team-lead/return-requests', petty.teamLeadReturnRequests
 router.post('/petty-cash/team-lead/return-requests/:id/approve', petty.approveTeamLeadReturnRequest);
 router.post('/petty-cash/team-lead/return-requests/:id/reject', petty.rejectTeamLeadReturnRequest);
 
-// Petty cash wallet: Accounts Admin (role checked in every handler)
+// Petty cash wallet: Accounts Admin (role checked in every handler; HR Admin read-only on GET/export)
 router.get('/petty-cash/admin/summary', petty.adminSummary);
+router.get('/petty-cash/admin/settings', petty.getPettyCashSettings);
+router.put('/petty-cash/admin/settings', petty.updatePettyCashSettings);
 router.get('/petty-cash/admin/wallets', petty.adminWallets);
 router.get('/petty-cash/admin/wallets/export-excel', petty.exportDashboardExcel);
 router.get('/petty-cash/admin/ledgers/export-excel', petty.exportEmployeeLedgersExcel);
@@ -144,5 +146,20 @@ router.post('/petty-cash/admin/return-requests/:id/approve', petty.approveReturn
 router.post('/petty-cash/admin/return-requests/:id/reject', petty.rejectReturnRequest);
 router.get('/petty-cash/admin/reports', petty.reports);
 router.get('/petty-cash/admin/reports/export', petty.exportReport);
+
+// Enhanced Petty Cash Return, Defer Approvals & Daily Penalty
+router.get('/petty-cash/enhanced', petty.myEnhancedSummary);
+router.get('/petty-cash/defer-requests/approvals', petty.reportingManagerDeferRequests);
+router.post('/petty-cash/defer-requests/:id/approve', petty.approveDeferRequest);
+router.post('/petty-cash/defer-requests/:id/reject', petty.rejectDeferRequest);
+router.get('/petty-cash/admin/enhanced', petty.adminEnhancedOverview);
+router.get('/petty-cash/admin/enhanced/:employeeId/history', petty.adminEmployeeEnhancedHistory);
+router.post('/petty-cash/admin/enhanced/:creditId/confirm-return', petty.adminConfirmEnhancedReturn);
+router.post('/petty-cash/admin/enhanced/run-penalties', petty.adminRunPenalties);
+
+// Company Enhancement Request 2-level approvals (1. Reporting Manager -> 2. Departmental VP -> Accounts Admin)
+router.get('/petty-cash/enhancement-approvals', petty.enhancementApprovals);
+router.post('/petty-cash/enhancement-approvals/:id/approve', petty.approveEnhancementStep);
+router.post('/petty-cash/enhancement-approvals/:id/reject', petty.rejectEnhancementStep);
 
 module.exports = router;

@@ -1189,7 +1189,7 @@ const AdminConsole = () => {
                                   </div>
                                 </div>
                               ) : (
-                                <span className="text-slate-400 font-semibold italic">
+                                <span className="text-slate-400 font-semibold">
                                   {defaultVpEmp ? `Falls back to Default VP (${defaultVpEmp.name})` : 'Not assigned'}
                                 </span>
                               )}

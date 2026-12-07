@@ -395,6 +395,478 @@ async function notifyTeamLeadReturnRejected(req, returnDoc, tlName) {
   }
 }
 
+// ─── Enhanced Petty Cash Return & Daily Penalty Notifications ────────────────
+
+const fmtISTDateTime = (d) => {
+  if (!d) return '';
+  try {
+    return new Date(d).toLocaleString('en-IN', {
+      timeZone: 'Asia/Kolkata',
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: true,
+    });
+  } catch {
+    return new Date(d).toISOString();
+  }
+};
+
+async function sendToMany({ recipients = [], companyId, title, description, templateDescription, data, io }) {
+  const unique = [...new Set((recipients || []).map((r) => String(idOf(r) || '')).filter(Boolean))];
+  if (!unique.length) return;
+  await Promise.all(unique.map((recipient) => sendPettyCashNotice({
+    recipient,
+    companyId,
+    title,
+    description,
+    templateDescription,
+    data,
+    io,
+  }).catch(() => null)));
+}
+
+/** 1. Enhanced petty cash credited to employee (Company enhancement fulfillment). */
+async function notifyEnhancedPettyCashCredited({ companyId, employeeId, amountPaise, creditId, io }) {
+  try {
+    if (!employeeId) return;
+    const amt = formatINR((Number(amountPaise) || 0) / 100);
+    await sendPettyCashNotice({
+      recipient: idOf(employeeId),
+      companyId,
+      title: 'Enhanced Petty Cash Credited 💰',
+      description: `Enhanced petty cash of ${amt} has been credited to your wallet. You will be prompted to Return or Defer it when you submit your next Lodging Claim.`,
+      templateDescription: 'Sent automatically to the employee when Enhanced Petty Cash is credited.',
+      data: {
+        screen: 'PettyCashWallet',
+        tab: 'enhanced',
+        creditId: creditId ? String(creditId) : '',
+        notifyKind: 'ENHANCED_PC_CREDITED',
+      },
+      io,
+    });
+  } catch (err) {
+    console.error('[EnhancedPC Notification] credited notify failed:', err.message);
+  }
+}
+
+/** 2. Lodging claim paid -> 2-day return countdown started for employee. */
+async function notifyEnhancedReturnDeadlineStarted({ companyId, credit, claimNumber, io }) {
+  try {
+    if (!credit?.employeeId) return;
+    const amt = formatINR((Number(credit.outstandingAmountPaise) || 0) / 100);
+    const dueStr = fmtISTDateTime(credit.returnDeadlineAt);
+    await sendPettyCashNotice({
+      recipient: idOf(credit.employeeId),
+      companyId,
+      title: 'Enhanced Petty Cash Return Due (2 Days) ⏳',
+      description: `Your Lodging Claim ${claimNumber || ''} has been marked Paid. Please return the complete enhanced petty cash of ${amt} by ${dueStr} to avoid a 10% daily penalty.`,
+      templateDescription: 'Sent automatically to the employee when their Lodging Claim is paid and the 2-day enhanced petty cash return window starts.',
+      data: {
+        screen: 'PettyCashWallet',
+        tab: 'enhanced',
+        creditId: String(credit._id),
+        notifyKind: 'ENHANCED_PC_DEADLINE_STARTED',
+      },
+      io,
+    });
+  } catch (err) {
+    console.error('[EnhancedPC Notification] deadline started notify failed:', err.message);
+  }
+}
+
+/** 3. Defer request sent to Reporting Manager (opens Other Approvals). */
+async function notifyEnhancedDeferRequested({ companyId, deferRequest, employeeName: empName, io }) {
+  try {
+    if (!deferRequest?.reportingManagerId) return;
+    const amt = formatINR((Number(deferRequest.outstandingAmountPaise) || 0) / 100);
+    await sendPettyCashNotice({
+      recipient: idOf(deferRequest.reportingManagerId),
+      companyId,
+      title: 'Enhanced Petty Cash Defer Request 📋',
+      description: `${empName || 'An employee'} requested to defer returning Enhanced Petty Cash of ${amt} (Lodging Claim ${deferRequest.lodgingClaimNumber || ''}). Open Other Approvals to Approve or Reject.`,
+      templateDescription: 'Sent automatically to the Reporting Manager when an employee requests to defer Enhanced Petty Cash return.',
+      data: {
+        screen: 'OtherApprovals',
+        deferRequestId: String(deferRequest._id),
+        notifyKind: 'ENHANCED_PC_DEFER_REQUESTED',
+      },
+      io,
+    });
+  } catch (err) {
+    console.error('[EnhancedPC Notification] defer requested notify failed:', err.message);
+  }
+}
+
+/** 4. Defer request approved -> notify Employee. */
+async function notifyEnhancedDeferApproved({ companyId, employeeId, deferRequest, managerName, io }) {
+  try {
+    if (!employeeId) return;
+    const amt = formatINR((Number(deferRequest?.outstandingAmountPaise) || 0) / 100);
+    await sendPettyCashNotice({
+      recipient: idOf(employeeId),
+      companyId,
+      title: 'Enhanced Petty Cash Defer Approved ✅',
+      description: `${managerName || 'Your Reporting Manager'} approved your request to defer returning Enhanced Petty Cash of ${amt}. This amount remains outstanding and will be prompted again on your next Lodging Claim.`,
+      templateDescription: 'Sent automatically to the employee when their Reporting Manager approves an Enhanced Petty Cash defer request.',
+      data: {
+        screen: 'PettyCashWallet',
+        tab: 'enhanced',
+        deferRequestId: deferRequest?._id ? String(deferRequest._id) : '',
+        notifyKind: 'ENHANCED_PC_DEFER_APPROVED',
+      },
+      io,
+    });
+  } catch (err) {
+    console.error('[EnhancedPC Notification] defer approved notify failed:', err.message);
+  }
+}
+
+/** 5. Accounts Admin notified about Defer approval. */
+async function notifyAccountsEnhancedDeferApproved({ companyId, accountsAdminIds, deferRequest, employeeName: empName, managerName, io }) {
+  try {
+    const amt = formatINR((Number(deferRequest?.outstandingAmountPaise) || 0) / 100);
+    await sendToMany({
+      recipients: accountsAdminIds,
+      companyId,
+      title: 'Enhanced Petty Cash Return Deferred ℹ️',
+      description: `${empName || 'An employee'}'s request to defer returning Enhanced Petty Cash of ${amt} was approved by ${managerName || 'Reporting Manager'}. Amount remains tracked as outstanding.`,
+      templateDescription: 'Sent automatically to Accounts Admin when a Reporting Manager approves an Enhanced Petty Cash defer request.',
+      data: {
+        screen: 'PettyCashManagement',
+        deferRequestId: deferRequest?._id ? String(deferRequest._id) : '',
+        notifyKind: 'ENHANCED_PC_ACCOUNTS_DEFER_APPROVED',
+      },
+      io,
+    });
+  } catch (err) {
+    console.error('[EnhancedPC Notification] accounts defer approved notify failed:', err.message);
+  }
+}
+
+/** 6. Defer request rejected -> notify Employee AND Accounts Admin with 2-day deadline. */
+async function notifyEnhancedDeferRejected({ companyId, employeeId, accountsAdminIds, deferRequest, employeeName: empName, managerName, returnDeadlineAt, io }) {
+  try {
+    const amt = formatINR((Number(deferRequest?.outstandingAmountPaise) || 0) / 100);
+    const dueStr = fmtISTDateTime(returnDeadlineAt);
+    const reason = deferRequest?.decisionRemarks ? ` Reason: ${deferRequest.decisionRemarks}.` : '';
+    await Promise.all([
+      employeeId ? sendPettyCashNotice({
+        recipient: idOf(employeeId),
+        companyId,
+        title: 'Enhanced Petty Cash Defer Rejected ❌',
+        description: `${managerName || 'Your Reporting Manager'} rejected your defer request for ${amt}.${reason} You must return the complete amount by ${dueStr} or a 10% daily penalty will apply.`,
+        templateDescription: 'Sent automatically to the employee when their Enhanced Petty Cash defer request is rejected.',
+        data: {
+          screen: 'PettyCashWallet',
+          tab: 'enhanced',
+          deferRequestId: deferRequest?._id ? String(deferRequest._id) : '',
+          notifyKind: 'ENHANCED_PC_DEFER_REJECTED',
+        },
+        io,
+      }) : null,
+      sendToMany({
+        recipients: accountsAdminIds,
+        companyId,
+        title: 'Enhanced Petty Cash Defer Rejected — Return Due ⏰',
+        description: `${managerName || 'Reporting Manager'} rejected ${empName || 'Employee'}'s defer request for ${amt}. 2-day return deadline is ${dueStr}.`,
+        templateDescription: 'Sent automatically to Accounts Admin when an Enhanced Petty Cash defer request is rejected.',
+        data: {
+          screen: 'PettyCashManagement',
+          deferRequestId: deferRequest?._id ? String(deferRequest._id) : '',
+          notifyKind: 'ENHANCED_PC_ACCOUNTS_DEFER_REJECTED',
+        },
+        io,
+      }),
+    ]);
+  } catch (err) {
+    console.error('[EnhancedPC Notification] defer rejected notify failed:', err.message);
+  }
+}
+
+/** 7. Two-day return deadline approaching -> notify Employee. */
+async function notifyEnhancedDeadlineApproaching({ companyId, credit, io }) {
+  try {
+    if (!credit?.employeeId) return;
+    const amt = formatINR((Number(credit.outstandingAmountPaise) || 0) / 100);
+    const dueStr = fmtISTDateTime(credit.returnDeadlineAt);
+    await sendPettyCashNotice({
+      recipient: idOf(credit.employeeId),
+      companyId,
+      title: 'Enhanced Petty Cash Deadline Approaching ⚠️',
+      description: `Reminder: Your 2-day deadline to return Enhanced Petty Cash of ${amt} is ${dueStr}. Submit your complete return request to Accounts before the deadline to avoid a 10% daily penalty.`,
+      templateDescription: 'Sent automatically when the 2-day Enhanced Petty Cash return deadline is approaching.',
+      data: {
+        screen: 'PettyCashWallet',
+        tab: 'enhanced',
+        creditId: String(credit._id),
+        notifyKind: 'ENHANCED_PC_DEADLINE_APPROACHING',
+      },
+      io,
+    });
+  } catch (err) {
+    console.error('[EnhancedPC Notification] deadline approaching notify failed:', err.message);
+  }
+}
+
+/** 8. Two-day return deadline expired -> notify Employee & Accounts Admin. */
+async function notifyEnhancedDeadlineExpired({ companyId, accountsAdminIds, employeeName: empName, credit, io }) {
+  try {
+    const amt = formatINR((Number(credit?.outstandingAmountPaise) || 0) / 100);
+    const dueStr = fmtISTDateTime(credit?.returnDeadlineAt);
+    await Promise.all([
+      credit?.employeeId ? sendPettyCashNotice({
+        recipient: idOf(credit.employeeId),
+        companyId,
+        title: 'Enhanced Petty Cash Return Deadline Expired 🚨',
+        description: `Your 2-day deadline (${dueStr}) to return Enhanced Petty Cash of ${amt} has expired. A daily 10% penalty will now apply until you submit your complete return request.`,
+        templateDescription: 'Sent automatically to the employee when their Enhanced Petty Cash 2-day return deadline expires.',
+        data: {
+          screen: 'PettyCashWallet',
+          tab: 'enhanced',
+          creditId: String(credit._id),
+          notifyKind: 'ENHANCED_PC_DEADLINE_EXPIRED',
+        },
+        io,
+      }) : null,
+      sendToMany({
+        recipients: accountsAdminIds,
+        companyId,
+        title: 'Enhanced Petty Cash Overdue 🚨',
+        description: `${empName || 'An employee'} missed the 2-day return deadline (${dueStr}) for Enhanced Petty Cash of ${amt}. Daily 10% penalty applies.`,
+        templateDescription: 'Sent automatically to Accounts Admin when an employee misses the 2-day Enhanced Petty Cash return deadline.',
+        data: {
+          screen: 'PettyCashManagement',
+          creditId: String(credit._id),
+          notifyKind: 'ENHANCED_PC_ACCOUNTS_DEADLINE_EXPIRED',
+        },
+        io,
+      }),
+    ]);
+  } catch (err) {
+    console.error('[EnhancedPC Notification] deadline expired notify failed:', err.message);
+  }
+}
+
+/** 9. Daily 10% penalty applied -> notify Employee & Accounts Admin. */
+async function notifyEnhancedPenaltyApplied({ companyId, accountsAdminIds, employeeName: empName, credit, penalty, io }) {
+  try {
+    const penAmt = formatINR((Number(penalty?.penaltyAmountPaise) || 0) / 100);
+    const outAmt = formatINR((Number(credit?.outstandingAmountPaise) || 0) / 100);
+    const totPen = formatINR((Number(credit?.totalPenaltyPaise) || 0) / 100);
+    await Promise.all([
+      credit?.employeeId ? sendPettyCashNotice({
+        recipient: idOf(credit.employeeId),
+        companyId,
+        title: `Daily Petty Cash Penalty Applied (${penAmt}) ⚠️`,
+        description: `A daily 10% penalty of ${penAmt} has been applied for ${penalty?.penaltyDate || 'today'} on your overdue Enhanced Petty Cash (${outAmt}). Total accumulated penalty: ${totPen}.`,
+        templateDescription: 'Sent automatically to the employee when a daily 10% Enhanced Petty Cash penalty is applied.',
+        data: {
+          screen: 'PettyCashWallet',
+          tab: 'enhanced',
+          creditId: String(credit._id),
+          penaltyId: penalty?._id ? String(penalty._id) : '',
+          notifyKind: 'ENHANCED_PC_PENALTY_APPLIED',
+        },
+        io,
+      }) : null,
+      sendToMany({
+        recipients: accountsAdminIds,
+        companyId,
+        title: `Enhanced Petty Cash Penalty Applied (${penAmt})`,
+        description: `Daily 10% penalty of ${penAmt} applied to ${empName || 'Employee'} for ${penalty?.penaltyDate || 'today'} on outstanding ${outAmt}. Total penalty: ${totPen}.`,
+        templateDescription: 'Sent automatically to Accounts Admin when a daily 10% Enhanced Petty Cash penalty is applied.',
+        data: {
+          screen: 'PettyCashManagement',
+          creditId: String(credit._id),
+          notifyKind: 'ENHANCED_PC_ACCOUNTS_PENALTY_APPLIED',
+        },
+        io,
+      }),
+    ]);
+  } catch (err) {
+    console.error('[EnhancedPC Notification] penalty applied notify failed:', err.message);
+  }
+}
+
+/** 10. Return request submitted to Accounts -> notify Accounts Admin & Employee. */
+async function notifyEnhancedReturnSubmitted({ companyId, employeeId, accountsAdminIds, employeeName: empName, credit, returnRequest, io }) {
+  try {
+    const amt = formatINR((Number(returnRequest?.requestedAmountPaise) || 0) / 100);
+    await Promise.all([
+      sendToMany({
+        recipients: accountsAdminIds,
+        companyId,
+        title: 'Enhanced Petty Cash Return Request Submitted ↩️',
+        description: `${empName || 'An employee'} submitted a return request for Enhanced Petty Cash of ${amt}. Please verify receipt and confirm in Petty Cash Management.`,
+        templateDescription: 'Sent automatically to Accounts Admin when an employee submits an Enhanced Petty Cash return request.',
+        data: {
+          screen: 'PettyCashManagement',
+          returnRequestId: returnRequest?._id ? String(returnRequest._id) : '',
+          creditId: credit?._id ? String(credit._id) : '',
+          notifyKind: 'ENHANCED_PC_RETURN_SUBMITTED',
+        },
+        io,
+      }),
+      employeeId ? sendPettyCashNotice({
+        recipient: idOf(employeeId),
+        companyId,
+        title: 'Enhanced Return Submitted to Accounts 📩',
+        description: `Your return request of ${amt} has been submitted to Accounts for confirmation. No daily penalty applies while Accounts reviews your return.`,
+        templateDescription: 'Sent automatically to the employee confirming their Enhanced Petty Cash return request was sent to Accounts.',
+        data: {
+          screen: 'PettyCashWallet',
+          tab: 'enhanced',
+          creditId: credit?._id ? String(credit._id) : '',
+          notifyKind: 'ENHANCED_PC_RETURN_SUBMITTED_EMP',
+        },
+        io,
+      }) : null,
+    ]);
+  } catch (err) {
+    console.error('[EnhancedPC Notification] return submitted notify failed:', err.message);
+  }
+}
+
+/** 11 & 12. Return confirmed by Accounts & Enhanced Petty Cash fully returned. */
+async function notifyEnhancedReturnConfirmed({ companyId, employeeId, credit, approvedAmountPaise, fullyReturned, confirmedByName, io }) {
+  try {
+    if (!employeeId) return;
+    const amt = formatINR((Number(approvedAmountPaise) || 0) / 100);
+    await sendPettyCashNotice({
+      recipient: idOf(employeeId),
+      companyId,
+      title: fullyReturned ? 'Enhanced Petty Cash Fully Returned ✅' : 'Enhanced Petty Cash Return Confirmed ✅',
+      description: fullyReturned
+        ? `${confirmedByName || 'Accounts'} confirmed receipt of ${amt}. Your Enhanced Petty Cash is now fully returned, your balance has been updated, and no further penalties will apply.`
+        : `${confirmedByName || 'Accounts'} confirmed partial return of ${amt}. Remaining enhanced balance: ${formatINR((Number(credit?.outstandingAmountPaise) || 0) / 100)}.`,
+      templateDescription: 'Sent automatically to the employee when Accounts confirms receipt of Enhanced Petty Cash return.',
+      data: {
+        screen: 'PettyCashWallet',
+        tab: 'enhanced',
+        creditId: credit?._id ? String(credit._id) : '',
+        notifyKind: fullyReturned ? 'ENHANCED_PC_FULLY_RETURNED' : 'ENHANCED_PC_RETURN_CONFIRMED',
+      },
+      io,
+    });
+  } catch (err) {
+    console.error('[EnhancedPC Notification] return confirmed notify failed:', err.message);
+  }
+}
+
+/** Company Enhancement Request created -> notify 1st approver (Reporting Manager, or RM & Dept. VP if same). */
+async function notifyCompanyEnhancementRmRequested({ companyId, requestDoc, employeeName: empName, io }) {
+  try {
+    const recipient = idOf(requestDoc?.rmApproval?.approver);
+    if (!recipient) return;
+    const amt = formatINR((Number(requestDoc.requestedAmountPaise) || 0) / 100);
+    const roleLabel = requestDoc.sameRmAndVp ? 'Reporting Manager & Departmental VP' : 'Reporting Manager (1st Approval)';
+    await sendPettyCashNotice({
+      recipient,
+      companyId,
+      title: 'Petty Cash Enhancement Approval Request 💰',
+      description: `${empName || 'An employee'} requested a Company Petty Cash Enhancement of ${amt} (${roleLabel}). Reason: ${requestDoc.reason || '—'}. Open Other Approvals to Approve or Reject.`,
+      templateDescription: 'Sent automatically to the Reporting Manager when an employee submits a Company Petty Cash Enhancement request.',
+      data: {
+        screen: 'OtherApprovals',
+        requestId: String(requestDoc._id),
+        notifyKind: 'PETTY_CASH_ENHANCEMENT_RM_REQUEST',
+      },
+      io,
+    });
+  } catch (err) {
+    console.error('[PettyCash Notification] RM enhancement request notify failed:', err.message);
+  }
+}
+
+/** Step 1 RM approved -> notify 2nd approver (Departmental VP) in Other Approvals. */
+async function notifyCompanyEnhancementVpRequested({ companyId, requestDoc, employeeName: empName, rmName, io }) {
+  try {
+    const recipient = idOf(requestDoc?.vpApproval?.approver);
+    if (!recipient) return;
+    const amt = formatINR((Number(requestDoc.requestedAmountPaise) || 0) / 100);
+    await sendPettyCashNotice({
+      recipient,
+      companyId,
+      title: 'Petty Cash Enhancement Dept. VP Approval 💰',
+      description: `${empName || 'An employee'}'s Company Petty Cash Enhancement request of ${amt}${rmName ? ` was approved by ${rmName} (Reporting Manager)` : ''} and awaits your Departmental VP approval. Open Other Approvals to review.`,
+      templateDescription: 'Sent automatically to the Departmental VP when a Company Petty Cash Enhancement request awaits 2nd approval.',
+      data: {
+        screen: 'OtherApprovals',
+        requestId: String(requestDoc._id),
+        notifyKind: 'PETTY_CASH_ENHANCEMENT_VP_REQUEST',
+      },
+      io,
+    });
+  } catch (err) {
+    console.error('[PettyCash Notification] VP enhancement request notify failed:', err.message);
+  }
+}
+
+/** Both RM & Dept. VP approved -> notify Accounts Admin(s) and Employee that request reached Accounts. */
+async function notifyCompanyEnhancementReadyForAccounts({ companyId, requestDoc, employeeName: empName, accountsAdminIds, deciderName, io }) {
+  try {
+    const amt = formatINR((Number(requestDoc?.requestedAmountPaise) || 0) / 100);
+    await Promise.all([
+      sendToMany({
+        recipients: accountsAdminIds,
+        companyId,
+        title: 'Petty Cash Enhancement Approved for Accounts 💰',
+        description: `${empName || 'An employee'}'s Company Petty Cash Enhancement request of ${amt} has been approved by Reporting Manager & Departmental VP (${deciderName || 'Approver'}) and is ready in Petty Cash Management.`,
+        templateDescription: 'Sent automatically to Accounts Admin when a Company Petty Cash Enhancement clears RM & Dept. VP approvals.',
+        data: {
+          screen: 'PettyCashManagement',
+          requestId: requestDoc?._id ? String(requestDoc._id) : '',
+          notifyKind: 'PETTY_CASH_ENHANCEMENT_READY_ACCOUNTS',
+        },
+        io,
+      }),
+      requestDoc?.employeeId ? sendPettyCashNotice({
+        recipient: idOf(requestDoc.employeeId),
+        companyId,
+        title: 'Petty Cash Enhancement Forwarded to Accounts ✅',
+        description: `Your Company Petty Cash Enhancement request of ${amt} was approved by ${deciderName || 'your approver'} and forwarded to Accounts Admin for credit.`,
+        templateDescription: 'Sent automatically to the employee when their Petty Cash Enhancement request clears manager/VP approvals.',
+        data: {
+          screen: 'PettyCashWallet',
+          tab: 'enhance_requests',
+          requestId: String(requestDoc._id),
+          notifyKind: 'PETTY_CASH_ENHANCEMENT_FORWARDED_ACCOUNTS',
+        },
+        io,
+      }) : null,
+    ]);
+  } catch (err) {
+    console.error('[PettyCash Notification] ready-for-accounts notify failed:', err.message);
+  }
+}
+
+/** Enhancement request rejected by Reporting Manager or Departmental VP -> notify Employee. */
+async function notifyCompanyEnhancementRejected({ companyId, requestDoc, stageLabel, deciderName, remarks, io }) {
+  try {
+    if (!requestDoc?.employeeId) return;
+    const amt = formatINR((Number(requestDoc.requestedAmountPaise) || 0) / 100);
+    await sendPettyCashNotice({
+      recipient: idOf(requestDoc.employeeId),
+      companyId,
+      title: 'Petty Cash Enhancement Rejected ❌',
+      description: `Your Petty Cash Enhancement request of ${amt} was rejected by ${deciderName || stageLabel || 'Approver'} (${stageLabel || 'Approval'}). Reason: ${remarks || '—'}.`,
+      templateDescription: 'Sent automatically to the employee when a Petty Cash Enhancement request is rejected by Reporting Manager or Departmental VP.',
+      data: {
+        screen: 'PettyCashWallet',
+        tab: 'enhance_requests',
+        requestId: String(requestDoc._id),
+        notifyKind: 'PETTY_CASH_ENHANCEMENT_REJECTED',
+      },
+      io,
+    });
+  } catch (err) {
+    console.error('[PettyCash Notification] enhancement rejected notify failed:', err.message);
+  }
+}
+
 module.exports = {
   notifyApprovalRequested,
   notifyFinanceApprovalRequested,
@@ -406,4 +878,19 @@ module.exports = {
   notifyTeamLeadReturnRequested,
   notifyReturnAcceptedByTeamLead,
   notifyTeamLeadReturnRejected,
+  notifyEnhancedPettyCashCredited,
+  notifyEnhancedReturnDeadlineStarted,
+  notifyEnhancedDeferRequested,
+  notifyEnhancedDeferApproved,
+  notifyAccountsEnhancedDeferApproved,
+  notifyEnhancedDeferRejected,
+  notifyEnhancedDeadlineApproaching,
+  notifyEnhancedDeadlineExpired,
+  notifyEnhancedPenaltyApplied,
+  notifyEnhancedReturnSubmitted,
+  notifyEnhancedReturnConfirmed,
+  notifyCompanyEnhancementRmRequested,
+  notifyCompanyEnhancementVpRequested,
+  notifyCompanyEnhancementReadyForAccounts,
+  notifyCompanyEnhancementRejected,
 };

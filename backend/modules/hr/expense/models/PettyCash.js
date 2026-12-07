@@ -63,9 +63,27 @@ const TXN_CATEGORIES = [
   'REVERSAL',
   'OTHER_ADJUSTMENT',
 ];
-const REQUEST_STATUSES = ['PENDING', 'AWAITING_EMPLOYEE_ACCEPTANCE', 'REJECTED', 'FULFILLED'];
+const REQUEST_STATUSES = [
+  'PENDING_RM_APPROVAL',
+  'PENDING_VP_APPROVAL',
+  'PENDING',
+  'AWAITING_EMPLOYEE_ACCEPTANCE',
+  'REJECTED',
+  'FULFILLED',
+];
 const REQUEST_PROVIDER_TYPES = ['COMPANY', 'TEAM_LEAD'];
 const RETURN_REQUEST_STATUSES = ['PENDING', 'APPROVED', 'REJECTED', 'PROCESSED'];
+
+const enhancementApprovalStepSchema = new mongoose.Schema({
+  approver: { type: ObjectId, ref: 'User', default: null },
+  approverName: { type: String, default: '' },
+  approverRole: { type: String, default: '' },
+  status: { type: String, enum: ['NOT_REQUIRED', 'PENDING', 'APPROVED', 'REJECTED'], default: 'NOT_REQUIRED' },
+  decidedBy: { type: ObjectId, ref: 'User', default: null },
+  decidedByName: { type: String, default: '' },
+  decidedAt: { type: Date, default: null },
+  remarks: { type: String, default: '', maxlength: 500 },
+}, { _id: false });
 
 const transactionSchema = new mongoose.Schema({
   companyId: { type: ObjectId, ref: 'Company', required: true },
@@ -133,9 +151,15 @@ const requestSchema = new mongoose.Schema({
   debitTxnId: { type: ObjectId, ref: 'PettyCashTransaction', default: null },
   creditTxnId: { type: ObjectId, ref: 'PettyCashTransaction', default: null },
   remarks: { type: String, default: '', maxlength: 500 },
+  // 2-level approval for Company enhancement requests: 1. Reporting Manager -> 2. Departmental VP -> Accounts Admin
+  rmApproval: { type: enhancementApprovalStepSchema, default: () => ({}) },
+  vpApproval: { type: enhancementApprovalStepSchema, default: () => ({}) },
+  sameRmAndVp: { type: Boolean, default: false },
 }, { timestamps: true });
 requestSchema.index({ companyId: 1, status: 1, createdAt: -1 });
 requestSchema.index({ companyId: 1, providerType: 1, providerEmployeeId: 1, status: 1, createdAt: -1 });
+requestSchema.index({ companyId: 1, 'rmApproval.approver': 1, status: 1, createdAt: -1 });
+requestSchema.index({ companyId: 1, 'vpApproval.approver': 1, status: 1, createdAt: -1 });
 requestSchema.index({ employeeId: 1, createdAt: -1 });
 
 const returnRequestSchema = new mongoose.Schema({
@@ -162,10 +186,25 @@ const returnRequestSchema = new mongoose.Schema({
   paymentReference: { type: String, default: '' },
   transactionId: { type: ObjectId, ref: 'PettyCashTransaction', default: null },
   creditTxnId: { type: ObjectId, ref: 'PettyCashTransaction', default: null },
+  // Enhanced Petty Cash Return tracking (additive; null/false for normal returns)
+  enhancedCreditId: { type: ObjectId, ref: 'EnhancedPettyCashCredit', default: null, index: true },
+  isEnhancedReturn: { type: Boolean, default: false },
+  accountsReceivedAt: { type: Date, default: null },
 }, { timestamps: true });
 returnRequestSchema.index({ companyId: 1, status: 1, createdAt: -1 });
 returnRequestSchema.index({ companyId: 1, recipientType: 1, recipientEmployeeId: 1, status: 1, createdAt: -1 });
 returnRequestSchema.index({ employeeId: 1, createdAt: -1 });
+
+// Per-company dynamic Petty Cash rules (enhancement approval toggles, daily penalty %, concession grace days)
+const pettyCashConfigSchema = new mongoose.Schema({
+  companyId: { type: ObjectId, ref: 'Company', required: true, unique: true, index: true },
+  requireRmApproval: { type: Boolean, default: true },
+  requireVpApproval: { type: Boolean, default: true },
+  penaltyRatePercent: { type: Number, default: 10, min: 0, max: 100 },
+  gracePeriodDays: { type: Number, default: 2, min: 0, max: 60 },
+  updatedBy: { type: ObjectId, ref: 'User', default: null },
+  updatedByName: { type: String, default: '' },
+}, { timestamps: true });
 
 const model = (name, schema) => mongoose.models[name] || mongoose.model(name, schema);
 module.exports = {
@@ -173,6 +212,7 @@ module.exports = {
   PettyCashTransaction: model('PettyCashTransaction', transactionSchema),
   PettyCashRequest: model('PettyCashRequest', requestSchema),
   PettyCashReturnRequest: model('PettyCashReturnRequest', returnRequestSchema),
+  PettyCashConfig: model('PettyCashConfig', pettyCashConfigSchema),
   TXN_TYPES,
   TXN_SOURCES,
   TXN_CATEGORIES,

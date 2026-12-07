@@ -186,8 +186,20 @@ const StatCard = ({ title, value, sub, icon, tone = 'indigo' }) => {
 const PettyCashManagement = () => {
   const navigate = useNavigate();
   const { user } = useSelector((state) => state.auth);
-  const [tab, setTab] = useState('wallets'); // wallets | requests | return_requests | ledger
+  const [tab, setTab] = useState('wallets'); // wallets | requests | return_requests | enhanced | ledger | advance_providers
   const [summary, setSummary] = useState(null);
+
+  // Enhanced Petty Cash & Daily Penalty tab state (Accounts Admin)
+  const [enhancedOverview, setEnhancedOverview] = useState({ summary: null, credits: [], approvedDefers: [], pendingReturns: [] });
+  const [enhancedFilter, setEnhancedFilter] = useState('ALL');
+  const [enhancedSearch, setEnhancedSearch] = useState('');
+  const [loadingEnhanced, setLoadingEnhanced] = useState(false);
+  const [runningPenalties, setRunningPenalties] = useState(false);
+  const [confirmEnhancedModal, setConfirmEnhancedModal] = useState(null); // credit row
+  const [confirmEnhancedRemarks, setConfirmEnhancedRemarks] = useState('');
+  const [confirmEnhancedRef, setConfirmEnhancedRef] = useState('');
+  const [confirmingEnhanced, setConfirmingEnhanced] = useState(false);
+  const [empEnhancedHistoryModal, setEmpEnhancedHistoryModal] = useState(null); // { employee, data, loading }
 
   const userRole = (user?.role || '').trim().toLowerCase().replace(/[-\s]/g, '_');
   const userRoleCode = (user?.roleCode || '').trim().toUpperCase().replace(/[-\s]/g, '_');
@@ -202,7 +214,18 @@ const PettyCashManagement = () => {
       ['superadmin', 'super_admin', 'company_admin', 'companyadmin', 'admin'].includes(userRole) ||
       ['TCSA1', 'SUPER_ADMIN', 'SUPERADMIN', 'TCCA1', 'COMPANY_ADMIN', 'COMPANYADMIN', 'APEXCA1'].includes(userRoleCode));
   const canReverse = summary?.canReverse !== undefined ? Boolean(summary.canReverse && isSuperOrCompanyAdmin) : isSuperOrCompanyAdmin;
+  const canManage = summary?.canManage !== undefined ? Boolean(summary.canManage) : (isAccountRole || isSuperOrCompanyAdmin);
+  const canConfigureRules = summary?.canConfigureRules !== undefined ? Boolean(summary.canConfigureRules && isSuperOrCompanyAdmin) : isSuperOrCompanyAdmin;
   const [loadingSummary, setLoadingSummary] = useState(true);
+
+  // Dynamic Petty Cash Rules (Enhancement approvals + Penalty % + Concession days)
+  const [pcSettings, setPcSettings] = useState({
+    requireRmApproval: true,
+    requireVpApproval: true,
+    penaltyRatePercent: 10,
+    gracePeriodDays: 2,
+  });
+  const [savingSettings, setSavingSettings] = useState(false);
 
   // Wallets tab state
   const [wallets, setWallets] = useState([]);
@@ -367,10 +390,140 @@ const PettyCashManagement = () => {
     }
   }, [ledgerFilter]);
 
+  const loadEnhanced = useCallback(async () => {
+    setLoadingEnhanced(true);
+    try {
+      const res = await api.get('/expense/petty-cash/admin/enhanced', {
+        params: { status: enhancedFilter, search: enhancedSearch.trim() },
+      });
+      setEnhancedOverview({
+        summary: res.data.summary || null,
+        credits: res.data.credits || [],
+        approvedDefers: res.data.approvedDefers || [],
+        pendingReturns: res.data.pendingReturns || [],
+      });
+    } catch (err) {
+      toast.error(err.response?.data?.message || 'Failed to load enhanced petty cash tracking');
+    } finally {
+      setLoadingEnhanced(false);
+    }
+  }, [enhancedFilter, enhancedSearch]);
+
+  const handleConfirmEnhancedReturn = async () => {
+    if (!confirmEnhancedModal) return;
+    if (confirmEnhancedRemarks.trim().length < 3) {
+      toast.error('Please enter a confirmation remark (at least 3 characters).');
+      return;
+    }
+    setConfirmingEnhanced(true);
+    try {
+      await api.post(`/expense/petty-cash/admin/enhanced/${confirmEnhancedModal._id}/confirm-return`, {
+        remarks: confirmEnhancedRemarks.trim(),
+        reference: confirmEnhancedRef.trim(),
+      });
+      toast.success('Enhanced petty cash return confirmed. Balance updated and penalties stopped.');
+      setConfirmEnhancedModal(null);
+      setConfirmEnhancedRemarks('');
+      setConfirmEnhancedRef('');
+      loadSummary();
+      loadEnhanced();
+    } catch (err) {
+      toast.error(err.response?.data?.message || 'Failed to confirm return');
+    } finally {
+      setConfirmingEnhanced(false);
+    }
+  };
+
+  const handleRunPenaltiesNow = async () => {
+    setRunningPenalties(true);
+    try {
+      const res = await api.post('/expense/petty-cash/admin/enhanced/run-penalties');
+      const d = res.data?.data || {};
+      toast.success(`Penalty check complete: ${d.penaltiesApplied || 0} applied, ${d.skippedAccountsPending || 0} paused (Accounts pending).`);
+      loadEnhanced();
+    } catch (err) {
+      toast.error(err.response?.data?.message || 'Failed to run penalty check');
+    } finally {
+      setRunningPenalties(false);
+    }
+  };
+
+  const openEmployeeEnhancedHistory = async (empId, empObj) => {
+    if (!empId) return;
+    setEmpEnhancedHistoryModal({ employee: empObj || null, data: null, loading: true });
+    try {
+      const res = await api.get(`/expense/petty-cash/admin/enhanced/${empId}/history`);
+      setEmpEnhancedHistoryModal({
+        employee: res.data.employee || empObj || null,
+        data: res.data.data || null,
+        loading: false,
+      });
+    } catch (err) {
+      toast.error(err.response?.data?.message || 'Failed to load employee enhanced history');
+      setEmpEnhancedHistoryModal(null);
+    }
+  };
+
+  const loadSettings = useCallback(async () => {
+    if (!canConfigureRules) return;
+    try {
+      const res = await api.get('/expense/petty-cash/admin/settings');
+      if (res.data?.data) {
+        setPcSettings({
+          requireRmApproval: Boolean(res.data.data.requireRmApproval),
+          requireVpApproval: Boolean(res.data.data.requireVpApproval),
+          penaltyRatePercent: res.data.data.penaltyRatePercent ?? 10,
+          gracePeriodDays: res.data.data.gracePeriodDays ?? 2,
+        });
+      }
+    } catch {
+      // Keep default values silently
+    }
+  }, [canConfigureRules]);
+
+  const handleSaveSettings = async (overridePatch = null) => {
+    if (!canConfigureRules) return;
+    const payload = overridePatch ? { ...pcSettings, ...overridePatch } : pcSettings;
+    const rate = Number(payload.penaltyRatePercent);
+    const days = Number(payload.gracePeriodDays);
+    if (!Number.isFinite(rate) || rate < 0 || rate > 100) {
+      toast.error('Daily penalty % must be between 0 and 100.');
+      return;
+    }
+    if (!Number.isFinite(days) || !Number.isInteger(days) || days < 0 || days > 60) {
+      toast.error('Concession days must be a whole number between 0 and 60.');
+      return;
+    }
+    setSavingSettings(true);
+    try {
+      const res = await api.put('/expense/petty-cash/admin/settings', {
+        requireRmApproval: Boolean(payload.requireRmApproval),
+        requireVpApproval: Boolean(payload.requireVpApproval),
+        penaltyRatePercent: rate,
+        gracePeriodDays: days,
+      });
+      if (res.data?.data) {
+        setPcSettings({
+          requireRmApproval: Boolean(res.data.data.requireRmApproval),
+          requireVpApproval: Boolean(res.data.data.requireVpApproval),
+          penaltyRatePercent: res.data.data.penaltyRatePercent,
+          gracePeriodDays: res.data.data.gracePeriodDays,
+        });
+      }
+      toast.success('Petty cash rules updated');
+    } catch (err) {
+      toast.error(err.response?.data?.message || 'Failed to save petty cash rules');
+    } finally {
+      setSavingSettings(false);
+    }
+  };
+
   useEffect(() => { loadSummary(); }, [loadSummary]);
+  useEffect(() => { loadSettings(); }, [loadSettings]);
   useEffect(() => { if (tab === 'wallets') loadWallets(1); }, [tab, loadWallets]);
   useEffect(() => { if (tab === 'requests') loadRequests(); }, [tab, loadRequests]);
   useEffect(() => { if (tab === 'return_requests') loadReturnRequests(); }, [tab, loadReturnRequests]);
+  useEffect(() => { if (tab === 'enhanced') loadEnhanced(); }, [tab, loadEnhanced]);
   useEffect(() => { if (tab === 'ledger') loadLedger(1); }, [tab, loadLedger]);
   useEffect(() => { if (tab === 'advance_providers') loadProviders(); }, [tab, loadProviders]);
 
@@ -478,10 +631,35 @@ const PettyCashManagement = () => {
 
   const submitRequestAction = async () => {
     if (!requestModal) return;
-    const { req, mode, approvedAmount, remarks } = requestModal;
+    const { req, mode, approvedAmount, remarks, stage = 'ACCOUNTS' } = requestModal;
     try {
       setSubmitting(true);
-      if (mode === 'approve') {
+      if (stage === 'RM_VP') {
+        if (mode === 'approve') {
+          const res = await api.post(`/expense/petty-cash/enhancement-approvals/${req._id}/approve`, { remarks });
+          const next = res.data?.nextStatus;
+          toast.success(next === 'PENDING_VP_APPROVAL' ? 'Approved Step 1 (RM). Moved to Dept. VP.' : 'Approved! Request is now ready for Accounts Admin.');
+        } else {
+          if (!remarks || remarks.trim().length < 3) return toast.error('Enter a rejection reason (at least 3 characters)');
+          await api.post(`/expense/petty-cash/enhancement-approvals/${req._id}/reject`, { remarks });
+          toast.success('Enhancement request rejected');
+        }
+      } else if (stage === 'TEAM_LEAD') {
+        if (mode === 'approve') {
+          const amt = Number(approvedAmount);
+          if (!Number.isFinite(amt) || amt <= 0) return toast.error('Enter a valid amount');
+          if (!remarks || remarks.trim().length < 3) return toast.error('Enter a remark (at least 3 characters)');
+          await api.post(`/expense/petty-cash/team-lead/requests/${req._id}/submit`, {
+            amount: amt,
+            remarks,
+          });
+          toast.success(`Approved Team Lead advance of ${fmtINR(amt)}. Waiting for employee acceptance.`);
+        } else {
+          if (!remarks || remarks.trim().length < 3) return toast.error('Enter a rejection reason (at least 3 characters)');
+          await api.post(`/expense/petty-cash/team-lead/requests/${req._id}/reject`, { remarks });
+          toast.success('Team Lead advance request rejected');
+        }
+      } else if (mode === 'approve') {
         const amt = Number(approvedAmount);
         if (!Number.isFinite(amt) || amt <= 0) return toast.error('Enter a valid amount to add to wallet');
         await api.post(`/expense/petty-cash/admin/requests/${req._id}/approve`, {
@@ -654,9 +832,14 @@ const PettyCashManagement = () => {
       {/* Header */}
       <div className="flex flex-col lg:flex-row justify-between items-start lg:items-center gap-3.5 sm:gap-4 bg-white p-4 sm:p-5 rounded-2xl sm:rounded-3xl border border-slate-200 shadow-xs">
         <div className="min-w-0">
-          <h1 className="text-lg sm:text-xl font-bold text-slate-900 tracking-tight flex items-center gap-2 leading-snug">
+          <h1 className="text-lg sm:text-xl font-bold text-slate-900 tracking-tight flex flex-wrap items-center gap-2 leading-snug">
             <Wallet className="text-indigo-600 shrink-0" size={22} />
             <span className="break-words">Petty Cash Wallet & Base Limit Management</span>
+            {!canManage && (
+              <span className="px-2.5 py-0.5 rounded-full text-[10px] font-extrabold bg-amber-50 text-amber-700 border border-amber-200 whitespace-nowrap">
+                View-Only (HR Admin)
+              </span>
+            )}
           </h1>
           <p className="text-xs font-bold text-slate-400 mt-0.5 leading-relaxed">
             Authorized Base Limits, actual petty cash balances, employee enhancement requests, return requests & auditable ledger
@@ -669,6 +852,7 @@ const PettyCashManagement = () => {
               if (tab === 'wallets') loadWallets(walletPage.page);
               if (tab === 'requests') loadRequests();
               if (tab === 'return_requests') loadReturnRequests();
+              if (tab === 'enhanced') loadEnhanced();
               if (tab === 'ledger') loadLedger(ledgerPage.page);
               if (tab === 'advance_providers') loadProviders();
             }}
@@ -729,43 +913,134 @@ const PettyCashManagement = () => {
         />
       </div>
 
-      {/* Navigation Tabs */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-5 gap-1.5 sm:gap-2 bg-white p-1.5 sm:p-2 rounded-2xl border border-slate-200 shadow-xs">
+      {/* Dynamic Company Enhancement Approval & Enhanced Penalty Rules Bar (Super Admin & Company Admin ONLY) */}
+      {canConfigureRules && (
+      <div className="bg-white border border-slate-200 rounded-2xl p-3.5 sm:p-4 shadow-xs flex flex-col xl:flex-row xl:items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-[11px] font-extrabold text-slate-500 tracking-wider whitespace-nowrap">
+            Company Enhancement Approvals:
+          </span>
+          <button
+            type="button"
+            disabled={savingSettings}
+            onClick={() => handleSaveSettings({ requireRmApproval: !pcSettings.requireRmApproval })}
+            className={`px-3 py-1.5 rounded-xl text-[11px] font-extrabold border transition-all whitespace-nowrap cursor-pointer hover:opacity-90 ${
+              pcSettings.requireRmApproval
+                ? 'bg-indigo-600 text-white border-indigo-600'
+                : 'bg-slate-100 text-slate-500 border-slate-200'
+            }`}
+            title="Click to toggle Reporting Manager approval for Company Enhancement requests"
+          >
+            1. Reporting Manager: {pcSettings.requireRmApproval ? 'ON' : 'OFF'}
+          </button>
+          <button
+            type="button"
+            disabled={savingSettings}
+            onClick={() => handleSaveSettings({ requireVpApproval: !pcSettings.requireVpApproval })}
+            className={`px-3 py-1.5 rounded-xl text-[11px] font-extrabold border transition-all whitespace-nowrap cursor-pointer hover:opacity-90 ${
+              pcSettings.requireVpApproval
+                ? 'bg-indigo-600 text-white border-indigo-600'
+                : 'bg-slate-100 text-slate-500 border-slate-200'
+            }`}
+            title="Click to toggle Departmental VP approval for Company Enhancement requests"
+          >
+            2. Dept. VP: {pcSettings.requireVpApproval ? 'ON' : 'OFF'}
+          </button>
+          <span className="px-2.5 py-1 rounded-lg bg-slate-50 border border-slate-200 text-[10px] font-extrabold text-slate-600 whitespace-nowrap">
+            Flow:{' '}
+            {pcSettings.requireRmApproval && pcSettings.requireVpApproval
+              ? 'RM → Dept. VP → Accounts'
+              : pcSettings.requireRmApproval
+                ? 'RM → Accounts'
+                : pcSettings.requireVpApproval
+                  ? 'Dept. VP → Accounts'
+                  : 'Direct to Accounts'}
+          </span>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex items-center gap-1.5 bg-slate-50 border border-slate-200 rounded-xl px-2.5 py-1">
+            <label className="text-[11px] font-extrabold text-slate-500 whitespace-nowrap">Daily Penalty (%):</label>
+            <input
+              type="number"
+              min="0"
+              max="100"
+              step="0.5"
+              disabled={savingSettings}
+              value={pcSettings.penaltyRatePercent}
+              onChange={(e) => setPcSettings((prev) => ({ ...prev, penaltyRatePercent: e.target.value }))}
+              className="w-16 px-2 py-1 bg-white border border-slate-200 rounded-lg text-xs font-extrabold text-rose-600 text-right focus:outline-none focus:border-indigo-500 disabled:bg-slate-100 disabled:text-slate-500"
+            />
+          </div>
+          <div className="flex items-center gap-1.5 bg-slate-50 border border-slate-200 rounded-xl px-2.5 py-1">
+            <label className="text-[11px] font-extrabold text-slate-500 whitespace-nowrap">Concession (Days):</label>
+            <input
+              type="number"
+              min="0"
+              max="60"
+              step="1"
+              disabled={savingSettings}
+              value={pcSettings.gracePeriodDays}
+              onChange={(e) => setPcSettings((prev) => ({ ...prev, gracePeriodDays: e.target.value }))}
+              className="w-14 px-2 py-1 bg-white border border-slate-200 rounded-lg text-xs font-extrabold text-indigo-700 text-right focus:outline-none focus:border-indigo-500 disabled:bg-slate-100 disabled:text-slate-500"
+            />
+          </div>
+          <button
+            type="button"
+            disabled={savingSettings}
+            onClick={() => handleSaveSettings()}
+            className="px-3 py-1.5 bg-teal-600 hover:bg-teal-700 disabled:opacity-60 text-white rounded-xl text-xs font-extrabold cursor-pointer whitespace-nowrap transition-colors"
+          >
+            {savingSettings ? 'Saving…' : 'Save Rules'}
+          </button>
+        </div>
+      </div>
+      )}
+
+      {/* Navigation Tabs — Always strictly in ONE single horizontal line */}
+      <div className="flex flex-nowrap items-center gap-1.5 overflow-x-auto bg-white p-1.5 rounded-2xl border border-slate-200 shadow-xs">
         {[
           {
             id: 'wallets',
             label: 'Employee Wallets',
             badge: summary?.wallets ? String(summary.wallets) : null,
             badgeTone: 'slate',
-            icon: <Wallet size={15} className="shrink-0" />,
+            icon: <Wallet size={14} className="shrink-0" />,
           },
           {
             id: 'requests',
             label: 'Enhancement Requests',
             badge: summary?.pendingRequests ? String(summary.pendingRequests) : null,
             badgeTone: 'amber',
-            icon: <ArrowUpRight size={15} className="shrink-0" />,
+            icon: <ArrowUpRight size={14} className="shrink-0" />,
           },
           {
             id: 'return_requests',
             label: 'Return Requests',
             badge: summary?.pendingReturnRequests ? String(summary.pendingReturnRequests) : null,
             badgeTone: 'rose',
-            icon: <CornerUpLeft size={15} className="shrink-0" />,
+            icon: <CornerUpLeft size={14} className="shrink-0" />,
+          },
+          {
+            id: 'enhanced',
+            label: 'Enhanced & Penalties',
+            badge: enhancedOverview.summary?.overdueCount ? String(enhancedOverview.summary.overdueCount) : null,
+            badgeTone: 'rose',
+            icon: <AlertTriangle size={14} className="shrink-0" />,
           },
           {
             id: 'ledger',
             label: 'Ledger & Reports',
             badge: null,
             badgeTone: 'slate',
-            icon: <History size={15} className="shrink-0" />,
+            icon: <History size={14} className="shrink-0" />,
           },
           {
             id: 'advance_providers',
             label: 'Advance Providers',
             badge: summary?.advanceProvidersCount ? String(summary.advanceProvidersCount) : null,
             badgeTone: 'indigo',
-            icon: <UserCheck size={15} className="shrink-0" />,
+            icon: <UserCheck size={14} className="shrink-0" />,
           },
         ].map((t) => {
           const isActive = tab === t.id;
@@ -773,16 +1048,16 @@ const PettyCashManagement = () => {
             <button
               key={t.id}
               onClick={() => setTab(t.id)}
-              className={`min-w-0 flex items-center justify-center gap-1.5 sm:gap-2 px-2.5 sm:px-3.5 py-2 sm:py-2.5 rounded-xl text-[11px] sm:text-xs font-extrabold transition-all cursor-pointer ${isActive
+              className={`flex-1 min-w-max shrink-0 whitespace-nowrap flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl text-xs font-extrabold transition-all cursor-pointer ${isActive
                   ? 'bg-indigo-600 text-white shadow-sm'
                   : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
                 }`}
             >
               {t.icon}
-              <span className="truncate">{t.label}</span>
+              <span>{t.label}</span>
               {t.badge && (
                 <span
-                  className={`px-1.5 sm:px-2 py-0.5 rounded-full text-[10px] font-extrabold leading-none shrink-0 ${isActive
+                  className={`px-1.5 py-0.5 rounded-full text-[10px] font-extrabold leading-none shrink-0 ${isActive
                       ? 'bg-white/20 text-white'
                       : t.badgeTone === 'amber'
                         ? 'bg-amber-100 text-amber-700'
@@ -800,6 +1075,233 @@ const PettyCashManagement = () => {
           );
         })}
       </div>
+
+      {/* TAB: ENHANCED PETTY CASH & DAILY PENALTIES */}
+      {tab === 'enhanced' && (
+        <div className="space-y-4">
+          <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
+            <StatCard
+              title="Enhanced Outstanding"
+              value={fmtINR(enhancedOverview.summary?.totalEnhancedOutstanding || 0)}
+              sub={`${enhancedOverview.summary?.outstandingCount || 0} active credit(s)`}
+              icon={<Wallet size={18} />}
+              tone="indigo"
+            />
+            <StatCard
+              title="Approved Defers"
+              value={String(enhancedOverview.summary?.approvedDeferCount || 0)}
+              sub={`${enhancedOverview.summary?.deferredCount || 0} currently deferred`}
+              icon={<ShieldCheck size={18} />}
+              tone="amber"
+            />
+            <StatCard
+              title="Pending Returns (Accounts)"
+              value={String(enhancedOverview.summary?.pendingReturnCount || 0)}
+              sub="Penalty paused while pending"
+              icon={<CornerUpLeft size={18} />}
+              tone="teal"
+            />
+            <StatCard
+              title={`Overdue (> ${pcSettings.gracePeriodDays} Days)`}
+              value={String(enhancedOverview.summary?.overdueCount || 0)}
+              sub={`${pcSettings.penaltyRatePercent}% daily penalty active`}
+              icon={<AlertTriangle size={18} />}
+              tone="rose"
+            />
+            <StatCard
+              title="Accumulated Penalties"
+              value={fmtINR(enhancedOverview.summary?.totalPenalty || 0)}
+              sub={`Returned: ${fmtINR(enhancedOverview.summary?.totalEnhancedReturned || 0)}`}
+              icon={<TrendingDown size={18} />}
+              tone="rose"
+            />
+          </div>
+
+          <div className="bg-white border border-slate-200 rounded-2xl p-4 shadow-xs space-y-4">
+            <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-2">
+                {[
+                  { id: 'ALL', label: 'All' },
+                  { id: 'OUTSTANDING', label: 'Outstanding' },
+                  { id: 'OVERDUE', label: 'Overdue' },
+                  { id: 'PENDING_RETURN', label: 'Return Pending Accounts' },
+                  { id: 'DEFERRED', label: 'Deferred' },
+                  { id: 'RETURNED', label: 'Returned' },
+                ].map((f) => (
+                  <button
+                    key={f.id}
+                    onClick={() => setEnhancedFilter(f.id)}
+                    className={`px-3 py-1.5 rounded-xl text-xs font-extrabold cursor-pointer transition-all ${
+                      enhancedFilter === f.id
+                        ? 'bg-indigo-600 text-white'
+                        : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                    }`}
+                  >
+                    {f.label}
+                  </button>
+                ))}
+              </div>
+              <div className="flex items-center gap-2">
+                <div className="relative">
+                  <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+                  <input
+                    value={enhancedSearch}
+                    onChange={(e) => setEnhancedSearch(e.target.value)}
+                    placeholder="Search employee..."
+                    className="pl-8 pr-3 py-1.5 text-xs font-bold border border-slate-200 rounded-xl outline-none focus:border-indigo-400"
+                  />
+                </div>
+                {canManage && (
+                  <button
+                    onClick={handleRunPenaltiesNow}
+                    disabled={runningPenalties}
+                    className="px-3 py-1.5 rounded-xl bg-rose-50 text-rose-700 border border-rose-200 text-xs font-extrabold hover:bg-rose-100 cursor-pointer flex items-center gap-1.5 disabled:opacity-50"
+                  >
+                    {runningPenalties ? <Loader2 size={13} className="animate-spin" /> : <RefreshCw size={13} />}
+                    Run Penalty Check
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {loadingEnhanced ? (
+              <div className="py-12 flex justify-center">
+                <Loader2 className="animate-spin text-indigo-600" size={28} />
+              </div>
+            ) : enhancedOverview.credits.length === 0 ? (
+              <div className="py-12 text-center text-xs font-bold text-slate-400">
+                No enhanced petty cash records match this filter.
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs">
+                  <thead>
+                    <tr className="border-b border-slate-200 text-slate-500 text-left">
+                      <th className="py-2.5 px-2">Employee</th>
+                      <th className="py-2.5 px-2">Credited</th>
+                      <th className="py-2.5 px-2 text-right">Enhanced</th>
+                      <th className="py-2.5 px-2 text-right">Outstanding</th>
+                      <th className="py-2.5 px-2">Status</th>
+                      <th className="py-2.5 px-2">Return Deadline</th>
+                      <th className="py-2.5 px-2 text-right">Penalty ({pcSettings.penaltyRatePercent}%/d)</th>
+                      <th className="py-2.5 px-2 text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {enhancedOverview.credits.map((c) => {
+                      const emp = c.employee || {};
+                      const badgeCls =
+                        c.status === 'RETURNED'
+                          ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                          : c.status === 'RETURN_REQUEST_PENDING_ACCOUNTS'
+                            ? 'bg-cyan-50 text-cyan-700 border-cyan-200'
+                            : c.isOverdue
+                              ? 'bg-rose-50 text-rose-700 border-rose-200'
+                              : c.status === 'DEFERRED' || c.status === 'DEFER_PENDING_RM'
+                                ? 'bg-purple-50 text-purple-700 border-purple-200'
+                                : 'bg-amber-50 text-amber-700 border-amber-200';
+                      return (
+                        <tr key={c._id} className="border-b border-slate-100 hover:bg-slate-50/70">
+                          <td className="py-2.5 px-2">
+                            <div className="font-extrabold text-slate-900">{emp.name || 'Employee'}</div>
+                            <div className="text-[10px] text-slate-500">
+                              {emp.employeeIdCode || ''}{emp.department ? ` • ${emp.department}` : ''}
+                            </div>
+                          </td>
+                          <td className="py-2.5 px-2 text-slate-600 whitespace-nowrap">{fmtDate(c.creditedAt)}</td>
+                          <td className="py-2.5 px-2 text-right font-extrabold text-slate-800">{fmtINR(c.creditedAmount)}</td>
+                          <td className="py-2.5 px-2 text-right font-extrabold text-indigo-700">{fmtINR(c.outstandingAmount)}</td>
+                          <td className="py-2.5 px-2">
+                            <span className={`inline-block px-2 py-0.5 rounded-md border text-[10px] font-extrabold ${badgeCls}`}>
+                              {c.status.replace(/_/g, ' ')}
+                            </span>
+                            {c.status === 'RETURN_REQUEST_PENDING_ACCOUNTS' && (
+                              <div className="text-[10px] text-cyan-700 font-bold mt-0.5">
+                                Penalty paused since {fmtDate(c.pendingAccountsSince)}
+                              </div>
+                            )}
+                          </td>
+                          <td className="py-2.5 px-2 whitespace-nowrap">
+                            {c.returnDeadlineAt ? (
+                              <span className={`font-extrabold ${c.isOverdue ? 'text-rose-600' : 'text-slate-700'}`}>
+                                {fmtDate(c.returnDeadlineAt)}{c.isOverdue ? ' (OVERDUE)' : ''}
+                              </span>
+                            ) : '—'}
+                          </td>
+                          <td className={`py-2.5 px-2 text-right font-extrabold ${c.totalPenalty > 0 ? 'text-rose-600' : 'text-slate-400'}`}>
+                            {fmtINR(c.totalPenalty)}
+                          </td>
+                          <td className="py-2.5 px-2 text-right whitespace-nowrap">
+                            <div className="inline-flex items-center gap-1.5">
+                              <button
+                                onClick={() => openEmployeeEnhancedHistory(c.employeeId, emp)}
+                                className="px-2.5 py-1 rounded-lg bg-slate-100 text-slate-700 hover:bg-slate-200 font-extrabold text-[11px] cursor-pointer"
+                              >
+                                History
+                              </button>
+                              {canManage && c.status !== 'RETURNED' && c.outstandingAmount > 0 && (
+                                <button
+                                  onClick={() => {
+                                    setConfirmEnhancedModal(c);
+                                    setConfirmEnhancedRemarks('Confirmed receipt of complete enhanced petty cash return.');
+                                    setConfirmEnhancedRef('');
+                                  }}
+                                  className="px-2.5 py-1 rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 font-extrabold text-[11px] cursor-pointer"
+                                >
+                                  Confirm Return
+                                </button>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+
+          {/* Approved Defer Requests Log */}
+          <div className="bg-white border border-slate-200 rounded-2xl p-4 shadow-xs">
+            <h3 className="text-sm font-extrabold text-slate-900 mb-3">
+              Approved Defer Requests ({enhancedOverview.approvedDefers.length})
+            </h3>
+            {enhancedOverview.approvedDefers.length === 0 ? (
+              <p className="text-xs font-bold text-slate-400">No approved defer requests yet.</p>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs">
+                  <thead>
+                    <tr className="border-b border-slate-200 text-slate-500 text-left">
+                      <th className="py-2 px-2">Employee</th>
+                      <th className="py-2 px-2">Lodging Claim</th>
+                      <th className="py-2 px-2 text-right">Enhanced Amount</th>
+                      <th className="py-2 px-2">Approved By (RM)</th>
+                      <th className="py-2 px-2">Approved On</th>
+                      <th className="py-2 px-2">Reason / Remarks</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {enhancedOverview.approvedDefers.map((d) => (
+                      <tr key={d._id} className="border-b border-slate-100">
+                        <td className="py-2 px-2 font-extrabold text-slate-900">
+                          {d.employee?.name || 'Employee'} <span className="text-slate-400 font-normal">({d.employee?.employeeIdCode || ''})</span>
+                        </td>
+                        <td className="py-2 px-2 font-bold text-indigo-600">{d.lodgingClaimNumber || '—'}</td>
+                        <td className="py-2 px-2 text-right font-extrabold text-purple-700">{fmtINR(d.outstandingAmount)}</td>
+                        <td className="py-2 px-2 font-bold text-slate-700">{d.decidedByName || d.reportingManagerName || '—'}</td>
+                        <td className="py-2 px-2 text-slate-500">{fmtDate(d.decidedAt)}</td>
+                        <td className="py-2 px-2 text-slate-600">{d.reason}{d.decisionRemarks ? ` • RM: ${d.decisionRemarks}` : ''}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* TAB 1: EMPLOYEE WALLETS */}
       {tab === 'wallets' && (
@@ -876,33 +1378,50 @@ const PettyCashManagement = () => {
                         {w.employee?.employeeIdCode || '—'}{w.employee?.department ? ` · ${w.employee.department}` : ''}
                       </div>
                     </div>
-                    <button
-                      onClick={() => handleToggleEnabled(w)}
-                      className={`shrink-0 px-2.5 py-1 rounded-full text-[11px] font-extrabold cursor-pointer transition-all whitespace-nowrap ${w.enabled
-                          ? 'bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100'
-                          : 'bg-slate-100 text-slate-500 border border-slate-200 hover:bg-slate-200'
-                        }`}
-                      title="Click to toggle whether this employee's claims are deducted from petty cash"
-                    >
-                      {w.enabled ? 'ON (Active)' : 'OFF'}
-                    </button>
+                    {canManage ? (
+                      <button
+                        onClick={() => handleToggleEnabled(w)}
+                        className={`shrink-0 px-2.5 py-1 rounded-full text-[11px] font-extrabold cursor-pointer transition-all whitespace-nowrap ${w.enabled
+                            ? 'bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100'
+                            : 'bg-slate-100 text-slate-500 border border-slate-200 hover:bg-slate-200'
+                          }`}
+                        title="Click to toggle whether this employee's claims are deducted from petty cash"
+                      >
+                        {w.enabled ? 'ON (Active)' : 'OFF'}
+                      </button>
+                    ) : (
+                      <span
+                        className={`shrink-0 px-2.5 py-1 rounded-full text-[11px] font-extrabold whitespace-nowrap ${w.enabled
+                            ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                            : 'bg-slate-100 text-slate-500 border border-slate-200'
+                          }`}
+                      >
+                        {w.enabled ? 'ON (Active)' : 'OFF'}
+                      </span>
+                    )}
                   </div>
 
                   <div className="grid grid-cols-2 gap-2">
                     <div className="bg-white rounded-xl border border-slate-200 p-2.5">
                       <div className="text-[10px] font-bold text-slate-400">Base Limit</div>
-                      <button
-                        onClick={() =>
-                          setBaseLimitModal({
-                            wallet: w,
-                            baseLimit: String(w.baseLimit ?? 0),
-                            reason: '',
-                          })
-                        }
-                        className="mt-1 font-extrabold text-xs text-teal-700 bg-teal-50 hover:bg-teal-100 border border-teal-200 px-2 py-0.5 rounded-lg cursor-pointer"
-                      >
-                        {fmtINR(w.baseLimit)}
-                      </button>
+                      {canManage ? (
+                        <button
+                          onClick={() =>
+                            setBaseLimitModal({
+                              wallet: w,
+                              baseLimit: String(w.baseLimit ?? 0),
+                              reason: '',
+                            })
+                          }
+                          className="mt-1 font-extrabold text-xs text-teal-700 bg-teal-50 hover:bg-teal-100 border border-teal-200 px-2 py-0.5 rounded-lg cursor-pointer"
+                        >
+                          {fmtINR(w.baseLimit)}
+                        </button>
+                      ) : (
+                        <span className="inline-block mt-1 font-extrabold text-xs text-teal-700 bg-teal-50 border border-teal-200 px-2 py-0.5 rounded-lg">
+                          {fmtINR(w.baseLimit)}
+                        </span>
+                      )}
                     </div>
                     <div className="bg-white rounded-xl border border-slate-200 p-2.5">
                       <div className="text-[10px] font-bold text-slate-400">Petty Cash Balance</div>
@@ -912,34 +1431,38 @@ const PettyCashManagement = () => {
                     </div>
                   </div>
 
-                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
-                    <button
-                      onClick={() =>
-                        setBaseLimitModal({
-                          wallet: w,
-                          baseLimit: String(w.baseLimit ?? 0),
-                          reason: '',
-                        })
-                      }
-                      className="px-2.5 py-1.5 bg-teal-600 hover:bg-teal-700 text-white rounded-lg font-extrabold text-[11px] cursor-pointer text-center"
-                    >
-                      Base Limit
-                    </button>
-                    <button
-                      onClick={() =>
-                        setAdjustModal({
-                          wallet: w,
-                          direction: 'CR',
-                          amount: '',
-                          reason: '',
-                          confirmStep: false,
-                          key: newKey('adj'),
-                        })
-                      }
-                      className="px-2.5 py-1.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 rounded-lg font-extrabold text-[11px] cursor-pointer text-center"
-                    >
-                      Adjust
-                    </button>
+                  <div className={`grid gap-1.5 ${canManage ? 'grid-cols-2 sm:grid-cols-4' : 'grid-cols-2'}`}>
+                    {canManage && (
+                      <>
+                        <button
+                          onClick={() =>
+                            setBaseLimitModal({
+                              wallet: w,
+                              baseLimit: String(w.baseLimit ?? 0),
+                              reason: '',
+                            })
+                          }
+                          className="px-2.5 py-1.5 bg-teal-600 hover:bg-teal-700 text-white rounded-lg font-extrabold text-[11px] cursor-pointer text-center"
+                        >
+                          Base Limit
+                        </button>
+                        <button
+                          onClick={() =>
+                            setAdjustModal({
+                              wallet: w,
+                              direction: 'CR',
+                              amount: '',
+                              reason: '',
+                              confirmStep: false,
+                              key: newKey('adj'),
+                            })
+                          }
+                          className="px-2.5 py-1.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 rounded-lg font-extrabold text-[11px] cursor-pointer text-center"
+                        >
+                          Adjust
+                        </button>
+                      </>
+                    )}
                     <button
                       onClick={() => openEmployeeHistory(w)}
                       className="px-2.5 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 rounded-lg font-bold text-[11px] cursor-pointer text-center"
@@ -1000,39 +1523,30 @@ const PettyCashManagement = () => {
                         {w.employee?.department || '—'}
                       </td>
                       <td className="py-2.5 lg:py-3 px-2.5 lg:px-3 text-center whitespace-nowrap">
-                        <button
-                          onClick={() => handleToggleEnabled(w)}
-                          className={`px-2.5 py-1 rounded-full text-[11px] font-extrabold cursor-pointer transition-all whitespace-nowrap ${w.enabled
-                              ? 'bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100'
-                              : 'bg-slate-100 text-slate-500 border border-slate-200 hover:bg-slate-200'
-                            }`}
-                          title="Click to toggle whether this employee's claims are deducted from petty cash"
-                        >
-                          {w.enabled ? 'ON (Active)' : 'OFF'}
-                        </button>
+                        {canManage ? (
+                          <button
+                            onClick={() => handleToggleEnabled(w)}
+                            className={`px-2.5 py-1 rounded-full text-[11px] font-extrabold cursor-pointer transition-all whitespace-nowrap ${w.enabled
+                                ? 'bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100'
+                                : 'bg-slate-100 text-slate-500 border border-slate-200 hover:bg-slate-200'
+                              }`}
+                            title="Click to toggle whether this employee's claims are deducted from petty cash"
+                          >
+                            {w.enabled ? 'ON (Active)' : 'OFF'}
+                          </button>
+                        ) : (
+                          <span
+                            className={`px-2.5 py-1 rounded-full text-[11px] font-extrabold whitespace-nowrap ${w.enabled
+                                ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                                : 'bg-slate-100 text-slate-500 border border-slate-200'
+                              }`}
+                          >
+                            {w.enabled ? 'ON (Active)' : 'OFF'}
+                          </span>
+                        )}
                       </td>
                       <td className="py-2.5 lg:py-3 px-2.5 lg:px-3 text-right whitespace-nowrap">
-                        <button
-                          onClick={() =>
-                            setBaseLimitModal({
-                              wallet: w,
-                              baseLimit: String(w.baseLimit ?? 0),
-                              reason: '',
-                            })
-                          }
-                          title="Click to update Base Limit (Accounts Admin / Super Admin)"
-                          className="font-extrabold text-xs text-teal-700 bg-teal-50 hover:bg-teal-100 border border-teal-200 px-2.5 py-1 rounded-lg cursor-pointer transition-all whitespace-nowrap"
-                        >
-                          {fmtINR(w.baseLimit)}
-                        </button>
-                      </td>
-                      <td className="py-2.5 lg:py-3 px-2.5 lg:px-3 text-right whitespace-nowrap">
-                        <span className={`font-extrabold text-sm ${w.negative ? 'text-rose-600' : 'text-slate-900'}`}>
-                          {fmtINR(w.balance)}
-                        </span>
-                      </td>
-                      <td className="py-2.5 lg:py-3 px-2.5 lg:px-3.5 text-right whitespace-nowrap">
-                        <div className="inline-flex items-center gap-1 lg:gap-1.5">
+                        {canManage ? (
                           <button
                             onClick={() =>
                               setBaseLimitModal({
@@ -1041,25 +1555,55 @@ const PettyCashManagement = () => {
                                 reason: '',
                               })
                             }
-                            className="px-2 lg:px-2.5 py-1.5 bg-teal-600 hover:bg-teal-700 text-white rounded-lg font-extrabold text-[11px] cursor-pointer whitespace-nowrap transition-colors"
+                            title="Click to update Base Limit (Accounts Admin / Super Admin)"
+                            className="font-extrabold text-xs text-teal-700 bg-teal-50 hover:bg-teal-100 border border-teal-200 px-2.5 py-1 rounded-lg cursor-pointer transition-all whitespace-nowrap"
                           >
-                            Base Limit
+                            {fmtINR(w.baseLimit)}
                           </button>
-                          <button
-                            onClick={() =>
-                              setAdjustModal({
-                                wallet: w,
-                                direction: 'CR',
-                                amount: '',
-                                reason: '',
-                                confirmStep: false,
-                                key: newKey('adj'),
-                              })
-                            }
-                            className="px-2 lg:px-2.5 py-1.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 rounded-lg font-extrabold text-[11px] cursor-pointer whitespace-nowrap transition-colors"
-                          >
-                            Adjust
-                          </button>
+                        ) : (
+                          <span className="font-extrabold text-xs text-teal-700 bg-teal-50 border border-teal-200 px-2.5 py-1 rounded-lg whitespace-nowrap">
+                            {fmtINR(w.baseLimit)}
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-2.5 lg:py-3 px-2.5 lg:px-3 text-right whitespace-nowrap">
+                        <span className={`font-extrabold text-sm ${w.negative ? 'text-rose-600' : 'text-slate-900'}`}>
+                          {fmtINR(w.balance)}
+                        </span>
+                      </td>
+                      <td className="py-2.5 lg:py-3 px-2.5 lg:px-3.5 text-right whitespace-nowrap">
+                        <div className="inline-flex items-center gap-1 lg:gap-1.5">
+                          {canManage && (
+                            <>
+                              <button
+                                onClick={() =>
+                                  setBaseLimitModal({
+                                    wallet: w,
+                                    baseLimit: String(w.baseLimit ?? 0),
+                                    reason: '',
+                                  })
+                                }
+                                className="px-2 lg:px-2.5 py-1.5 bg-teal-600 hover:bg-teal-700 text-white rounded-lg font-extrabold text-[11px] cursor-pointer whitespace-nowrap transition-colors"
+                              >
+                                Base Limit
+                              </button>
+                              <button
+                                onClick={() =>
+                                  setAdjustModal({
+                                    wallet: w,
+                                    direction: 'CR',
+                                    amount: '',
+                                    reason: '',
+                                    confirmStep: false,
+                                    key: newKey('adj'),
+                                  })
+                                }
+                                className="px-2 lg:px-2.5 py-1.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 rounded-lg font-extrabold text-[11px] cursor-pointer whitespace-nowrap transition-colors"
+                              >
+                                Adjust
+                              </button>
+                            </>
+                          )}
                           <button
                             onClick={() => openEmployeeHistory(w)}
                             className="px-2 lg:px-2.5 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 rounded-lg font-bold text-[11px] cursor-pointer whitespace-nowrap transition-colors"
@@ -1117,13 +1661,23 @@ const PettyCashManagement = () => {
         <div className="bg-white rounded-2xl sm:rounded-3xl border border-slate-200 p-3.5 sm:p-5 space-y-4 shadow-xs min-w-0">
           <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
             <div className="flex flex-wrap items-center gap-1.5">
-              {[
-                { key: 'ALL', label: 'ALL' },
-                { key: 'PENDING', label: 'PENDING' },
-                { key: 'AWAITING_EMPLOYEE_ACCEPTANCE', label: 'AWAITING ACCEPT' },
-                { key: 'FULFILLED', label: 'FULFILLED' },
-                { key: 'REJECTED', label: 'REJECTED' },
-              ].map((s) => (
+              {(canConfigureRules
+                ? [
+                    { key: 'ALL', label: 'ALL' },
+                    { key: 'PENDING', label: 'PENDING (ACCOUNTS)' },
+                    { key: 'PENDING_RM_APPROVAL', label: 'AWAITING RM' },
+                    { key: 'PENDING_VP_APPROVAL', label: 'AWAITING DEPT. VP' },
+                    { key: 'AWAITING_EMPLOYEE_ACCEPTANCE', label: 'AWAITING ACCEPT' },
+                    { key: 'FULFILLED', label: 'FULFILLED' },
+                    { key: 'REJECTED', label: 'REJECTED' },
+                  ]
+                : [
+                    { key: 'ALL', label: 'ALL' },
+                    { key: 'PENDING', label: 'PENDING' },
+                    { key: 'FULFILLED', label: 'FULFILLED' },
+                    { key: 'REJECTED', label: 'REJECTED' },
+                  ]
+              ).map((s) => (
                 <button
                   key={s.key}
                   onClick={() => setRequestStatus(s.key)}
@@ -1134,17 +1688,19 @@ const PettyCashManagement = () => {
                 </button>
               ))}
             </div>
-            <div className="flex flex-wrap items-center gap-2">
-              <select
-                value={requestProviderFilter}
-                onChange={(e) => setRequestProviderFilter(e.target.value)}
-                className="w-full sm:w-auto px-3 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-700"
-              >
-                <option value="ALL">All Providers</option>
-                <option value="COMPANY">Company (Accounts)</option>
-                <option value="TEAM_LEAD">Team Lead</option>
-              </select>
-            </div>
+            {canConfigureRules && (
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  value={requestProviderFilter}
+                  onChange={(e) => setRequestProviderFilter(e.target.value)}
+                  className="w-full sm:w-auto px-3 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-700"
+                >
+                  <option value="ALL">All Providers</option>
+                  <option value="COMPANY">Company (Accounts)</option>
+                  <option value="TEAM_LEAD">Team Lead</option>
+                </select>
+              </div>
+            )}
           </div>
 
           <div className="w-full max-w-full overflow-x-auto rounded-2xl border border-slate-200">
@@ -1175,7 +1731,11 @@ const PettyCashManagement = () => {
                     const tlCode = r.providerEmployee?.employeeIdCode;
                     const statusLabel = r.status === 'AWAITING_EMPLOYEE_ACCEPTANCE'
                       ? 'AWAITING ACCEPT'
-                      : (r.status === 'PENDING' && isTL ? 'PENDING (TL)' : r.status);
+                      : r.status === 'PENDING_RM_APPROVAL'
+                        ? (r.sameRmAndVp ? 'AWAITING RM & VP' : 'AWAITING RM')
+                        : r.status === 'PENDING_VP_APPROVAL'
+                          ? 'AWAITING DEPT. VP'
+                          : (r.status === 'PENDING' && isTL ? 'PENDING (TL)' : r.status);
                     return (
                       <tr key={r._id} className="hover:bg-slate-50/80 transition-colors">
                         <td className="py-3 px-3.5 text-slate-500 font-semibold whitespace-nowrap">{fmtDate(r.createdAt)}</td>
@@ -1245,16 +1805,56 @@ const PettyCashManagement = () => {
                           </span>
                         </td>
                         <td className="py-3 px-3.5 text-right whitespace-nowrap">
-                          {!isTL && r.status === 'PENDING' ? (
+                          {!isTL && (r.status === 'PENDING_RM_APPROVAL' || r.status === 'PENDING_VP_APPROVAL') ? (
+                            canConfigureRules ? (
+                              <div className="inline-flex items-center gap-1.5">
+                                <button
+                                  onClick={() => setRequestModal({ req: r, mode: 'approve', stage: 'RM_VP', approvedAmount: String(r.requestedAmount), remarks: '' })}
+                                  className="px-2.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg font-extrabold text-[11px] cursor-pointer whitespace-nowrap transition-colors"
+                                >
+                                  {r.status === 'PENDING_RM_APPROVAL' ? (r.sameRmAndVp ? 'Approve (RM & VP)' : 'Approve (RM)') : 'Approve (VP)'}
+                                </button>
+                                <button
+                                  onClick={() => setRequestModal({ req: r, mode: 'reject', stage: 'RM_VP', approvedAmount: '', remarks: '' })}
+                                  className="px-2.5 py-1.5 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded-lg font-extrabold text-[11px] cursor-pointer whitespace-nowrap transition-colors"
+                                >
+                                  Reject
+                                </button>
+                              </div>
+                            ) : (
+                              <span className="text-[11px] font-semibold text-amber-600">
+                                {r.status === 'PENDING_RM_APPROVAL' ? 'Awaiting RM' : 'Awaiting Dept. VP'}
+                              </span>
+                            )
+                          ) : !isTL && r.status === 'PENDING' ? (
+                            canManage ? (
+                              <div className="inline-flex items-center gap-1.5">
+                                <button
+                                  onClick={() => setRequestModal({ req: r, mode: 'approve', stage: 'ACCOUNTS', approvedAmount: String(r.requestedAmount), remarks: '' })}
+                                  className="px-2.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg font-extrabold text-[11px] cursor-pointer whitespace-nowrap transition-colors"
+                                >
+                                  Approve
+                                </button>
+                                <button
+                                  onClick={() => setRequestModal({ req: r, mode: 'reject', stage: 'ACCOUNTS', approvedAmount: '', remarks: '' })}
+                                  className="px-2.5 py-1.5 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded-lg font-extrabold text-[11px] cursor-pointer whitespace-nowrap transition-colors"
+                                >
+                                  Reject
+                                </button>
+                              </div>
+                            ) : (
+                              <span className="text-[11px] font-semibold text-amber-600">With Accounts</span>
+                            )
+                          ) : isTL && r.status === 'PENDING' && canConfigureRules ? (
                             <div className="inline-flex items-center gap-1.5">
                               <button
-                                onClick={() => setRequestModal({ req: r, mode: 'approve', approvedAmount: String(r.requestedAmount), remarks: '' })}
-                                className="px-2.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg font-extrabold text-[11px] cursor-pointer whitespace-nowrap transition-colors"
+                                onClick={() => setRequestModal({ req: r, mode: 'approve', stage: 'TEAM_LEAD', approvedAmount: String(r.requestedAmount), remarks: '' })}
+                                className="px-2.5 py-1.5 bg-purple-600 hover:bg-purple-700 text-white rounded-lg font-extrabold text-[11px] cursor-pointer whitespace-nowrap transition-colors"
                               >
-                                Approve
+                                Approve (TL)
                               </button>
                               <button
-                                onClick={() => setRequestModal({ req: r, mode: 'reject', approvedAmount: '', remarks: '' })}
+                                onClick={() => setRequestModal({ req: r, mode: 'reject', stage: 'TEAM_LEAD', approvedAmount: '', remarks: '' })}
                                 className="px-2.5 py-1.5 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 rounded-lg font-extrabold text-[11px] cursor-pointer whitespace-nowrap transition-colors"
                               >
                                 Reject
@@ -1442,7 +2042,7 @@ const PettyCashManagement = () => {
                             >
                               <Eye size={12} /> View
                             </button>
-                            {!isTL && displayStatus === 'PENDING' && (
+                            {canManage && !isTL && displayStatus === 'PENDING' && (
                               <>
                                 <button
                                   onClick={() =>
@@ -1780,16 +2380,22 @@ const PettyCashManagement = () => {
                           {fmtINR(w.balance)}
                         </td>
                         <td className="py-3 px-3.5 text-right whitespace-nowrap">
-                          <button
-                            disabled={busy}
-                            onClick={() => handleToggleAdvanceProvider(w)}
-                            className={`px-3 py-1.5 rounded-xl text-[11px] font-extrabold cursor-pointer transition-all whitespace-nowrap ${w.isAdvanceProvider
-                                ? 'bg-indigo-600 hover:bg-rose-600 text-white shadow-xs'
-                                : 'bg-slate-100 hover:bg-indigo-50 hover:text-indigo-700 text-slate-700 border border-slate-200'
-                              }`}
-                          >
-                            {busy ? 'Saving…' : w.isAdvanceProvider ? 'Selected ✓ (Click to Remove)' : 'Select as Team Lead'}
-                          </button>
+                          {canManage ? (
+                            <button
+                              disabled={busy}
+                              onClick={() => handleToggleAdvanceProvider(w)}
+                              className={`px-3 py-1.5 rounded-xl text-[11px] font-extrabold cursor-pointer transition-all whitespace-nowrap ${w.isAdvanceProvider
+                                  ? 'bg-indigo-600 hover:bg-rose-600 text-white shadow-xs'
+                                  : 'bg-slate-100 hover:bg-indigo-50 hover:text-indigo-700 text-slate-700 border border-slate-200'
+                                }`}
+                            >
+                              {busy ? 'Saving…' : w.isAdvanceProvider ? 'Selected ✓ (Click to Remove)' : 'Select as Team Lead'}
+                            </button>
+                          ) : (
+                            <span className={`px-2.5 py-1 rounded-full text-[10px] font-extrabold whitespace-nowrap ${w.isAdvanceProvider ? 'bg-indigo-50 text-indigo-700 border border-indigo-200' : 'text-slate-400'}`}>
+                              {w.isAdvanceProvider ? 'Selected Provider' : '—'}
+                            </span>
+                          )}
                         </td>
                       </tr>
                     );
@@ -1951,7 +2557,15 @@ const PettyCashManagement = () => {
           <div className="bg-white rounded-2xl sm:rounded-3xl max-w-md w-full max-h-[90vh] overflow-y-auto p-4 sm:p-6 space-y-4 shadow-2xl text-xs">
             <div className="flex items-center justify-between">
               <h3 className="text-base font-extrabold text-slate-900">
-                {requestModal.mode === 'approve' ? 'Approve Enhancement Request' : 'Reject Enhancement Request'}
+                {requestModal.stage === 'RM_VP'
+                  ? (requestModal.mode === 'approve'
+                    ? (requestModal.req.status === 'PENDING_RM_APPROVAL'
+                      ? (requestModal.req.sameRmAndVp ? 'Approve (RM & Dept. VP Override)' : 'Approve Step 1 (RM Override)')
+                      : 'Approve Step 2 (Dept. VP Override)')
+                    : 'Reject Enhancement Request')
+                  : requestModal.stage === 'TEAM_LEAD'
+                    ? (requestModal.mode === 'approve' ? 'Approve Team Lead Advance (Admin Override)' : 'Reject Team Lead Advance')
+                    : (requestModal.mode === 'approve' ? 'Approve Enhancement Request' : 'Reject Enhancement Request')}
               </h3>
               <button onClick={() => setRequestModal(null)} className="text-slate-400 hover:text-slate-600 cursor-pointer"><X size={18} /></button>
             </div>
@@ -1960,7 +2574,7 @@ const PettyCashManagement = () => {
               <div>Requested: <span className="font-extrabold text-emerald-700">+{fmtINR(requestModal.req.requestedAmount)}</span></div>
               <div>Current Base Limit: <span className="font-extrabold text-teal-700">{fmtINR(requestModal.req.walletBaseLimit)}</span> · Current Balance: <span className="font-extrabold">{fmtINR(requestModal.req.walletBalance)}</span></div>
               <div className="text-slate-600">Reason: {requestModal.req.reason}</div>
-              {requestModal.mode === 'approve' && Number(requestModal.approvedAmount) > 0 && (
+              {requestModal.mode === 'approve' && requestModal.stage !== 'RM_VP' && Number(requestModal.approvedAmount) > 0 && (
                 <div className="pt-1 border-t border-slate-200 space-y-1">
                   <div className="flex justify-between">
                     <span className="text-slate-500 font-bold">Base Limit After Enhancement:</span>
@@ -1973,7 +2587,7 @@ const PettyCashManagement = () => {
                 </div>
               )}
             </div>
-            {requestModal.mode === 'approve' && (
+            {requestModal.mode === 'approve' && requestModal.stage !== 'RM_VP' && (
               <div>
                 <label className="font-bold text-slate-600 block mb-1">Approved Enhancement Amount (₹) *</label>
                 <input
@@ -1988,7 +2602,7 @@ const PettyCashManagement = () => {
             )}
 
             <div>
-              <label className="font-bold text-slate-600 block mb-1">Remarks {requestModal.mode === 'reject' ? '*' : '(optional)'}</label>
+              <label className="font-bold text-slate-600 block mb-1">Remarks {(requestModal.mode === 'reject' || requestModal.stage === 'TEAM_LEAD') ? '*' : '(optional)'}</label>
               <textarea
                 rows={2}
                 value={requestModal.remarks}
@@ -2308,6 +2922,170 @@ const PettyCashManagement = () => {
                     })}
                   </tbody>
                 </table>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Accounts Admin Confirm Enhanced Petty Cash Return */}
+      {confirmEnhancedModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl max-w-md w-full p-5 shadow-2xl space-y-4">
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-extrabold text-slate-900">Confirm Enhanced Petty Cash Return</h3>
+              <button onClick={() => setConfirmEnhancedModal(null)} className="text-slate-400 hover:text-slate-700 cursor-pointer">
+                <X size={18} />
+              </button>
+            </div>
+            <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-3 text-xs space-y-1">
+              <div className="font-extrabold text-emerald-900">{confirmEnhancedModal.employee?.name || 'Employee'}</div>
+              <div className="text-emerald-800">
+                Complete Return Amount: <span className="font-extrabold">{fmtINR(confirmEnhancedModal.outstandingAmount)}</span>
+              </div>
+              <div className="text-emerald-700 text-[11px]">
+                Confirming reduces the employee's Petty Cash Balance once (Base Limit unchanged) and stops all further daily penalties.
+              </div>
+            </div>
+            <div>
+              <label className="block text-xs font-extrabold text-slate-700 mb-1">Confirmation Remark *</label>
+              <textarea
+                rows={3}
+                value={confirmEnhancedRemarks}
+                onChange={(e) => setConfirmEnhancedRemarks(e.target.value)}
+                className="w-full border border-slate-200 rounded-xl p-2.5 text-xs font-semibold outline-none focus:border-emerald-500"
+                placeholder="Enter confirmation remarks..."
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-extrabold text-slate-700 mb-1">Payment Reference / UTR (Optional)</label>
+              <input
+                value={confirmEnhancedRef}
+                onChange={(e) => setConfirmEnhancedRef(e.target.value)}
+                className="w-full border border-slate-200 rounded-xl px-3 py-2 text-xs font-semibold outline-none focus:border-emerald-500"
+                placeholder="UTR / Cash receipt reference"
+              />
+            </div>
+            <div className="flex justify-end gap-2">
+              <button
+                onClick={() => setConfirmEnhancedModal(null)}
+                className="px-4 py-2 rounded-xl bg-slate-100 text-slate-700 text-xs font-extrabold cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                onClick={handleConfirmEnhancedReturn}
+                disabled={confirmingEnhanced}
+                className="px-4 py-2 rounded-xl bg-emerald-600 text-white text-xs font-extrabold hover:bg-emerald-700 cursor-pointer flex items-center gap-1.5 disabled:opacity-50"
+              >
+                {confirmingEnhanced && <Loader2 size={13} className="animate-spin" />}
+                Confirm Return ({fmtINR(confirmEnhancedModal.outstandingAmount)})
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Employee-wise Enhanced Return & Penalty History */}
+      {empEnhancedHistoryModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl max-w-3xl w-full max-h-[85vh] flex flex-col shadow-2xl overflow-hidden">
+            <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
+              <div>
+                <h3 className="text-base font-extrabold text-slate-900">
+                  Enhanced Petty Cash & Penalty History — {empEnhancedHistoryModal.employee?.name || 'Employee'}
+                </h3>
+                <p className="text-xs text-slate-500 font-semibold">
+                  {empEnhancedHistoryModal.employee?.employeeIdCode || ''} {empEnhancedHistoryModal.employee?.department ? `• ${empEnhancedHistoryModal.employee.department}` : ''}
+                </p>
+              </div>
+              <button onClick={() => setEmpEnhancedHistoryModal(null)} className="text-slate-400 hover:text-slate-700 cursor-pointer">
+                <X size={18} />
+              </button>
+            </div>
+            <div className="p-5 overflow-y-auto space-y-4">
+              {empEnhancedHistoryModal.loading ? (
+                <div className="py-10 flex justify-center"><Loader2 className="animate-spin text-indigo-600" size={26} /></div>
+              ) : (
+                <>
+                  <div className="grid grid-cols-2 md:grid-cols-3 gap-2.5 text-xs">
+                    {[
+                      { k: 'Normal Allowable Limit', v: fmtINR(empEnhancedHistoryModal.data?.normalAllowablePettyCash || 0) },
+                      { k: 'Current Wallet Balance', v: fmtINR(empEnhancedHistoryModal.data?.currentPettyCashBalance || 0) },
+                      { k: 'Enhanced Received', v: fmtINR(empEnhancedHistoryModal.data?.enhancedReceived || 0) },
+                      { k: 'Enhanced Outstanding', v: fmtINR(empEnhancedHistoryModal.data?.enhancedOutstanding || 0) },
+                      { k: 'Enhanced Returned', v: fmtINR(empEnhancedHistoryModal.data?.enhancedReturned || 0) },
+                      { k: 'Total Penalty', v: fmtINR(empEnhancedHistoryModal.data?.totalPenalty || 0) },
+                    ].map((s) => (
+                      <div key={s.k} className="bg-slate-50 border border-slate-200 rounded-xl p-2.5">
+                        <div className="text-[10px] font-bold text-slate-500">{s.k}</div>
+                        <div className="text-sm font-extrabold text-slate-900 mt-0.5">{s.v}</div>
+                      </div>
+                    ))}
+                  </div>
+
+                  <div>
+                    <h4 className="text-xs font-extrabold text-rose-700 mb-2">
+                      Daily Penalty History ({empEnhancedHistoryModal.data?.penalties?.length || 0})
+                    </h4>
+                    {(empEnhancedHistoryModal.data?.penalties || []).length === 0 ? (
+                      <p className="text-xs text-slate-400 font-semibold">No daily penalties levied.</p>
+                    ) : (
+                      <table className="w-full text-xs border border-rose-100 rounded-xl overflow-hidden">
+                        <thead className="bg-rose-50 text-rose-800">
+                          <tr>
+                            <th className="py-2 px-2 text-left">Date</th>
+                            <th className="py-2 px-2 text-right">Outstanding</th>
+                            <th className="py-2 px-2 text-right">Penalty (10%)</th>
+                            <th className="py-2 px-2 text-left">Reason</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {empEnhancedHistoryModal.data.penalties.map((p) => (
+                            <tr key={p._id} className="border-t border-rose-100">
+                              <td className="py-2 px-2 font-extrabold text-rose-900">{p.penaltyDate}</td>
+                              <td className="py-2 px-2 text-right font-bold">{fmtINR(p.outstandingAmount)}</td>
+                              <td className="py-2 px-2 text-right font-extrabold text-rose-600">+{fmtINR(p.penaltyAmount)}</td>
+                              <td className="py-2 px-2 text-slate-600">{p.reason}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    )}
+                  </div>
+
+                  <div>
+                    <h4 className="text-xs font-extrabold text-slate-800 mb-2">
+                      Return Request History ({empEnhancedHistoryModal.data?.returnHistory?.length || 0})
+                    </h4>
+                    {(empEnhancedHistoryModal.data?.returnHistory || []).length === 0 ? (
+                      <p className="text-xs text-slate-400 font-semibold">No enhanced return requests submitted.</p>
+                    ) : (
+                      <table className="w-full text-xs border border-slate-200 rounded-xl overflow-hidden">
+                        <thead className="bg-slate-50 text-slate-600">
+                          <tr>
+                            <th className="py-2 px-2 text-left">Submitted</th>
+                            <th className="py-2 px-2 text-left">Accounts Received</th>
+                            <th className="py-2 px-2 text-left">Confirmed</th>
+                            <th className="py-2 px-2 text-right">Amount</th>
+                            <th className="py-2 px-2 text-left">Status</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {empEnhancedHistoryModal.data.returnHistory.map((r) => (
+                            <tr key={r._id} className="border-t border-slate-100">
+                              <td className="py-2 px-2">{fmtDate(r.submittedAt)}</td>
+                              <td className="py-2 px-2">{fmtDate(r.accountsReceivedAt)}</td>
+                              <td className="py-2 px-2">{fmtDate(r.processedAt)}</td>
+                              <td className="py-2 px-2 text-right font-extrabold">{fmtINR(r.requestedAmount)}</td>
+                              <td className="py-2 px-2 font-extrabold">{r.status}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    )}
+                  </div>
+                </>
               )}
             </div>
           </div>

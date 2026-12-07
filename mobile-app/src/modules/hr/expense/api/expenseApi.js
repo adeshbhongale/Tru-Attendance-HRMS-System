@@ -340,6 +340,23 @@ export const expenseApi = {
   decideEarlyPunchOut: (id, action, remarks) =>
     call(() => api.post(`/attendance/early-punchout-approvals/${id}/decide`, { action, remarks })),
 
+  /** Enhanced Petty Cash Return, Defer Approvals (Other Approvals) & Daily Penalty. */
+  getMyEnhancedPettyCash: () => call(() => api.get("/expense/petty-cash/enhanced")),
+  getReportingManagerDeferRequests: (status = "PENDING") =>
+    call(() => api.get("/expense/petty-cash/defer-requests/approvals", { params: { status } })),
+  approveEnhancedDeferRequest: (id, remarks = "") =>
+    call(() => api.post(`/expense/petty-cash/defer-requests/${id}/approve`, { remarks })),
+  rejectEnhancedDeferRequest: (id, remarks) =>
+    call(() => api.post(`/expense/petty-cash/defer-requests/${id}/reject`, { remarks })),
+
+  /** Company Petty Cash Enhancement 2-level approvals (1. Reporting Manager -> 2. Dept. VP -> Accounts Admin). */
+  getEnhancementApprovals: (status = "PENDING") =>
+    call(() => api.get("/expense/petty-cash/enhancement-approvals", { params: { status } })),
+  approveEnhancementStep: (id, remarks = "") =>
+    call(() => api.post(`/expense/petty-cash/enhancement-approvals/${id}/approve`, { remarks })),
+  rejectEnhancementStep: (id, remarks) =>
+    call(() => api.post(`/expense/petty-cash/enhancement-approvals/${id}/reject`, { remarks })),
+
 };
 
 export default expenseApi;

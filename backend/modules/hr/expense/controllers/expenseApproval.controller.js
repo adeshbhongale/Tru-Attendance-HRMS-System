@@ -6,6 +6,7 @@ const { computePayable, formatINR } = require('../services/claimRules');
 const { round2 } = require('../services/calculationEngine');
 const pettyCash = require('../services/pettyCashService');
 const { PettyCashWallet, PettyCashRequest, PettyCashReturnRequest } = require('../models/PettyCash');
+const { EnhancedPettyCashDeferRequest } = require('../models/EnhancedPettyCash');
 const Attendance = require('../../../../models/Attendance');
 const finance = require('../services/financeApprovalService');
 
@@ -212,7 +213,27 @@ exports.myApprovals = async (req, res) => {
       ...(companyId && companyId !== 'ALL' ? { companyId } : {}),
       'earlyPunchOutRequest.approver': uid,
     };
-    const [claims, pendingCount, isApprover, isFinanceHead, headRec, pettyCashAdvPendingCount, pettyCashRetPendingCount, earlyPunchOutPendingCount, isAdvanceProvider, hasAnyPcReq, hasAnyPcRetReq, hasAnyEpoReq] = await Promise.all([
+    const deferBase = {
+      ...(companyId && companyId !== 'ALL' ? { companyId } : {}),
+      reportingManagerId: uid,
+    };
+    const enhApprovalBase = {
+      ...(companyId && companyId !== 'ALL' ? { companyId } : {}),
+      providerType: { $ne: 'TEAM_LEAD' },
+      $or: [
+        { status: 'PENDING_RM_APPROVAL', 'rmApproval.approver': uid },
+        { status: 'PENDING_VP_APPROVAL', 'vpApproval.approver': uid },
+      ],
+    };
+    const enhApprovalAny = {
+      ...(companyId && companyId !== 'ALL' ? { companyId } : {}),
+      providerType: { $ne: 'TEAM_LEAD' },
+      $or: [
+        { 'rmApproval.approver': uid },
+        { 'vpApproval.approver': uid },
+      ],
+    };
+    const [claims, pendingCount, isApprover, isFinanceHead, headRec, pettyCashAdvPendingCount, pettyCashRetPendingCount, earlyPunchOutPendingCount, enhancedDeferPendingCount, enhancementApprovalPendingCount, isAdvanceProvider, hasAnyPcReq, hasAnyPcRetReq, hasAnyEpoReq, hasAnyDeferReq, hasAnyEnhApproval] = await Promise.all([
       ExpenseClaim.find(filter)
         .populate(POPULATE)
         .sort(decided ? { 'financeApproval.decidedAt': -1, 'managerApproval.decidedAt': -1, updatedAt: -1 } : { submittedAt: 1, createdAt: 1 })
@@ -225,12 +246,16 @@ exports.myApprovals = async (req, res) => {
       PettyCashRequest.countDocuments({ ...pcBase, status: 'PENDING' }),
       PettyCashReturnRequest.countDocuments({ ...pcRetBase, status: 'PENDING' }),
       Attendance.countDocuments({ ...epoBase, 'earlyPunchOutRequest.status': 'PENDING' }),
+      EnhancedPettyCashDeferRequest.countDocuments({ ...deferBase, status: 'PENDING' }),
+      PettyCashRequest.countDocuments(enhApprovalBase),
       PettyCashWallet.exists({ ...(companyId && companyId !== 'ALL' ? { companyId } : {}), employeeId: uid, isAdvanceProvider: true }),
       PettyCashRequest.exists(pcBase),
       PettyCashReturnRequest.exists(pcRetBase),
       Attendance.exists({ ...epoBase, 'earlyPunchOutRequest.status': { $in: ['PENDING', 'APPROVED', 'REJECTED'] } }),
+      EnhancedPettyCashDeferRequest.exists(deferBase),
+      PettyCashRequest.exists(enhApprovalAny),
     ]);
-    const pettyCashPendingCount = pettyCashAdvPendingCount + pettyCashRetPendingCount;
+    const pettyCashPendingCount = pettyCashAdvPendingCount + pettyCashRetPendingCount + enhancedDeferPendingCount + enhancementApprovalPendingCount;
     const data = claims.map((c) => {
       const needsSecond = Boolean(
         finance.needsFinanceApproval(c, { financeHead: headRec }) ||
@@ -258,8 +283,10 @@ exports.myApprovals = async (req, res) => {
       pettyCashPendingCount,
       pettyCashAdvancePendingCount: pettyCashAdvPendingCount,
       pettyCashReturnPendingCount: pettyCashRetPendingCount,
+      enhancedDeferPendingCount,
+      enhancementApprovalPendingCount,
       earlyPunchOutPendingCount,
-      isApprover: Boolean(isApprover || isFinanceHead || isAdvanceProvider || hasAnyPcReq || hasAnyPcRetReq || hasAnyEpoReq || totalPending > 0),
+      isApprover: Boolean(isApprover || isFinanceHead || isAdvanceProvider || hasAnyPcReq || hasAnyPcRetReq || hasAnyEpoReq || hasAnyDeferReq || hasAnyEnhApproval || totalPending > 0),
     });
   } catch (err) {
     res.status(err.status || 500).json({ success: false, message: err.message });

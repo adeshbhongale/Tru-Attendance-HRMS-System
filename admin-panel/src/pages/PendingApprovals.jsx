@@ -1663,17 +1663,19 @@ const PendingApprovals = () => {
       const isAccApproved =
         String(c.status || '').toUpperCase() === 'ACCOUNTS_APPROVED' ||
         String(c.paymentStatus || '').toUpperCase() === 'AWAITING_DISBURSEMENT';
+      const isDirectPay = c.permissions?.accountsApprovalRequired === false;
       return {
         _id: c._id,
         category: 'accounts',
         type: 'accounts_expense',
         isAccountsApproved: isAccApproved,
+        isDirectPay,
         title: `Expense Claim (${getResolvedClaimType(c).label}) • ₹${roundRupee(c.payableAmount || c.grandAllowed || c.grandRequested || 0)}`,
         applicant: c.submittedBy?.name || c.submittedByName || c.employeeClaims?.[0]?.employee?.name || 'Employee',
         empCode: c.claimNumber || 'EXP-CLAIM',
         companyName: resolveItemCompany(c),
         details: `${c.employeeCount || 1} Employee(s) • Req: ₹${c.grandRequested} • Allowed: ₹${c.grandAllowed}${c.fullPayment?.requested ? ' • ⚡ Full Payment Requested' : (c.managerApproval?.kind === 'OTHER_EXPENSE' ? ' • 👤 Manager Approval' : '')}`,
-        reason: c.trip?.purpose || c.purpose || (c.employeeClaims?.[0]?.items?.[0]?.description) || (isAccApproved ? 'Approved by Accounts • Ready for payment' : 'Pending Accounts approval'),
+        reason: c.trip?.purpose || c.purpose || (c.employeeClaims?.[0]?.items?.[0]?.description) || (isAccApproved ? 'Approved by Accounts • Ready for payment' : (isDirectPay ? 'Accounts Pending • Ready for payment' : 'Pending Accounts approval')),
         date: c.submittedAt || c.createdAt,
         expenseDate: c.claimDate || c.fromDate || c.submittedAt || c.createdAt,
         raw: c
@@ -2089,6 +2091,8 @@ const PendingApprovals = () => {
   const isApprovedPayableClaim = (item) =>
     item?.type === 'accounts_expense' &&
     (item.isAccountsApproved ||
+      item.isDirectPay ||
+      item.raw?.permissions?.canMarkPaid === true ||
       String(item.raw?.status || '').toUpperCase() === 'ACCOUNTS_APPROVED' ||
       String(item.raw?.paymentStatus || '').toUpperCase() === 'AWAITING_DISBURSEMENT');
 
@@ -2223,7 +2227,7 @@ const PendingApprovals = () => {
             </button>
           )}
 
-          {canViewExpenseTab && (
+          {canViewExpenseTab && (approvedPendingPaymentItems.length > 0 || !(allExpenseClaimItems.length > 0 && allExpenseClaimItems.every(i => i.isDirectPay || i.raw?.permissions?.accountsApprovalRequired === false))) && (
             <button
               onClick={() => setActiveTab('approved_claims')}
               className={`px-5 py-2.5 rounded-2xl font-bold text-xs transition-all flex items-center gap-2 whitespace-nowrap cursor-pointer ${activeTab === 'approved_claims' ? 'bg-teal-600 text-white shadow-lg shadow-teal-100' : 'bg-teal-50/70 text-teal-800 hover:bg-teal-100/80 border border-teal-200/60'}`}
@@ -2554,8 +2558,8 @@ const PendingApprovals = () => {
         </div>
       ) : (
         <div className="space-y-4">
-          {/* Bulk Pay Toolbar for Approved Claims */}
-          {selectableApprovedItems.length > 0 && (activeTab === 'approved_claims' || activeTab === 'all') && (
+          {/* Bulk Pay Toolbar for Payable Claims */}
+          {selectableApprovedItems.length > 0 && (activeTab === 'approved_claims' || activeTab === 'expense_claims' || activeTab === 'all') && (
             <div className="bg-emerald-50/80 border border-emerald-200/90 rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 shadow-xs">
               <div className="flex flex-wrap items-center gap-3">
                 <label className="inline-flex items-center gap-2.5 cursor-pointer select-none">
@@ -2568,7 +2572,9 @@ const PendingApprovals = () => {
                   <span className="text-xs font-extrabold text-emerald-950">
                     {allVisibleApprovedSelected
                       ? `Deselect All (${selectableApprovedItems.length})`
-                      : `Select All Approved (${selectableApprovedItems.length})`}
+                      : selectableApprovedItems.some((i) => i.isDirectPay || i.raw?.permissions?.accountsApprovalRequired === false)
+                        ? `Select All (${selectableApprovedItems.length})`
+                        : `Select All Approved (${selectableApprovedItems.length})`}
                   </span>
                 </label>
 
@@ -2651,7 +2657,9 @@ const PendingApprovals = () => {
                             : item.type === 'accounts_expense'
                               ? ((item.isAccountsApproved || String(item.raw?.status || '').toUpperCase() === 'ACCOUNTS_APPROVED')
                                 ? '✅ Approved • Payment Pending'
-                                : '⏳ Expense Claim • Pending')
+                                : (item.isDirectPay || item.raw?.permissions?.accountsApprovalRequired === false)
+                                  ? '⏳ Accounts Pending'
+                                  : '⏳ Expense Claim • Pending')
                               : '💰 Customer Visit Claim'}
                     </span>
                   </div>
@@ -2765,12 +2773,16 @@ const PendingApprovals = () => {
               ) : (
                 <div className="flex items-center gap-3 pt-2 border-t border-slate-100">
                   {(() => {
-                    const isExpensePaidStep =
+                    const isAccApprovedStep =
                       item.type === 'accounts_expense' &&
                       (item.isAccountsApproved ||
                         String(item.raw?.status || '').toUpperCase() === 'ACCOUNTS_APPROVED' ||
                         String(item.raw?.paymentStatus || '').toUpperCase() === 'AWAITING_DISBURSEMENT');
-                    const showRejectBtn = !isExpensePaidStep || isSuperAdmin;
+                    const isExpensePaidStep =
+                      isAccApprovedStep ||
+                      (item.type === 'accounts_expense' &&
+                        (item.isDirectPay || item.raw?.permissions?.accountsApprovalRequired === false));
+                    const showRejectBtn = !isAccApprovedStep || isSuperAdmin;
                     return (
                       <>
                         <button
@@ -2881,7 +2893,9 @@ const PendingApprovals = () => {
                           (detailItem.category === 'store' || detailItem.isMaterialRequest || detailItem.type?.startsWith('close_request') || detailItem.type === 'material') ? '📦 Material Movement Request' :
                             (detailItem.type === 'disburse_claim' || detailItem.raw?.paymentStatus === 'AWAITING_DISBURSEMENT' || detailItem.raw?.status === 'ACCOUNTS_APPROVED')
                               ? '⏳ Awaiting Disbursement'
-                              : '💰 Accounts & Expense Claim'}
+                              : (detailItem.isDirectPay || detailItem.raw?.permissions?.accountsApprovalRequired === false)
+                                ? '⏳ Accounts Pending'
+                                : '💰 Accounts & Expense Claim'}
                     </span>
                     <span className="text-xs text-slate-300 flex items-center gap-1.5 font-bold bg-white/10 px-3 py-1 rounded-full">
                       <Clock size={13} />
@@ -3562,12 +3576,16 @@ const PendingApprovals = () => {
                   ) : (
                     <div className="flex items-center gap-2 shrink-0">
                       {(() => {
-                        const isDetailPaidStep =
+                        const isDetailAccApproved =
                           detailItem.type === 'accounts_expense' &&
                           (detailItem.isAccountsApproved ||
                             String(detailItem.raw?.status || '').toUpperCase() === 'ACCOUNTS_APPROVED' ||
                             String(detailItem.raw?.paymentStatus || '').toUpperCase() === 'AWAITING_DISBURSEMENT');
-                        const showRejectBtn = !isDetailPaidStep || isSuperAdmin;
+                        const isDetailPaidStep =
+                          isDetailAccApproved ||
+                          (detailItem.type === 'accounts_expense' &&
+                            (detailItem.isDirectPay || detailItem.raw?.permissions?.accountsApprovalRequired === false));
+                        const showRejectBtn = !isDetailAccApproved || isSuperAdmin;
                         return (
                           <>
                             {showRejectBtn && (
@@ -3642,9 +3660,18 @@ const PendingApprovals = () => {
                             : selectedItem.type === 'accounts_expense' && actionType === 'approve'
                               ? 'Step 1: Approve Expense Claim'
                             : selectedItem.type === 'accounts_expense' && actionType === 'pay'
-                              ? (selectedItem.isBulkPay
-                                ? `Step 2: Mark ${selectedItem.bulkItems?.length || 0} Claim${(selectedItem.bulkItems?.length || 0) > 1 ? 's' : ''} as Paid`
-                                : 'Step 2: Mark Claim as Paid')
+                              ? (() => {
+                                const isDirect = Boolean(
+                                  selectedItem.isDirectPay
+                                  || selectedItem.raw?.permissions?.accountsApprovalRequired === false
+                                  || (selectedItem.isBulkPay && (selectedItem.bulkItems || []).length > 0 && (selectedItem.bulkItems || []).every((i) => i.isDirectPay || i.raw?.permissions?.accountsApprovalRequired === false))
+                                );
+                                if (selectedItem.isBulkPay) {
+                                  const cnt = selectedItem.bulkItems?.length || 0;
+                                  return `${isDirect ? '' : 'Step 2: '}Mark ${cnt} Claim${cnt > 1 ? 's' : ''} as Paid`;
+                                }
+                                return isDirect ? 'Mark Claim as Paid' : 'Step 2: Mark Claim as Paid';
+                              })()
                               : actionType === 'approve'
                                 ? 'Approve Request'
                                 : 'Reject Request'}
@@ -3919,7 +3946,11 @@ const PendingApprovals = () => {
                     <div className="flex items-center justify-between">
                       <div className="flex items-center gap-2 text-emerald-900 font-extrabold text-[11px] tracking-wider">
                         <CheckCircle2 size={14} className="text-emerald-600" />
-                        Step 2: Record Payment &amp; Mark as Paid
+                        {(selectedItem.isDirectPay
+                          || selectedItem.raw?.permissions?.accountsApprovalRequired === false
+                          || (selectedItem.isBulkPay && (selectedItem.bulkItems || []).length > 0 && (selectedItem.bulkItems || []).every((i) => i.isDirectPay || i.raw?.permissions?.accountsApprovalRequired === false)))
+                          ? 'Record Payment & Mark as Paid'
+                          : 'Step 2: Record Payment & Mark as Paid'}
                       </div>
                       <span className="px-2.5 py-0.5 rounded-lg bg-emerald-100 text-emerald-800 border border-emerald-200 text-[11px] font-extrabold">
                         {selectedItem.isBulkPay ? 'Total Payable' : 'Payable'}: ₹{roundRupee(selectedItem.raw?.payableAmount || selectedItem.raw?.grandAllowed || selectedItem.raw?.grandRequested || 0).toLocaleString('en-IN')}

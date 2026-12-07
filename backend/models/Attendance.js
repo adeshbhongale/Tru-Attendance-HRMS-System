@@ -71,6 +71,10 @@ const AttendanceSchema = new mongoose.Schema({
     type: Boolean,
     default: false,
   },
+  overrideLeave: {
+    type: Boolean,
+    default: false,
+  },
   halfDaySession: {
     type: String,
     enum: ['Session 1', 'Session 2', null],

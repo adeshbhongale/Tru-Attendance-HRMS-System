@@ -1377,10 +1377,14 @@ exports.getMonthlyView = async (req, res, next) => {
       if (status === 'Late' || status === 'Half Day') color = '#f59e0b';
 
       if (dailyStatus[day]) {
+        if (dailyStatus[day].isLeave && recordObj.overrideLeave && status !== 'Leave' && status !== 'Leave(Half)') {
+          summary.onLeave = Math.max(0, summary.onLeave - 1);
+        }
         dailyStatus[day] = {
           ...dailyStatus[day],
           status,
           color,
+          isLeave: recordObj.overrideLeave ? (status === 'Leave' || status === 'Leave(Half)') : dailyStatus[day].isLeave,
           isFuture: false,
           isBeforeJoining: false,
           punchIn: record.punchIn?.time,
@@ -1564,8 +1568,10 @@ exports.adminEditAttendance = async (req, res) => {
       attendance.isLate = status === 'Late';
       attendance.isHalfDay = status === 'Half Day' || status === 'Leave(Half)';
       attendance.isManualOverride = true;
+      attendance.overrideLeave = status !== 'Leave' && status !== 'Leave(Half)';
     } else if (status === '' || status === null) {
       attendance.isManualOverride = false;
+      attendance.overrideLeave = false;
       if (attendance.punchIn?.time) {
         const resolvedStatus = statsService.resolveStatus({ ...recordObj, isManualOverride: false, status: undefined }, user);
         attendance.status = resolvedStatus;

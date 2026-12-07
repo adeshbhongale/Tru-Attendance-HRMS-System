@@ -16,6 +16,12 @@ const {
 } = require('../models/PettyCash');
 const svc = require('../services/pettyCashService');
 const excelSvc = require('../services/pettyCashExcelService');
+const enhancedSvc = require('../services/enhancedPettyCashService');
+const {
+  EnhancedPettyCashCredit,
+  EnhancedPettyCashDeferRequest,
+  EnhancedPettyCashPenalty,
+} = require('../models/EnhancedPettyCash');
 const access = require('../services/expenseAccess');
 const claimNotifications = require('../services/claimNotifications');
 
@@ -62,6 +68,12 @@ function requireAccounts(req) {
   if (!access.isAccounts(req.user)) throw new PettyCashError(403, 'Only Accounts, Company Admin or Super Admin can manage petty cash.');
 }
 
+function requirePettyCashViewer(req) {
+  if (!access.isAccounts(req.user) && !access.isHR(req.user)) {
+    throw new PettyCashError(403, 'Only Accounts, HR Admin, Company Admin or Super Admin can view petty cash.');
+  }
+}
+
 function canReverseLedger(user) {
   if (!user) return false;
   if (access.isSuperAdmin(user)) return true;
@@ -76,6 +88,10 @@ function canReverseLedger(user) {
 
 function requireReverseAdmin(req) {
   if (!canReverseLedger(req.user)) throw new PettyCashError(403, 'Only Super Admin or Company Admin can reverse ledger transactions.');
+}
+
+function requireSuperOrCompanyAdmin(req) {
+  if (!canReverseLedger(req.user)) throw new PettyCashError(403, 'Only Super Admin or Company Admin can view or update petty cash rules.');
 }
 
 async function companyEmployee(companyId, employeeId) {
@@ -189,6 +205,9 @@ const requestOut = (r) => {
     debitTxnId: r.debitTxnId || null,
     creditTxnId: r.creditTxnId,
     remarks: r.remarks,
+    rmApproval: r.rmApproval || { status: 'NOT_REQUIRED' },
+    vpApproval: r.vpApproval || { status: 'NOT_REQUIRED' },
+    sameRmAndVp: !!r.sameRmAndVp,
     createdAt: r.createdAt,
     updatedAt: r.updatedAt,
   };
@@ -226,6 +245,9 @@ const returnRequestOut = (r) => {
     paymentReference: r.paymentReference,
     transactionId: r.transactionId,
     creditTxnId: r.creditTxnId || null,
+    enhancedCreditId: r.enhancedCreditId || null,
+    isEnhancedReturn: !!r.isEnhancedReturn,
+    accountsReceivedAt: r.accountsReceivedAt || r.createdAt || null,
     createdAt: r.createdAt,
     updatedAt: r.updatedAt,
   };
@@ -270,11 +292,12 @@ exports.myWallet = handle(async (req, res) => {
   await svc.ensureWallet(companyId, req.user._id);
   await svc.backfillCompanyBaseLimits(companyId).catch(() => {});
   const wallet = await PettyCashWallet.findOne({ companyId: oid(companyId), employeeId: oid(req.user._id) }).lean();
-  const [recent, pendingRequests, awaitingAcceptanceCount, availReturn] = await Promise.all([
+  const [recent, pendingRequests, awaitingAcceptanceCount, availReturn, enhancedSummary] = await Promise.all([
     PettyCashTransaction.find({ walletId: wallet._id }).sort({ createdAt: -1, _id: -1 }).limit(5).lean(),
     PettyCashRequest.countDocuments({ companyId, employeeId: req.user._id, status: 'PENDING' }),
     PettyCashRequest.countDocuments({ companyId, employeeId: req.user._id, status: 'AWAITING_EMPLOYEE_ACCEPTANCE' }),
     svc.getAvailableForReturn(companyId, req.user._id),
+    enhancedSvc.getEmployeeEnhancedSummary(companyId, req.user._id).catch(() => null),
   ]);
   res.json({
     success: true,
@@ -288,6 +311,17 @@ exports.myWallet = handle(async (req, res) => {
       reservedReturn: fromPaise(availReturn.reservedPaise),
       excessAboveBaseLimit: fromPaise(availReturn.excessPaise),
       availableForReturn: fromPaise(availReturn.availablePaise),
+      enhancedSummary: enhancedSummary
+        ? {
+          normalAllowablePettyCash: enhancedSummary.normalAllowablePettyCash,
+          enhancedReceived: enhancedSummary.enhancedReceived,
+          enhancedOutstanding: enhancedSummary.enhancedOutstanding,
+          enhancedReturned: enhancedSummary.enhancedReturned,
+          totalPenalty: enhancedSummary.totalPenalty,
+          requiresDecision: enhancedSummary.requiresDecision,
+          requiresDecisionCount: enhancedSummary.requiresDecisionCredits.length,
+        }
+        : null,
     },
   });
 });
@@ -382,11 +416,24 @@ exports.createRequest = handle(async (req, res) => {
   const open = await PettyCashRequest.countDocuments({
     companyId,
     employeeId: req.user._id,
-    status: { $in: ['PENDING', 'AWAITING_EMPLOYEE_ACCEPTANCE'] },
+    status: { $in: ['PENDING_RM_APPROVAL', 'PENDING_VP_APPROVAL', 'PENDING', 'AWAITING_EMPLOYEE_ACCEPTANCE'] },
   });
   if (open >= 3) throw new PettyCashError(409, 'You already have 3 open enhancement requests. Wait for them to be completed.');
 
   await svc.ensureWallet(companyId, req.user._id);
+
+  // Company enhancement requests require 2-level approval: 1. Reporting Manager -> 2. Departmental VP -> Accounts Admin
+  // (If Reporting Manager and Departmental VP are the same user, only ONE approval is shown.)
+  let approvalChain = {
+    initialStatus: 'PENDING',
+    sameRmAndVp: false,
+    rmApproval: { status: 'NOT_REQUIRED' },
+    vpApproval: { status: 'NOT_REQUIRED' },
+  };
+  if (rawProviderType === 'COMPANY') {
+    approvalChain = await svc.resolveCompanyEnhancementApprovalChain(req.user, companyId);
+  }
+
   const doc = await PettyCashRequest.create({
     companyId,
     employeeId: req.user._id,
@@ -395,6 +442,10 @@ exports.createRequest = handle(async (req, res) => {
     providerEmployeeName,
     requestedAmountPaise,
     reason,
+    status: approvalChain.initialStatus,
+    sameRmAndVp: approvalChain.sameRmAndVp,
+    rmApproval: approvalChain.rmApproval,
+    vpApproval: approvalChain.vpApproval,
   });
   await auditPetty(
     req,
@@ -402,12 +453,27 @@ exports.createRequest = handle(async (req, res) => {
     'PETTY_CASH_REQUESTED',
     rawProviderType === 'TEAM_LEAD'
       ? `Petty cash advance of ₹${fromPaise(requestedAmountPaise)} requested from Team Lead ${providerEmployeeName}.`
-      : `Petty cash top-up of ₹${fromPaise(requestedAmountPaise)} requested from Company.`,
-    { reason, providerType: rawProviderType, providerEmployeeId },
+      : `Petty cash top-up of ₹${fromPaise(requestedAmountPaise)} requested from Company (status: ${approvalChain.initialStatus}).`,
+    { reason, providerType: rawProviderType, providerEmployeeId, initialStatus: approvalChain.initialStatus, sameRmAndVp: approvalChain.sameRmAndVp },
     doc._id
   );
   if (rawProviderType === 'TEAM_LEAD') {
     await claimNotifications.notifyTeamLeadAdvanceRequested(req, doc.toObject(), req.user?.name);
+  } else if (approvalChain.initialStatus === 'PENDING_RM_APPROVAL') {
+    await claimNotifications.notifyCompanyEnhancementRmRequested({
+      companyId,
+      requestDoc: doc.toObject(),
+      employeeName: req.user?.name,
+      io: req.app?.get?.('io') || null,
+    });
+  } else if (approvalChain.initialStatus === 'PENDING_VP_APPROVAL') {
+    await claimNotifications.notifyCompanyEnhancementVpRequested({
+      companyId,
+      requestDoc: doc.toObject(),
+      employeeName: req.user?.name,
+      rmName: '',
+      io: req.app?.get?.('io') || null,
+    });
   }
   res.status(201).json({ success: true, data: requestOut(doc.toObject()) });
 });
@@ -422,7 +488,17 @@ exports.updateRequest = handle(async (req, res) => {
   if (String(existing.employeeId) !== String(req.user._id)) {
     throw new PettyCashError(403, 'You can only edit your own enhancement requests.');
   }
-  if (existing.status !== 'PENDING') {
+  if (existing.providerType === 'TEAM_LEAD') {
+    throw new PettyCashError(409, 'Team Lead petty cash advance requests cannot be edited once submitted. The Team Lead can accept or reject the request at any time.');
+  }
+  const canModifyInitial = (doc) => {
+    if (!doc) return false;
+    if (doc.status === 'PENDING_RM_APPROVAL') return true;
+    if (doc.status === 'PENDING_VP_APPROVAL' && (!doc.rmApproval || doc.rmApproval.status === 'NOT_REQUIRED')) return true;
+    if (doc.status === 'PENDING' && (!doc.rmApproval || doc.rmApproval.status === 'NOT_REQUIRED') && (!doc.vpApproval || doc.vpApproval.status === 'NOT_REQUIRED')) return true;
+    return false;
+  };
+  if (!canModifyInitial(existing)) {
     throw new PettyCashError(409, 'This enhancement request has already been reviewed and cannot be edited.');
   }
 
@@ -454,8 +530,26 @@ exports.updateRequest = handle(async (req, res) => {
     providerEmployeeName = tlUser.name || '';
   }
 
+  let nextApprovalFields = {};
+  if (rawProviderType === 'COMPANY') {
+    const chain = await svc.resolveCompanyEnhancementApprovalChain(req.user, companyId);
+    nextApprovalFields = {
+      status: chain.initialStatus,
+      sameRmAndVp: chain.sameRmAndVp,
+      rmApproval: chain.rmApproval,
+      vpApproval: chain.vpApproval,
+    };
+  } else {
+    nextApprovalFields = {
+      status: 'PENDING',
+      sameRmAndVp: false,
+      rmApproval: { status: 'NOT_REQUIRED' },
+      vpApproval: { status: 'NOT_REQUIRED' },
+    };
+  }
+
   const updated = await PettyCashRequest.findOneAndUpdate(
-    { _id: existing._id, companyId: oid(companyId), employeeId: oid(req.user._id), status: 'PENDING' },
+    { _id: existing._id, companyId: oid(companyId), employeeId: oid(req.user._id), status: existing.status },
     {
       $set: {
         providerType: rawProviderType,
@@ -463,6 +557,7 @@ exports.updateRequest = handle(async (req, res) => {
         providerEmployeeName,
         requestedAmountPaise,
         reason,
+        ...nextApprovalFields,
       },
     },
     { new: true }
@@ -509,7 +604,13 @@ exports.deleteRequest = handle(async (req, res) => {
   if (String(existing.employeeId) !== String(req.user._id)) {
     throw new PettyCashError(403, 'You can only delete your own enhancement requests.');
   }
-  if (existing.status !== 'PENDING') {
+  if (existing.providerType === 'TEAM_LEAD') {
+    throw new PettyCashError(409, 'Team Lead petty cash advance requests cannot be deleted once submitted. The Team Lead can accept or reject the request at any time.');
+  }
+  const canDeleteInitial = existing.status === 'PENDING_RM_APPROVAL'
+    || (existing.status === 'PENDING_VP_APPROVAL' && (!existing.rmApproval || existing.rmApproval.status === 'NOT_REQUIRED'))
+    || (existing.status === 'PENDING' && (!existing.rmApproval || existing.rmApproval.status === 'NOT_REQUIRED') && (!existing.vpApproval || existing.vpApproval.status === 'NOT_REQUIRED'));
+  if (!canDeleteInitial) {
     throw new PettyCashError(409, 'This enhancement request has already been reviewed and cannot be deleted.');
   }
 
@@ -517,7 +618,7 @@ exports.deleteRequest = handle(async (req, res) => {
     _id: existing._id,
     companyId: oid(companyId),
     employeeId: oid(req.user._id),
-    status: 'PENDING',
+    status: existing.status,
   }).lean();
   if (!deleted) {
     throw new PettyCashError(409, 'This enhancement request has already been reviewed and cannot be deleted.');
@@ -725,6 +826,12 @@ exports.createReturnRequest = handle(async (req, res) => {
     recipientEmployeeName = tlUser.name || '';
   }
 
+  const rawEnhancedCreditId = str(req.body?.enhancedCreditId, 40);
+  const enhancedCreditId = rawEnhancedCreditId ? (isOid(rawEnhancedCreditId) ? rawEnhancedCreditId : null) : null;
+  if (rawEnhancedCreditId && !enhancedCreditId) {
+    throw new PettyCashError(422, 'Invalid enhancedCreditId.');
+  }
+
   const doc = await svc.createReturnRequest({
     companyId,
     employeeId: req.user._id,
@@ -732,9 +839,12 @@ exports.createReturnRequest = handle(async (req, res) => {
     reason,
     remarks,
     attachments,
-    recipientType: rawRecipientType,
-    recipientEmployeeId,
-    recipientEmployeeName,
+    recipientType: enhancedCreditId ? 'COMPANY' : rawRecipientType,
+    recipientEmployeeId: enhancedCreditId ? null : recipientEmployeeId,
+    recipientEmployeeName: enhancedCreditId ? '' : recipientEmployeeName,
+    enhancedCreditId,
+    employeeName: req.user?.name || '',
+    io: req.app?.get?.('io') || null,
   });
   await auditPetty(
     req,
@@ -963,7 +1073,7 @@ exports.rejectTeamLeadReturnRequest = handle(async (req, res) => {
 
 /** GET /petty-cash/admin/summary */
 exports.adminSummary = handle(async (req, res) => {
-  requireAccounts(req);
+  requirePettyCashViewer(req);
   const companyId = companyOf(req);
   await svc.ensureCompanyWallets(companyId);
   const [agg] = await PettyCashWallet.aggregate([
@@ -1015,13 +1125,15 @@ exports.adminSummary = handle(async (req, res) => {
       pendingReturnRequests,
       pendingTeamLeadReturnRequests,
       canReverse: canReverseLedger(req.user),
+      canManage: access.isAccounts(req.user),
+      canConfigureRules: canReverseLedger(req.user),
     },
   });
 });
 
 /** GET /petty-cash/admin/wallets?search=&balance=negative|positive|zero&enabled=true|false&page=&limit= */
 exports.adminWallets = handle(async (req, res) => {
-  requireAccounts(req);
+  requirePettyCashViewer(req);
   const companyId = companyOf(req);
   await svc.ensureCompanyWallets(companyId);
   const { page, limit, skip } = pageOpts(req.query, 200);
@@ -1064,7 +1176,7 @@ exports.adminWallets = handle(async (req, res) => {
 
 /** GET /petty-cash/admin/wallets/:employeeId — wallet + its transactions (paginated, filterable). */
 exports.adminWalletDetail = handle(async (req, res) => {
-  requireAccounts(req);
+  requirePettyCashViewer(req);
   const companyId = companyOf(req);
   const employee = await companyEmployee(companyId, req.params.employeeId);
   const wallet = await svc.ensureWallet(companyId, employee._id);
@@ -1215,7 +1327,7 @@ exports.reverse = handle(async (req, res) => {
 
 /** GET /petty-cash/admin/transactions/:id */
 exports.transactionDetail = handle(async (req, res) => {
-  requireAccounts(req);
+  requirePettyCashViewer(req);
   const companyId = companyOf(req);
   if (!isOid(req.params.id)) throw new PettyCashError(404, 'Transaction not found.');
   const t = await PettyCashTransaction.findOne({ _id: req.params.id, companyId })
@@ -1226,20 +1338,36 @@ exports.transactionDetail = handle(async (req, res) => {
 
 /** GET /petty-cash/admin/requests?status=&providerType= */
 exports.adminRequests = handle(async (req, res) => {
-  requireAccounts(req);
+  requirePettyCashViewer(req);
   const companyId = companyOf(req);
+  const isSuperOrCoAdmin = canReverseLedger(req.user);
   const filter = { companyId };
   const status = str(req.query.status, 40).toUpperCase();
-  if (status && status !== 'ALL') {
-    if (!REQUEST_STATUSES.includes(status)) throw new PettyCashError(422, 'Invalid request status.');
-    filter.status = status;
-  }
   const providerType = str(req.query.providerType, 20).toUpperCase();
-  if (providerType && providerType !== 'ALL') {
-    if (!REQUEST_PROVIDER_TYPES.includes(providerType)) throw new PettyCashError(422, 'Invalid provider type.');
-    filter.providerType = providerType === 'COMPANY' ? { $in: ['COMPANY', null] } : providerType;
-  }
   const { page, limit, skip } = pageOpts(req.query);
+
+  if (!isSuperOrCoAdmin) {
+    // Accounts Admin & HR Admin only see Company requests that have reached Accounts (never AWAITING RM, AWAITING DEPT. VP, or TEAM_LEAD requests).
+    if (providerType === 'TEAM_LEAD' || ['PENDING_RM_APPROVAL', 'PENDING_VP_APPROVAL', 'AWAITING_EMPLOYEE_ACCEPTANCE'].includes(status)) {
+      return res.json({ success: true, data: [], pagination: { page, limit, total: 0, pages: 0 } });
+    }
+    filter.providerType = { $in: ['COMPANY', null] };
+    if (status && status !== 'ALL') {
+      if (!REQUEST_STATUSES.includes(status)) throw new PettyCashError(422, 'Invalid request status.');
+      filter.status = status;
+    } else {
+      filter.status = { $nin: ['PENDING_RM_APPROVAL', 'PENDING_VP_APPROVAL', 'AWAITING_EMPLOYEE_ACCEPTANCE'] };
+    }
+  } else {
+    if (status && status !== 'ALL') {
+      if (!REQUEST_STATUSES.includes(status)) throw new PettyCashError(422, 'Invalid request status.');
+      filter.status = status;
+    }
+    if (providerType && providerType !== 'ALL') {
+      if (!REQUEST_PROVIDER_TYPES.includes(providerType)) throw new PettyCashError(422, 'Invalid provider type.');
+      filter.providerType = providerType === 'COMPANY' ? { $in: ['COMPANY', null] } : providerType;
+    }
+  }
   const [rows, total] = await Promise.all([
     PettyCashRequest.find(filter)
       .populate('employeeId', 'name employeeIdCode department designation')
@@ -1281,6 +1409,12 @@ exports.approveRequest = handle(async (req, res) => {
   const approvedAmountPaise = req.body?.approvedAmount !== undefined && req.body?.approvedAmount !== ''
     ? parseAmount(req.body.approvedAmount, 'Approved amount')
     : existing.requestedAmountPaise;
+  if (existing.status === 'PENDING_RM_APPROVAL') {
+    throw new PettyCashError(409, 'This enhancement request is awaiting Reporting Manager approval.');
+  }
+  if (existing.status === 'PENDING_VP_APPROVAL') {
+    throw new PettyCashError(409, 'This enhancement request is awaiting Departmental VP approval.');
+  }
   const remarks = str(req.body?.remarks, 500);
   const credit = await svc.fulfilRequest({
     companyId, requestId: existing._id, approvedAmountPaise, remarks,
@@ -1300,6 +1434,12 @@ exports.rejectRequest = handle(async (req, res) => {
   if (!existing) throw new PettyCashError(404, 'Request not found.');
   if (existing.providerType === 'TEAM_LEAD') {
     throw new PettyCashError(409, 'Team Lead advance requests are handled by the assigned Team Lead, not Accounts Admin.');
+  }
+  if (existing.status === 'PENDING_RM_APPROVAL') {
+    throw new PettyCashError(409, 'This enhancement request is awaiting Reporting Manager approval.');
+  }
+  if (existing.status === 'PENDING_VP_APPROVAL') {
+    throw new PettyCashError(409, 'This enhancement request is awaiting Departmental VP approval.');
   }
   const remarks = str(req.body?.remarks, 500);
   if (remarks.length < 3) throw new PettyCashError(422, 'Please give a reason for rejecting the request.');
@@ -1327,7 +1467,7 @@ exports.fulfilRequest = handle(async (req, res) => {
 
 /** GET /petty-cash/admin/return-requests?status=&recipientType= */
 exports.adminReturnRequests = handle(async (req, res) => {
-  requireAccounts(req);
+  requirePettyCashViewer(req);
   const companyId = companyOf(req);
   const filter = { companyId };
   const status = str(req.query.status, 20).toUpperCase();
@@ -1373,7 +1513,7 @@ exports.adminReturnRequests = handle(async (req, res) => {
 
 /** GET /petty-cash/admin/return-requests/:id */
 exports.adminReturnRequestDetail = handle(async (req, res) => {
-  requireAccounts(req);
+  requirePettyCashViewer(req);
   const companyId = companyOf(req);
   if (!isOid(req.params.id)) throw new PettyCashError(404, 'Return request not found.');
   const r = await PettyCashReturnRequest.findOne({ _id: req.params.id, companyId })
@@ -1452,7 +1592,7 @@ exports.rejectReturnRequest = handle(async (req, res) => {
 });
 
 async function reportQuery(req) {
-  requireAccounts(req);
+  requirePettyCashViewer(req);
   const companyId = companyOf(req);
   const base = { companyId: oid(companyId) };
   if (req.query.employeeId) {
@@ -1562,7 +1702,7 @@ async function queryFilteredAdminWallets(companyId, query = {}) {
 
 /** GET /petty-cash/admin/wallets/export-excel — Petty Cash Dashboard Excel (without Allocations & Returns columns). */
 exports.exportDashboardExcel = handle(async (req, res) => {
-  requireAccounts(req);
+  requirePettyCashViewer(req);
   const companyId = companyOf(req);
   await svc.ensureCompanyWallets(companyId);
 
@@ -1602,7 +1742,7 @@ exports.exportDashboardExcel = handle(async (req, res) => {
  * (Sr No, Customer, From, To, No of Days, Claim date, Within, Claim amt, Rejection, Approved, Paid Amt, Diff, Pmt Date, Balance).
  */
 exports.exportEmployeeLedgersExcel = handle(async (req, res) => {
-  requireAccounts(req);
+  requirePettyCashViewer(req);
   const companyId = companyOf(req);
   await svc.ensureCompanyWallets(companyId);
 
@@ -1691,6 +1831,384 @@ exports.exportEmployeeLedgersExcel = handle(async (req, res) => {
   res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
   res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
   res.send(Buffer.from(buffer));
+});
+
+// ═══ Enhanced Petty Cash Return, Defer Approvals & Daily Penalty ════════════
+
+/** GET /petty-cash/enhanced — Employee's enhanced petty cash summary, credits, deadlines, penalties & return history. */
+exports.myEnhancedSummary = handle(async (req, res) => {
+  const companyId = companyOf(req);
+  const data = await enhancedSvc.getEmployeeEnhancedSummary(companyId, req.user._id);
+  res.json({ success: true, data });
+});
+
+/** GET /petty-cash/defer-requests/approvals?status=PENDING|DECIDED — Reporting Manager queue (Other Approvals). */
+exports.reportingManagerDeferRequests = handle(async (req, res) => {
+  const companyId = companyOf(req);
+  const decided = str(req.query.status || 'PENDING', 20).toUpperCase() === 'DECIDED';
+  const base = {
+    companyId: oid(companyId),
+    reportingManagerId: oid(req.user._id),
+  };
+  const filter = decided
+    ? { ...base, status: { $in: ['APPROVED', 'REJECTED'] } }
+    : { ...base, status: 'PENDING' };
+
+  const [rows, pendingCount] = await Promise.all([
+    EnhancedPettyCashDeferRequest.find(filter)
+      .populate('employeeId', 'name employeeIdCode department designation')
+      .populate('reportingManagerId', 'name employeeIdCode')
+      .sort(decided ? { decidedAt: -1, updatedAt: -1 } : { createdAt: 1 })
+      .limit(decided ? 100 : 200)
+      .lean(),
+    EnhancedPettyCashDeferRequest.countDocuments({ ...base, status: 'PENDING' }),
+  ]);
+
+  res.json({
+    success: true,
+    data: rows.map(enhancedSvc.serializeDeferRequest),
+    pendingCount,
+  });
+});
+
+/** POST /petty-cash/defer-requests/:id/approve { remarks? } — Reporting Manager approves Defer request. */
+exports.approveDeferRequest = handle(async (req, res) => {
+  const companyId = companyOf(req);
+  if (!isOid(req.params.id)) throw new PettyCashError(404, 'Defer request not found.');
+  const remarks = str(req.body?.remarks || req.body?.reason, 500);
+  const result = await enhancedSvc.decideDeferRequest({
+    companyId,
+    deferRequestId: req.params.id,
+    approverUser: req.user,
+    action: 'APPROVE',
+    remarks,
+    req,
+  });
+  res.json({
+    success: true,
+    data: enhancedSvc.serializeDeferRequest(result.deferRequest),
+    credit: enhancedSvc.serializeCredit(result.credit),
+  });
+});
+
+/** POST /petty-cash/defer-requests/:id/reject { remarks } — Reporting Manager rejects Defer request (starts 2-day deadline). */
+exports.rejectDeferRequest = handle(async (req, res) => {
+  const companyId = companyOf(req);
+  if (!isOid(req.params.id)) throw new PettyCashError(404, 'Defer request not found.');
+  const remarks = str(req.body?.remarks || req.body?.reason, 500);
+  const result = await enhancedSvc.decideDeferRequest({
+    companyId,
+    deferRequestId: req.params.id,
+    approverUser: req.user,
+    action: 'REJECT',
+    remarks,
+    req,
+  });
+  res.json({
+    success: true,
+    data: enhancedSvc.serializeDeferRequest(result.deferRequest),
+    credit: enhancedSvc.serializeCredit(result.credit),
+  });
+});
+
+/** GET /petty-cash/admin/enhanced?status=&search= — Accounts Admin Enhanced Petty Cash & Penalty dashboard. */
+exports.adminEnhancedOverview = handle(async (req, res) => {
+  requirePettyCashViewer(req);
+  const companyId = companyOf(req);
+  const cid = oid(companyId);
+  const statusFilter = str(req.query.status || 'ALL', 40).toUpperCase();
+  const search = str(req.query.search, 80).toLowerCase();
+
+  const [allCredits, approvedDefers, pendingReturns] = await Promise.all([
+    EnhancedPettyCashCredit.find({ companyId: cid, sourceType: 'COMPANY_REQUEST', status: { $ne: 'REVERSED' } })
+      .populate('employeeId', 'name employeeIdCode department designation')
+      .populate('activeReturnRequestId')
+      .populate('activeDeferRequestId')
+      .sort({ creditedAt: -1 })
+      .lean(),
+    EnhancedPettyCashDeferRequest.find({ companyId: cid, status: 'APPROVED' })
+      .populate('employeeId', 'name employeeIdCode department designation')
+      .populate('reportingManagerId', 'name employeeIdCode')
+      .sort({ decidedAt: -1 })
+      .limit(200)
+      .lean(),
+    PettyCashReturnRequest.find({ companyId: cid, isEnhancedReturn: true, status: 'PENDING', transactionId: null })
+      .populate('employeeId', 'name employeeIdCode department designation')
+      .populate('enhancedCreditId')
+      .sort({ createdAt: 1 })
+      .lean(),
+  ]);
+
+  const now = Date.now();
+  let totalEnhancedReceivedPaise = 0;
+  let totalEnhancedOutstandingPaise = 0;
+  let totalEnhancedReturnedPaise = 0;
+  let totalPenaltyPaise = 0;
+  let outstandingCount = 0;
+  let deferredCount = 0;
+  let pendingReturnCount = 0;
+  let overdueCount = 0;
+  let returnedCount = 0;
+
+  const walletMap = new Map(
+    (await PettyCashWallet.find({ companyId: cid, employeeId: { $in: allCredits.map((c) => c.employeeId?._id).filter(Boolean) } }).lean())
+      .map((w) => [String(w.employeeId), w])
+  );
+
+  const enriched = allCredits.map((c) => {
+    totalEnhancedReceivedPaise += c.creditedAmountPaise || 0;
+    totalEnhancedOutstandingPaise += c.outstandingAmountPaise || 0;
+    totalEnhancedReturnedPaise += c.returnedAmountPaise || 0;
+    totalPenaltyPaise += c.totalPenaltyPaise || 0;
+    const isOverdue = c.status === 'RETURN_DUE' && c.returnDeadlineAt && new Date(c.returnDeadlineAt).getTime() < now;
+    if (c.status === 'RETURNED') returnedCount++;
+    else outstandingCount++;
+    if (c.status === 'DEFERRED' || c.status === 'DEFER_PENDING_RM') deferredCount++;
+    if (c.status === 'RETURN_REQUEST_PENDING_ACCOUNTS') pendingReturnCount++;
+    if (isOverdue) overdueCount++;
+
+    const w = walletMap.get(String(c.employeeId?._id));
+    return {
+      ...enhancedSvc.serializeCredit(c),
+      isOverdue,
+      walletBaseLimit: w ? fromPaise(w.baseLimitPaise) : 0,
+      walletBalance: w ? fromPaise(w.balancePaise) : 0,
+      activeReturnRequest: c.activeReturnRequestId && typeof c.activeReturnRequestId === 'object' && c.activeReturnRequestId._id
+        ? returnRequestOut(c.activeReturnRequestId)
+        : null,
+      activeDeferRequest: c.activeDeferRequestId && typeof c.activeDeferRequestId === 'object' && c.activeDeferRequestId._id
+        ? enhancedSvc.serializeDeferRequest(c.activeDeferRequestId)
+        : null,
+    };
+  });
+
+  const filtered = enriched.filter((c) => {
+    if (statusFilter === 'OUTSTANDING' && c.status === 'RETURNED') return false;
+    else if (statusFilter === 'OVERDUE' && !c.isOverdue) return false;
+    else if (statusFilter === 'DEFERRED' && c.status !== 'DEFERRED' && c.status !== 'DEFER_PENDING_RM') return false;
+    else if (statusFilter === 'PENDING_RETURN' && c.status !== 'RETURN_REQUEST_PENDING_ACCOUNTS') return false;
+    else if (statusFilter === 'RETURNED' && c.status !== 'RETURNED') return false;
+    else if (
+      statusFilter !== 'ALL' &&
+      !['OUTSTANDING', 'OVERDUE', 'DEFERRED', 'PENDING_RETURN', 'RETURNED'].includes(statusFilter) &&
+      c.status !== statusFilter
+    ) {
+      return false;
+    }
+    if (search) {
+      const hay = `${c.employee?.name || ''} ${c.employee?.employeeIdCode || ''} ${c.employee?.department || ''}`.toLowerCase();
+      if (!hay.includes(search)) return false;
+    }
+    return true;
+  });
+
+  res.json({
+    success: true,
+    summary: {
+      totalEnhancedReceived: fromPaise(totalEnhancedReceivedPaise),
+      totalEnhancedOutstanding: fromPaise(totalEnhancedOutstandingPaise),
+      totalEnhancedReturned: fromPaise(totalEnhancedReturnedPaise),
+      totalPenalty: fromPaise(totalPenaltyPaise),
+      totalCount: allCredits.length,
+      outstandingCount,
+      deferredCount,
+      pendingReturnCount,
+      overdueCount,
+      returnedCount,
+      approvedDeferCount: approvedDefers.length,
+    },
+    credits: filtered,
+    approvedDefers: approvedDefers.map(enhancedSvc.serializeDeferRequest),
+    pendingReturns: pendingReturns.map((r) => ({
+      ...returnRequestOut(r),
+      employee: r.employeeId,
+      enhancedCredit: r.enhancedCreditId && typeof r.enhancedCreditId === 'object' ? enhancedSvc.serializeCredit(r.enhancedCreditId) : null,
+    })),
+  });
+});
+
+/** GET /petty-cash/admin/enhanced/:employeeId/history — Employee-wise return, defer & penalty history for Accounts Admin. */
+exports.adminEmployeeEnhancedHistory = handle(async (req, res) => {
+  requirePettyCashViewer(req);
+  const companyId = companyOf(req);
+  const employee = await companyEmployee(companyId, req.params.employeeId);
+  const data = await enhancedSvc.getEmployeeEnhancedSummary(companyId, employee._id);
+  res.json({ success: true, employee, data });
+});
+
+/** POST /petty-cash/admin/enhanced/:creditId/confirm-return { remarks, reference? } — Confirm receipt of enhanced petty cash return. */
+exports.adminConfirmEnhancedReturn = handle(async (req, res) => {
+  requireAccounts(req);
+  const companyId = companyOf(req);
+  if (!isOid(req.params.creditId)) throw new PettyCashError(404, 'Enhanced petty cash record not found.');
+  const remarks = str(req.body?.remarks || req.body?.reviewRemarks, 500);
+  const reference = str(req.body?.reference, 100);
+  const result = await svc.confirmEnhancedReturn({
+    companyId,
+    enhancedCreditId: req.params.creditId,
+    remarks,
+    reference,
+    req,
+  });
+  await auditPetty(
+    req,
+    companyId,
+    'ENHANCED_PETTY_CASH_RETURN_CONFIRMED',
+    `Enhanced petty cash return confirmed: ₹${fromPaise(result.txn?.amountPaise || 0)} deducted from Balance (Base Limit unchanged).`,
+    { remarks, reference, txnId: result.txn?._id, enhancedCreditId: req.params.creditId },
+    req.params.creditId
+  );
+  res.json({
+    success: true,
+    data: result.enhancedCredit ? enhancedSvc.serializeCredit(result.enhancedCredit) : null,
+    transaction: result.txn ? txnOut(result.txn) : null,
+  });
+});
+
+/** POST /petty-cash/admin/enhanced/run-penalties — Run idempotent daily penalty cycle for this company. */
+exports.adminRunPenalties = handle(async (req, res) => {
+  requireAccounts(req);
+  const companyId = companyOf(req);
+  const summary = await enhancedSvc.runDailyPenaltyCycle({
+    now: new Date(),
+    companyId,
+    io: req.app?.get?.('io') || null,
+  });
+  res.json({ success: true, data: summary });
+});
+
+// ═══ Company Enhancement 2-Level Approvals (1. Reporting Manager -> 2. Dept. VP) ═══
+
+/** GET /petty-cash/enhancement-approvals?status=PENDING|DECIDED — Mobile Other Approvals queue for RM & Dept. VP. */
+exports.enhancementApprovals = handle(async (req, res) => {
+  const companyId = companyOf(req);
+  const cid = oid(companyId);
+  const uid = oid(req.user._id);
+  const decided = str(req.query.status || 'PENDING', 20).toUpperCase() === 'DECIDED';
+
+  const pendingFilter = {
+    companyId: cid,
+    providerType: { $ne: 'TEAM_LEAD' },
+    $or: [
+      { status: 'PENDING_RM_APPROVAL', 'rmApproval.approver': uid },
+      { status: 'PENDING_VP_APPROVAL', 'vpApproval.approver': uid },
+    ],
+  };
+
+  const filter = decided
+    ? {
+        companyId: cid,
+        providerType: { $ne: 'TEAM_LEAD' },
+        $or: [
+          { 'rmApproval.decidedBy': uid, 'rmApproval.status': { $in: ['APPROVED', 'REJECTED'] } },
+          { 'vpApproval.decidedBy': uid, 'vpApproval.status': { $in: ['APPROVED', 'REJECTED'] } },
+        ],
+      }
+    : pendingFilter;
+
+  const [rows, pendingCount] = await Promise.all([
+    PettyCashRequest.find(filter)
+      .populate('employeeId', 'name employeeIdCode department designation')
+      .sort(decided ? { updatedAt: -1 } : { createdAt: 1 })
+      .limit(decided ? 100 : 200)
+      .lean(),
+    PettyCashRequest.countDocuments(pendingFilter),
+  ]);
+
+  res.json({
+    success: true,
+    data: rows.map((r) => {
+      const myApprovalStage = r.sameRmAndVp
+        ? 'RM_AND_VP'
+        : (r.status === 'PENDING_VP_APPROVAL' || (decided && String(r.vpApproval?.decidedBy) === String(uid))
+          ? 'VP'
+          : 'RM');
+      return {
+        ...requestOut(r),
+        employee: r.employeeId,
+        myApprovalStage,
+      };
+    }),
+    pendingCount,
+  });
+});
+
+/** POST /petty-cash/enhancement-approvals/:id/approve { remarks? } */
+exports.approveEnhancementStep = handle(async (req, res) => {
+  const companyId = companyOf(req);
+  if (!isOid(req.params.id)) throw new PettyCashError(404, 'Enhancement request not found.');
+  const remarks = str(req.body?.remarks || req.body?.reason, 500);
+  const result = await svc.decideEnhancementApproval({
+    companyId,
+    requestId: req.params.id,
+    approverUser: req.user,
+    action: 'APPROVE',
+    remarks,
+    req,
+  });
+  await auditPetty(
+    req,
+    companyId,
+    result.stage === 'RM' ? 'PETTY_CASH_ENHANCEMENT_RM_APPROVED' : 'PETTY_CASH_ENHANCEMENT_VP_APPROVED',
+    `Enhancement request approved at ${result.request.sameRmAndVp ? 'Reporting Manager & Dept. VP' : (result.stage === 'RM' ? 'Reporting Manager' : 'Dept. VP')} stage -> ${result.nextStatus}.`,
+    { stage: result.stage, nextStatus: result.nextStatus, sameRmAndVp: !!result.request.sameRmAndVp, remarks },
+    req.params.id
+  );
+  res.json({ success: true, data: requestOut(result.request), stage: result.stage, nextStatus: result.nextStatus });
+});
+
+/** POST /petty-cash/enhancement-approvals/:id/reject { remarks } */
+exports.rejectEnhancementStep = handle(async (req, res) => {
+  const companyId = companyOf(req);
+  if (!isOid(req.params.id)) throw new PettyCashError(404, 'Enhancement request not found.');
+  const remarks = str(req.body?.remarks || req.body?.reason, 500);
+  const result = await svc.decideEnhancementApproval({
+    companyId,
+    requestId: req.params.id,
+    approverUser: req.user,
+    action: 'REJECT',
+    remarks,
+    req,
+  });
+  await auditPetty(
+    req,
+    companyId,
+    result.stage === 'RM' ? 'PETTY_CASH_ENHANCEMENT_RM_REJECTED' : 'PETTY_CASH_ENHANCEMENT_VP_REJECTED',
+    `Enhancement request rejected at ${result.stage === 'RM' ? 'Reporting Manager' : 'Dept. VP'} stage: ${remarks}`,
+    { stage: result.stage, remarks },
+    req.params.id
+  );
+  res.json({ success: true, data: requestOut(result.request), stage: result.stage, nextStatus: result.nextStatus });
+});
+
+/** GET /petty-cash/admin/settings — Dynamic approval toggles, daily penalty %, and concession grace days (Super Admin & Company Admin only). */
+exports.getPettyCashSettings = handle(async (req, res) => {
+  requireSuperOrCompanyAdmin(req);
+  const companyId = companyOf(req);
+  const data = await svc.getPettyCashConfig(companyId);
+  res.json({ success: true, data });
+});
+
+/** PUT /petty-cash/admin/settings — Update dynamic Petty Cash rules (Super Admin & Company Admin only). */
+exports.updatePettyCashSettings = handle(async (req, res) => {
+  requireSuperOrCompanyAdmin(req);
+  const companyId = companyOf(req);
+  const data = await svc.updatePettyCashConfig({
+    companyId,
+    requireRmApproval: req.body?.requireRmApproval,
+    requireVpApproval: req.body?.requireVpApproval,
+    penaltyRatePercent: req.body?.penaltyRatePercent,
+    gracePeriodDays: req.body?.gracePeriodDays,
+    req,
+  });
+  await auditPetty(
+    req,
+    companyId,
+    'PETTY_CASH_SETTINGS_UPDATED',
+    `Petty cash rules updated: RM Approval=${data.requireRmApproval ? 'ON' : 'OFF'}, Dept. VP Approval=${data.requireVpApproval ? 'ON' : 'OFF'}, Daily Penalty=${data.penaltyRatePercent}%, Concession=${data.gracePeriodDays} day(s).`,
+    data
+  );
+  res.json({ success: true, data });
 });
 
 exports._internal = { parseAmount, ledgerFilter, txnOut, walletOut, returnRequestOut };

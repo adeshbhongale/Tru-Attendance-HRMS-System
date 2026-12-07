@@ -131,8 +131,19 @@ const ExpensePolicySchema = new mongoose.Schema({
     deadlineOverrideAllowed: { type: Boolean, default: true },
     // Super Admin switch to turn employee claim applications ON or OFF
     claimsEnabled: { type: Boolean, default: true },
+    // Super Admin switch: when false, skips Accounts Admin Step 1 approval (VP/CFO middle approvals still apply)
+    accountsApprovalRequired: { type: Boolean, default: true },
     // Max past days allowed for Normal claim date (default 2 = today + previous 2 days; null = no limit)
     normalClaimMaxPastDays: { type: Number, default: 2, min: 0, max: 365 },
+    // Levels exempt from Normal claim max past-days limit (undefined = default VP/CEO/BOD; array = explicit Super Admin selection)
+    normalClaimPastDaysExemptLevels: {
+      type: [{
+        levelId: { type: mongoose.Schema.Types.ObjectId, ref: 'Level', default: null },
+        name: { type: String, default: '', trim: true },
+        levelNumber: { type: Number, default: null },
+      }],
+      default: undefined,
+    },
   },
 
   // Bills / receipt proof rules

@@ -423,6 +423,7 @@ const formatDateYYYYMMDD = (d) => {
 const STATUS_STYLE = {
   PENDING: { label: 'Pending', cls: 'bg-amber-50 text-amber-800 border-amber-200' },
   PENDING_APPROVAL: { label: 'Pending', cls: 'bg-amber-50 text-amber-800 border-amber-200' },
+  ACCOUNTS_PENDING: { label: 'Accounts Pending', cls: 'bg-amber-50 text-amber-800 border-amber-200' },
   ACCOUNTS_APPROVED: { label: 'Approved • Payment Pending', cls: 'bg-teal-50 text-teal-700 border-teal-200' },
   APPROVED: { label: 'Approved • Payment Pending', cls: 'bg-teal-50 text-teal-700 border-teal-200' },
   PAID: { label: 'Paid', cls: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
@@ -1241,7 +1242,9 @@ const ExpenseReportPage = ({ embedded = false, initialFilters = {} }) => {
                       claim.isAccountsApproved) &&
                     claim.status === 'PENDING'
                       ? 'ACCOUNTS_APPROVED'
-                      : claim.status;
+                      : (claim.status === 'PENDING' && claim.permissions?.accountsApprovalRequired === false
+                        ? 'ACCOUNTS_PENDING'
+                        : claim.status);
                   const st = STATUS_STYLE[statusKey] || STATUS_STYLE.PENDING;
                   const extraEmps = Math.max(0, Number(claim.employeeCount || 1) - 1);
                   return (

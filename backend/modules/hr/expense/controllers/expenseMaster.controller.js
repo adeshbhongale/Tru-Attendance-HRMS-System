@@ -14,7 +14,7 @@ const { ensureExpenseMasters, ensureEntitlementIndexes } = require('../services/
 const { getActivePolicy, resolveCityClass, getExpenseTypes } = require('../services/policyEngine');
 
 const access = require('../services/expenseAccess');
-const { parseRelativeStayPercent, resolvePolicyConfig } = require('../services/claimRules');
+const { parseRelativeStayPercent, resolvePolicyConfig, isDefaultPastDaysExemptLevelName } = require('../services/claimRules');
 
 // Trusted company: tenant middleware value (only global users may pick another company).
 const resolveTenantCompanyId = async (req) => {
@@ -467,20 +467,49 @@ exports.getActivePolicy = async (req, res) => {
 
 /**
  * GET /api/expense/claim-control
- * Returns Super Admin claim application toggle (ON/OFF) and Normal Claim max past days limit.
+ * Returns Super Admin claim application toggle (ON/OFF), Accounts approval toggle,
+ * Normal Claim max past days limit, and exempt levels.
  */
 exports.getClaimControl = async (req, res) => {
   try {
     const companyId = await resolveTenantCompanyId(req);
     if (!companyId) return res.status(400).json({ success: false, message: 'Company context missing.' });
-    const policy = (await getActivePolicy(companyId)) || (await ensureExpenseMasters(companyId));
+    const [policy, rawLevels] = await Promise.all([
+      getActivePolicy(companyId).then((p) => p || ensureExpenseMasters(companyId)),
+      Level.find({ $or: [{ companyId }, { company: companyId }], status: { $ne: 'inactive' } })
+        .select('_id name levelNumber category')
+        .sort({ levelNumber: 1 })
+        .lean()
+        .catch(() => []),
+    ]);
     const resolved = resolvePolicyConfig(policy).claimRules;
+    const availableLevels = (rawLevels || []).map((l) => ({
+      _id: String(l._id),
+      levelId: String(l._id),
+      name: String(l.name || '').trim(),
+      levelNumber: l.levelNumber ?? null,
+      category: l.category || '',
+    }));
+
+    let exemptLevels;
+    if (Array.isArray(resolved.normalClaimPastDaysExemptLevels)) {
+      exemptLevels = resolved.normalClaimPastDaysExemptLevels;
+    } else {
+      // Default before explicit save: pre-select VP, CEO, BOD levels from this company
+      exemptLevels = availableLevels
+        .filter((l) => isDefaultPastDaysExemptLevelName(l.name))
+        .map((l) => ({ levelId: l._id, name: l.name, levelNumber: l.levelNumber }));
+    }
+
     res.json({
       success: true,
       companyId: String(companyId),
       data: {
         claimsEnabled: resolved.claimsEnabled !== false,
+        accountsApprovalRequired: resolved.accountsApprovalRequired !== false,
         normalClaimMaxPastDays: resolved.normalClaimMaxPastDays,
+        normalClaimPastDaysExemptLevels: exemptLevels,
+        availableLevels,
       },
     });
   } catch (err) {
@@ -490,7 +519,7 @@ exports.getClaimControl = async (req, res) => {
 
 /**
  * PUT /api/expense/claim-control (Super Admin ONLY)
- * Body: { claimsEnabled?: boolean, normalClaimMaxPastDays?: number | null | '' }
+ * Body: { claimsEnabled?: boolean, accountsApprovalRequired?: boolean, normalClaimMaxPastDays?: number | null | '', normalClaimPastDaysExemptLevels?: Array }
  */
 exports.updateClaimControl = async (req, res) => {
   try {
@@ -501,20 +530,47 @@ exports.updateClaimControl = async (req, res) => {
     if (!companyId) return res.status(422).json({ success: false, message: 'Please select a company.' });
     await ensureExpenseMasters(companyId);
 
-    const policy =
-      (await ExpensePolicy.findOne({ companyId, status: 'active' }).sort({ effectiveFrom: -1, createdAt: -1 })) ||
-      (await ExpensePolicy.findOne({ companyId }).sort({ createdAt: -1 }));
+    const [policy, rawLevels] = await Promise.all([
+      ExpensePolicy.findOne({ companyId, status: 'active' }).sort({ effectiveFrom: -1, createdAt: -1 })
+        .then((p) => p || ExpensePolicy.findOne({ companyId }).sort({ createdAt: -1 })),
+      Level.find({ $or: [{ companyId }, { company: companyId }], status: { $ne: 'inactive' } })
+        .select('_id name levelNumber category')
+        .sort({ levelNumber: 1 })
+        .lean()
+        .catch(() => []),
+    ]);
     if (!policy) return res.status(404).json({ success: false, message: 'No expense policy found for this company.' });
+
+    const availableLevels = (rawLevels || []).map((l) => ({
+      _id: String(l._id),
+      levelId: String(l._id),
+      name: String(l.name || '').trim(),
+      levelNumber: l.levelNumber ?? null,
+      category: l.category || '',
+    }));
+    const levelById = new Map(availableLevels.map((l) => [l._id, l]));
+    const levelByName = new Map(availableLevels.map((l) => [l.name.toLowerCase(), l]));
 
     const current = resolvePolicyConfig(policy).claimRules;
     let nextEnabled = current.claimsEnabled !== false;
+    let nextAccountsApprovalRequired = current.accountsApprovalRequired !== false;
     let nextMaxPastDays = current.normalClaimMaxPastDays;
+    let nextExemptLevels = Array.isArray(current.normalClaimPastDaysExemptLevels)
+      ? current.normalClaimPastDaysExemptLevels
+      : undefined;
 
     if (req.body?.claimsEnabled !== undefined) {
       if (typeof req.body.claimsEnabled !== 'boolean') {
         return res.status(400).json({ success: false, message: 'claimsEnabled must be true or false.' });
       }
       nextEnabled = req.body.claimsEnabled;
+    }
+
+    if (req.body?.accountsApprovalRequired !== undefined) {
+      if (typeof req.body.accountsApprovalRequired !== 'boolean') {
+        return res.status(400).json({ success: false, message: 'accountsApprovalRequired must be true or false.' });
+      }
+      nextAccountsApprovalRequired = req.body.accountsApprovalRequired;
     }
 
     if (req.body?.normalClaimMaxPastDays !== undefined) {
@@ -534,18 +590,67 @@ exports.updateClaimControl = async (req, res) => {
       }
     }
 
+    if (req.body?.normalClaimPastDaysExemptLevels !== undefined) {
+      if (!Array.isArray(req.body.normalClaimPastDaysExemptLevels)) {
+        return res.status(400).json({ success: false, message: 'normalClaimPastDaysExemptLevels must be an array.' });
+      }
+      const dedup = new Map();
+      for (const item of req.body.normalClaimPastDaysExemptLevels) {
+        if (!item) continue;
+        const rawId = typeof item === 'string' ? item.trim() : String(item.levelId || item._id || '').trim();
+        const rawName = typeof item === 'string' ? '' : String(item.name || item.levelName || '').trim();
+        let matched = rawId && levelById.has(rawId) ? levelById.get(rawId) : null;
+        if (!matched && rawName && levelByName.has(rawName.toLowerCase())) {
+          matched = levelByName.get(rawName.toLowerCase());
+        }
+        if (!matched && typeof item === 'string' && levelByName.has(item.trim().toLowerCase())) {
+          matched = levelByName.get(item.trim().toLowerCase());
+        }
+        if (matched) {
+          dedup.set(matched._id, {
+            levelId: matched._id,
+            name: matched.name,
+            levelNumber: matched.levelNumber,
+          });
+        } else if (rawName) {
+          dedup.set(`name:${rawName.toLowerCase()}`, {
+            levelId: null,
+            name: rawName,
+            levelNumber: item.levelNumber ?? null,
+          });
+        }
+      }
+      nextExemptLevels = Array.from(dedup.values());
+    }
+
     const before = {
       claimsEnabled: current.claimsEnabled !== false,
+      accountsApprovalRequired: current.accountsApprovalRequired !== false,
       normalClaimMaxPastDays: current.normalClaimMaxPastDays,
+      normalClaimPastDaysExemptLevels: current.normalClaimPastDaysExemptLevels,
     };
 
-    policy.claimRules = {
+    const nextClaimRules = {
       ...current,
       claimsEnabled: nextEnabled,
+      accountsApprovalRequired: nextAccountsApprovalRequired,
       normalClaimMaxPastDays: nextMaxPastDays,
     };
+    if (nextExemptLevels !== undefined) {
+      nextClaimRules.normalClaimPastDaysExemptLevels = nextExemptLevels;
+    } else {
+      delete nextClaimRules.normalClaimPastDaysExemptLevels;
+    }
+
+    policy.claimRules = nextClaimRules;
     policy.markModified('claimRules');
     await policy.save();
+
+    const responseExemptLevels = Array.isArray(nextExemptLevels)
+      ? nextExemptLevels
+      : availableLevels
+          .filter((l) => isDefaultPastDaysExemptLevelName(l.name))
+          .map((l) => ({ levelId: l._id, name: l.name, levelNumber: l.levelNumber }));
 
     await access.audit({
       req,
@@ -553,9 +658,14 @@ exports.updateClaimControl = async (req, res) => {
       entity: 'ExpensePolicy',
       entityId: String(policy._id),
       claim: { companyId },
-      description: `Super Admin updated claim controls: Claims ${nextEnabled ? 'ON' : 'OFF'}, Normal claim date limit ${nextMaxPastDays === null ? 'No limit' : `${nextMaxPastDays} day(s)`}.`,
+      description: `Super Admin updated claim controls: Claims ${nextEnabled ? 'ON' : 'OFF'}, Accounts Approval ${nextAccountsApprovalRequired ? 'ON' : 'OFF'}, Normal claim date limit ${nextMaxPastDays === null ? 'No limit' : `${nextMaxPastDays} day(s)`}, Exempt levels: ${responseExemptLevels.map((l) => l.name).join(', ') || 'None'}.`,
       before,
-      after: { claimsEnabled: nextEnabled, normalClaimMaxPastDays: nextMaxPastDays },
+      after: {
+        claimsEnabled: nextEnabled,
+        accountsApprovalRequired: nextAccountsApprovalRequired,
+        normalClaimMaxPastDays: nextMaxPastDays,
+        normalClaimPastDaysExemptLevels: responseExemptLevels,
+      },
     });
 
     res.json({
@@ -563,7 +673,10 @@ exports.updateClaimControl = async (req, res) => {
       companyId: String(companyId),
       data: {
         claimsEnabled: nextEnabled,
+        accountsApprovalRequired: nextAccountsApprovalRequired,
         normalClaimMaxPastDays: nextMaxPastDays,
+        normalClaimPastDaysExemptLevels: responseExemptLevels,
+        availableLevels,
       },
     });
   } catch (err) {

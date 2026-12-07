@@ -111,6 +111,8 @@ exports.getPublicAppVersion = async (req, res) => {
 // @access  Private/Admin
 exports.updateOfficeSettings = async (req, res, next) => {
   try {
+    const { syncOrgCodeUpdate } = require('../services/officeSetupSyncService');
+    const existingOffice = await CompanySetting.findOne({ companyId: req.tenant.companyId }).select('orgCode').lean();
     let office = await CompanySetting.findOneAndUpdate(
       { companyId: req.tenant.companyId },
       { ...req.body, companyId: req.tenant.companyId },
@@ -119,6 +121,14 @@ exports.updateOfficeSettings = async (req, res, next) => {
     // Invalidate cache — geofence/office location may have changed
     trackingCache.invalidateGeofences(req.tenant.companyId);
     trackingCache.invalidateConfig(req.tenant.companyId);
+
+    if (req.body.orgCode !== undefined) {
+      await syncOrgCodeUpdate({
+        companyId: req.tenant.companyId,
+        oldOrgCode: existingOffice?.orgCode,
+        newOrgCode: office?.orgCode,
+      });
+    }
 
     res.status(200).json({
       success: true,
@@ -218,8 +228,11 @@ exports.createLocation = async (req, res, next) => {
 // @access  Private/Admin
 exports.updateLocation = async (req, res, next) => {
   try {
+    const { syncLocationUpdate } = require('../services/officeSetupSyncService');
     let companyId = req.tenant?.companyId || req.user?.companyId || req.user?.company || req.headers['x-company-id'] || null;
     const query = companyId ? { _id: req.params.id, companyId } : { _id: req.params.id };
+
+    const existingLoc = (await Location.findOne(query).lean()) || (await Location.findById(req.params.id).lean());
 
     let location = await Location.findOneAndUpdate(query, req.body, {
       new: true,
@@ -235,7 +248,15 @@ exports.updateLocation = async (req, res, next) => {
     }
 
     if (!location) return res.status(404).json({ success: false, message: 'Location not found' });
-    if (companyId) trackingCache.invalidateGeofences(companyId);
+    const effectiveCompanyId = companyId || location.companyId || existingLoc?.companyId || null;
+    if (effectiveCompanyId) {
+      trackingCache.invalidateGeofences(effectiveCompanyId);
+      await syncLocationUpdate({
+        companyId: effectiveCompanyId,
+        oldName: existingLoc?.name,
+        newName: location.name,
+      });
+    }
     res.status(200).json({ success: true, data: location });
   } catch (err) {
     if (err.code === 11000) {

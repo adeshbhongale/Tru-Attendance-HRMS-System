@@ -414,15 +414,18 @@ exports.updateLevel = async (req, res) => {
     // Prevent duplicate key error on levelNumber during basic edit
     delete req.body.levelNumber;
 
+    const companyId = resolveTenantCompanyId(req);
     const level = await Level.findOneAndUpdate(
-      { _id: req.params.id, ...companyScopeFilter(resolveTenantCompanyId(req)) },
+      { _id: req.params.id, ...companyScopeFilter(companyId) },
       req.body,
       { new: true, runValidators: true }
     );
     if (!level) return res.status(404).json({ success: false, message: 'Level not found' });
 
-    // Sync the in-memory cache
+    // Sync the in-memory cache and auto-update Employee Master role codes
     await syncLevelsFromDB();
+    const { syncLevelUpdate } = require('../services/officeSetupSyncService');
+    await syncLevelUpdate({ companyId: companyId || level.companyId || level.company, level });
 
     res.status(200).json({ success: true, data: level });
   } catch (err) {
@@ -582,12 +585,23 @@ exports.updateGrade = async (req, res) => {
     if (req.body.order !== undefined) {
       req.body.gradeOrder = req.body.order;
     }
+    const companyId = resolveTenantCompanyId(req);
+    const scopeFilter = companyScopeFilter(companyId);
+    const existingGrade = await Grade.findOne({ _id: req.params.id, ...scopeFilter }).lean();
     const grade = await Grade.findOneAndUpdate(
-      { _id: req.params.id, ...companyScopeFilter(resolveTenantCompanyId(req)) },
+      { _id: req.params.id, ...scopeFilter },
       req.body,
       { new: true, runValidators: true }
     );
     if (!grade) return res.status(404).json({ success: false, message: 'Grade not found' });
+
+    const { syncGradeUpdate } = require('../services/officeSetupSyncService');
+    await syncGradeUpdate({
+      companyId: companyId || grade.companyId || grade.company,
+      grade,
+      oldCode: existingGrade?.code,
+    });
+
     res.status(200).json({ success: true, data: grade });
   } catch (err) {
     res.status(400).json({ success: false, message: err.message });
@@ -1512,14 +1526,26 @@ exports.updateResponsibility = async (req, res) => {
     if (assignedEmployees) updateFields.assignedEmployees = assignedEmployees;
     if (status) updateFields.status = status;
 
+    const companyId = resolveTenantCompanyId(req);
+    const scopeFilter = companyScopeFilter(companyId);
+    const existingResp = await Responsibility.findOne({ _id: req.params.id, ...scopeFilter }).lean();
     const resp = await Responsibility.findOneAndUpdate(
-      { _id: req.params.id, ...companyScopeFilter(resolveTenantCompanyId(req)) },
+      { _id: req.params.id, ...scopeFilter },
       updateFields,
       { new: true, runValidators: true }
     )
       .populate('assignedEmployees', 'name fullName email role roleCode employeeIdCode employeeId department designation');
 
     if (!resp) return res.status(404).json({ success: false, message: 'Responsibility not found' });
+
+    const { syncResponsibilityUpdate } = require('../services/officeSetupSyncService');
+    await syncResponsibilityUpdate({
+      companyId: companyId || resp.companyId || resp.company,
+      responsibility: resp,
+      oldCode: existingResp?.code,
+      syncAssignments: assignedEmployees !== undefined,
+    });
+
     res.status(200).json({ success: true, data: resp });
   } catch (err) {
     res.status(400).json({ success: false, message: err.message });
@@ -1562,6 +1588,14 @@ exports.assignEmployeesToResponsibility = async (req, res) => {
 
     resp.assignedEmployees = employeeIds || [];
     await resp.save();
+
+    const { syncResponsibilityUpdate } = require('../services/officeSetupSyncService');
+    await syncResponsibilityUpdate({
+      companyId: companyId || resp.companyId || resp.company,
+      responsibility: resp,
+      oldCode: resp.code,
+      syncAssignments: true,
+    });
 
     const populated = await Responsibility.findOne({ _id: resp._id, ...scopeFilter })
       .populate('assignedEmployees', 'name fullName email role roleCode employeeIdCode employeeId department designation');

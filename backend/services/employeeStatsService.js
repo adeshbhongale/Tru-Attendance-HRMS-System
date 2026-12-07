@@ -498,11 +498,21 @@ const getAggregatedStats = (records, user, approvedLeaves = [], customStart = nu
   let absentDays = 0;
   let curr = new Date(actualStart);
 
+  const overriddenNonLeaveDates = new Set(
+    filteredRecords
+      .filter((r) => r.overrideLeave && r.status && r.status !== 'Leave' && r.status !== 'Leave(Half)')
+      .map((r) => {
+        const dIST = getISTDateComponents(new Date(r.date));
+        return `${dIST.year}-${String(dIST.month + 1).padStart(2, '0')}-${String(dIST.date).padStart(2, '0')}`;
+      })
+  );
+
   // Separate loop for Leave days - count only Full Day leave days in the provided range
   let leaveCheck = new Date(actualStart);
   while (leaveCheck <= rangeEnd) {
     const checkIST = getISTDateComponents(leaveCheck);
-    if (!weeklyOffs.includes(checkIST.dayName) && isFullLeave(leaveCheck)) {
+    const checkDateStr = `${checkIST.year}-${String(checkIST.month + 1).padStart(2, '0')}-${String(checkIST.date).padStart(2, '0')}`;
+    if (!weeklyOffs.includes(checkIST.dayName) && isFullLeave(leaveCheck) && !overriddenNonLeaveDates.has(checkDateStr)) {
       leaveDaysCount++;
     }
     leaveCheck.setTime(leaveCheck.getTime() + 24 * 60 * 60 * 1000);

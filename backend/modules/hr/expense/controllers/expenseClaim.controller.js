@@ -38,6 +38,49 @@ const { generateClaimPdf } = require('../services/claimPdfGenerator');
 const LEGACY_MESSAGE = 'This app version uses the old expense form. Please update the app to submit expense claims.';
 const CLAIMS_DISABLED_MESSAGE = 'Expense claim applications are currently turned off by Super Admin. Please try again later.';
 
+/** Check whether a saved Normal DRAFT claim's date has already passed the company's normalClaimMaxPastDays limit. */
+async function checkDraftPastDateExpiry(claim, user, companyId) {
+  if (!claim || access.businessStatus(claim) !== 'DRAFT') {
+    return { expired: false, message: '' };
+  }
+  const mode = String(claim.claimMode || (claim.fromDate && claim.toDate ? 'LODGING' : 'NORMAL')).toUpperCase();
+  if (mode !== 'NORMAL') return { expired: false, message: '' };
+
+  const cid = companyId || String(claim.companyId?._id || claim.companyId || '');
+  if (!cid) return { expired: false, message: '' };
+  const activePolicy = await getActivePolicy(cid);
+  const cfg = rules.resolvePolicyConfig(activePolicy);
+  const maxPastDays = cfg.claimRules.normalClaimMaxPastDays;
+  if (!Number.isInteger(maxPastDays) || maxPastDays < 0) return { expired: false, message: '' };
+
+  let actor = user;
+  const uid = user?._id || user?.id;
+  if (uid && mongoose.Types.ObjectId.isValid(String(uid)) && (!user?.levelRef || typeof user.levelRef !== 'object')) {
+    const [empDoc] = await rules.loadEmployees(cid, [String(uid)]).catch(() => []);
+    if (empDoc) actor = { ...user, ...empDoc, levelRef: empDoc.levelRef || user.levelRef };
+  }
+  if (rules.isUserExemptFromNormalPastDays(actor, cfg.claimRules)) {
+    return { expired: false, message: '' };
+  }
+
+  const rawDate = claim.claimDate
+    || claim.employeeClaims?.[0]?.items?.[0]?.expenseDate
+    || claim.createdAt
+    || null;
+  const parsed = rawDate ? rules.parseDateOnly(rawDate) : null;
+  if (!parsed) return { expired: false, message: '' };
+
+  const today = rules.todayDateOnly();
+  const minAllowed = rules.addDays(today, -maxPastDays);
+  if (parsed < minAllowed) {
+    const msg = maxPastDays === 0
+      ? "Cannot submit this draft: for a normal claim, you can only submit claims for today's date."
+      : `Cannot submit this draft: claim date (${rules.formatDate(parsed)}) is beyond the allowed ${maxPastDays}-day expense apply limit.`;
+    return { expired: true, message: msg, maxPastDays };
+  }
+  return { expired: false, message: '' };
+}
+
 async function assertClaimsEnabled(companyId) {
   if (!companyId) return null;
   const active = await getActivePolicy(companyId);
@@ -62,6 +105,7 @@ async function companyFor(req) {
 }
 
 const pettyCash = require('../services/pettyCashService');
+const enhancedPettyCash = require('../services/enhancedPettyCashService');
 
 /**
  * Save the claim and bring the submitter's petty cash wallet in line with it in ONE
@@ -248,11 +292,14 @@ async function evaluateClaim(req, input, { submit, companyId, excludeClaimId, ex
   const currentActiveConfig = rules.resolvePolicyConfig(currentActivePolicy || policy);
   const configuredMaxPastDaysNormal = currentActiveConfig.claimRules.normalClaimMaxPastDays;
   const parsedExistingDate = existingClaimDate ? rules.parseDateOnly(existingClaimDate) : null;
-  const skipNormalPastLimit = Boolean(
-    parsedExistingDate &&
-    input.claimDate &&
-    input.claimDate.getTime() === parsedExistingDate.getTime()
-  );
+  const isExemptFromNormalPastLimit = rules.isUserExemptFromNormalPastDays(effectiveActorUser, currentActiveConfig.claimRules);
+  const skipNormalPastLimit =
+    isExemptFromNormalPastLimit ||
+    Boolean(
+      parsedExistingDate &&
+      input.claimDate &&
+      input.claimDate.getTime() === parsedExistingDate.getTime()
+    );
   const errors = rules.validateClaimInput(input, {
     policyConfig,
     typeConfig,
@@ -630,7 +677,7 @@ async function auditSubmission(req, claim, { deadlineOverridden }) {
   }
 }
 
-function withComputed(req, claim) {
+function withComputed(req, claim, permOpts = {}) {
   const c = claim.toObject ? claim.toObject() : claim;
   if (String(c.claimMode || '').toUpperCase() === 'LOGGING' || String(c.claimType || '').toUpperCase() === 'LODGING') {
     c.claimMode = 'LODGING';
@@ -665,7 +712,7 @@ function withComputed(req, claim) {
     creditedAmount: isPaid ? pettyCash.fromPaise(pc.creditedPaise || 0) : 0,
     ...(claim._walletBalancePaise !== undefined ? { walletBalance: pettyCash.fromPaise(claim._walletBalancePaise) } : {}),
   };
-  return { ...c, pettyCashSummary, permissions: access.claimPermissions(req, c) };
+  return { ...c, pettyCashSummary, permissions: access.claimPermissions(req, c, permOpts) };
 }
 
 async function attachFinanceHeadPreview(claim) {
@@ -814,7 +861,7 @@ function buildFilters(q) {
   return and;
 }
 
-function userShare(c, uid, req) {
+function userShare(c, uid, req, permOpts = {}) {
   const isApplicant = String(c.submittedBy?._id || c.submittedBy) === String(uid);
   const actualRequested = c.requestedAmount !== undefined ? c.requestedAmount : (c.grandRequested || c.amount || 0);
   const actualAllowed = c.allowedAmount !== undefined ? c.allowedAmount : (c.grandAllowed !== undefined ? c.grandAllowed : actualRequested);
@@ -824,7 +871,7 @@ function userShare(c, uid, req) {
   const userAllowed = actualAllowed;
   const userExcess = actualExcess;
   const isLodgingCoveredByOther = false;
-  const permissions = c.permissions || (req ? access.claimPermissions(req, c) : undefined);
+  const permissions = c.permissions || (req ? access.claimPermissions(req, c, permOpts) : undefined);
   return { ...c, isApplicant, userRequested, userAllowed, userExcess, isLodgingCoveredByOther, ...(permissions ? { permissions } : {}) };
 }
 
@@ -900,9 +947,14 @@ exports.listClaims = async (req, res) => {
       ExpenseClaim.countDocuments(filter),
     ]);
 
+    const accReqMap = await access.getAccountsApprovalRequiredMap(claims);
     res.json({
       success: true,
-      data: claims.map((c) => userShare(c, uid, req)),
+      data: claims.map((c) => {
+        const cid = String(c?.companyId?._id || c?.companyId || c?.company?._id || c?.company || '');
+        const accountsApprovalRequired = accReqMap.has(cid) ? accReqMap.get(cid) : true;
+        return userShare(c, uid, req, { accountsApprovalRequired });
+      }),
       total,
       page,
       pages: Math.ceil(total / limit),
@@ -926,7 +978,15 @@ exports.myClaims = async (req, res) => {
       .sort({ createdAt: -1 })
       .limit(Math.min(500, parseInt(req.query.limit, 10) || 200))
       .lean();
-    res.json({ success: true, data: claims.map((c) => userShare(c, uid, req)) });
+    const accReqMap = await access.getAccountsApprovalRequiredMap(claims);
+    res.json({
+      success: true,
+      data: claims.map((c) => {
+        const cid = String(c?.companyId?._id || c?.companyId || c?.company?._id || c?.company || '');
+        const accountsApprovalRequired = accReqMap.has(cid) ? accReqMap.get(cid) : true;
+        return userShare(c, uid, req, { accountsApprovalRequired });
+      }),
+    });
   } catch (err) {
     res.status(err.status || 500).json({ success: false, message: err.message });
   }
@@ -949,7 +1009,21 @@ exports.getClaim = async (req, res) => {
         : 'You are not authorized to view this expense claim.');
     }
     await attachFinanceHeadPreview(claim);
-    res.json({ success: true, data: userShare(withComputed(req, claim), req.user._id) });
+    const [accountsApprovalRequired, draftExpiry] = await Promise.all([
+      access.isAccountsApprovalRequired(claim.companyId),
+      checkDraftPastDateExpiry(claim, req.user, String(claim.companyId?._id || claim.companyId || '')),
+    ]);
+    res.json({
+      success: true,
+      data: userShare(
+        withComputed(req, claim, {
+          accountsApprovalRequired,
+          draftDateExpired: draftExpiry.expired,
+          draftDateExpiredMessage: draftExpiry.message,
+        }),
+        req.user._id
+      ),
+    });
   } catch (err) {
     res.status(err.status || 500).json({ success: false, message: err.message });
   }
@@ -974,7 +1048,8 @@ exports.downloadClaimPdf = async (req, res) => {
     }
 
     await attachFinanceHeadPreview(claim);
-    const computed = userShare(withComputed(req, claim), req.user._id);
+    const accountsApprovalRequired = await access.isAccountsApprovalRequired(claim.companyId);
+    const computed = userShare(withComputed(req, claim, { accountsApprovalRequired }), req.user._id);
     const filename = `Claim_${claim.claimNumber || claim.claimId || claim._id}.pdf`;
 
     res.setHeader('Content-Type', 'application/pdf');
@@ -993,7 +1068,8 @@ exports.getClaimByRequestId = async (req, res) => {
     const companyId = await companyFor(req);
     const claim = await ExpenseClaim.findOne({ companyId, submittedBy: req.user._id, clientRequestId: String(req.params.requestId) }).lean();
     if (!claim) return fail(res, 404, 'No claim found for this request.');
-    res.json({ success: true, data: withComputed(req, claim) });
+    const accountsApprovalRequired = await access.isAccountsApprovalRequired(claim.companyId);
+    res.json({ success: true, data: withComputed(req, claim, { accountsApprovalRequired }) });
   } catch (err) {
     res.status(err.status || 500).json({ success: false, message: err.message });
   }
@@ -1032,6 +1108,10 @@ exports.getClaimConfig = async (req, res) => {
       approvers.shouldBypassApprovalForUser(effectiveActor, companyId).catch(() => access.isManagementUser(effectiveActor)),
     ]);
     const deptVpRes = await approvers.resolveDepartmentalVpApprover(effectiveActor, companyId, [effectiveActor?._id]).catch(() => null);
+    const isExemptPastDays = rules.isUserExemptFromNormalPastDays(effectiveActor, policyConfig.claimRules);
+    const effectiveClaimRules = isExemptPastDays
+      ? { ...policyConfig.claimRules, normalClaimMaxPastDays: null, normalClaimPastDaysExempt: true }
+      : policyConfig.claimRules;
     res.json({
       success: true,
       data: {
@@ -1056,7 +1136,7 @@ exports.getClaimConfig = async (req, res) => {
         travelModes,
         // LODGING form: Food section proof rule
         foodProofRequired: foodType ? foodType.proofRequired === true : false,
-        claimRules: policyConfig.claimRules,
+        claimRules: effectiveClaimRules,
         receiptRules: policyConfig.receiptRules,
         fullPaymentRules: policyConfig.fullPaymentRules,
         deadlineRules: policyConfig.deadlineRules,
@@ -1209,8 +1289,9 @@ exports.previewClaim = async (req, res) => {
     if (excludeClaimId) {
       const existingDoc = await ExpenseClaim.findById(excludeClaimId).select('claimDate status submittedAt paymentStatus').lean();
       const existingBs = existingDoc ? access.businessStatus(existingDoc) : 'DRAFT';
+      // NEVER exempt a saved DRAFT from normalClaimMaxPastDays — only already-submitted PENDING or REJECTED claims keep their original date.
       const existingHadBeenSubmitted = Boolean(
-        existingDoc && (existingDoc.submittedAt || existingBs === 'PENDING' || existingBs === 'REJECTED')
+        existingDoc && existingBs !== 'DRAFT' && (existingBs === 'PENDING' || existingBs === 'REJECTED')
       );
       if (existingHadBeenSubmitted && existingDoc?.claimDate) existingClaimDate = existingDoc.claimDate;
     }
@@ -1488,6 +1569,21 @@ exports.createClaim = async (req, res) => {
         });
         if (result.errors.length) return { result };
 
+        // Mandatory Enhanced Petty Cash Return/Defer decision ONLY for Lodging Claim submission (never Normal Claim)
+        let enhancedDecisionValidation = { required: false, valid: true, credits: [] };
+        if (submit && input.claimMode === 'LODGING') {
+          enhancedDecisionValidation = await enhancedPettyCash.validateLodgingDecision({
+            companyId,
+            employee: req.user,
+            claimMode: input.claimMode,
+            submit,
+            decisionPayload: req.body?.enhancedPettyCashDecision || req.body?.enhancedPettyCashDecisions || null,
+          });
+          if (!enhancedDecisionValidation.valid) {
+            return { result: { ...result, errors: [enhancedDecisionValidation.error] }, enhancedDecisionValidation };
+          }
+        }
+
         const claim = existingDraftForKey || new ExpenseClaim({
           companyId,
           company: companyId,
@@ -1516,13 +1612,32 @@ exports.createClaim = async (req, res) => {
           }
           throw err;
         }
-        return { result, claim, submission };
+        return { result, claim, submission, enhancedDecisionValidation };
       });
     });
 
-    if (outcome.duplicate) return res.status(200).json({ success: true, duplicate: true, data: withComputed(req, outcome.duplicate) });
-    const { result, claim, submission } = outcome;
-    if (result.errors.length) return fail(res, 422, firstMessage(result.errors), result.errors);
+    if (outcome.duplicate) {
+      const accReqDup = await access.isAccountsApprovalRequired(outcome.duplicate.companyId);
+      return res.status(200).json({ success: true, duplicate: true, data: withComputed(req, outcome.duplicate, { accountsApprovalRequired: accReqDup }) });
+    }
+    const { result, claim, submission, enhancedDecisionValidation } = outcome;
+    if (result.errors.length) {
+      const extra = enhancedDecisionValidation?.error?.pendingEnhancedCredits
+        ? { code: enhancedDecisionValidation.error.code, pendingEnhancedCredits: enhancedDecisionValidation.error.pendingEnhancedCredits }
+        : {};
+      return fail(res, 422, firstMessage(result.errors), result.errors, extra);
+    }
+
+    let enhancedPettyCashDecisions = [];
+    if (submit && claim.claimMode === 'LODGING' && enhancedDecisionValidation?.required) {
+      enhancedPettyCashDecisions = await enhancedPettyCash.applyLodgingDecision({
+        companyId,
+        employee: req.user,
+        claim,
+        validation: enhancedDecisionValidation,
+        req,
+      });
+    }
 
     await access.audit({
       req,
@@ -1534,7 +1649,8 @@ exports.createClaim = async (req, res) => {
     });
     if (submission) await auditSubmission(req, claim, submission);
 
-    res.status(201).json({ success: true, data: withComputed(req, claim), warnings: result.warnings || [] });
+    const accountsApprovalRequired = await access.isAccountsApprovalRequired(claim.companyId);
+    res.status(201).json({ success: true, data: withComputed(req, claim, { accountsApprovalRequired }), warnings: result.warnings || [], enhancedPettyCashDecisions });
   } catch (err) {
     res.status(err.status || 500).json({ success: false, message: err.message });
   }
@@ -1557,12 +1673,15 @@ exports.updateClaim = async (req, res) => {
     if (isLegacyPayload(req.body)) return fail(res, 426, LEGACY_MESSAGE);
     const claim = await loadOwnEditableClaim(req, res);
     if (!claim) return;
-    if (!access.claimPermissions(req, claim).canEdit) {
+    const accountsApprovalRequired = await access.isAccountsApprovalRequired(claim.companyId);
+    if (!access.claimPermissions(req, claim, { accountsApprovalRequired }).canEdit) {
       const msg = access.isLocked(claim)
         ? 'This claim is already Paid or locked and can no longer be edited.'
         : access.isFirstApprovalApproved(claim)
           ? 'This claim has already been approved by the 1st approver and can no longer be edited.'
-          : 'This claim can no longer be edited.';
+          : (!accountsApprovalRequired && access.businessStatus(claim) === 'PENDING' && !access.isAwaitingApproval(claim))
+            ? 'Pending claims at Accounts cannot be edited while Accounts 1st approval is turned OFF.'
+            : 'This claim can no longer be edited.';
       return fail(res, access.isLocked(claim) ? 423 : 409, msg);
     }
 
@@ -1570,9 +1689,11 @@ exports.updateClaim = async (req, res) => {
     const claimsDisabledMsg = await assertClaimsEnabled(companyId);
     if (claimsDisabledMsg) return fail(res, 403, claimsDisabledMsg, [{ field: 'claimsEnabled', code: 'CLAIMS_DISABLED', message: claimsDisabledMsg }]);
     const input = rules.normalizeInput(req.body);
-    const wasAlreadySubmitted = access.businessStatus(claim) === 'PENDING';
-    const wasRejected = access.businessStatus(claim) === 'REJECTED';
-    const hadBeenSubmitted = Boolean(claim.submittedAt) || wasAlreadySubmitted || wasRejected;
+    const currentBs = access.businessStatus(claim);
+    const wasAlreadySubmitted = currentBs === 'PENDING';
+    const wasRejected = currentBs === 'REJECTED';
+    // NEVER exempt a saved DRAFT from normalClaimMaxPastDays, even if submittedAt was previously populated.
+    const hadBeenSubmitted = currentBs !== 'DRAFT' && (wasAlreadySubmitted || wasRejected);
     const submit = req.body.submit === true || req.body.submit === 'true' || wasAlreadySubmitted;
     const outcome = await withFoodLock(req, companyId, input, submit, async () => {
       // Only exempt an already-submitted/rejected claim's original date — NEVER a saved draft
@@ -1583,6 +1704,21 @@ exports.updateClaim = async (req, res) => {
         existingClaimDate: hadBeenSubmitted ? (claim.claimDate || null) : null,
       });
       if (result.errors.length) return { result };
+
+      // Mandatory Enhanced Petty Cash Return/Defer decision ONLY when submitting a Lodging Claim (never Normal Claim)
+      let enhancedDecisionValidation = { required: false, valid: true, credits: [] };
+      if (submit && input.claimMode === 'LODGING' && !wasAlreadySubmitted) {
+        enhancedDecisionValidation = await enhancedPettyCash.validateLodgingDecision({
+          companyId,
+          employee: req.user,
+          claimMode: input.claimMode,
+          submit,
+          decisionPayload: req.body?.enhancedPettyCashDecision || req.body?.enhancedPettyCashDecisions || null,
+        });
+        if (!enhancedDecisionValidation.valid) {
+          return { result: { ...result, errors: [enhancedDecisionValidation.error] }, enhancedDecisionValidation };
+        }
+      }
 
       const before = access.snapshot(claim);
       const loadedStatus = claim.status;
@@ -1618,6 +1754,7 @@ exports.updateClaim = async (req, res) => {
       } else {
         claim.status = 'DRAFT';
         claim.paymentStatus = 'PENDING';
+        claim.submittedAt = null;
         if (wasRejected) {
           claim.rejection = { reason: '', rejectedAt: null, rejectedBy: null, rejectedByName: '' };
           claim.accountsRemarks = '';
@@ -1637,11 +1774,26 @@ exports.updateClaim = async (req, res) => {
         if (err.name === 'DocumentNotFoundError') return { conflict: true };
         throw err;
       }
-      return { result, before, submission };
+      return { result, before, submission, enhancedDecisionValidation };
     });
     if (outcome.conflict) return fail(res, 409, 'This claim was just processed by Accounts and can no longer be edited.');
-    const { result, before, submission } = outcome;
-    if (result.errors.length) return fail(res, 422, firstMessage(result.errors), result.errors);
+    const { result, before, submission, enhancedDecisionValidation } = outcome;
+    if (result.errors.length) {
+      const extra = enhancedDecisionValidation?.error?.pendingEnhancedCredits
+        ? { code: enhancedDecisionValidation.error.code, pendingEnhancedCredits: enhancedDecisionValidation.error.pendingEnhancedCredits }
+        : {};
+      return fail(res, 422, firstMessage(result.errors), result.errors, extra);
+    }
+
+    if (submit && claim.claimMode === 'LODGING' && enhancedDecisionValidation?.required) {
+      await enhancedPettyCash.applyLodgingDecision({
+        companyId,
+        employee: req.user,
+        claim,
+        validation: enhancedDecisionValidation,
+        req,
+      });
+    }
 
     await access.audit({
       req,
@@ -1653,7 +1805,7 @@ exports.updateClaim = async (req, res) => {
     });
     if (submission) await auditSubmission(req, claim, submission);
 
-    res.json({ success: true, data: withComputed(req, claim), warnings: result.warnings || [] });
+    res.json({ success: true, data: withComputed(req, claim, { accountsApprovalRequired }), warnings: result.warnings || [] });
   } catch (err) {
     res.status(err.status || 500).json({ success: false, message: err.message });
   }
@@ -1668,7 +1820,10 @@ exports.submitClaim = async (req, res) => {
     const claim = await loadOwnEditableClaim(req, res);
     if (!claim) return;
     const bs = access.businessStatus(claim);
-    if (bs === 'PENDING') return res.json({ success: true, duplicate: true, data: withComputed(req, claim) });
+    if (bs === 'PENDING') {
+      const accReqDup = await access.isAccountsApprovalRequired(claim.companyId);
+      return res.json({ success: true, duplicate: true, data: withComputed(req, claim, { accountsApprovalRequired: accReqDup }) });
+    }
     if (bs !== 'DRAFT' && bs !== 'REJECTED') return fail(res, 409, `Claim is already ${bs === 'PAID' ? 'Paid' : 'Processed'}.`);
     const claimsDisabledMsg = await assertClaimsEnabled(String(claim.companyId));
     if (claimsDisabledMsg) return fail(res, 403, claimsDisabledMsg, [{ field: 'claimsEnabled', code: 'CLAIMS_DISABLED', message: claimsDisabledMsg }]);
@@ -1676,7 +1831,16 @@ exports.submitClaim = async (req, res) => {
     const wasRejected = bs === 'REJECTED';
     const isLegacyClaim = !claim.claimDate && !claim.fromDate && Number(claim.calcVersion || 1) < 2;
     if (isLegacyClaim) {
-      // Claims created by the old multi-step form keep their stored calculation.
+      // Claims created by the old multi-step form keep their stored calculation,
+      // but saved drafts still MUST obey the company's normalClaimMaxPastDays limit on submit.
+      if (!wasRejected) {
+        const legacyExpiry = await checkDraftPastDateExpiry(claim, req.user, String(claim.companyId));
+        if (legacyExpiry.expired) {
+          return fail(res, 422, legacyExpiry.message, [
+            { field: 'claimDate', code: 'PAST_DATE_LIMIT_EXCEEDED', message: legacyExpiry.message },
+          ]);
+        }
+      }
       const itemCount = (claim.employeeClaims || []).reduce((s, ec) => s + (ec.items?.length || 0), 0);
       if (!itemCount || !(claim.grandRequested > 0)) {
         return fail(res, 422, 'Claim must contain at least one expense with an amount greater than zero.');
@@ -1694,6 +1858,19 @@ exports.submitClaim = async (req, res) => {
         });
         if (result.errors.length) return { result };
         applyData(claim, result.data);
+      }
+      let enhancedDecisionValidation = { required: false, valid: true, credits: [] };
+      if (String(claim.claimMode || '').toUpperCase() === 'LODGING') {
+        enhancedDecisionValidation = await enhancedPettyCash.validateLodgingDecision({
+          companyId: String(claim.companyId),
+          employee: req.user,
+          claimMode: claim.claimMode,
+          submit: true,
+          decisionPayload: req.body?.enhancedPettyCashDecision || req.body?.enhancedPettyCashDecisions || null,
+        });
+        if (!enhancedDecisionValidation.valid) {
+          return { result: { ...result, errors: [enhancedDecisionValidation.error] }, enhancedDecisionValidation };
+        }
       }
       const loadedStatus = claim.status;
       if (wasRejected) {
@@ -1714,12 +1891,27 @@ exports.submitClaim = async (req, res) => {
       }
       claim.$where = { status: loadedStatus };
       await saveWithWallet(req, claim);
-      return { result, submission };
+      return { result, submission, enhancedDecisionValidation };
     });
-    const { result, submission } = outcome;
-    if (result.errors && result.errors.length) return fail(res, 422, firstMessage(result.errors), result.errors);
+    const { result, submission, enhancedDecisionValidation } = outcome;
+    if (result.errors && result.errors.length) {
+      const extra = enhancedDecisionValidation?.error?.pendingEnhancedCredits
+        ? { code: enhancedDecisionValidation.error.code, pendingEnhancedCredits: enhancedDecisionValidation.error.pendingEnhancedCredits }
+        : {};
+      return fail(res, 422, firstMessage(result.errors), result.errors, extra);
+    }
+    if (String(claim.claimMode || '').toUpperCase() === 'LODGING' && enhancedDecisionValidation?.required) {
+      await enhancedPettyCash.applyLodgingDecision({
+        companyId: String(claim.companyId),
+        employee: req.user,
+        claim,
+        validation: enhancedDecisionValidation,
+        req,
+      });
+    }
     await auditSubmission(req, claim, submission);
-    res.json({ success: true, data: withComputed(req, claim), warnings: result.warnings || [] });
+    const accountsApprovalRequired = await access.isAccountsApprovalRequired(claim.companyId);
+    res.json({ success: true, data: withComputed(req, claim, { accountsApprovalRequired }), warnings: result.warnings || [] });
   } catch (err) {
     res.status(err.status || 500).json({ success: false, message: err.message });
   }
@@ -1731,12 +1923,16 @@ exports.deleteClaim = async (req, res) => {
     if (!mongoose.Types.ObjectId.isValid(req.params.id)) return fail(res, 404, 'Claim not found.');
     const claim = await ExpenseClaim.findById(req.params.id);
     if (!claim) return fail(res, 404, 'Claim not found.');
-    if (!access.claimPermissions(req, claim).canDelete) {
+    const accountsApprovalRequired = await access.isAccountsApprovalRequired(claim.companyId);
+    if (!access.claimPermissions(req, claim, { accountsApprovalRequired }).canDelete) {
       if (access.isLocked(claim)) {
         return fail(res, 423, 'This claim is already Paid or locked and can no longer be deleted.');
       }
       if (access.isAccountsApproved(claim) || access.isFirstApprovalApproved(claim)) {
         return fail(res, 409, 'This claim has already been approved and can no longer be deleted.');
+      }
+      if (!accountsApprovalRequired && access.businessStatus(claim) === 'PENDING' && !access.isAwaitingApproval(claim)) {
+        return fail(res, 409, 'Pending claims at Accounts cannot be deleted while Accounts 1st approval is turned OFF.');
       }
       const isOwner = access.isCreator(claim, access.userId(req));
       return fail(res, !isOwner ? 403 : 400,
@@ -1811,6 +2007,9 @@ exports.deleteClaim = async (req, res) => {
       if (!delRes.deletedCount) {
         return fail(res, 409, 'This claim has already been approved or processed and can no longer be deleted.');
       }
+    }
+    if (String(claim.claimMode || '').toUpperCase() === 'LODGING') {
+      await enhancedPettyCash.onLodgingClaimRejectedOrDeleted(claim, { actorId: req.user?._id, actorName: req.user?.name || '' }).catch(() => {});
     }
     await access.audit({ req, action: 'CLAIM_DELETED', claim: info, description: `Claim ${info.claimNumber} deleted by ${req.user.name || req.user._id}.`, before });
     res.json({ success: true, message: 'Claim deleted successfully.' });

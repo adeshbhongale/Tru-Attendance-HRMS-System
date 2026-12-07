@@ -1,6 +1,7 @@
 const mongoose = require('mongoose');
 const Designation = require('../models/Designation');
 const User = require('../models/User');
+const { syncDesignationUpdate } = require('../services/officeSetupSyncService');
 
 // @desc    Get all designations
 // @route   GET /api/designations
@@ -79,11 +80,22 @@ exports.createDesignation = async (req, res, next) => {
 // @access  Private/Admin
 exports.updateDesignation = async (req, res, next) => {
   try {
-    const designation = await Designation.findOneAndUpdate({ _id: req.params.id, companyId: req.tenant.companyId }, req.body, {
+    const companyId = req.tenant.companyId;
+    const existing = await Designation.findOne({ _id: req.params.id, companyId }).lean();
+    if (!existing) return res.status(404).json({ success: false, message: 'Designation not found' });
+
+    const designation = await Designation.findOneAndUpdate({ _id: req.params.id, companyId }, req.body, {
       new: true,
       runValidators: true,
     });
     if (!designation) return res.status(404).json({ success: false, message: 'Designation not found' });
+
+    await syncDesignationUpdate({
+      companyId,
+      oldName: existing.name,
+      newName: designation.name,
+    });
+
     res.status(200).json({ success: true, data: designation });
   } catch (err) {
     res.status(400).json({ success: false, message: err.message });

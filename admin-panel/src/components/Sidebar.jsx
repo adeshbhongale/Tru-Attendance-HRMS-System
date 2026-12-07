@@ -256,7 +256,7 @@ const Sidebar = ({ isOpen, toggleSidebar }) => {
     }
     if (isCompanyAdmin) return navItems;
     if (isHRAdmin) {
-      return navItems.filter(item => ['Dashboard', 'Pending Approvals', 'Employees', 'Org Chart', 'Attendance', 'Shifts', 'Leaves', 'Payroll', 'Reports', 'Tracking Dashboard', 'Customer Visit', 'Expense Dashboard', 'Notifications'].includes(item.name));
+      return navItems.filter(item => ['Dashboard', 'Pending Approvals', 'Employees', 'Org Chart', 'Attendance', 'Shifts', 'Leaves', 'Payroll', 'Reports', 'Tracking Dashboard', 'Customer Visit', 'Expense Dashboard', 'Petty Cash Wallet', 'Notifications'].includes(item.name));
     }
     if (isStoreAdmin) {
       return navItems.filter(item => ['Dashboard', 'Pending Approvals', 'Material Movement', 'Tracking Dashboard', 'Reports'].includes(item.name));

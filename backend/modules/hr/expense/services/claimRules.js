@@ -38,8 +38,80 @@ const DEFAULT_CLAIM_RULES = {
   maxLodgingNights: 30,
   deadlineOverrideAllowed: true,
   claimsEnabled: true,
+  accountsApprovalRequired: true,
   normalClaimMaxPastDays: 2,
+  normalClaimPastDaysExemptLevels: null,
 };
+
+const AVP_EXCLUDE_RE = /(^|[\s_\-/])(avp|assistant[\s_\-]*vice[\s_\-]*president|associate[\s_\-]*vice[\s_\-]*president|asst\.?[\s_\-]*vp|asst\.?[\s_\-]*vice[\s_\-]*president)($|[\s_\-/])/i;
+const DEFAULT_EXEMPT_LEVEL_RE = /(^|[\s_\-/])(vp|vice[\s_\-]*president|ceo|chief[\s_\-]*executive[\s_\-]*officer|bod|board[\s_\-]*of[\s_\-]*directors?)($|[\s_\-/])/i;
+
+function isDefaultPastDaysExemptLevelName(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return false;
+  if (AVP_EXCLUDE_RE.test(s)) return false;
+  return DEFAULT_EXEMPT_LEVEL_RE.test(s);
+}
+
+function normalizeExemptLevelEntry(entry) {
+  if (!entry) return null;
+  if (typeof entry === 'string') {
+    const trimmed = entry.trim();
+    if (!trimmed) return null;
+    if (/^[0-9a-fA-F]{24}$/.test(trimmed)) return { levelId: trimmed, name: '', levelNumber: null };
+    return { levelId: null, name: trimmed, levelNumber: null };
+  }
+  const lid = entry.levelId?._id || entry.levelId || entry._id || null;
+  const levelId = lid && /^[0-9a-fA-F]{24}$/.test(String(lid)) ? String(lid) : null;
+  const name = String(entry.name || entry.levelName || '').trim();
+  const levelNumber = entry.levelNumber !== undefined && entry.levelNumber !== null && entry.levelNumber !== '' && Number.isFinite(Number(entry.levelNumber))
+    ? Number(entry.levelNumber)
+    : null;
+  if (!levelId && !name && levelNumber === null) return null;
+  return { levelId, name, levelNumber };
+}
+
+function isUserExemptFromNormalPastDays(user, claimRules = {}) {
+  if (!user || typeof user !== 'object') return false;
+  const levelObj = user.levelRef && typeof user.levelRef === 'object' ? user.levelRef : null;
+  const userLevelId = levelObj?._id ? String(levelObj._id) : (user.levelRef ? String(user.levelRef) : null);
+  const userLevelNumber = levelObj?.levelNumber !== undefined && levelObj?.levelNumber !== null
+    ? Number(levelObj.levelNumber)
+    : (user.levelNumber !== undefined && user.levelNumber !== null ? Number(user.levelNumber) : null);
+  const candidateLabels = [
+    levelObj?.name,
+    user.levelName,
+    user.designation,
+    user.role,
+    user.roleCode,
+  ].map((v) => String(v || '').trim()).filter(Boolean);
+
+  const configured = claimRules?.normalClaimPastDaysExemptLevels;
+  // When not explicitly configured yet, default to exempting VP, CEO, BOD
+  if (!Array.isArray(configured)) {
+    return candidateLabels.some(isDefaultPastDaysExemptLevelName);
+  }
+  if (configured.length === 0) return false;
+
+  const lowerLabels = candidateLabels.map((s) => s.toLowerCase());
+  return configured.some((rawEntry) => {
+    const entry = normalizeExemptLevelEntry(rawEntry);
+    if (!entry) return false;
+    if (entry.levelId && userLevelId && entry.levelId === userLevelId) return true;
+    if (entry.levelNumber !== null && userLevelNumber !== null && entry.levelNumber === userLevelNumber) return true;
+    if (entry.name) {
+      const target = entry.name.toLowerCase();
+      if (lowerLabels.includes(target)) return true;
+      // If entry is VP/CEO/BOD, also match full-title aliases (e.g. Vice President / Chief Executive Officer / Board of Directors)
+      if (!AVP_EXCLUDE_RE.test(entry.name)) {
+        if (/^(vp|vice[\s_-]*president)$/i.test(entry.name) && candidateLabels.some((l) => !AVP_EXCLUDE_RE.test(l) && /(^|[\s_\-/])(vp|vice[\s_\-]*president)($|[\s_\-/])/i.test(l))) return true;
+        if (/^(ceo|chief[\s_-]*executive[\s_-]*officer)$/i.test(entry.name) && candidateLabels.some((l) => /(^|[\s_\-/])(ceo|chief[\s_\-]*executive[\s_\-]*officer)($|[\s_\-/])/i.test(l))) return true;
+        if (/^(bod|board[\s_-]*of[\s_-]*directors?)$/i.test(entry.name) && candidateLabels.some((l) => /(^|[\s_\-/])(bod|board[\s_\-]*of[\s_\-]*directors?)($|[\s_\-/])/i.test(l))) return true;
+      }
+    }
+    return false;
+  });
+}
 const MAX_FILES_PER_ENTRY = 7;
 const MAX_FILE_SIZE_MB = 15;
 const DEFAULT_RECEIPT_RULES = {
@@ -459,6 +531,7 @@ function resolvePolicyConfig(policy) {
     claimRules.remarkMaxLength = 500;
   }
   claimRules.claimsEnabled = p.claimRules?.claimsEnabled !== false;
+  claimRules.accountsApprovalRequired = p.claimRules?.accountsApprovalRequired !== false;
   const rawMaxPast = p.claimRules?.normalClaimMaxPastDays;
   if (rawMaxPast === null) {
     claimRules.normalClaimMaxPastDays = null;
@@ -466,6 +539,13 @@ function resolvePolicyConfig(policy) {
     claimRules.normalClaimMaxPastDays = Math.min(365, Number(rawMaxPast));
   } else {
     claimRules.normalClaimMaxPastDays = DEFAULT_CLAIM_RULES.normalClaimMaxPastDays;
+  }
+  if (Array.isArray(p.claimRules?.normalClaimPastDaysExemptLevels)) {
+    claimRules.normalClaimPastDaysExemptLevels = p.claimRules.normalClaimPastDaysExemptLevels
+      .map(normalizeExemptLevelEntry)
+      .filter(Boolean);
+  } else {
+    claimRules.normalClaimPastDaysExemptLevels = null;
   }
   return {
     claimRules,
@@ -2487,7 +2567,7 @@ async function calculateAmounts({ input, typeConfig, employees, policy, entitlem
     : (isDayAllowance
       ? applyDayAllowancePercent(baseLodgingResult, dayAllowancePercent)
       : (relativeStay
-        ? computeRelativeStayPolicyLimit({ empLimits, ordered, days, percent: relativeStayPercent })
+        ? applyRelativeStayPercent(baseLodgingResult, relativeStayPercent)
         : baseLodgingResult));
 
   const totalPolicyLimit = lodgingResult.totalPolicyLimit;
@@ -2687,13 +2767,6 @@ async function calculateAmounts({ input, typeConfig, employees, policy, entitlem
         const effLimit = lodgingResult.effectiveLimits[idx];
         return `${e.name || `Employee #${idx + 1}`}: ${formatINR(effLimit)} (${dayAllowancePercent}% of ${formatINR(perDay)}/day)`;
       }
-      if (relativeStay) {
-        const effLimit = lodgingResult.effectiveLimits[idx];
-        const effPerDay = days > 0 ? round2(effLimit / days) : effLimit;
-        return days > 1
-          ? `${e.name || `Employee #${idx + 1}`}: ${formatINR(effPerDay)}/night (Total: ${formatINR(effLimit)} for ${days} nights, ${relativeStayPercent}% of ${formatINR(perDay)}/night)`
-          : `${e.name || `Employee #${idx + 1}`}: ${formatINR(effPerDay)}/night (${relativeStayPercent}% of ${formatINR(perDay)}/night)`;
-      }
       let tag = '';
       if (ordered.length === 2 && lodgingResult.meta) {
         if (idx === lodgingResult.meta.higherIdx) tag = ' (Higher)';
@@ -2739,9 +2812,10 @@ async function calculateAmounts({ input, typeConfig, employees, policy, entitlem
       const ec = employeeClaims[i];
       if (ec.items && ec.items[0]) {
         const perDay = days > 0 ? round2(empLimits[i] / days) : empLimits[i];
+        const effPerDay = days > 0 ? round2(lodgingResult.effectiveLimits[i] / days) : lodgingResult.effectiveLimits[i];
         ec.items[0].perDayLimit = isDayAllowance
           ? round2(lodgingResult.effectiveLimits[i])
-          : (relativeStay ? round2(perDay * (relativeStayPercent / 100)) : perDay);
+          : (relativeStay ? effPerDay : perDay);
         ec.items[0].plainExplanation = combinedExplanation;
         ec.items[0].formula = combinedFormula;
         ec.items[0].limitText = isDayAllowance
@@ -2858,7 +2932,9 @@ async function calculateAmounts({ input, typeConfig, employees, policy, entitlem
     grandPolicyLimit: round2(grandPolicyLimit + (fs ? fs.entitlement : 0)),
     perDayLimit: isDayAllowance && primaryPerDay !== null
       ? round2(primaryPerDay * (dayAllowancePercent / 100))
-      : (relativeStay && primaryPerDay !== null ? round2(primaryPerDay * (relativeStayPercent / 100)) : primaryPerDay),
+      : (relativeStay && primaryPerDay !== null
+        ? (days > 0 ? round2((lodgingResult.effectiveLimits?.[0] ?? 0) / days) : round2(lodgingResult.effectiveLimits?.[0] ?? 0))
+        : primaryPerDay),
     plainExplanation: foodExplanation
       ? `${isDayAllowance ? `Day Allowance (1 day — ${dayAllowancePercent}% limit)` : `Lodging (${days} night${days === 1 ? '' : 's'})`}:\n${lodgingExplanation || ''}\n\nFood (${fs.foodDays} day${fs.foodDays === 1 ? '' : 's'}):\n${foodExplanation}`
       : lodgingExplanation,
@@ -2978,6 +3054,8 @@ module.exports = {
   travelItemFields,
   calculateLodgingFood,
   resolvePolicyConfig,
+  isDefaultPastDaysExemptLevelName,
+  isUserExemptFromNormalPastDays,
   resolveTypeConfig,
   getPolicyForDate,
   normalizeInput,

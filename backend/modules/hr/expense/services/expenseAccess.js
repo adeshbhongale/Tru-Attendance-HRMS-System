@@ -1,4 +1,5 @@
 const ExpenseAuditLog = require('../models/ExpenseAuditLog');
+const ExpensePolicy = require('../models/ExpensePolicy');
 
 /**
  * Shared access helpers for the expense module: role checks, trusted company
@@ -217,8 +218,57 @@ function canViewClaim(req, claim) {
 
 const isLocked = (claim) => !!claim.lockedAt || businessStatus(claim) === 'PAID';
 
+/**
+ * Resolve per-company `claimRules.accountsApprovalRequired` flag (default true).
+ * Accepts an array of claims or companyId values and executes at most one DB query.
+ */
+async function getAccountsApprovalRequiredMap(items = []) {
+  const map = new Map();
+  const ids = [...new Set(
+    (Array.isArray(items) ? items : [items])
+      .map((it) => {
+        if (!it) return null;
+        if (typeof it === 'string') return it;
+        const cid = it.companyId?._id || it.companyId || it.company?._id || it.company || it._id || it;
+        return cid ? String(cid) : null;
+      })
+      .filter((id) => id && id !== 'ALL' && /^[0-9a-fA-F]{24}$/.test(id))
+  )];
+  if (!ids.length) return map;
+  try {
+    const policies = await ExpensePolicy.find({ companyId: { $in: ids } })
+      .select('companyId status effectiveFrom createdAt claimRules.accountsApprovalRequired')
+      .sort({ status: 1, effectiveFrom: -1, createdAt: -1 })
+      .lean();
+    // Prefer active policy per company; fallback to latest policy
+    for (const p of policies) {
+      const cid = String(p.companyId);
+      const isActive = p.status === 'active';
+      if (!map.has(cid) || isActive) {
+        if (map.has(cid) && map.get(cid).active && !isActive) continue;
+        map.set(cid, {
+          active: isActive,
+          required: p.claimRules?.accountsApprovalRequired !== false,
+        });
+      }
+    }
+    const out = new Map();
+    for (const [cid, v] of map.entries()) out.set(cid, v.required);
+    return out;
+  } catch {
+    return new Map();
+  }
+}
+
+async function isAccountsApprovalRequired(companyId) {
+  if (!companyId || String(companyId) === 'ALL') return true;
+  const map = await getAccountsApprovalRequiredMap([companyId]);
+  const cid = String(companyId?._id || companyId);
+  return map.has(cid) ? map.get(cid) : true;
+}
+
 /** What the current user may do with this claim (enforced again in each endpoint). */
-function claimPermissions(req, claim) {
+function claimPermissions(req, claim, options = {}) {
   const uid = userId(req);
   const creator = isCreator(claim, uid);
   const involved = creator || isOnClaim(claim, uid);
@@ -229,30 +279,41 @@ function claimPermissions(req, claim) {
   const notSelf = !involved || superAdmin || companyAdmin;
   const awaitingApproval = isAwaitingApproval(claim);
   const accountsApproved = isAccountsApproved(claim);
+  const accountsApprovalRequired = options.accountsApprovalRequired !== false;
   const firstApprovalDone = bs === 'PENDING' && isFirstApprovalApproved(claim);
+  // When Accounts 1st approval is OFF, pending claims already at Accounts (not awaiting RM/Dept. VP approval) cannot be edited or deleted by the employee.
+  // Claims still awaiting RM / Dept. VP approval (APPROVAL_PENDING, before 1st approval) remain editable and deletable.
+  const lockedAtAccountsDirectPay = !accountsApprovalRequired && bs === 'PENDING' && !awaitingApproval;
   const reachedAccounts = hasReachedAccounts(claim);
   // Accounts only acts once the claim has cleared the approval stage (Reporting Manager & CFO), OR admin override.
   const accountsStage = bs === 'PENDING' && ((reachedAccounts && !awaitingApproval) || superAdmin || companyAdmin);
   const approverCanDecide = awaitingApproval && companyOk && (isCurrentStageApprover(claim, uid) || superAdmin || companyAdmin) && notSelf;
   const hiddenForUser = !!claim.deletedByUser;
+  const creatorCanModify = creator && !hiddenForUser && ['DRAFT', 'PENDING', 'REJECTED'].includes(bs)
+    && !isLocked(claim) && !accountsApproved && !firstApprovalDone && !lockedAtAccountsDirectPay;
+  const draftDateExpired = bs === 'DRAFT' && Boolean(options.draftDateExpired);
+  const draftDateExpiredMessage = draftDateExpired ? String(options.draftDateExpiredMessage || '') : '';
   return {
     businessStatus: bs,
     awaitingApproval,
     isAccountsApproved: accountsApproved,
+    accountsApprovalRequired,
     isFirstApprovalApproved: firstApprovalDone,
+    draftDateExpired,
+    ...(draftDateExpiredMessage ? { draftDateExpiredMessage } : {}),
     // MANAGER = 1st approval (Reporting Manager), FINANCE = 2nd approval (CFO / Finance Head)
     approvalStage: awaitingApproval ? (isFinanceStage(claim) ? 'FINANCE' : 'MANAGER') : null,
-    // Employees edit and delete while Draft, Rejected, or Pending (Submitted / Awaiting Approval) before any approval is completed.
-    canEdit: creator && !hiddenForUser && ['DRAFT', 'PENDING', 'REJECTED'].includes(bs) && !isLocked(claim) && !accountsApproved && !firstApprovalDone,
-    canSubmit: creator && !hiddenForUser && ['DRAFT', 'PENDING', 'REJECTED'].includes(bs) && !isLocked(claim) && !accountsApproved && !firstApprovalDone,
-    canDelete: (creator && !hiddenForUser && ['DRAFT', 'PENDING', 'REJECTED'].includes(bs) && !isLocked(claim) && !accountsApproved && !firstApprovalDone)
-      || (bs === 'REJECTED' && companyAdmin && companyOk),
-    // 2-step Accounts Admin workflow:
+    // Employees edit and delete while Draft, Rejected, or Pending before approval (and while awaiting RM/Dept. VP when Accounts 1st approval is OFF).
+    canEdit: creatorCanModify,
+    canSubmit: creatorCanModify && !draftDateExpired,
+    canDelete: creatorCanModify || (bs === 'REJECTED' && companyAdmin && companyOk),
+    // 2-step Accounts Admin workflow (or direct Mark Paid when Super Admin disables Accounts Approval):
     // Step 1: Accounts Admin approves or rejects the claim (SUBMITTED -> ACCOUNTS_APPROVED | REJECTED).
-    // Step 2: After Accounts approval (ACCOUNTS_APPROVED), Accounts Admin marks Paid with payment date.
+    // Step 2: After Accounts approval (ACCOUNTS_APPROVED) — or directly from SUBMITTED when accountsApprovalRequired is OFF —
+    //         Accounts Admin marks Paid with payment date.
     //         After Accounts approval, Reject is ONLY allowed for Super Admin (never Accounts Admin or Company Admin).
-    canAccountsApprove: isAccounts(req.user) && companyOk && accountsStage && !accountsApproved && notSelf,
-    canMarkPaid: isAccounts(req.user) && companyOk && accountsStage && accountsApproved && notSelf,
+    canAccountsApprove: accountsApprovalRequired && isAccounts(req.user) && companyOk && accountsStage && !accountsApproved && notSelf,
+    canMarkPaid: isAccounts(req.user) && companyOk && accountsStage && (accountsApproved || !accountsApprovalRequired) && notSelf,
     canReject: companyOk && accountsStage && notSelf && (accountsApproved ? superAdmin : (isAccounts(req.user) || isHR(req.user))),
     // Approval stage: only the employee-selected approver decides (Super Admin and Company Admin can also decide).
     canApprove: approverCanDecide,
@@ -374,6 +435,8 @@ module.exports = {
   hasReachedAccounts,
   canViewClaim,
   claimPermissions,
+  getAccountsApprovalRequiredMap,
+  isAccountsApprovalRequired,
   isLocked,
   businessStatus,
   reportScope,

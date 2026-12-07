@@ -18,6 +18,7 @@ import {
   Trash2,
   User,
   Wallet,
+  X,
   XCircle,
   Zap,
 } from "lucide-react-native";
@@ -122,6 +123,8 @@ const OtherApprovalsScreen = ({ navigation }) => {
   const [pcRequests, setPcRequests] = useState([]);
   const [pcReturnRequests, setPcReturnRequests] = useState([]);
   const [earlyPunchOutRequests, setEarlyPunchOutRequests] = useState([]);
+  const [enhancedDeferRequests, setEnhancedDeferRequests] = useState([]);
+  const [enhancementApprovals, setEnhancementApprovals] = useState([]);
   const [tlWalletSummary, setTlWalletSummary] = useState({ balance: 0, reservedAdvance: 0, availableForAdvance: 0, negative: false });
   const [pendingCount, setPendingCount] = useState(0);
   const [loading, setLoading] = useState(true);
@@ -152,6 +155,19 @@ const OtherApprovalsScreen = ({ navigation }) => {
   const [epoRemark, setEpoRemark] = useState("");
   const [epoBusy, setEpoBusy] = useState(false);
 
+  // Reporting Manager Enhanced Petty Cash Defer modal state: { mode: 'APPROVE' | 'REJECT', req }
+  const [deferModal, setDeferModal] = useState(null);
+  const [deferRemark, setDeferRemark] = useState("");
+  const [deferBusy, setDeferBusy] = useState(false);
+
+  // Company Enhancement 2-Level (RM / Dept. VP) approval modal state: { mode: 'APPROVE' | 'REJECT', req }
+  const [enhStepModal, setEnhStepModal] = useState(null);
+  const [enhStepRemark, setEnhStepRemark] = useState("");
+  const [enhStepBusy, setEnhStepBusy] = useState(false);
+
+  // Petty Cash Enhance / Return / Defer details modal: { kind: 'ENHANCEMENT_APPROVAL' | 'TL_ADVANCE' | 'TL_RETURN' | 'ENHANCED_DEFER', item }
+  const [pcDetailModal, setPcDetailModal] = useState(null);
+
   const load = useCallback(async (status, spinner = true) => {
     if (spinner) setLoading(true);
     setError(null);
@@ -167,6 +183,8 @@ const OtherApprovalsScreen = ({ navigation }) => {
           setPcRequests([]);
           setPcReturnRequests([]);
           setEarlyPunchOutRequests([]);
+          setEnhancedDeferRequests([]);
+          setEnhancementApprovals([]);
           setPendingCount(0);
           setLoading(false);
           setRefreshing(false);
@@ -175,11 +193,13 @@ const OtherApprovalsScreen = ({ navigation }) => {
       }
     } catch (_) {}
 
-    const [res, pcRes, pcRetRes, epoRes] = await Promise.all([
+    const [res, pcRes, pcRetRes, epoRes, deferRes, enhAppRes] = await Promise.all([
       expenseApi.getMyApprovals(status),
       expenseApi.getTeamLeadPettyCashRequests(status),
       expenseApi.getTeamLeadPettyCashReturnRequests(status),
       expenseApi.getEarlyPunchOutApprovals(status),
+      expenseApi.getReportingManagerDeferRequests(status),
+      expenseApi.getEnhancementApprovals(status),
     ]);
     if (res.success) {
       if (res.isAccessBlocked) {
@@ -188,6 +208,8 @@ const OtherApprovalsScreen = ({ navigation }) => {
         setPcRequests([]);
         setPcReturnRequests([]);
         setEarlyPunchOutRequests([]);
+        setEnhancedDeferRequests([]);
+        setEnhancementApprovals([]);
         setPendingCount(0);
       } else {
         setIsAccessBlocked(false);
@@ -195,9 +217,13 @@ const OtherApprovalsScreen = ({ navigation }) => {
         const pcList = pcRes.success && Array.isArray(pcRes.data) ? pcRes.data : [];
         const pcRetList = pcRetRes.success && Array.isArray(pcRetRes.data) ? pcRetRes.data : [];
         const epoList = epoRes.success && Array.isArray(epoRes.data) ? epoRes.data : [];
+        const deferList = deferRes.success && Array.isArray(deferRes.data) ? deferRes.data : [];
+        const enhAppList = enhAppRes.success && Array.isArray(enhAppRes.data) ? enhAppRes.data : [];
         setPcRequests(pcList);
         setPcReturnRequests(pcRetList);
         setEarlyPunchOutRequests(epoList);
+        setEnhancedDeferRequests(deferList);
+        setEnhancementApprovals(enhAppList);
         if (pcRes.success && pcRes.walletSummary) {
           setTlWalletSummary(pcRes.walletSummary);
         }
@@ -205,19 +231,25 @@ const OtherApprovalsScreen = ({ navigation }) => {
         const pcAdvPending = pcRes.success ? (pcRes.pendingCount || 0) : (res.pettyCashAdvancePendingCount || 0);
         const pcRetPending = pcRetRes.success ? (pcRetRes.pendingCount || 0) : (res.pettyCashReturnPendingCount || 0);
         const epoPending = epoRes.success ? (epoRes.pendingCount || 0) : (res.earlyPunchOutPendingCount || 0);
-        setPendingCount(res.claimPendingCount !== undefined ? claimPending + pcAdvPending + pcRetPending + epoPending : (res.pendingCount || 0));
+        const deferPending = deferRes.success ? (deferRes.pendingCount || 0) : (res.enhancedDeferPendingCount || 0);
+        const enhAppPending = enhAppRes.success ? (enhAppRes.pendingCount || 0) : (res.enhancementApprovalPendingCount || 0);
+        setPendingCount(res.claimPendingCount !== undefined ? claimPending + pcAdvPending + pcRetPending + epoPending + deferPending + enhAppPending : (res.pendingCount || 0));
       }
-    } else if (pcRes.success || pcRetRes.success || epoRes.success) {
+    } else if (pcRes.success || pcRetRes.success || epoRes.success || deferRes.success || enhAppRes.success) {
       setIsAccessBlocked(false);
       setItems([]);
       setPcRequests(pcRes.success && Array.isArray(pcRes.data) ? pcRes.data : []);
       setPcReturnRequests(pcRetRes.success && Array.isArray(pcRetRes.data) ? pcRetRes.data : []);
       setEarlyPunchOutRequests(epoRes.success && Array.isArray(epoRes.data) ? epoRes.data : []);
+      setEnhancedDeferRequests(deferRes.success && Array.isArray(deferRes.data) ? deferRes.data : []);
+      setEnhancementApprovals(enhAppRes.success && Array.isArray(enhAppRes.data) ? enhAppRes.data : []);
       if (pcRes.success && pcRes.walletSummary) setTlWalletSummary(pcRes.walletSummary);
       setPendingCount(
         (pcRes.success ? (pcRes.pendingCount || 0) : 0) +
         (pcRetRes.success ? (pcRetRes.pendingCount || 0) : 0) +
-        (epoRes.success ? (epoRes.pendingCount || 0) : 0)
+        (epoRes.success ? (epoRes.pendingCount || 0) : 0) +
+        (deferRes.success ? (deferRes.pendingCount || 0) : 0) +
+        (enhAppRes.success ? (enhAppRes.pendingCount || 0) : 0)
       );
     } else {
       setError(res.message || "Unable to load approvals.");
@@ -472,65 +504,75 @@ const OtherApprovalsScreen = ({ navigation }) => {
       <View key={`pc_${r._id}`} style={styles.card}>
         <View style={[styles.cardAccent, { backgroundColor: "#7c3aed" }]} />
         <View style={styles.cardBody}>
-          <View style={styles.rowBetween}>
-            <View style={[styles.kindPill, { backgroundColor: "#f3e8ff" }]}>
-              <Wallet size={12} color="#7c3aed" />
-              <Text style={[styles.kindText, { color: "#7c3aed" }]}>Petty Cash Advance</Text>
-            </View>
-            <View style={[styles.kindPill, { backgroundColor: statusPill.bg }]}>
-              <Text style={[styles.kindText, { color: statusPill.color }]}>{statusPill.label}</Text>
-            </View>
-          </View>
-
-          <View style={[styles.rowBetween, { marginTop: 10 }]}>
-            <View style={{ flex: 1 }}>
-              <Text style={styles.claimNo} numberOfLines={1}>{who}</Text>
-              <View style={styles.whoRow}>
-                <User size={12} color="#64748b" />
-                <Text style={styles.whoText} numberOfLines={1}>
-                  {empCode || "Employee"}{empMeta ? ` • ${empMeta}` : ""}
-                </Text>
+          <TouchableOpacity
+            activeOpacity={0.75}
+            onPress={() => setPcDetailModal({ kind: "TL_ADVANCE", item: r })}
+          >
+            <View style={styles.rowBetween}>
+              <View style={[styles.kindPill, { backgroundColor: "#f3e8ff" }]}>
+                <Wallet size={12} color="#7c3aed" />
+                <Text style={[styles.kindText, { color: "#7c3aed" }]}>Petty Cash Advance</Text>
               </View>
-              <View style={[styles.whoRow, { marginTop: 2 }]}>
-                <Calendar size={11} color="#94a3b8" />
-                <Text style={[styles.dateText, { fontSize: 11, marginTop: 0 }]}>
-                  Requested: {fmtDate(r.createdAt)}
-                </Text>
+              <View style={[styles.kindPill, { backgroundColor: statusPill.bg }]}>
+                <Text style={[styles.kindText, { color: statusPill.color }]}>{statusPill.label}</Text>
               </View>
             </View>
-          </View>
 
-          <View style={styles.amountRow}>
-            <View style={styles.amountBox}>
-              <Text style={styles.amountLabel}>Requested</Text>
-              <Text style={styles.amountValue}>{inr(r.requestedAmount)}</Text>
+            <View style={[styles.rowBetween, { marginTop: 10 }]}>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.claimNo} numberOfLines={1}>{who}</Text>
+                <View style={styles.whoRow}>
+                  <User size={12} color="#64748b" />
+                  <Text style={styles.whoText} numberOfLines={1}>
+                    {empCode || "Employee"}{empMeta ? ` • ${empMeta}` : ""}
+                  </Text>
+                </View>
+                <View style={[styles.whoRow, { marginTop: 2 }]}>
+                  <Calendar size={11} color="#94a3b8" />
+                  <Text style={[styles.dateText, { fontSize: 11, marginTop: 0 }]}>
+                    Requested: {fmtDate(r.createdAt)}
+                  </Text>
+                </View>
+              </View>
             </View>
-            {isPending ? (
-              <View style={[styles.amountBox, { borderRightWidth: 0 }]}>
-                <Text style={styles.amountLabel}>Your Available</Text>
-                <Text style={[styles.amountValue, { color: avail <= 0 ? "#dc2626" : "#059669" }]}>
-                  {inr(tlWalletSummary?.balance < 0 ? tlWalletSummary.balance : avail)}
-                </Text>
-              </View>
-            ) : (
-              <View style={[styles.amountBox, { borderRightWidth: 0 }]}>
-                <Text style={styles.amountLabel}>Sent Amount</Text>
-                <Text style={[styles.amountValue, { color: "#7c3aed" }]}>
-                  {r.approvedAmount > 0 ? inr(r.approvedAmount) : "—"}
-                </Text>
-              </View>
-            )}
-          </View>
 
-          <Text style={styles.reasonText}>
-            <Text style={{ fontWeight: "800" }}>Reason: </Text>{r.reason}
-          </Text>
+            <View style={styles.amountRow}>
+              <View style={styles.amountBox}>
+                <Text style={styles.amountLabel}>Requested</Text>
+                <Text style={styles.amountValue}>{inr(r.requestedAmount)}</Text>
+              </View>
+              {isPending ? (
+                <View style={[styles.amountBox, { borderRightWidth: 0 }]}>
+                  <Text style={styles.amountLabel}>Your Available</Text>
+                  <Text style={[styles.amountValue, { color: avail <= 0 ? "#dc2626" : "#059669" }]}>
+                    {inr(tlWalletSummary?.balance < 0 ? tlWalletSummary.balance : avail)}
+                  </Text>
+                </View>
+              ) : (
+                <View style={[styles.amountBox, { borderRightWidth: 0 }]}>
+                  <Text style={styles.amountLabel}>Sent Amount</Text>
+                  <Text style={[styles.amountValue, { color: "#7c3aed" }]}>
+                    {r.approvedAmount > 0 ? inr(r.approvedAmount) : "—"}
+                  </Text>
+                </View>
+              )}
+            </View>
 
-          {r.tlRemarks ? (
-            <Text style={[styles.reasonText, { marginTop: 4, color: "#475569" }]}>
-              <Text style={{ fontWeight: "800" }}>Your Remark: </Text>{r.tlRemarks}
+            <Text style={styles.reasonText}>
+              <Text style={{ fontWeight: "800" }}>Reason: </Text>{r.reason}
             </Text>
-          ) : null}
+
+            {r.tlRemarks ? (
+              <Text style={[styles.reasonText, { marginTop: 4, color: "#475569" }]}>
+                <Text style={{ fontWeight: "800" }}>Your Remark: </Text>{r.tlRemarks}
+              </Text>
+            ) : null}
+
+            <View style={styles.pcDetailLinkRow}>
+              <Text style={styles.pcDetailLinkText}>Tap for full details</Text>
+              <ChevronRight size={13} color="#4f46e5" />
+            </View>
+          </TouchableOpacity>
 
           {Array.isArray(r.tlProofs) && r.tlProofs.length > 0 ? (
             <View style={styles.pcProofRow}>
@@ -659,61 +701,71 @@ const OtherApprovalsScreen = ({ navigation }) => {
       <View key={`pcret_${r._id}`} style={styles.card}>
         <View style={[styles.cardAccent, { backgroundColor: "#e11d48" }]} />
         <View style={styles.cardBody}>
-          <View style={styles.rowBetween}>
-            <View style={[styles.kindPill, { backgroundColor: "#ffe4e6" }]}>
-              <CornerUpLeft size={12} color="#be123c" />
-              <Text style={[styles.kindText, { color: "#be123c" }]}>Petty Cash Return</Text>
-            </View>
-            <View style={[styles.kindPill, { backgroundColor: statusPill.bg }]}>
-              <Text style={[styles.kindText, { color: statusPill.color }]}>{statusPill.label}</Text>
-            </View>
-          </View>
-
-          <View style={[styles.rowBetween, { marginTop: 10 }]}>
-            <View style={{ flex: 1 }}>
-              <Text style={styles.claimNo} numberOfLines={1}>{who}</Text>
-              <View style={styles.whoRow}>
-                <User size={12} color="#64748b" />
-                <Text style={styles.whoText} numberOfLines={1}>
-                  {empCode || "Employee"}{empMeta ? ` • ${empMeta}` : ""}
-                </Text>
+          <TouchableOpacity
+            activeOpacity={0.75}
+            onPress={() => setPcDetailModal({ kind: "TL_RETURN", item: r })}
+          >
+            <View style={styles.rowBetween}>
+              <View style={[styles.kindPill, { backgroundColor: "#ffe4e6" }]}>
+                <CornerUpLeft size={12} color="#be123c" />
+                <Text style={[styles.kindText, { color: "#be123c" }]}>Petty Cash Return</Text>
               </View>
-              <View style={[styles.whoRow, { marginTop: 2 }]}>
-                <Calendar size={11} color="#94a3b8" />
-                <Text style={[styles.dateText, { fontSize: 11, marginTop: 0 }]}>
-                  Submitted: {fmtDate(r.createdAt)}
-                </Text>
+              <View style={[styles.kindPill, { backgroundColor: statusPill.bg }]}>
+                <Text style={[styles.kindText, { color: statusPill.color }]}>{statusPill.label}</Text>
               </View>
             </View>
-          </View>
 
-          <View style={styles.amountRow}>
-            <View style={[styles.amountBox, isPending && { borderRightWidth: 0 }]}>
-              <Text style={styles.amountLabel}>Return Amount</Text>
-              <Text style={[styles.amountValue, { color: "#be123c" }]}>{inr(r.requestedAmount)}</Text>
-            </View>
-            {!isPending && (
-              <View style={[styles.amountBox, { borderRightWidth: 0 }]}>
-                <Text style={styles.amountLabel}>Accepted Amount</Text>
-                <Text style={[styles.amountValue, { color: "#059669" }]}>
-                  {r.approvedAmount > 0 ? inr(r.approvedAmount) : "—"}
-                </Text>
+            <View style={[styles.rowBetween, { marginTop: 10 }]}>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.claimNo} numberOfLines={1}>{who}</Text>
+                <View style={styles.whoRow}>
+                  <User size={12} color="#64748b" />
+                  <Text style={styles.whoText} numberOfLines={1}>
+                    {empCode || "Employee"}{empMeta ? ` • ${empMeta}` : ""}
+                  </Text>
+                </View>
+                <View style={[styles.whoRow, { marginTop: 2 }]}>
+                  <Calendar size={11} color="#94a3b8" />
+                  <Text style={[styles.dateText, { fontSize: 11, marginTop: 0 }]}>
+                    Submitted: {fmtDate(r.createdAt)}
+                  </Text>
+                </View>
               </View>
-            )}
-          </View>
+            </View>
 
-          {(r.remarks || r.employeeRemarks || r.reason) ? (
-            <Text style={styles.reasonText}>
-              <Text style={{ fontWeight: "800" }}>Employee Remark: </Text>
-              {r.remarks || r.employeeRemarks || r.reason}
-            </Text>
-          ) : null}
+            <View style={styles.amountRow}>
+              <View style={[styles.amountBox, isPending && { borderRightWidth: 0 }]}>
+                <Text style={styles.amountLabel}>Return Amount</Text>
+                <Text style={[styles.amountValue, { color: "#be123c" }]}>{inr(r.requestedAmount)}</Text>
+              </View>
+              {!isPending && (
+                <View style={[styles.amountBox, { borderRightWidth: 0 }]}>
+                  <Text style={styles.amountLabel}>Accepted Amount</Text>
+                  <Text style={[styles.amountValue, { color: "#059669" }]}>
+                    {r.approvedAmount > 0 ? inr(r.approvedAmount) : "—"}
+                  </Text>
+                </View>
+              )}
+            </View>
 
-          {r.accountsRemarks ? (
-            <Text style={[styles.reasonText, { marginTop: 4, color: "#475569" }]}>
-              <Text style={{ fontWeight: "800" }}>Your Remark: </Text>{r.accountsRemarks}
-            </Text>
-          ) : null}
+            {(r.remarks || r.employeeRemarks || r.reason) ? (
+              <Text style={styles.reasonText}>
+                <Text style={{ fontWeight: "800" }}>Employee Remark: </Text>
+                {r.remarks || r.employeeRemarks || r.reason}
+              </Text>
+            ) : null}
+
+            {r.accountsRemarks ? (
+              <Text style={[styles.reasonText, { marginTop: 4, color: "#475569" }]}>
+                <Text style={{ fontWeight: "800" }}>Your Remark: </Text>{r.accountsRemarks}
+              </Text>
+            ) : null}
+
+            <View style={styles.pcDetailLinkRow}>
+              <Text style={styles.pcDetailLinkText}>Tap for full details</Text>
+              <ChevronRight size={13} color="#4f46e5" />
+            </View>
+          </TouchableOpacity>
 
           {Array.isArray(r.attachments) && r.attachments.length > 0 ? (
             <View style={styles.pcProofRow}>
@@ -748,6 +800,307 @@ const OtherApprovalsScreen = ({ navigation }) => {
               >
                 <CheckCircle2 size={15} color="#fff" />
                 <Text style={[styles.actionText, { color: "#fff" }]}>Accept & Receive</Text>
+              </TouchableOpacity>
+            </View>
+          )}
+        </View>
+      </View>
+    );
+  };
+
+  // ── Company Petty Cash Enhancement 2-Level (RM / Dept. VP) actions ──
+  const openEnhStepModal = (mode, reqItem) => {
+    setEnhStepModal({ mode, req: reqItem });
+    setEnhStepRemark("");
+  };
+
+  const closeEnhStepModal = () => {
+    setEnhStepModal(null);
+    setEnhStepRemark("");
+  };
+
+  const handleSubmitEnhStepDecision = async () => {
+    if (!enhStepModal) return;
+    const { mode, req: reqItem } = enhStepModal;
+    const text = enhStepRemark.trim();
+    if (mode === "REJECT" && text.length < 3) {
+      Alert.alert("Reason Required", "Please enter a reason for rejecting this enhancement request (at least 3 characters).");
+      return;
+    }
+    setEnhStepBusy(true);
+    try {
+      const res = mode === "APPROVE"
+        ? await expenseApi.approveEnhancementStep(reqItem._id, text)
+        : await expenseApi.rejectEnhancementStep(reqItem._id, text);
+      if (!res.success) {
+        Alert.alert("Failed", res.message || "Could not process enhancement approval.");
+        return;
+      }
+      closeEnhStepModal();
+      const nextMsg = mode === "APPROVE"
+        ? (res.nextStatus === "PENDING_VP_APPROVAL"
+          ? `Approved! Forwarded to ${reqItem.vpApproval?.approverName || "Departmental VP"} for 2nd approval.`
+          : "Approved! Forwarded to Accounts Admin for crediting.")
+        : "Enhancement request rejected. The employee has been notified.";
+      Alert.alert(mode === "APPROVE" ? "Approved" : "Rejected", nextMsg);
+      load(tab, false);
+    } finally {
+      setEnhStepBusy(false);
+    }
+  };
+
+  const renderEnhancementApprovalCard = (r) => {
+    const who = r.employee?.name || "Employee";
+    const empCode = r.employee?.employeeIdCode;
+    const empMeta = [r.employee?.designation, r.employee?.department].filter(Boolean).join(" • ");
+    const isPendingHere = r.status === "PENDING_RM_APPROVAL" || r.status === "PENDING_VP_APPROVAL";
+    const stageBadge = r.myApprovalStage === "RM_AND_VP"
+      ? "RM & Dept. VP (Combined)"
+      : r.myApprovalStage === "VP"
+        ? "2nd Approval • Dept. VP"
+        : "1st Approval • Reporting Manager";
+    const statusPill =
+      r.status === "FULFILLED"
+        ? { label: "Credited", color: "#059669", bg: "#d1fae5" }
+        : r.status === "REJECTED"
+          ? { label: "Rejected", color: "#dc2626", bg: "#fee2e2" }
+          : r.status === "PENDING"
+            ? { label: "Sent to Accounts", color: "#059669", bg: "#d1fae5" }
+            : r.status === "PENDING_VP_APPROVAL"
+              ? { label: "Awaiting Dept. VP", color: "#4f46e5", bg: "#e0e7ff" }
+              : { label: "Awaiting RM", color: "#d97706", bg: "#fef3c7" };
+
+    return (
+      <View key={`enh_app_${r._id}`} style={styles.card}>
+        <View style={[styles.cardAccent, { backgroundColor: "#0284c7" }]} />
+        <View style={styles.cardBody}>
+          <TouchableOpacity
+            activeOpacity={0.75}
+            onPress={() => setPcDetailModal({ kind: "ENHANCEMENT_APPROVAL", item: r })}
+          >
+            <View style={styles.rowBetween}>
+              <View style={[styles.kindPill, { backgroundColor: "#e0f2fe" }]}>
+                <Wallet size={12} color="#0369a1" />
+                <Text style={[styles.kindText, { color: "#0369a1" }]}>{stageBadge}</Text>
+              </View>
+              <View style={[styles.kindPill, { backgroundColor: statusPill.bg }]}>
+                <Text style={[styles.kindText, { color: statusPill.color }]}>{statusPill.label}</Text>
+              </View>
+            </View>
+
+            <View style={[styles.rowBetween, { marginTop: 10 }]}>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.claimNo} numberOfLines={1}>{who}</Text>
+                <View style={styles.whoRow}>
+                  <User size={12} color="#64748b" />
+                  <Text style={styles.whoText} numberOfLines={1}>
+                    {empCode || "Employee"}{empMeta ? ` • ${empMeta}` : ""}
+                  </Text>
+                </View>
+                <View style={[styles.whoRow, { marginTop: 2 }]}>
+                  <Calendar size={11} color="#94a3b8" />
+                  <Text style={[styles.dateText, { fontSize: 11, marginTop: 0 }]}>
+                    Requested: {fmtDate(r.createdAt)} • Company Petty Cash Enhancement
+                  </Text>
+                </View>
+              </View>
+            </View>
+
+            <View style={styles.amountRow}>
+              <View style={styles.amountBox}>
+                <Text style={styles.amountLabel}>Requested Amount</Text>
+                <Text style={[styles.amountValue, { color: "#0369a1" }]}>{inr(r.requestedAmount)}</Text>
+              </View>
+              <View style={[styles.amountBox, { borderRightWidth: 0 }]}>
+                <Text style={styles.amountLabel}>Approval Chain</Text>
+                <Text style={[styles.amountValue, { fontSize: 11 }]}>
+                  {r.sameRmAndVp ? "RM + Dept. VP (Same) → Accounts" : "1. RM → 2. Dept. VP → Accounts"}
+                </Text>
+              </View>
+            </View>
+
+            {r.reason ? (
+              <Text style={styles.reasonText}>
+                <Text style={{ fontWeight: "800" }}>Reason: </Text>{r.reason}
+              </Text>
+            ) : null}
+
+            {!r.sameRmAndVp && r.rmApproval?.status === "APPROVED" && (
+              <Text style={[styles.reasonText, { marginTop: 4, color: "#059669" }]}>
+                <Text style={{ fontWeight: "800" }}>1st Approval (RM): </Text>
+                Approved by {r.rmApproval.decidedByName || r.rmApproval.approverName || "Reporting Manager"}
+                {r.rmApproval.remarks ? ` (${r.rmApproval.remarks})` : ""}
+              </Text>
+            )}
+
+            <View style={styles.pcDetailLinkRow}>
+              <Text style={styles.pcDetailLinkText}>Tap for full details</Text>
+              <ChevronRight size={13} color="#4f46e5" />
+            </View>
+          </TouchableOpacity>
+
+          {isPendingHere && tab === "PENDING" && (
+            <View style={styles.actionRow}>
+              <TouchableOpacity
+                style={[styles.actionBtn, styles.rejectBtn]}
+                onPress={() => openEnhStepModal("REJECT", r)}
+              >
+                <XCircle size={15} color="#dc2626" />
+                <Text style={[styles.actionText, { color: "#dc2626" }]}>Reject</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[styles.actionBtn, styles.approveBtn]}
+                onPress={() => openEnhStepModal("APPROVE", r)}
+              >
+                <CheckCircle2 size={15} color="#fff" />
+                <Text style={[styles.actionText, { color: "#fff" }]}>Approve</Text>
+              </TouchableOpacity>
+            </View>
+          )}
+        </View>
+      </View>
+    );
+  };
+
+  // ── Reporting Manager Enhanced Petty Cash Defer actions ──
+  const openDeferModal = (mode, reqItem) => {
+    setDeferModal({ mode, req: reqItem });
+    setDeferRemark("");
+  };
+
+  const closeDeferModal = () => {
+    setDeferModal(null);
+    setDeferRemark("");
+  };
+
+  const handleSubmitDeferDecision = async () => {
+    if (!deferModal) return;
+    const { mode, req: reqItem } = deferModal;
+    const text = deferRemark.trim();
+    if (mode === "REJECT" && text.length < 3) {
+      Alert.alert("Reason Required", "Please enter a reason for rejecting this defer request (at least 3 characters).");
+      return;
+    }
+    setDeferBusy(true);
+    try {
+      const res = mode === "APPROVE"
+        ? await expenseApi.approveEnhancedDeferRequest(reqItem._id, text)
+        : await expenseApi.rejectEnhancedDeferRequest(reqItem._id, text);
+      if (!res.success) {
+        Alert.alert("Failed", res.message || "Could not process defer decision.");
+        return;
+      }
+      closeDeferModal();
+      Alert.alert(
+        mode === "APPROVE" ? "Defer Approved" : "Defer Rejected",
+        mode === "APPROVE"
+          ? `${reqItem.employee?.name || "Employee"}'s defer request for ${inr(reqItem.outstandingAmount)} was approved. Accounts Admin has been notified.`
+          : `${reqItem.employee?.name || "Employee"}'s defer request was rejected. They must return the exact extra amount above their Base Limit within the return deadline.`
+      );
+      load(tab, false);
+    } finally {
+      setDeferBusy(false);
+    }
+  };
+
+  const renderEnhancedDeferCard = (d) => {
+    const who = d.employee?.name || "Employee";
+    const empCode = d.employee?.employeeIdCode;
+    const empMeta = [d.employee?.designation, d.employee?.department].filter(Boolean).join(" • ");
+    const isPending = d.status === "PENDING";
+    const statusPill =
+      d.status === "APPROVED"
+        ? { label: "Defer Approved", color: "#059669", bg: "#d1fae5" }
+        : d.status === "REJECTED"
+          ? { label: "Rejected • 2-Day Due", color: "#dc2626", bg: "#fee2e2" }
+          : { label: "Pending Approval", color: "#d97706", bg: "#fef3c7" };
+
+    return (
+      <View key={`defer_${d._id}`} style={styles.card}>
+        <View style={[styles.cardAccent, { backgroundColor: "#7c3aed" }]} />
+        <View style={styles.cardBody}>
+          <TouchableOpacity
+            activeOpacity={0.75}
+            onPress={() => setPcDetailModal({ kind: "ENHANCED_DEFER", item: d })}
+          >
+            <View style={styles.rowBetween}>
+              <View style={[styles.kindPill, { backgroundColor: "#f3e8ff" }]}>
+                <Wallet size={12} color="#7c3aed" />
+                <Text style={[styles.kindText, { color: "#7c3aed" }]}>Enhanced Petty Cash Defer</Text>
+              </View>
+              <View style={[styles.kindPill, { backgroundColor: statusPill.bg }]}>
+                <Text style={[styles.kindText, { color: statusPill.color }]}>{statusPill.label}</Text>
+              </View>
+            </View>
+
+            <View style={[styles.rowBetween, { marginTop: 10 }]}>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.claimNo} numberOfLines={1}>{who}</Text>
+                <View style={styles.whoRow}>
+                  <User size={12} color="#64748b" />
+                  <Text style={styles.whoText} numberOfLines={1}>
+                    {empCode || "Employee"}{empMeta ? ` • ${empMeta}` : ""}
+                  </Text>
+                </View>
+                <View style={[styles.whoRow, { marginTop: 2 }]}>
+                  <Calendar size={11} color="#94a3b8" />
+                  <Text style={[styles.dateText, { fontSize: 11, marginTop: 0 }]}>
+                    Requested: {fmtDate(d.createdAt)}{d.lodgingClaimNumber ? ` • Claim ${d.lodgingClaimNumber}` : ""}
+                  </Text>
+                </View>
+              </View>
+            </View>
+
+            <View style={styles.amountRow}>
+              <View style={styles.amountBox}>
+                <Text style={styles.amountLabel}>Enhanced Amount</Text>
+                <Text style={styles.amountValue}>{inr(d.enhancedAmount)}</Text>
+              </View>
+              <View style={[styles.amountBox, { borderRightWidth: 0 }]}>
+                <Text style={styles.amountLabel}>Outstanding</Text>
+                <Text style={[styles.amountValue, { color: "#7c3aed" }]}>{inr(d.outstandingAmount)}</Text>
+              </View>
+            </View>
+
+            {d.reason ? (
+              <Text style={styles.reasonText}>
+                <Text style={{ fontWeight: "800" }}>Reason: </Text>{d.reason}
+              </Text>
+            ) : null}
+
+            {d.returnDeadlineAt ? (
+              <Text style={[styles.reasonText, { marginTop: 4, color: "#dc2626" }]}>
+                <Text style={{ fontWeight: "800" }}>Return Deadline: </Text>{fmtDate(d.returnDeadlineAt)} {fmtTime(d.returnDeadlineAt)}
+              </Text>
+            ) : null}
+
+            {d.decisionRemarks ? (
+              <Text style={[styles.reasonText, { marginTop: 4, color: "#475569" }]}>
+                <Text style={{ fontWeight: "800" }}>Remark: </Text>{d.decisionRemarks}
+              </Text>
+            ) : null}
+
+            <View style={styles.pcDetailLinkRow}>
+              <Text style={styles.pcDetailLinkText}>Tap for full details</Text>
+              <ChevronRight size={13} color="#4f46e5" />
+            </View>
+          </TouchableOpacity>
+
+          {isPending && (
+            <View style={styles.actionRow}>
+              <TouchableOpacity
+                style={[styles.actionBtn, styles.rejectBtn]}
+                onPress={() => openDeferModal("REJECT", d)}
+              >
+                <XCircle size={15} color="#dc2626" />
+                <Text style={[styles.actionText, { color: "#dc2626" }]}>Reject</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[styles.actionBtn, styles.approveBtn]}
+                onPress={() => openDeferModal("APPROVE", d)}
+              >
+                <CheckCircle2 size={15} color="#fff" />
+                <Text style={[styles.actionText, { color: "#fff" }]}>Approve Defer</Text>
               </TouchableOpacity>
             </View>
           )}
@@ -1348,7 +1701,7 @@ const OtherApprovalsScreen = ({ navigation }) => {
             </View>
           ) : null}
 
-          {!error && items.length === 0 && pcRequests.length === 0 && pcReturnRequests.length === 0 && earlyPunchOutRequests.length === 0 ? (
+          {!error && items.length === 0 && pcRequests.length === 0 && pcReturnRequests.length === 0 && earlyPunchOutRequests.length === 0 && enhancedDeferRequests.length === 0 && enhancementApprovals.length === 0 ? (
             <View style={styles.empty}>
               <View style={styles.emptyIcon}>
                 <Inbox size={30} color="#6366f1" />
@@ -1364,6 +1717,8 @@ const OtherApprovalsScreen = ({ navigation }) => {
             </View>
           ) : null}
 
+          {enhancementApprovals.map(renderEnhancementApprovalCard)}
+          {enhancedDeferRequests.map(renderEnhancedDeferCard)}
           {earlyPunchOutRequests.map(renderEarlyPunchOutCard)}
           {pcRequests.map(renderPettyCashCard)}
           {pcReturnRequests.map(renderPettyCashReturnCard)}
@@ -1718,6 +2073,140 @@ const OtherApprovalsScreen = ({ navigation }) => {
           </View>
         </KeyboardAvoidingView>
       </Modal>
+      {/* Company Petty Cash Enhancement 2-Level (RM / Dept. VP) Approve / Reject Modal */}
+      <Modal visible={!!enhStepModal} transparent animationType="fade" onRequestClose={closeEnhStepModal}>
+        <KeyboardAvoidingView
+          style={styles.modalBackdrop}
+          behavior={Platform.OS === "ios" ? "padding" : undefined}
+        >
+          <View style={styles.modalCard}>
+            <View
+              style={[
+                styles.modalIcon,
+                { backgroundColor: enhStepModal?.mode === "REJECT" ? "#fee2e2" : "#d1fae5" },
+              ]}
+            >
+              {enhStepModal?.mode === "REJECT" ? (
+                <XCircle size={26} color="#dc2626" />
+              ) : (
+                <CheckCircle2 size={26} color="#059669" />
+              )}
+            </View>
+            <Text style={styles.modalTitle}>
+              {enhStepModal?.mode === "REJECT" ? "Reject Enhancement Request" : "Approve Enhancement Request"}
+            </Text>
+            <Text style={styles.modalSub}>
+              {enhStepModal?.req?.employee?.name || "Employee"} — {inr(enhStepModal?.req?.requestedAmount)}
+              {enhStepModal?.mode === "REJECT"
+                ? " • Rejecting will close this enhancement request."
+                : enhStepModal?.req?.myApprovalStage === "RM" && !enhStepModal?.req?.sameRmAndVp && enhStepModal?.req?.vpApproval?.status === "PENDING"
+                  ? ` • Approving forwards this request to ${enhStepModal?.req?.vpApproval?.approverName || "Departmental VP"} for 2nd approval.`
+                  : " • Approving forwards this request directly to Accounts Admin."}
+            </Text>
+            <TextInput
+              style={styles.modalInput}
+              placeholder={
+                enhStepModal?.mode === "REJECT"
+                  ? "Reason for rejection (required)"
+                  : "Approval remark (optional)"
+              }
+              placeholderTextColor="#94a3b8"
+              value={enhStepRemark}
+              onChangeText={setEnhStepRemark}
+              multiline
+              maxLength={500}
+            />
+            <View style={styles.modalActions}>
+              <TouchableOpacity style={[styles.modalBtn, styles.modalCancel]} onPress={closeEnhStepModal} disabled={enhStepBusy}>
+                <Text style={[styles.actionText, { color: "#475569" }]}>Cancel</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[
+                  styles.modalBtn,
+                  { backgroundColor: enhStepModal?.mode === "REJECT" ? "#dc2626" : "#059669" },
+                ]}
+                onPress={handleSubmitEnhStepDecision}
+                disabled={enhStepBusy}
+              >
+                {enhStepBusy ? (
+                  <ActivityIndicator size="small" color="#fff" />
+                ) : (
+                  <Text style={[styles.actionText, { color: "#fff" }]}>
+                    {enhStepModal?.mode === "REJECT" ? "Reject" : "Approve"}
+                  </Text>
+                )}
+              </TouchableOpacity>
+            </View>
+          </View>
+        </KeyboardAvoidingView>
+      </Modal>
+
+      {/* Reporting Manager Enhanced Petty Cash Defer Approve / Reject Modal */}
+      <Modal visible={!!deferModal} transparent animationType="fade" onRequestClose={closeDeferModal}>
+        <KeyboardAvoidingView
+          style={styles.modalBackdrop}
+          behavior={Platform.OS === "ios" ? "padding" : undefined}
+        >
+          <View style={styles.modalCard}>
+            <View
+              style={[
+                styles.modalIcon,
+                { backgroundColor: deferModal?.mode === "REJECT" ? "#fee2e2" : "#d1fae5" },
+              ]}
+            >
+              {deferModal?.mode === "REJECT" ? (
+                <XCircle size={26} color="#dc2626" />
+              ) : (
+                <CheckCircle2 size={26} color="#059669" />
+              )}
+            </View>
+            <Text style={styles.modalTitle}>
+              {deferModal?.mode === "REJECT" ? "Reject Defer Request" : "Approve Defer Request"}
+            </Text>
+            <Text style={styles.modalSub}>
+              {deferModal?.req?.employee?.name || "Employee"} — {inr(deferModal?.req?.outstandingAmount)}
+              {deferModal?.mode === "REJECT"
+                ? " • Rejecting requires returning the exact extra amount above Base Limit within the return window (daily penalty applies thereafter)."
+                : " • Approving keeps the enhanced amount outstanding and notifies Accounts Admin."}
+            </Text>
+            <TextInput
+              style={styles.modalInput}
+              placeholder={
+                deferModal?.mode === "REJECT"
+                  ? "Reason for rejection (required)"
+                  : "Approval remark (optional)"
+              }
+              placeholderTextColor="#94a3b8"
+              value={deferRemark}
+              onChangeText={setDeferRemark}
+              multiline
+              maxLength={500}
+            />
+            <View style={styles.modalActions}>
+              <TouchableOpacity style={[styles.modalBtn, styles.modalCancel]} onPress={closeDeferModal} disabled={deferBusy}>
+                <Text style={[styles.actionText, { color: "#475569" }]}>Cancel</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[
+                  styles.modalBtn,
+                  { backgroundColor: deferModal?.mode === "REJECT" ? "#dc2626" : "#059669" },
+                ]}
+                onPress={handleSubmitDeferDecision}
+                disabled={deferBusy}
+              >
+                {deferBusy ? (
+                  <ActivityIndicator size="small" color="#fff" />
+                ) : (
+                  <Text style={[styles.actionText, { color: "#fff" }]}>
+                    {deferModal?.mode === "REJECT" ? "Reject (2-Day Due)" : "Approve Defer"}
+                  </Text>
+                )}
+              </TouchableOpacity>
+            </View>
+          </View>
+        </KeyboardAvoidingView>
+      </Modal>
+
       {/* Reporting Manager Early Punch-Out Approve / Reject Modal */}
       <Modal visible={!!epoModal} transparent animationType="fade" onRequestClose={closeEpoModal}>
         <KeyboardAvoidingView
@@ -1782,6 +2271,391 @@ const OtherApprovalsScreen = ({ navigation }) => {
             </View>
           </View>
         </KeyboardAvoidingView>
+      </Modal>
+      {/* Petty Cash Enhance / Return / Defer Details Modal */}
+      <Modal
+        visible={!!pcDetailModal}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setPcDetailModal(null)}
+      >
+        <View style={styles.pcDetailOverlay}>
+          <View style={styles.pcDetailBox}>
+            <View style={styles.pcDetailHeader}>
+              <Text style={styles.pcDetailTitle}>
+                {pcDetailModal?.kind === "TL_RETURN"
+                  ? "Petty Cash Return Details"
+                  : pcDetailModal?.kind === "ENHANCEMENT_APPROVAL"
+                    ? "Company Enhancement Details"
+                    : pcDetailModal?.kind === "ENHANCED_DEFER"
+                      ? "Enhanced Defer Request Details"
+                      : "Petty Cash Advance Details"}
+              </Text>
+              <TouchableOpacity
+                style={styles.pcDetailCloseIcon}
+                onPress={() => setPcDetailModal(null)}
+              >
+                <X size={18} color="#64748b" />
+              </TouchableOpacity>
+            </View>
+
+            {pcDetailModal?.item && (() => {
+              const { kind, item } = pcDetailModal;
+              const empName = item.employee?.name || "Employee";
+              const empCode = item.employee?.employeeIdCode || "";
+              const empDesig = item.employee?.designation || "";
+              const empDept = item.employee?.department || "";
+
+              const isTLAdv = kind === "TL_ADVANCE";
+              const isTLRet = kind === "TL_RETURN";
+              const isEnhApp = kind === "ENHANCEMENT_APPROVAL";
+              const isDefer = kind === "ENHANCED_DEFER";
+
+              const displayStatus = isTLRet && item.status === "PROCESSED" ? "APPROVED" : item.status;
+              let statusLabel = displayStatus || "PENDING";
+              let statusBg = "#fef3c7";
+              let statusFg = "#d97706";
+
+              if (isTLAdv) {
+                if (item.status === "FULFILLED") { statusLabel = "Accepted & Transferred"; statusBg = "#d1fae5"; statusFg = "#059669"; }
+                else if (item.status === "REJECTED") { statusLabel = "Rejected"; statusBg = "#fee2e2"; statusFg = "#dc2626"; }
+                else if (item.status === "AWAITING_EMPLOYEE_ACCEPTANCE") { statusLabel = "Awaiting Employee Accept"; statusBg = "#eef2ff"; statusFg = "#4f46e5"; }
+                else { statusLabel = "Pending"; }
+              } else if (isTLRet) {
+                if (displayStatus === "APPROVED") { statusLabel = "Accepted & Received"; statusBg = "#d1fae5"; statusFg = "#059669"; }
+                else if (displayStatus === "REJECTED") { statusLabel = "Rejected"; statusBg = "#fee2e2"; statusFg = "#dc2626"; }
+                else { statusLabel = "Pending"; }
+              } else if (isEnhApp) {
+                if (item.status === "FULFILLED") { statusLabel = "Credited"; statusBg = "#d1fae5"; statusFg = "#059669"; }
+                else if (item.status === "REJECTED") { statusLabel = "Rejected"; statusBg = "#fee2e2"; statusFg = "#dc2626"; }
+                else if (item.status === "PENDING") { statusLabel = "Sent to Accounts"; statusBg = "#d1fae5"; statusFg = "#059669"; }
+                else if (item.status === "PENDING_VP_APPROVAL") { statusLabel = "Awaiting Dept. VP"; statusBg = "#e0e7ff"; statusFg = "#4f46e5"; }
+                else { statusLabel = "Awaiting RM"; }
+              } else if (isDefer) {
+                if (item.status === "APPROVED") { statusLabel = "Defer Approved"; statusBg = "#d1fae5"; statusFg = "#059669"; }
+                else if (item.status === "REJECTED") { statusLabel = "Rejected • 2-Day Due"; statusBg = "#fee2e2"; statusFg = "#dc2626"; }
+                else { statusLabel = "Pending Approval"; }
+              }
+
+              const canAct = tab === "PENDING" && (
+                (isTLAdv && item.status === "PENDING")
+                || (isTLRet && displayStatus === "PENDING")
+                || (isEnhApp && (item.status === "PENDING_RM_APPROVAL" || item.status === "PENDING_VP_APPROVAL"))
+                || (isDefer && item.status === "PENDING")
+              );
+
+              const proofs = isTLRet
+                ? (Array.isArray(item.attachments) ? item.attachments : [])
+                : (Array.isArray(item.tlProofs) ? item.tlProofs : []);
+
+              const reasonText = isTLRet
+                ? (item.remarks || item.employeeRemarks || item.reason || "")
+                : (item.reason || "");
+
+              const reviewerRemark = isTLRet
+                ? (item.accountsRemarks || item.reviewRemarks || "")
+                : isTLAdv
+                  ? (item.tlRemarks || "")
+                  : isDefer
+                    ? (item.decisionRemarks || "")
+                    : (item.remarks || "");
+
+              const stepPill = (st) => {
+                if (st === "APPROVED") return { bg: "#d1fae5", fg: "#059669" };
+                if (st === "REJECTED") return { bg: "#fee2e2", fg: "#dc2626" };
+                if (st === "PENDING") return { bg: "#fef3c7", fg: "#d97706" };
+                return { bg: "#f1f5f9", fg: "#64748b" };
+              };
+
+              const avail = Math.max(0, Number(tlWalletSummary?.availableForAdvance || 0));
+
+              return (
+                <>
+                  <ScrollView
+                    style={styles.pcDetailScroll}
+                    showsVerticalScrollIndicator={false}
+                    contentContainerStyle={{ paddingBottom: 8 }}
+                  >
+                    <View style={styles.pcDetailBadgeRow}>
+                      <View
+                        style={[
+                          styles.kindPill,
+                          {
+                            backgroundColor: isTLRet ? "#ffe4e6" : isEnhApp ? "#e0f2fe" : "#f3e8ff",
+                          },
+                        ]}
+                      >
+                        <Text
+                          style={[
+                            styles.kindText,
+                            { color: isTLRet ? "#be123c" : isEnhApp ? "#0369a1" : "#7c3aed" },
+                          ]}
+                        >
+                          {isTLRet
+                            ? "Petty Cash Return"
+                            : isEnhApp
+                              ? (item.myApprovalStage === "RM_AND_VP"
+                                ? "RM & Dept. VP (Combined)"
+                                : item.myApprovalStage === "VP"
+                                  ? "2nd Approval • Dept. VP"
+                                  : "1st Approval • RM")
+                              : isDefer
+                                ? "Enhanced Petty Cash Defer"
+                                : "Team Lead Petty Cash Advance"}
+                        </Text>
+                      </View>
+                      <View style={[styles.kindPill, { backgroundColor: statusBg }]}>
+                        <Text style={[styles.kindText, { color: statusFg }]}>{statusLabel}</Text>
+                      </View>
+                    </View>
+
+                    <View style={styles.pcDetailSection}>
+                      <Text style={styles.pcDetailSectionTitle}>Employee Details</Text>
+                      <View style={styles.pcDetailRow}>
+                        <Text style={styles.pcDetailKey}>Name</Text>
+                        <Text style={styles.pcDetailVal}>{empName}</Text>
+                      </View>
+                      {empCode ? (
+                        <View style={styles.pcDetailRow}>
+                          <Text style={styles.pcDetailKey}>Employee ID</Text>
+                          <Text style={styles.pcDetailVal}>{empCode}</Text>
+                        </View>
+                      ) : null}
+                      {empDesig ? (
+                        <View style={styles.pcDetailRow}>
+                          <Text style={styles.pcDetailKey}>Designation</Text>
+                          <Text style={styles.pcDetailVal}>{empDesig}</Text>
+                        </View>
+                      ) : null}
+                      {empDept ? (
+                        <View style={styles.pcDetailRow}>
+                          <Text style={styles.pcDetailKey}>Department</Text>
+                          <Text style={styles.pcDetailVal}>{empDept}</Text>
+                        </View>
+                      ) : null}
+                    </View>
+
+                    <View style={styles.pcDetailAmountGrid}>
+                      <View style={styles.pcDetailAmountCard}>
+                        <Text style={styles.pcDetailAmountLabel}>
+                          {isDefer ? "Enhanced Amount" : isTLRet ? "Return Amount" : "Requested Amount"}
+                        </Text>
+                        <Text
+                          style={[
+                            styles.pcDetailAmountVal,
+                            { color: isTLRet ? "#be123c" : isEnhApp ? "#0369a1" : "#1e1b4b" },
+                          ]}
+                        >
+                          {inr(isDefer ? item.enhancedAmount : item.requestedAmount)}
+                        </Text>
+                      </View>
+                      <View style={styles.pcDetailAmountCard}>
+                        <Text style={styles.pcDetailAmountLabel}>
+                          {isDefer
+                            ? "Outstanding"
+                            : isTLAdv && item.status === "PENDING"
+                              ? "Your Available"
+                              : isTLRet
+                                ? "Accepted Amount"
+                                : "Approved / Sent"}
+                        </Text>
+                        <Text
+                          style={[
+                            styles.pcDetailAmountVal,
+                            {
+                              color: isDefer
+                                ? "#7c3aed"
+                                : isTLAdv && item.status === "PENDING"
+                                  ? (avail <= 0 ? "#dc2626" : "#059669")
+                                  : item.approvedAmount > 0
+                                    ? "#059669"
+                                    : "#94a3b8",
+                            },
+                          ]}
+                        >
+                          {isDefer
+                            ? inr(item.outstandingAmount)
+                            : isTLAdv && item.status === "PENDING"
+                              ? inr(tlWalletSummary?.balance < 0 ? tlWalletSummary.balance : avail)
+                              : item.approvedAmount > 0
+                                ? inr(item.approvedAmount)
+                                : "Pending"}
+                        </Text>
+                      </View>
+                    </View>
+
+                    <View style={styles.pcDetailSection}>
+                      <Text style={styles.pcDetailSectionTitle}>Request Timeline</Text>
+                      <View style={styles.pcDetailRow}>
+                        <Text style={styles.pcDetailKey}>Submitted On</Text>
+                        <Text style={styles.pcDetailVal}>
+                          {fmtDate(item.createdAt)} {fmtTime(item.createdAt)}
+                        </Text>
+                      </View>
+                      {(item.reviewedAt || item.processedAt || item.fulfilledAt || item.tlDecidedAt || item.decidedAt) ? (
+                        <View style={styles.pcDetailRow}>
+                          <Text style={styles.pcDetailKey}>Decided / Updated</Text>
+                          <Text style={styles.pcDetailVal}>
+                            {fmtDate(item.fulfilledAt || item.processedAt || item.reviewedAt || item.tlDecidedAt || item.decidedAt)}{" "}
+                            {fmtTime(item.fulfilledAt || item.processedAt || item.reviewedAt || item.tlDecidedAt || item.decidedAt)}
+                          </Text>
+                        </View>
+                      ) : null}
+                      {isEnhApp && (
+                        <View style={styles.pcDetailRow}>
+                          <Text style={styles.pcDetailKey}>Approval Chain</Text>
+                          <Text style={styles.pcDetailVal}>
+                            {item.sameRmAndVp ? "RM + Dept. VP (Same) → Accounts" : "1. RM → 2. Dept. VP → Accounts"}
+                          </Text>
+                        </View>
+                      )}
+                      {isDefer && item.lodgingClaimNumber ? (
+                        <View style={styles.pcDetailRow}>
+                          <Text style={styles.pcDetailKey}>Lodging Claim</Text>
+                          <Text style={styles.pcDetailVal}>{item.lodgingClaimNumber}</Text>
+                        </View>
+                      ) : null}
+                      {isDefer && item.returnDeadlineAt ? (
+                        <View style={styles.pcDetailRow}>
+                          <Text style={styles.pcDetailKey}>Return Deadline</Text>
+                          <Text style={[styles.pcDetailVal, { color: "#dc2626" }]}>
+                            {fmtDate(item.returnDeadlineAt)} {fmtTime(item.returnDeadlineAt)}
+                          </Text>
+                        </View>
+                      ) : null}
+                    </View>
+
+                    <View style={styles.pcDetailSection}>
+                      <Text style={styles.pcDetailSectionTitle}>
+                        {isTLRet ? "Employee Remark" : "Employee Reason"}
+                      </Text>
+                      <Text style={styles.pcDetailParagraph}>{reasonText || "—"}</Text>
+                    </View>
+
+                    {isEnhApp && (
+                      <View style={styles.pcDetailSection}>
+                        <Text style={styles.pcDetailSectionTitle}>Approval Trail</Text>
+                        {item.rmApproval?.status && item.rmApproval.status !== "NOT_REQUIRED" && (
+                          <View style={styles.pcDetailStepCard}>
+                            <View style={styles.rowBetween}>
+                              <Text style={styles.pcDetailStepLabel}>
+                                {item.sameRmAndVp ? "RM & Dept. VP (Combined)" : "1. Reporting Manager"}
+                              </Text>
+                              <View style={[styles.kindPill, { backgroundColor: stepPill(item.rmApproval.status).bg }]}>
+                                <Text style={[styles.kindText, { color: stepPill(item.rmApproval.status).fg }]}>
+                                  {item.rmApproval.status}
+                                </Text>
+                              </View>
+                            </View>
+                            <Text style={styles.pcDetailStepSub}>
+                              {item.rmApproval.decidedByName || item.rmApproval.approverName || "Reporting Manager"}
+                              {item.rmApproval.decidedAt ? ` • ${fmtDate(item.rmApproval.decidedAt)}` : ""}
+                            </Text>
+                            {item.rmApproval.remarks ? (
+                              <Text style={styles.pcDetailStepRemark}>Remark: {item.rmApproval.remarks}</Text>
+                            ) : null}
+                          </View>
+                        )}
+                        {!item.sameRmAndVp && item.vpApproval?.status && item.vpApproval.status !== "NOT_REQUIRED" && (
+                          <View style={[styles.pcDetailStepCard, { marginTop: 8 }]}>
+                            <View style={styles.rowBetween}>
+                              <Text style={styles.pcDetailStepLabel}>2. Departmental VP</Text>
+                              <View style={[styles.kindPill, { backgroundColor: stepPill(item.vpApproval.status).bg }]}>
+                                <Text style={[styles.kindText, { color: stepPill(item.vpApproval.status).fg }]}>
+                                  {item.vpApproval.status}
+                                </Text>
+                              </View>
+                            </View>
+                            <Text style={styles.pcDetailStepSub}>
+                              {item.vpApproval.decidedByName || item.vpApproval.approverName || "Departmental VP"}
+                              {item.vpApproval.decidedAt ? ` • ${fmtDate(item.vpApproval.decidedAt)}` : ""}
+                            </Text>
+                            {item.vpApproval.remarks ? (
+                              <Text style={styles.pcDetailStepRemark}>Remark: {item.vpApproval.remarks}</Text>
+                            ) : null}
+                          </View>
+                        )}
+                      </View>
+                    )}
+
+                    {reviewerRemark ? (
+                      <View style={styles.pcDetailSection}>
+                        <Text style={styles.pcDetailSectionTitle}>
+                          {isEnhApp ? "Accounts Remark" : "Reviewer / Your Remark"}
+                        </Text>
+                        <Text style={styles.pcDetailParagraph}>{reviewerRemark}</Text>
+                      </View>
+                    ) : null}
+
+                    {proofs.length > 0 && (
+                      <View style={styles.pcDetailSection}>
+                        <Text style={styles.pcDetailSectionTitle}>
+                          {isTLRet ? "Employee Return Proof" : "Transfer Proof Photos"}
+                        </Text>
+                        <View style={styles.pcProofRow}>
+                          {proofs.map((att, idx) => {
+                            const url = resolveProofImageUrl(typeof att === "string" ? att : att?.url);
+                            if (!url) return null;
+                            return (
+                              <TouchableOpacity
+                                key={`pcdet_p_${idx}`}
+                                onPress={() => Linking.openURL(url).catch(() => {})}
+                                style={styles.pcProofThumb}
+                              >
+                                <Image source={{ uri: url }} style={styles.pcProofImg} />
+                              </TouchableOpacity>
+                            );
+                          })}
+                        </View>
+                      </View>
+                    )}
+                  </ScrollView>
+
+                  <View style={styles.pcDetailFooter}>
+                    {canAct ? (
+                      <View style={styles.actionRow}>
+                        <TouchableOpacity
+                          style={[styles.actionBtn, styles.rejectBtn]}
+                          onPress={() => {
+                            setPcDetailModal(null);
+                            if (isEnhApp) openEnhStepModal("REJECT", item);
+                            else if (isTLAdv) openPcModal("reject", item);
+                            else if (isTLRet) openPcRetModal("reject", item);
+                            else if (isDefer) openDeferModal("REJECT", item);
+                          }}
+                        >
+                          <XCircle size={15} color="#dc2626" />
+                          <Text style={[styles.actionText, { color: "#dc2626" }]}>Reject</Text>
+                        </TouchableOpacity>
+                        <TouchableOpacity
+                          style={[styles.actionBtn, styles.approveBtn]}
+                          onPress={() => {
+                            setPcDetailModal(null);
+                            if (isEnhApp) openEnhStepModal("APPROVE", item);
+                            else if (isTLAdv) openPcModal("submit", item);
+                            else if (isTLRet) openPcRetModal("approve", item);
+                            else if (isDefer) openDeferModal("APPROVE", item);
+                          }}
+                        >
+                          <CheckCircle2 size={15} color="#fff" />
+                          <Text style={[styles.actionText, { color: "#fff" }]}>
+                            {isTLAdv ? "Accept & Send" : isTLRet ? "Accept & Receive" : isDefer ? "Approve Defer" : "Approve"}
+                          </Text>
+                        </TouchableOpacity>
+                      </View>
+                    ) : null}
+                    <TouchableOpacity
+                      style={[styles.pcDetailCloseBtn, canAct && { marginTop: 8 }]}
+                      onPress={() => setPcDetailModal(null)}
+                    >
+                      <Text style={styles.pcDetailCloseBtnText}>Close</Text>
+                    </TouchableOpacity>
+                  </View>
+                </>
+              );
+            })()}
+          </View>
+        </View>
       </Modal>
     </SafeAreaView>
   );
@@ -2027,6 +2901,117 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "center",
   },
+  pcDetailLinkRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "flex-end",
+    gap: 2,
+    marginTop: 8,
+  },
+  pcDetailLinkText: { fontSize: 11, fontWeight: "700", color: "#4f46e5" },
+  pcDetailOverlay: {
+    flex: 1,
+    backgroundColor: "rgba(15,23,42,0.55)",
+    justifyContent: "flex-end",
+  },
+  pcDetailBox: {
+    backgroundColor: "#ffffff",
+    borderTopLeftRadius: 22,
+    borderTopRightRadius: 22,
+    padding: 18,
+    maxHeight: "88%",
+  },
+  pcDetailHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    marginBottom: 12,
+  },
+  pcDetailTitle: { fontSize: 16, fontWeight: "800", color: "#0f172a", flex: 1 },
+  pcDetailCloseIcon: {
+    width: 30,
+    height: 30,
+    borderRadius: 15,
+    backgroundColor: "#f1f5f9",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  pcDetailScroll: { maxHeight: 460 },
+  pcDetailBadgeRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+    flexWrap: "wrap",
+    marginBottom: 12,
+  },
+  pcDetailAmountGrid: {
+    flexDirection: "row",
+    gap: 10,
+    marginBottom: 10,
+  },
+  pcDetailAmountCard: {
+    flex: 1,
+    backgroundColor: "#f8fafc",
+    borderWidth: 1,
+    borderColor: "#e2e8f0",
+    borderRadius: 12,
+    padding: 10,
+  },
+  pcDetailAmountLabel: { fontSize: 10.5, fontWeight: "700", color: "#64748b" },
+  pcDetailAmountVal: { fontSize: 15, fontWeight: "800", marginTop: 3 },
+  pcDetailSection: {
+    backgroundColor: "#f8fafc",
+    borderWidth: 1,
+    borderColor: "#e2e8f0",
+    borderRadius: 12,
+    padding: 11,
+    marginBottom: 10,
+  },
+  pcDetailSectionTitle: {
+    fontSize: 11,
+    fontWeight: "800",
+    color: "#475569",
+    textTransform: "uppercase",
+    letterSpacing: 0.4,
+    marginBottom: 6,
+  },
+  pcDetailRow: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "flex-start",
+    gap: 10,
+    paddingVertical: 4,
+    borderBottomWidth: 1,
+    borderBottomColor: "#e2e8f0",
+  },
+  pcDetailKey: { fontSize: 11.5, fontWeight: "600", color: "#64748b" },
+  pcDetailVal: { fontSize: 11.5, fontWeight: "700", color: "#0f172a", flex: 1, textAlign: "right" },
+  pcDetailParagraph: { fontSize: 12.5, color: "#1e293b", lineHeight: 18 },
+  pcDetailStepCard: {
+    backgroundColor: "#ffffff",
+    borderWidth: 1,
+    borderColor: "#e2e8f0",
+    borderRadius: 10,
+    padding: 9,
+  },
+  pcDetailStepLabel: { fontSize: 12, fontWeight: "800", color: "#0f172a" },
+  pcDetailStepSub: { fontSize: 11, color: "#475569", marginTop: 4 },
+  pcDetailStepRemark: { fontSize: 11, color: "#334155", marginTop: 3, fontStyle: "italic" },
+  pcDetailFooter: {
+    marginTop: 8,
+    paddingTop: 8,
+    borderTopWidth: 1,
+    borderTopColor: "#f1f5f9",
+  },
+  pcDetailCloseBtn: {
+    backgroundColor: "#f1f5f9",
+    borderRadius: 12,
+    paddingVertical: 11,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  pcDetailCloseBtnText: { fontSize: 13, fontWeight: "800", color: "#334155" },
 });
 
 export default OtherApprovalsScreen;

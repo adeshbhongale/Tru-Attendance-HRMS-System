@@ -4162,6 +4162,103 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
     }
   };
 
+  // Enhanced Petty Cash mandatory Return/Defer popup state (STRICTLY Lodging Claim form only — never Normal Claim)
+  const [pendingEnhancedCredits, setPendingEnhancedCredits] = useState([]);
+  const [enhancedDecisionModalVisible, setEnhancedDecisionModalVisible] = useState(false);
+  const [enhancedDecisionChoice, setEnhancedDecisionChoice] = useState(""); // "RETURN" | "DEFER"
+  const [enhancedDeferReason, setEnhancedDeferReason] = useState("");
+
+  useEffect(() => {
+    if (!isLodging) {
+      setPendingEnhancedCredits([]);
+      setEnhancedDecisionModalVisible(false);
+      return;
+    }
+    let active = true;
+    expenseApi.getMyEnhancedPettyCash().then((res) => {
+      if (!active) return;
+      if (res?.success && res?.data?.requiresDecision && Array.isArray(res.data.requiresDecisionCredits)) {
+        setPendingEnhancedCredits(res.data.requiresDecisionCredits);
+      } else {
+        setPendingEnhancedCredits([]);
+      }
+    }).catch(() => {});
+    return () => { active = false; };
+  }, [isLodging]);
+
+  const executeSubmitClaim = async (enhancedDecisionOverride = null) => {
+    if (inFlightSubmitRef.current || submittedSuccessfullyRef.current || submitting || savingDraft || previewing) return;
+
+    inFlightSubmitRef.current = true;
+    setSubmitting(true);
+    setServerErrors([]);
+
+    try {
+      const targetClaimId = editClaimId || createdClaimIdRef.current;
+      const payload = buildPayload(true);
+      if (isLodging && enhancedDecisionOverride) {
+        payload.enhancedPettyCashDecision = enhancedDecisionOverride;
+      }
+      let res;
+      if (targetClaimId) {
+        res = await expenseApi.updateClaim(targetClaimId, payload);
+      } else {
+        res = await expenseApi.createClaim(payload);
+      }
+
+      if (res && res.success && res.data) {
+        setEnhancedDecisionModalVisible(false);
+        setPendingEnhancedCredits([]);
+        submittedSuccessfullyRef.current = true;
+        setHasSubmittedClaim(true);
+        if (!targetClaimId && res.data._id) {
+          createdClaimIdRef.current = res.data._id;
+        }
+        const decisionNote = isLodging && enhancedDecisionOverride?.action === "RETURN"
+          ? "\nEnhanced Petty Cash: Return scheduled (2-day return window starts after Accounts marks this Lodging Claim Paid)."
+          : isLodging && enhancedDecisionOverride?.action === "DEFER"
+            ? "\nEnhanced Petty Cash: Defer request sent to your Reporting Manager for approval."
+            : "";
+        Alert.alert(
+          isEditingRejectedClaim
+            ? "Claim Resubmitted Successfully!"
+            : isEditingSubmittedClaim
+              ? "Claim Updated Successfully!"
+              : "Claim Submitted Successfully!",
+          `Claim ID: ${res.data.claimNumber || res.data.claimId || res.data._id || ""}\nStatus: ${res.data.status || "SUBMITTED"}${res.data.pettyCashSummary?.walletBalance !== undefined ? `\nPetty Cash Balance: ${res.data.pettyCashSummary.walletBalance < 0 ? "-₹" : "₹"}${Math.abs(res.data.pettyCashSummary.walletBalance).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` : ""}${decisionNote}`,
+          [
+            {
+              text: "Go to My Claims",
+              onPress: () => navigation.navigate("ExpenseDashboard"),
+            },
+          ],
+          { cancelable: false }
+        );
+      } else {
+        // Backend enforcement fallback: if Lodging Claim needs mandatory Enhanced Petty Cash decision, open mandatory popup
+        const errCode = res?.errors?.[0]?.code;
+        if (isLodging && errCode === "ENHANCED_PETTY_CASH_DECISION_REQUIRED") {
+          const creditsFromServer = res?.errors?.[0]?.pendingEnhancedCredits;
+          if (Array.isArray(creditsFromServer) && creditsFromServer.length > 0) {
+            setPendingEnhancedCredits(creditsFromServer);
+          }
+          setEnhancedDecisionChoice("");
+          setEnhancedDeferReason("");
+          setEnhancedDecisionModalVisible(true);
+          return;
+        }
+        const msg = res?.message || (res?.errors && res.errors[0]?.message) || (isEditingSubmittedClaim ? "Unable to update claim." : "Unable to submit claim.");
+        if (res?.errors) setServerErrors(res.errors);
+        Alert.alert(isEditingRejectedClaim ? "Resubmission Failed" : isEditingSubmittedClaim ? "Update Failed" : "Submission Failed", msg);
+      }
+    } catch {
+      Alert.alert("Network Failure", "Unable to reach server. Please check your connection and try again.");
+    } finally {
+      inFlightSubmitRef.current = false;
+      setSubmitting(false);
+    }
+  };
+
   const handleSubmit = async () => {
     if (inFlightSubmitRef.current || submittedSuccessfullyRef.current || submitting || savingDraft || previewing) return;
 
@@ -4176,52 +4273,42 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
       return;
     }
 
-    inFlightSubmitRef.current = true;
-    setSubmitting(true);
-    setServerErrors([]);
-
-    try {
-      const targetClaimId = editClaimId || createdClaimIdRef.current;
-      const payload = buildPayload(true);
-      let res;
-      if (targetClaimId) {
-        res = await expenseApi.updateClaim(targetClaimId, payload);
-      } else {
-        res = await expenseApi.createClaim(payload);
-      }
-
-      if (res && res.success && res.data) {
-        submittedSuccessfullyRef.current = true;
-        setHasSubmittedClaim(true);
-        if (!targetClaimId && res.data._id) {
-          createdClaimIdRef.current = res.data._id;
+    // Mandatory Return/Defer popup ONLY for Lodging Claim submission (NEVER for Normal Claim form)
+    if (isLodging && !isEditingSubmittedClaim) {
+      let credits = pendingEnhancedCredits;
+      try {
+        const enhRes = await expenseApi.getMyEnhancedPettyCash();
+        if (enhRes?.success && enhRes?.data?.requiresDecision && Array.isArray(enhRes.data.requiresDecisionCredits)) {
+          credits = enhRes.data.requiresDecisionCredits;
+          setPendingEnhancedCredits(credits);
+        } else if (enhRes?.success) {
+          credits = [];
+          setPendingEnhancedCredits([]);
         }
-        Alert.alert(
-          isEditingRejectedClaim
-            ? "Claim Resubmitted Successfully!"
-            : isEditingSubmittedClaim
-              ? "Claim Updated Successfully!"
-              : "Claim Submitted Successfully!",
-          `Claim ID: ${res.data.claimNumber || res.data.claimId || res.data._id || ""}\nStatus: ${res.data.status || "SUBMITTED"}${res.data.pettyCashSummary?.walletBalance !== undefined ? `\nPetty Cash Balance: ${res.data.pettyCashSummary.walletBalance < 0 ? "-₹" : "₹"}${Math.abs(res.data.pettyCashSummary.walletBalance).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` : ""}`,
-          [
-            {
-              text: "Go to My Claims",
-              onPress: () => navigation.navigate("ExpenseDashboard"),
-            },
-          ],
-          { cancelable: false }
-        );
-      } else {
-        const msg = res?.message || (res?.errors && res.errors[0]?.message) || (isEditingSubmittedClaim ? "Unable to update claim." : "Unable to submit claim.");
-        if (res?.errors) setServerErrors(res.errors);
-        Alert.alert(isEditingRejectedClaim ? "Resubmission Failed" : isEditingSubmittedClaim ? "Update Failed" : "Submission Failed", msg);
+      } catch (_) {}
+
+      if (credits && credits.length > 0) {
+        setEnhancedDecisionChoice("");
+        setEnhancedDeferReason("");
+        setEnhancedDecisionModalVisible(true);
+        return;
       }
-    } catch {
-      Alert.alert("Network Failure", "Unable to reach server. Please check your connection and try again.");
-    } finally {
-      inFlightSubmitRef.current = false;
-      setSubmitting(false);
     }
+
+    await executeSubmitClaim(null);
+  };
+
+  const handleConfirmEnhancedDecision = async () => {
+    if (enhancedDecisionChoice !== "RETURN" && enhancedDecisionChoice !== "DEFER") {
+      Alert.alert("Selection Required", "Please select either Return or Defer to proceed.");
+      return;
+    }
+    const decisionPayload = {
+      action: enhancedDecisionChoice,
+      reason: enhancedDecisionChoice === "DEFER" ? enhancedDeferReason.trim() : "",
+      creditIds: pendingEnhancedCredits.map((c) => c._id),
+    };
+    await executeSubmitClaim(decisionPayload);
   };
 
 
@@ -7230,6 +7317,127 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
           )}
         </ScrollView>
       </KeyboardAvoidingView>
+
+      {/* Mandatory Non-Dismissible Enhanced Petty Cash Return/Defer Modal (LODGING ONLY — never shown on Normal Claim) */}
+      {isLodging && (
+        <Modal
+          visible={enhancedDecisionModalVisible}
+          transparent
+          animationType="fade"
+          onRequestClose={() => {}}
+        >
+          <View style={styles.modalOverlay}>
+            <View style={[styles.modalCard, { maxHeight: "88%" }]}>
+              <Text style={[styles.modalTitle, { color: "#0f172a", marginBottom: 6 }]}>
+                Do you want to return the Enhanced Petty Cash?
+              </Text>
+              <Text style={{ fontSize: 12, color: "#475569", lineHeight: 17, marginBottom: 12 }}>
+                You have outstanding Enhanced Petty Cash that must be decided before submitting this Lodging Claim. You must choose either Return or Defer.
+              </Text>
+
+              <View style={{ backgroundColor: "#fffbeb", borderWidth: 1, borderColor: "#fde68a", borderRadius: 10, padding: 10, marginBottom: 12 }}>
+                <Text style={{ fontSize: 11, fontWeight: "800", color: "#92400e", marginBottom: 4 }}>
+                  Outstanding Enhanced Petty Cash ({pendingEnhancedCredits.length})
+                </Text>
+                {pendingEnhancedCredits.map((c) => (
+                  <View key={String(c._id)} style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", paddingVertical: 3 }}>
+                    <Text style={{ fontSize: 11, color: "#78350f", flex: 1 }}>
+                      Credited {c.creditedAt ? new Date(c.creditedAt).toLocaleDateString("en-IN", { day: "2-digit", month: "short", year: "numeric" }) : ""}
+                      {c.status === "DEFERRED" ? " (Previously Deferred)" : ""}
+                    </Text>
+                    <Text style={{ fontSize: 13, fontWeight: "800", color: "#92400e" }}>
+                      {formatINR(c.outstandingAmount)}
+                    </Text>
+                  </View>
+                ))}
+                <View style={{ borderTopWidth: 1, borderTopColor: "#fde68a", marginTop: 6, paddingTop: 6, flexDirection: "row", justifyContent: "space-between" }}>
+                  <Text style={{ fontSize: 12, fontWeight: "800", color: "#78350f" }}>Total to Decide</Text>
+                  <Text style={{ fontSize: 14, fontWeight: "900", color: "#b45309" }}>
+                    {formatINR(pendingEnhancedCredits.reduce((s, c) => s + Number(c.outstandingAmount || 0), 0))}
+                  </Text>
+                </View>
+              </View>
+
+              <TouchableOpacity
+                activeOpacity={0.8}
+                onPress={() => setEnhancedDecisionChoice("RETURN")}
+                style={{
+                  borderWidth: 1.5,
+                  borderColor: enhancedDecisionChoice === "RETURN" ? "#059669" : "#e2e8f0",
+                  backgroundColor: enhancedDecisionChoice === "RETURN" ? "#ecfdf5" : "#ffffff",
+                  borderRadius: 12,
+                  padding: 12,
+                  marginBottom: 10,
+                }}
+              >
+                <Text style={{ fontSize: 14, fontWeight: "800", color: enhancedDecisionChoice === "RETURN" ? "#065f46" : "#0f172a" }}>
+                  1. Return
+                </Text>
+                <Text style={{ fontSize: 11, color: "#475569", marginTop: 3, lineHeight: 16 }}>
+                  Return the complete enhanced petty cash within 2 days after Accounts marks this Lodging Claim as Paid. (10% daily penalty applies if not returned after the 2-day deadline.)
+                </Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                activeOpacity={0.8}
+                onPress={() => setEnhancedDecisionChoice("DEFER")}
+                style={{
+                  borderWidth: 1.5,
+                  borderColor: enhancedDecisionChoice === "DEFER" ? "#4f46e5" : "#e2e8f0",
+                  backgroundColor: enhancedDecisionChoice === "DEFER" ? "#eef2ff" : "#ffffff",
+                  borderRadius: 12,
+                  padding: 12,
+                  marginBottom: 10,
+                }}
+              >
+                <Text style={{ fontSize: 14, fontWeight: "800", color: enhancedDecisionChoice === "DEFER" ? "#3730a3" : "#0f172a" }}>
+                  2. Defer
+                </Text>
+                <Text style={{ fontSize: 11, color: "#475569", marginTop: 3, lineHeight: 16 }}>
+                  Send a defer request to your Reporting Manager for approval. If rejected, you must return the full amount within 2 days.
+                </Text>
+              </TouchableOpacity>
+
+              {enhancedDecisionChoice === "DEFER" && (
+                <TextInput
+                  style={[styles.textInput, { minHeight: 58, textAlignVertical: "top", marginBottom: 10 }]}
+                  placeholder="Reason for deferring return (optional)"
+                  placeholderTextColor="#94a3b8"
+                  value={enhancedDeferReason}
+                  onChangeText={setEnhancedDeferReason}
+                  multiline
+                  maxLength={500}
+                />
+              )}
+
+              <TouchableOpacity
+                activeOpacity={0.85}
+                disabled={!enhancedDecisionChoice || submitting}
+                onPress={handleConfirmEnhancedDecision}
+                style={{
+                  backgroundColor: !enhancedDecisionChoice ? "#cbd5e1" : (enhancedDecisionChoice === "RETURN" ? "#059669" : "#4f46e5"),
+                  borderRadius: 12,
+                  paddingVertical: 13,
+                  alignItems: "center",
+                  marginTop: 4,
+                }}
+              >
+                {submitting ? (
+                  <ActivityIndicator size="small" color="#ffffff" />
+                ) : (
+                  <Text style={{ color: "#ffffff", fontSize: 14, fontWeight: "800" }}>
+                    {enhancedDecisionChoice === "RETURN"
+                      ? "Confirm Return & Submit Lodging Claim"
+                      : enhancedDecisionChoice === "DEFER"
+                        ? "Send Defer Request & Submit Lodging Claim"
+                        : "Select Return or Defer"}
+                  </Text>
+                )}
+              </TouchableOpacity>
+            </View>
+          </View>
+        </Modal>
+      )}
 
       {/* Modal for Employee / City / Count Selection */}
       <Modal

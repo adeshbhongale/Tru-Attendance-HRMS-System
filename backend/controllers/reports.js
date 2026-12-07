@@ -1779,7 +1779,7 @@ exports.getEmployeePersonalDetails = async (req, res) => {
           ? recordObj.status
           : statsService.resolveStatus(recordObj, user);
         const leaveObj = getApprovedLeaveOnDate(dateStr);
-        if (leaveObj) {
+        if (leaveObj && !recordObj.overrideLeave) {
           status = leaveObj.duration === 'Half Day' ? 'Leave(Half)' : 'Leave';
         }
 

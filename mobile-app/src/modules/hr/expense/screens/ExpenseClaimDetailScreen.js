@@ -343,6 +343,13 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
 
   const handleSubmit = async () => {
     if (isSubmittingRef.current || submitting) return;
+    if (claim?.status === "DRAFT" && claim?.permissions?.draftDateExpired) {
+      Alert.alert(
+        "Submission Blocked",
+        claim.permissions.draftDateExpiredMessage || "This draft's claim date is beyond the allowed expense apply limit and cannot be submitted."
+      );
+      return;
+    }
     isSubmittingRef.current = true;
     setSubmitting(true);
     try {
@@ -1364,12 +1371,18 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
 
   // Accounts Admin Approval & Payment — shown for all submitted claims so full approval pipeline is visible
   const rawAccountsApprovalStatus = String(claim.accountsApproval?.status || "").toUpperCase();
+  const isAccountsApprovalSkipped = Boolean(
+    claim?.permissions?.accountsApprovalRequired === false || rawAccountsApprovalStatus === "NOT_REQUIRED"
+  );
+  const isAccountsStep1Approved = Boolean(
+    isAccountsApproved || rawAccountsApprovalStatus === "APPROVED"
+  );
   const isRejectedClaim = ["REJECTED", "HR_REJECTED", "ACCOUNTS_REJECTED", "CANCELLED"].includes(statusUpper) || paymentUpper === "REJECTED";
   const showAccountsCard = Boolean(statusUpper !== "DRAFT");
 
   const effectiveAccountsStatus = (() => {
     if (isDisbursedOrPaid) return "PAID";
-    if (isAccountsApproved || rawAccountsApprovalStatus === "APPROVED") return "APPROVED_PAYMENT_PENDING";
+    if (isAccountsStep1Approved) return "APPROVED_PAYMENT_PENDING";
     if (rawAccountsApprovalStatus === "REJECTED" || (isRejectedClaim && effectiveApprovalStatus !== "REJECTED" && effectiveFinanceStatus !== "REJECTED")) {
       return "REJECTED";
     }
@@ -1385,13 +1398,15 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
   const effectivePaymentStageStatus = (() => {
     if (isDisbursedOrPaid) return "PAID";
     if (isRejectedClaim) return "CANCELLED";
-    if (isAccountsApproved || rawAccountsApprovalStatus === "APPROVED") return "AWAITING_PAYMENT";
+    if (isAccountsStep1Approved || (isAccountsApprovalSkipped && statusUpper === "SUBMITTED")) return "AWAITING_PAYMENT";
     return "PENDING";
   })();
 
   const accountsStatusMeta = {
     WAITING_PRIOR: { label: "Pending (After Prior Approvals)", shortLabel: "Pending", color: "#64748b", bg: "#f1f5f9", border: "#cbd5e1" },
-    PENDING: { label: "Pending • Awaiting Accounts Approval", shortLabel: "Pending", color: "#d97706", bg: "#fef3c7", border: "#fde68a" },
+    PENDING: isAccountsApprovalSkipped && !isAccountsStep1Approved
+      ? { label: "Accounts Pending", shortLabel: "Accounts Pending", color: "#d97706", bg: "#fef3c7", border: "#fde68a" }
+      : { label: "Pending • Awaiting Accounts Approval", shortLabel: "Pending", color: "#d97706", bg: "#fef3c7", border: "#fde68a" },
     APPROVED_PAYMENT_PENDING: { label: "Approved • Payment Pending", shortLabel: "Approved • Payment Pending", color: "#2563eb", bg: "#dbeafe", border: "#bfdbfe" },
     PAID: { label: "Paid", shortLabel: "Paid", color: "#059669", bg: "#d1fae5", border: "#a7f3d0" },
     REJECTED: { label: "Rejected", shortLabel: "Rejected", color: "#dc2626", bg: "#fee2e2", border: "#fecaca" },
@@ -2653,14 +2668,14 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
               ? claim.disbursement.paymentProofs
               : (claim.disbursement?.paymentProof?.url ? [claim.disbursement.paymentProof] : []));
           const paymentRemarkText = claim.disbursement?.remarks || (isDisbursedOrPaid ? claim.accountsRemarks : "");
-          const isAccDone = isAccountsApproved || isDisbursedOrPaid || rawAccountsApprovalStatus === "APPROVED";
+          const isAccDone = isAccountsStep1Approved || (!isAccountsApprovalSkipped && isDisbursedOrPaid);
 
           return (
             <View style={[
               styles.itemCard,
               isDisbursedOrPaid
                 ? { borderColor: "#a7f3d0", backgroundColor: "#ecfdf5" }
-                : isAccountsApproved
+                : isAccountsStep1Approved
                   ? { borderColor: "#bfdbfe", backgroundColor: "#eff6ff" }
                   : effectiveAccountsStatus === "REJECTED"
                     ? { borderColor: "#fecaca", backgroundColor: "#fef2f2" }
@@ -2668,15 +2683,17 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
             ]}>
               <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginBottom: 8 }}>
                 <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1 }}>
-                  {isAccDone ? (
+                  {isDisbursedOrPaid || isAccDone ? (
                     <CheckCircle2 size={16} color={isDisbursedOrPaid ? "#059669" : "#2563eb"} />
                   ) : effectiveAccountsStatus === "REJECTED" ? (
                     <XCircle size={16} color="#dc2626" />
                   ) : (
                     <Clock size={16} color="#d97706" />
                   )}
-                  <Text style={{ fontSize: 13, fontWeight: "800", color: isDisbursedOrPaid ? "#065f46" : isAccountsApproved ? "#1e40af" : effectiveAccountsStatus === "REJECTED" ? "#991b1b" : "#1e293b" }}>
-                    Accounts Admin Approval &amp; Payment
+                  <Text style={{ fontSize: 13, fontWeight: "800", color: isDisbursedOrPaid ? "#065f46" : isAccountsStep1Approved ? "#1e40af" : effectiveAccountsStatus === "REJECTED" ? "#991b1b" : "#1e293b" }}>
+                    {isAccountsApprovalSkipped && !isAccountsStep1Approved
+                      ? "Accounts Payment & Settlement"
+                      : "Accounts Admin Approval & Payment"}
                   </Text>
                 </View>
                 <View style={{
@@ -3117,7 +3134,7 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
               </Text>
             </View>
           ) : null}
-          {showAccountsCard ? (
+          {showAccountsCard && (!isAccountsApprovalSkipped || isAccountsStep1Approved) ? (
             <View style={styles.statusRow}>
               <Text style={styles.statusLabel}>Accounts Admin Approval</Text>
               <Text style={[styles.statusValue, { color: accountsStatusMeta.color }]}>
@@ -3237,51 +3254,68 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
           }
 
           const accDone =
-            isAccountsApproved ||
-            isDisbursedOrPaid ||
-            rawAccountsApprovalStatus === "APPROVED" ||
-            effectiveAccountsStatus === "APPROVED_PAYMENT_PENDING" ||
-            effectiveAccountsStatus === "PAID";
+            isAccountsStep1Approved ||
+            (!isAccountsApprovalSkipped && isDisbursedOrPaid) ||
+            effectiveAccountsStatus === "APPROVED_PAYMENT_PENDING";
           const accRej = effectiveAccountsStatus === "REJECTED";
           const accCancel = !showAccountsCard && isRejectedClaim;
           const accByName = claim.accountsApproval?.approvedByName || claim.accountsApproval?.approvedBy?.name || "Accounts Admin";
           const accByCode = claim.accountsApproval?.approvedBy?.employeeIdCode ? ` (${claim.accountsApproval.approvedBy.employeeIdCode})` : "";
-          journeySteps.push({
-            key: "accounts_approval",
-            title: "Accounts Admin Approval (Step 1)",
-            badgeLabel: accDone ? "Approved" : accRej ? "Rejected" : accCancel ? "Cancelled" : "Pending",
-            badgeColor: accDone ? "#059669" : accRej ? "#dc2626" : accCancel ? "#64748b" : "#d97706",
-            badgeBg: accDone ? "#d1fae5" : accRej ? "#fee2e2" : accCancel ? "#f1f5f9" : "#fef3c7",
-            badgeBorder: accDone ? "#a7f3d0" : accRej ? "#fecaca" : accCancel ? "#cbd5e1" : "#fde68a",
-            state: accDone ? "COMPLETED" : accRej ? "REJECTED" : statusUpper === "SUBMITTED" ? "ACTIVE" : "PENDING",
-            desc: accDone
-              ? `Verified & approved by ${accByName}${accByCode}${claim.accountsApproval?.approvedAt ? ` on ${formatDateTime(claim.accountsApproval.approvedAt)}` : ""}.${claim.accountsApproval?.remarks ? ` Remark: "${claim.accountsApproval.remarks}"` : ""}`
-              : accRej
-                ? `Rejected: ${claim.rejection?.reason || claim.rejectionReason || claim.accountsRemarks || claim.remarks || "Claim not eligible"}`
-                : accCancel
-                  ? "Cancelled due to rejection in prior approval stage."
-                  : statusUpper === "SUBMITTED"
-                    ? "Pending verification & approval by Accounts Admin."
-                    : "Pending (waiting for prior approval stages to complete).",
-          });
+          if (!isAccountsApprovalSkipped || isAccountsStep1Approved) {
+            journeySteps.push({
+              key: "accounts_approval",
+              title: "Accounts Admin Approval (Step 1)",
+              badgeLabel: accDone ? "Approved" : accRej ? "Rejected" : accCancel ? "Cancelled" : "Pending",
+              badgeColor: accDone ? "#059669" : accRej ? "#dc2626" : accCancel ? "#64748b" : "#d97706",
+              badgeBg: accDone ? "#d1fae5" : accRej ? "#fee2e2" : accCancel ? "#f1f5f9" : "#fef3c7",
+              badgeBorder: accDone ? "#a7f3d0" : accRej ? "#fecaca" : accCancel ? "#cbd5e1" : "#fde68a",
+              state: accDone ? "COMPLETED" : accRej ? "REJECTED" : statusUpper === "SUBMITTED" ? "ACTIVE" : "PENDING",
+              desc: accDone
+                ? `Verified & approved by ${accByName}${accByCode}${claim.accountsApproval?.approvedAt ? ` on ${formatDateTime(claim.accountsApproval.approvedAt)}` : ""}.${claim.accountsApproval?.remarks ? ` Remark: "${claim.accountsApproval.remarks}"` : ""}`
+                : accRej
+                  ? `Rejected: ${claim.rejection?.reason || claim.rejectionReason || claim.accountsRemarks || claim.remarks || "Claim not eligible"}`
+                  : accCancel
+                    ? "Cancelled due to rejection in prior approval stage."
+                    : statusUpper === "SUBMITTED"
+                      ? "Pending verification & approval by Accounts Admin."
+                      : "Pending (waiting for prior approval stages to complete).",
+            });
+          }
 
           const payDone = effectivePaymentStageStatus === "PAID";
           const payCancel = effectivePaymentStageStatus === "CANCELLED";
+          const isDirectPayFlow = isAccountsApprovalSkipped && !isAccountsStep1Approved;
           journeySteps.push({
             key: "payment_settlement",
-            title: "Payment & Settlement (Step 2)",
-            badgeLabel: payDone ? "Paid" : payCancel ? "Cancelled" : isAccountsApproved ? "Awaiting Payment" : "Pending",
-            badgeColor: payDone ? "#059669" : payCancel ? "#64748b" : isAccountsApproved ? "#2563eb" : "#d97706",
-            badgeBg: payDone ? "#d1fae5" : payCancel ? "#f1f5f9" : isAccountsApproved ? "#dbeafe" : "#fef3c7",
-            badgeBorder: payDone ? "#a7f3d0" : payCancel ? "#cbd5e1" : isAccountsApproved ? "#bfdbfe" : "#fde68a",
-            state: payDone ? "COMPLETED" : payCancel ? "REJECTED" : isAccountsApproved ? "ACTIVE" : "PENDING",
+            title: isDirectPayFlow ? "Accounts Payment & Settlement" : "Payment & Settlement (Step 2)",
+            badgeLabel: payDone
+              ? "Paid"
+              : accRej && isDirectPayFlow
+                ? "Rejected"
+                : payCancel
+                  ? "Cancelled"
+                  : isAccountsStep1Approved
+                    ? "Awaiting Payment"
+                    : isDirectPayFlow && statusUpper === "SUBMITTED"
+                      ? "Accounts Pending"
+                      : "Pending",
+            badgeColor: payDone ? "#059669" : (accRej && isDirectPayFlow) ? "#dc2626" : payCancel ? "#64748b" : isAccountsStep1Approved ? "#2563eb" : "#d97706",
+            badgeBg: payDone ? "#d1fae5" : (accRej && isDirectPayFlow) ? "#fee2e2" : payCancel ? "#f1f5f9" : isAccountsStep1Approved ? "#dbeafe" : "#fef3c7",
+            badgeBorder: payDone ? "#a7f3d0" : (accRej && isDirectPayFlow) ? "#fecaca" : payCancel ? "#cbd5e1" : isAccountsStep1Approved ? "#bfdbfe" : "#fde68a",
+            state: payDone ? "COMPLETED" : (payCancel || (accRej && isDirectPayFlow)) ? "REJECTED" : (isAccountsStep1Approved || (isDirectPayFlow && statusUpper === "SUBMITTED")) ? "ACTIVE" : "PENDING",
             desc: payDone
               ? `Paid ${formatINR(claim.paidAmount || claim.disbursement?.amount || payAmt)} via ${claim.paymentMethod || claim.disbursement?.paymentMethod || "Bank Transfer"}${claim.disbursedAt || claim.paymentDate ? ` on ${formatDateTime(claim.disbursedAt || claim.paymentDate)}` : ""}${claim.disbursement?.remarks || claim.accountsRemarks ? ` (${claim.disbursement?.remarks || claim.accountsRemarks})` : ""}.`
-              : payCancel
-                ? "Payment cancelled due to claim rejection."
-                : isAccountsApproved
-                  ? `Approved for ${formatINR(payAmt)} — awaiting disbursement & UTR recording by Accounts Admin.`
-                  : "Pending (awaiting Accounts Admin approval before payment).",
+              : accRej && isDirectPayFlow
+                ? `Rejected: ${claim.rejection?.reason || claim.rejectionReason || claim.accountsRemarks || claim.remarks || "Claim not eligible"}`
+                : payCancel
+                  ? "Payment cancelled due to claim rejection."
+                  : isAccountsStep1Approved
+                    ? `Approved for ${formatINR(payAmt)} — awaiting disbursement & UTR recording by Accounts Admin.`
+                    : isDirectPayFlow
+                      ? (statusUpper === "SUBMITTED"
+                        ? "Pending direct payment & settlement by Accounts Admin."
+                        : "Will be sent to Accounts Admin for direct payment after prior approvals complete.")
+                      : "Pending (awaiting Accounts Admin approval before payment).",
           });
 
           return (
@@ -3357,6 +3391,27 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
           </TouchableOpacity>
         </View>
 
+        {/* Expired Draft Warning Banner */}
+        {claim.status === "DRAFT" && claim.permissions?.draftDateExpired ? (
+          <View
+            style={{
+              backgroundColor: "#fef2f2",
+              borderWidth: 1,
+              borderColor: "#fecaca",
+              borderRadius: 12,
+              padding: 12,
+              marginBottom: 10,
+            }}
+          >
+            <Text style={{ fontSize: 12.5, fontWeight: "800", color: "#991b1b" }}>
+              Draft Date Expired — Cannot Submit
+            </Text>
+            <Text style={{ fontSize: 11.5, color: "#b91c1c", marginTop: 3, lineHeight: 16 }}>
+              {claim.permissions.draftDateExpiredMessage || "This draft's claim date is beyond the allowed expense apply limit. Update the date or delete this draft."}
+            </Text>
+          </View>
+        ) : null}
+
         {/* Action Buttons for editable/deletable claims (allowed until someone approves) */}
         {isEditable || isDeletable ? (
           <View style={styles.actionRow}>
@@ -3394,7 +3449,10 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
 
             {claim.status === "DRAFT" || claim.status === "RETURNED" || statusUpper === "REJECTED" || statusUpper === "HR_REJECTED" || statusUpper === "ACCOUNTS_REJECTED" ? (
               <TouchableOpacity
-                style={styles.submitBtn}
+                style={[
+                  styles.submitBtn,
+                  claim.status === "DRAFT" && claim.permissions?.draftDateExpired && { opacity: 0.45, backgroundColor: "#94a3b8" },
+                ]}
                 onPress={handleSubmit}
                 disabled={submitting}
               >

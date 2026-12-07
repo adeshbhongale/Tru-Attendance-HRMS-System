@@ -186,6 +186,9 @@ app.use('/api/expenses', require('./modules/hr/expense/routes'));
 // Payroll Module (HR module - web admin panel only)
 app.use('/api/payroll', require('./modules/hr/payroll/routes'));
 
+// Loan Management Module (HR module - employee loan & multi-stage approval)
+app.use('/api/loans', require('./modules/hr/loan/routes'));
+
 const PORT = process.env.PORT || 5000;
 
 const server = http.createServer(app);

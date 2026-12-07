@@ -13,6 +13,7 @@ const Designation = require('../../../../models/Designation');
 const CompanySetting = require('../../../../models/CompanySetting');
 require('../../../../models/Shift');
 const PayrollEntry = require('../models/PayrollEntry');
+const LoanApplication = require('../../loan/models/LoanApplication');
 const {
   getDaysInMonth,
   getCountedPeriod,
@@ -280,7 +281,7 @@ async function buildRowsForEmployees({ companyId, employees, month, year }) {
 
   const employeeIds = employees.map((e) => e._id);
 
-  const [entries, resolvedUsers] = await Promise.all([
+  const [entries, resolvedUsers, paidLoans] = await Promise.all([
     PayrollEntry.find({
       companyId,
       employee: { $in: employeeIds },
@@ -288,11 +289,53 @@ async function buildRowsForEmployees({ companyId, employees, month, year }) {
       year,
     }).lean(),
     resolveEmployeeUsers(companyId, employees),
+    LoanApplication.find({
+      companyId,
+      status: 'PAID',
+    })
+      .select('employee user employeeCode monthlyEmi tenureMonths accountsApproval.paidAt applicationDate createdAt')
+      .lean(),
   ]);
 
   const entryMap = new Map();
   for (const entry of entries) {
     entryMap.set(String(entry.employee), entry);
+  }
+
+  // Map active Paid Loan EMIs for this (year, month) onto each Employee
+  const empByUserId = new Map();
+  const empByCode = new Map();
+  for (const emp of employees) {
+    const empKey = String(emp._id);
+    const uid = emp.userId && typeof emp.userId === 'object' ? emp.userId._id : emp.userId;
+    if (uid) empByUserId.set(String(uid), empKey);
+    if (emp.employeeId) empByCode.set(String(emp.employeeId).trim().toUpperCase(), empKey);
+  }
+
+  const activeLoanEmiMap = new Map();
+  for (const loan of paidLoans) {
+    const emi = Number(loan.monthlyEmi) || 0;
+    const tenure = Number(loan.tenureMonths) || 0;
+    if (emi <= 0 || tenure <= 0) continue;
+
+    const paidDate = loan.accountsApproval?.paidAt || loan.applicationDate || loan.createdAt;
+    if (!paidDate) continue;
+    const istDate = new Date(new Date(paidDate).getTime() + 5.5 * 60 * 60 * 1000);
+    const paidYear = istDate.getUTCFullYear();
+    const paidMonth = istDate.getUTCMonth() + 1;
+    const monthsElapsed = (year - paidYear) * 12 + (month - paidMonth);
+    if (monthsElapsed < 0 || monthsElapsed >= tenure) continue;
+
+    let targetEmpKey = loan.employee ? String(loan.employee) : null;
+    if (!targetEmpKey || !employees.some((e) => String(e._id) === targetEmpKey)) {
+      targetEmpKey = (loan.user && empByUserId.get(String(loan.user))) || null;
+    }
+    if (!targetEmpKey && loan.employeeCode) {
+      targetEmpKey = empByCode.get(String(loan.employeeCode).trim().toUpperCase()) || null;
+    }
+    if (!targetEmpKey) continue;
+
+    activeLoanEmiMap.set(targetEmpKey, (activeLoanEmiMap.get(targetEmpKey) || 0) + Math.round(emi));
   }
 
   const periodsByEmployee = new Map();
@@ -379,6 +422,9 @@ async function buildRowsForEmployees({ companyId, employees, month, year }) {
     const employmentStatus = userDoc?.employmentStatus || emp.employmentStatus || 'Training';
     const gender = userDoc?.gender || emp.gender || 'Male';
 
+    const activeLoanEmi = activeLoanEmiMap.get(empKey) ?? 0;
+    const effectiveLoan = entry?.loan && Number(entry.loan) > 0 ? Number(entry.loan) : activeLoanEmi;
+
     const rowCalc = calculateRow({
       basicPay: emp.basicPay ?? 0,
       daysOfMonth,
@@ -401,7 +447,7 @@ async function buildRowsForEmployees({ companyId, employees, month, year }) {
       statutoryTotalOverride: entry?.statutoryTotalOverride ?? null,
       retentionOverride: entry?.retentionOverride ?? null,
       advance: entry?.advance ?? 0,
-      loan: entry?.loan ?? 0,
+      loan: effectiveLoan,
       settings: payrollSettings,
     });
 

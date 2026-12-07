@@ -40,6 +40,8 @@ import {
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { resolveProofImageUrl } from "../../../../utils/imageUrl";
+import loanApi from "../../loan/api/loanApi";
+import LoanJourneyCard from "../../loan/components/LoanJourneyCard";
 import expenseApi from "../api/expenseApi";
 import ExpenseHeader from "../components/ExpenseHeader";
 
@@ -122,6 +124,7 @@ const OtherApprovalsScreen = ({ navigation }) => {
   const [pcRequests, setPcRequests] = useState([]);
   const [pcReturnRequests, setPcReturnRequests] = useState([]);
   const [earlyPunchOutRequests, setEarlyPunchOutRequests] = useState([]);
+  const [loanRequests, setLoanRequests] = useState([]);
   const [tlWalletSummary, setTlWalletSummary] = useState({ balance: 0, reservedAdvance: 0, availableForAdvance: 0, negative: false });
   const [pendingCount, setPendingCount] = useState(0);
   const [loading, setLoading] = useState(true);
@@ -152,6 +155,13 @@ const OtherApprovalsScreen = ({ navigation }) => {
   const [epoRemark, setEpoRemark] = useState("");
   const [epoBusy, setEpoBusy] = useState(false);
 
+  // Loan Approval modal state: { mode: 'approve' | 'reject' | 'payment', loan }
+  const [loanModal, setLoanModal] = useState(null);
+  const [loanAmount, setLoanAmount] = useState("");
+  const [loanRemark, setLoanRemark] = useState("");
+  const [loanPayRef, setLoanPayRef] = useState("");
+  const [loanBusy, setLoanBusy] = useState(false);
+
   const load = useCallback(async (status, spinner = true) => {
     if (spinner) setLoading(true);
     setError(null);
@@ -175,12 +185,15 @@ const OtherApprovalsScreen = ({ navigation }) => {
       }
     } catch (_) {}
 
-    const [res, pcRes, pcRetRes, epoRes] = await Promise.all([
+    const [res, pcRes, pcRetRes, epoRes, loanRes] = await Promise.all([
       expenseApi.getMyApprovals(status),
       expenseApi.getTeamLeadPettyCashRequests(status),
       expenseApi.getTeamLeadPettyCashReturnRequests(status),
       expenseApi.getEarlyPunchOutApprovals(status),
+      loanApi.getLoanApprovals(status),
     ]);
+    const loanList = loanRes?.success && Array.isArray(loanRes.data) ? loanRes.data : [];
+    const loanPending = loanRes?.success ? (loanRes.pendingCount || 0) : 0;
     if (res.success) {
       if (res.isAccessBlocked) {
         setIsAccessBlocked(true);
@@ -188,6 +201,7 @@ const OtherApprovalsScreen = ({ navigation }) => {
         setPcRequests([]);
         setPcReturnRequests([]);
         setEarlyPunchOutRequests([]);
+        setLoanRequests([]);
         setPendingCount(0);
       } else {
         setIsAccessBlocked(false);
@@ -198,6 +212,7 @@ const OtherApprovalsScreen = ({ navigation }) => {
         setPcRequests(pcList);
         setPcReturnRequests(pcRetList);
         setEarlyPunchOutRequests(epoList);
+        setLoanRequests(loanList);
         if (pcRes.success && pcRes.walletSummary) {
           setTlWalletSummary(pcRes.walletSummary);
         }
@@ -205,19 +220,21 @@ const OtherApprovalsScreen = ({ navigation }) => {
         const pcAdvPending = pcRes.success ? (pcRes.pendingCount || 0) : (res.pettyCashAdvancePendingCount || 0);
         const pcRetPending = pcRetRes.success ? (pcRetRes.pendingCount || 0) : (res.pettyCashReturnPendingCount || 0);
         const epoPending = epoRes.success ? (epoRes.pendingCount || 0) : (res.earlyPunchOutPendingCount || 0);
-        setPendingCount(res.claimPendingCount !== undefined ? claimPending + pcAdvPending + pcRetPending + epoPending : (res.pendingCount || 0));
+        setPendingCount((res.claimPendingCount !== undefined ? claimPending + pcAdvPending + pcRetPending + epoPending : (res.pendingCount || 0)) + loanPending);
       }
-    } else if (pcRes.success || pcRetRes.success || epoRes.success) {
+    } else if (pcRes.success || pcRetRes.success || epoRes.success || loanRes?.success) {
       setIsAccessBlocked(false);
       setItems([]);
       setPcRequests(pcRes.success && Array.isArray(pcRes.data) ? pcRes.data : []);
       setPcReturnRequests(pcRetRes.success && Array.isArray(pcRetRes.data) ? pcRetRes.data : []);
       setEarlyPunchOutRequests(epoRes.success && Array.isArray(epoRes.data) ? epoRes.data : []);
+      setLoanRequests(loanList);
       if (pcRes.success && pcRes.walletSummary) setTlWalletSummary(pcRes.walletSummary);
       setPendingCount(
         (pcRes.success ? (pcRes.pendingCount || 0) : 0) +
         (pcRetRes.success ? (pcRetRes.pendingCount || 0) : 0) +
-        (epoRes.success ? (epoRes.pendingCount || 0) : 0)
+        (epoRes.success ? (epoRes.pendingCount || 0) : 0) +
+        loanPending
       );
     } else {
       setError(res.message || "Unable to load approvals.");
@@ -1339,7 +1356,7 @@ const OtherApprovalsScreen = ({ navigation }) => {
             </View>
           ) : null}
 
-          {!error && items.length === 0 && pcRequests.length === 0 && pcReturnRequests.length === 0 && earlyPunchOutRequests.length === 0 ? (
+          {!error && items.length === 0 && pcRequests.length === 0 && pcReturnRequests.length === 0 && earlyPunchOutRequests.length === 0 && loanRequests.length === 0 ? (
             <View style={styles.empty}>
               <View style={styles.emptyIcon}>
                 <Inbox size={30} color="#6366f1" />
@@ -1355,12 +1372,211 @@ const OtherApprovalsScreen = ({ navigation }) => {
             </View>
           ) : null}
 
+          {loanRequests.map((loan) => {
+            const st = String(loan.status || '').toUpperCase();
+            const isPending = tab === 'PENDING';
+            const isAccountsStage = st === 'ACCOUNTS_PENDING';
+            const stageLabel = st === 'VP_PENDING'
+              ? '1st Approval • Dept VP'
+              : st === 'CEO_PENDING'
+                ? '2nd Approval • CEO'
+                : st === 'ACCOUNTS_PENDING'
+                  ? 'Accounts Payment'
+                  : st === 'PAID'
+                    ? 'Paid'
+                    : 'Rejected';
+            const stageColor = st === 'PAID'
+              ? '#059669'
+              : st === 'REJECTED'
+                ? '#dc2626'
+                : st === 'CEO_PENDING'
+                  ? '#b45309'
+                  : st === 'ACCOUNTS_PENDING'
+                    ? '#0284c7'
+                    : '#4f46e5';
+            const stageBg = st === 'PAID'
+              ? '#d1fae5'
+              : st === 'REJECTED'
+                ? '#fee2e2'
+                : st === 'CEO_PENDING'
+                  ? '#fef3c7'
+                  : st === 'ACCOUNTS_PENDING'
+                    ? '#e0f2fe'
+                    : '#eef2ff';
+            return (
+              <View key={`loan_${loan._id}`} style={styles.card}>
+                <View style={[styles.cardAccent, { backgroundColor: stageColor }]} />
+                <View style={styles.cardBody}>
+                  <View style={styles.rowBetween}>
+                    <View style={[styles.kindPill, { backgroundColor: stageBg }]}>
+                      <Wallet size={12} color={stageColor} />
+                      <Text style={[styles.kindText, { color: stageColor }]}>Employee Loan • {stageLabel}</Text>
+                    </View>
+                    <Text style={styles.dateText}>{fmtDate(loan.applicationDate || loan.createdAt)}</Text>
+                  </View>
+                  <View style={[styles.rowBetween, { marginTop: 10 }]}>
+                    <View style={{ flex: 1 }}>
+                      <Text style={styles.claimNo}>{loan.applicationNo}</Text>
+                      <View style={styles.whoRow}>
+                        <User size={12} color="#64748b" />
+                        <Text style={styles.whoText} numberOfLines={1}>
+                          {loan.employeeName}{loan.employeeCode ? ` • ${loan.employeeCode}` : ''}{loan.department ? ` (${loan.department})` : ''}
+                        </Text>
+                      </View>
+                    </View>
+                  </View>
+                  <View style={styles.amountRow}>
+                    <View style={styles.amountBox}>
+                      <Text style={styles.amountLabel}>Requested</Text>
+                      <Text style={styles.amountValue}>{inr(loan.requestedAmount)}</Text>
+                    </View>
+                    <View style={styles.amountBox}>
+                      <Text style={styles.amountLabel}>Tenure</Text>
+                      <Text style={styles.amountValue}>{loan.tenureMonths} Mo</Text>
+                    </View>
+                    <View style={[styles.amountBox, { borderRightWidth: 0 }]}>
+                      <Text style={styles.amountLabel}>EMI / Mo</Text>
+                      <Text style={[styles.amountValue, { color: stageColor }]}>{inr(loan.monthlyEmi)}</Text>
+                    </View>
+                  </View>
+                  <LoanJourneyCard loan={loan} />
+                  {isPending && (
+                    <View style={styles.actionRow}>
+                      {!isAccountsStage && (
+                        <TouchableOpacity
+                          style={[styles.actionBtn, styles.rejectBtn]}
+                          onPress={() => {
+                            setLoanModal({ mode: 'reject', loan });
+                            setLoanRemark('');
+                          }}
+                        >
+                          <XCircle size={15} color="#dc2626" />
+                          <Text style={[styles.actionText, { color: '#dc2626' }]}>Reject</Text>
+                        </TouchableOpacity>
+                      )}
+                      <TouchableOpacity
+                        style={[styles.actionBtn, styles.approveBtn]}
+                        onPress={() => {
+                          setLoanModal({ mode: isAccountsStage ? 'payment' : 'approve', loan });
+                          setLoanAmount(String(loan.vpApproval?.amount || loan.requestedAmount || ''));
+                          setLoanRemark('');
+                          setLoanPayRef('');
+                        }}
+                      >
+                        <CheckCircle2 size={15} color="#fff" />
+                        <Text style={[styles.actionText, { color: '#fff' }]}>
+                          {isAccountsStage ? 'Mark Paid' : 'Approve'}
+                        </Text>
+                      </TouchableOpacity>
+                    </View>
+                  )}
+                </View>
+              </View>
+            );
+          })}
+
           {earlyPunchOutRequests.map(renderEarlyPunchOutCard)}
           {pcRequests.map(renderPettyCashCard)}
           {pcReturnRequests.map(renderPettyCashReturnCard)}
           {items.map(renderCard)}
         </ScrollView>
       )}
+
+      {/* Loan Approval / Reject / Payment Modal */}
+      <Modal visible={!!loanModal} transparent animationType="fade" onRequestClose={() => setLoanModal(null)}>
+        <KeyboardAvoidingView
+          style={styles.modalBackdrop}
+          behavior={Platform.OS === "ios" ? "padding" : undefined}
+        >
+          <View style={styles.modalCard}>
+            <Text style={styles.modalTitle}>
+              {loanModal?.mode === 'reject'
+                ? 'Reject Loan Application'
+                : loanModal?.mode === 'payment'
+                  ? 'Mark Loan as Paid'
+                  : 'Approve Loan Application'}
+            </Text>
+            <Text style={styles.modalSub}>
+              {loanModal?.loan?.applicationNo} • {loanModal?.loan?.employeeName} ({inr(loanModal?.loan?.requestedAmount)})
+            </Text>
+            {loanModal?.mode === 'approve' && (
+              <TextInput
+                style={styles.remarkInput}
+                placeholder="Approved / Sanctioned Amount (optional)"
+                keyboardType="numeric"
+                value={loanAmount}
+                onChangeText={setLoanAmount}
+              />
+            )}
+            {loanModal?.mode === 'payment' && (
+              <TextInput
+                style={styles.remarkInput}
+                placeholder="Payment Reference / UTR (optional)"
+                value={loanPayRef}
+                onChangeText={setLoanPayRef}
+              />
+            )}
+            <TextInput
+              style={[styles.remarkInput, { minHeight: 72, textAlignVertical: 'top' }]}
+              placeholder={loanModal?.mode === 'reject' ? 'Rejection reason (required)' : 'Remark (required)'}
+              multiline
+              value={loanRemark}
+              onChangeText={setLoanRemark}
+            />
+            <View style={[styles.actionRow, { width: '100%', marginTop: 14 }]}>
+              <TouchableOpacity
+                style={[styles.actionBtn, styles.cancelBtn]}
+                disabled={loanBusy}
+                onPress={() => setLoanModal(null)}
+              >
+                <Text style={[styles.actionText, { color: '#475569' }]}>Cancel</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[styles.actionBtn, loanModal?.mode === 'reject' ? styles.rejectSolidBtn : styles.approveBtn]}
+                disabled={loanBusy}
+                onPress={async () => {
+                  if (!loanModal?.loan) return;
+                  const text = loanRemark.trim();
+                  if (text.length < 3) {
+                    Alert.alert(
+                      'Remark Required',
+                      loanModal.mode === 'reject'
+                        ? 'Please enter a rejection reason (at least 3 characters).'
+                        : 'Please enter a remark (at least 3 characters).'
+                    );
+                    return;
+                  }
+                  setLoanBusy(true);
+                  try {
+                    const res = loanModal.mode === 'reject'
+                      ? await loanApi.rejectLoan(loanModal.loan._id, text)
+                      : loanModal.mode === 'payment'
+                        ? await loanApi.markLoanPaid(loanModal.loan._id, { paymentReference: loanPayRef.trim(), remark: text })
+                        : await loanApi.approveLoan(loanModal.loan._id, text, loanAmount);
+                    if (!res?.success) {
+                      Alert.alert('Failed', res?.message || 'Unable to process loan action.');
+                      return;
+                    }
+                    setLoanModal(null);
+                    Alert.alert('Success', res.message || 'Loan updated.');
+                    load(tab, false);
+                  } finally {
+                    setLoanBusy(false);
+                  }
+                }}
+              >
+                {loanBusy ? (
+                  <ActivityIndicator size="small" color="#fff" />
+                ) : (
+                  <Text style={[styles.actionText, { color: '#fff' }]}>
+                    {loanModal?.mode === 'reject' ? 'Reject' : loanModal?.mode === 'payment' ? 'Confirm Paid' : 'Approve'}
+                  </Text>
+                )}
+              </TouchableOpacity>
+            </View>
+          </View>
+        </KeyboardAvoidingView>
+      </Modal>
 
       <Modal visible={!!decision} transparent animationType="fade" onRequestClose={closeDecision}>
         <KeyboardAvoidingView

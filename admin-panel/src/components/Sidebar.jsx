@@ -120,6 +120,10 @@ const Sidebar = ({ isOpen, toggleSidebar }) => {
                 const data = res.data.data || res.data || [];
                 count += Array.isArray(data) ? data.length : 0;
               }
+            }).catch(() => { }),
+            api.get('/loans/accounts/pending', { signal }).then((res) => {
+              const data = res.data?.data || [];
+              count += Array.isArray(data) ? data.length : 0;
             }).catch(() => { })
           );
         }

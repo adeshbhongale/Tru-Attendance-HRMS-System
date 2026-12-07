@@ -1,5 +1,5 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { CalendarClock } from 'lucide-react-native';
+import { ArrowRight, CalendarClock, History } from 'lucide-react-native';
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
@@ -25,6 +25,8 @@ import {
   checkLoanServiceEligibility,
   formatIndianNumber,
   formatShortDate,
+  getLoanTenureBoundsByService,
+  getMaxLoanAmountBySalary,
   LOAN_CONSTRAINTS,
 } from '../utils/loanCalculator';
 
@@ -40,17 +42,39 @@ const LoanCalculatorScreen = ({ navigation }) => {
   const [isSliding, setIsSliding] = useState(false);
   const [checkingEligibility, setCheckingEligibility] = useState(true);
   const [eligibility, setEligibility] = useState(null);
+  const [basicPay, setBasicPay] = useState(0);
+
+  const salaryEligibility = useMemo(
+    () => getMaxLoanAmountBySalary(basicPay),
+    [basicPay]
+  );
+  const maxLoanAmount = salaryEligibility.maxLoanAmount;
+
+  const tenureBounds = useMemo(
+    () => getLoanTenureBoundsByService(eligibility?.joiningDate),
+    [eligibility?.joiningDate]
+  );
+
+  useEffect(() => {
+    setAmount((prev) => Math.min(Math.max(prev, LOAN_CONSTRAINTS.amount.min), maxLoanAmount));
+  }, [maxLoanAmount]);
+
+  useEffect(() => {
+    setTenure((prev) => Math.min(Math.max(prev, tenureBounds.minTenure), tenureBounds.maxTenure));
+  }, [tenureBounds.minTenure, tenureBounds.maxTenure]);
 
   useEffect(() => {
     let isMounted = true;
 
     const verifyServiceEligibility = async () => {
       let joiningDate = null;
+      let userBasicPay = 0;
       let userName = '';
       try {
         const res = await api.get('/auth/me');
         const userData = res?.data?.data || {};
         joiningDate = userData.joiningDate || null;
+        userBasicPay = Number(userData.basicPay) || 0;
         userName = userData.name || userData.fullName || '';
         if (res?.data?.data) {
           await AsyncStorage.setItem('user', JSON.stringify(userData)).catch(() => {});
@@ -62,21 +86,26 @@ const LoanCalculatorScreen = ({ navigation }) => {
           if (cached) {
             const parsed = JSON.parse(cached);
             joiningDate = parsed?.joiningDate || null;
+            userBasicPay = Number(parsed?.basicPay) || 0;
             userName = parsed?.name || parsed?.fullName || '';
           }
         } catch (_err) {}
       }
 
       const result = checkLoanServiceEligibility(joiningDate);
+      const salaryLimit = getMaxLoanAmountBySalary(userBasicPay);
       console.log('[LoanCalculator] Eligibility check:', {
         userName,
         joiningDate,
+        basicPay: userBasicPay,
+        maxLoanAmount: salaryLimit.maxLoanAmount,
         today: new Date().toISOString(),
         eligible: result.eligible,
         reason: result.reason,
       });
 
       if (isMounted) {
+        setBasicPay(userBasicPay);
         setEligibility(result);
         setCheckingEligibility(false);
       }
@@ -106,6 +135,16 @@ const LoanCalculatorScreen = ({ navigation }) => {
         title="Loan Calculator"
         navigation={navigation}
         showBack
+        rightElement={
+          <TouchableOpacity
+            activeOpacity={0.8}
+            onPress={() => navigation.navigate('MyLoans')}
+            style={styles.historyHeaderBtn}
+          >
+            <History size={15} color={theme.colors.primary} />
+            <Text style={styles.historyHeaderText}>My Loans</Text>
+          </TouchableOpacity>
+        }
       />
 
       {checkingEligibility ? (
@@ -178,11 +217,10 @@ const LoanCalculatorScreen = ({ navigation }) => {
               prefix="Rs."
               value={amount}
               min={LOAN_CONSTRAINTS.amount.min}
-              max={LOAN_CONSTRAINTS.amount.max}
+              max={maxLoanAmount}
               step={LOAN_CONSTRAINTS.amount.step}
               minLabel="Rs. 10,000"
-              maxLabel="Rs. 2,00,000"
-              hint="Maximum loan amount is Rs. 2,00,000"
+              maxLabel={`Rs. ${formatIndianNumber(maxLoanAmount)}`}
               formatDisplay={formatIndianNumber}
               onChangeValue={setAmount}
               onSlidingChange={setIsSliding}
@@ -218,11 +256,11 @@ const LoanCalculatorScreen = ({ navigation }) => {
                 label="Loan Tenure"
                 suffix="Mo"
                 value={tenure}
-                min={LOAN_CONSTRAINTS.tenure.min}
-                max={LOAN_CONSTRAINTS.tenure.max}
+                min={tenureBounds.minTenure}
+                max={tenureBounds.maxTenure}
                 step={LOAN_CONSTRAINTS.tenure.step}
-                minLabel="1 Mo"
-                maxLabel="18 Mo"
+                minLabel={`${tenureBounds.minTenure} Mo`}
+                maxLabel={`${tenureBounds.maxTenure} Mo`}
                 onChangeValue={setTenure}
                 onSlidingChange={setIsSliding}
               />
@@ -247,6 +285,26 @@ const LoanCalculatorScreen = ({ navigation }) => {
 
           {/* Collapsible Repayment Schedule */}
           <LoanScheduleTable schedule={result.schedule} />
+
+          {/* Proceed Button */}
+          <TouchableOpacity
+            activeOpacity={0.85}
+            onPress={() =>
+              navigation.navigate('LoanApplication', {
+                requestedAmount: amount,
+                tenureMonths: tenure,
+                interestRate: rate,
+                monthlyEmi: result.monthlyEmi,
+                totalInterest: result.totalInterest,
+                totalPayable: result.totalPayable,
+                basicPay,
+              })
+            }
+            style={styles.proceedButton}
+          >
+            <Text style={styles.proceedButtonText}>Proceed</Text>
+            <ArrowRight size={18} color="#ffffff" />
+          </TouchableOpacity>
 
           {/* Indicative Disclaimer */}
           <Text style={styles.disclaimer}>
@@ -432,6 +490,39 @@ const styles = StyleSheet.create({
     color: '#ffffff',
     fontSize: 15,
     fontWeight: '700',
+  },
+  proceedButton: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: theme.colors.primary,
+    borderRadius: 14,
+    paddingVertical: 15,
+    gap: 8,
+    marginTop: 4,
+    marginBottom: 12,
+    ...theme.shadows.light,
+  },
+  proceedButtonText: {
+    color: '#ffffff',
+    fontSize: 16,
+    fontWeight: '700',
+  },
+  historyHeaderBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 999,
+    backgroundColor: '#eff6ff',
+    borderWidth: 1,
+    borderColor: '#bfdbfe',
+  },
+  historyHeaderText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: theme.colors.primary,
   },
 });
 

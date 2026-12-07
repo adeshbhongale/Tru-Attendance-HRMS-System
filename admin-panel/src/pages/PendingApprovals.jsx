@@ -44,6 +44,7 @@ import { useSelector } from 'react-redux';
 import { useLocation, useSearchParams } from 'react-router-dom';
 import api from '../api/axios';
 import ExpenseClaimDetailContent from '../components/ExpenseClaimDetailContent';
+import LoanJourneyTimeline from '../components/loan/LoanJourneyTimeline';
 import SearchableDropdown from '../components/SearchableDropdown';
 const normStr = (v) => String(v || '').trim().toLowerCase();
 const roundRupee = (n) => {
@@ -383,6 +384,7 @@ const PendingApprovals = () => {
   const canViewExpenseTab = isSuperAdmin || isCompanyAdmin || isAccountAdmin;
   const canViewRmPendingTab = isSuperAdmin || isCompanyAdmin;
   const canViewExpenseHistoryTab = isSuperAdmin || isCompanyAdmin || isAccountAdmin;
+  const canViewLoanHistoryTab = isSuperAdmin || isCompanyAdmin || isHRAdmin || isAccountAdmin;
   const defaultTab = canViewStoreTab ? (isStoreAdmin ? 'store' : 'all') : canViewExpenseTab ? 'expense_claims' : 'all';
   const [searchParams] = useSearchParams();
   const location = useLocation();
@@ -403,6 +405,12 @@ const PendingApprovals = () => {
     }
     if (['expense_history', 'history'].includes(t)) {
       return canViewExpenseHistoryTab ? 'expense_history' : 'all';
+    }
+    if (['loan_payments', 'loans', 'loan_approvals'].includes(t)) {
+      return canViewExpenseTab ? 'loan_payments' : defaultTab;
+    }
+    if (['loan_history'].includes(t)) {
+      return canViewLoanHistoryTab ? 'loan_history' : defaultTab;
     }
     if (['all', 'store', 'account_materials'].includes(t)) {
       return t;
@@ -446,6 +454,16 @@ const PendingApprovals = () => {
   const [rmPendingClaims, setRmPendingClaims] = useState([]);
   const [expenseHistory, setExpenseHistory] = useState([]);
   const [closeRequests, setCloseRequests] = useState([]);
+  const [loanPayments, setLoanPayments] = useState([]);
+  const [loanHistory, setLoanHistory] = useState([]);
+  const [loanHistoryStatus, setLoanHistoryStatus] = useState('ALL');
+  const [loanJourneyModal, setLoanJourneyModal] = useState(null);
+  const [loanPayModal, setLoanPayModal] = useState(null);
+  const [loanPayRef, setLoanPayRef] = useState('');
+  const [loanPayRemark, setLoanPayRemark] = useState('');
+  const [loanPayProof, setLoanPayProof] = useState(null);
+  const [loanPayUploading, setLoanPayUploading] = useState(false);
+  const [loanPayBusy, setLoanPayBusy] = useState(false);
 
   // Advanced Filter States for Claims and Approvals
   const [showAdvancedFilters, setShowAdvancedFilters] = useState(true);
@@ -901,6 +919,30 @@ const PendingApprovals = () => {
     }
   };
 
+  const fetchLoanPaymentsData = async (reqConfig) => {
+    if (!canViewExpenseTab) return;
+    try {
+      const res = await api.get('/loans/accounts/pending', reqConfig);
+      if (res.data?.success) {
+        setLoanPayments(res.data.data || []);
+      }
+    } catch (_) {
+      setLoanPayments([]);
+    }
+  };
+
+  const fetchLoanHistoryData = async (reqConfig) => {
+    if (!canViewLoanHistoryTab) return;
+    try {
+      const res = await api.get('/loans/history', reqConfig);
+      if (res.data?.success) {
+        setLoanHistory(res.data.data || []);
+      }
+    } catch (_) {
+      setLoanHistory([]);
+    }
+  };
+
   const fetchPendingData = useCallback(async (targetCompId = selectedCompanyId, tabToFetch = activeTab, force = false) => {
     const tabKey = `${targetCompId}_${tabToFetch}`;
     if (!force && loadedTabsRef.current.has(tabKey)) {
@@ -913,14 +955,22 @@ const PendingApprovals = () => {
 
       if (tabToFetch === 'all') {
         const allPromises = [];
-        if (canViewExpenseTab) allPromises.push(fetchExpenseClaimsData(reqConfig));
+        if (canViewExpenseTab) {
+          allPromises.push(fetchExpenseClaimsData(reqConfig));
+          allPromises.push(fetchLoanPaymentsData(reqConfig));
+        }
         if (canViewRmPendingTab) allPromises.push(fetchRmPendingClaimsData(reqConfig));
         if (canViewStoreTab) allPromises.push(fetchStoreData(reqConfig));
         if (canViewStoreTab || isAccountAdmin) allPromises.push(fetchAccountMaterialsData(reqConfig));
         if (canViewExpenseHistoryTab) allPromises.push(fetchExpenseHistoryData(reqConfig));
+        if (canViewLoanHistoryTab) allPromises.push(fetchLoanHistoryData(reqConfig));
         await Promise.all(allPromises);
       } else if (tabToFetch === 'expense_claims' || tabToFetch === 'approved_claims' || tabToFetch === 'account_claims') {
         await fetchExpenseClaimsData(reqConfig);
+      } else if (tabToFetch === 'loan_payments') {
+        await fetchLoanPaymentsData(reqConfig);
+      } else if (tabToFetch === 'loan_history') {
+        await fetchLoanHistoryData(reqConfig);
       } else if (tabToFetch === 'rm_pending_claims') {
         await fetchRmPendingClaimsData(reqConfig);
       } else if (tabToFetch === 'store') {
@@ -2202,7 +2252,7 @@ const PendingApprovals = () => {
       {/* Filter Tabs & Search */}
       <div className="flex flex-col md:flex-row justify-between items-stretch md:items-center gap-4 bg-white p-4 rounded-3xl border border-slate-200/80 shadow-sm">
         {/* Category Tabs */}
-        <div className="flex items-center gap-2 overflow-x-auto no-scrollbar">
+        <div className="flex flex-wrap items-center gap-2">
           {(isSuperAdmin || isCompanyAdmin) && (
             <button
               onClick={() => setActiveTab('all')}
@@ -2270,6 +2320,26 @@ const PendingApprovals = () => {
             >
               <History size={15} />
               Expense History ({allExpenseHistoryItems.length})
+            </button>
+          )}
+
+          {canViewExpenseTab && (
+            <button
+              onClick={() => setActiveTab('loan_payments')}
+              className={`px-5 py-2.5 rounded-2xl font-bold text-xs transition-all flex items-center gap-2 whitespace-nowrap cursor-pointer ${activeTab === 'loan_payments' ? 'bg-cyan-600 text-white shadow-lg shadow-cyan-100' : 'bg-cyan-50/80 text-cyan-800 hover:bg-cyan-100/80 border border-cyan-200/70'}`}
+            >
+              <DollarSign size={15} />
+              Loan Payments ({loanPayments.length})
+            </button>
+          )}
+
+          {canViewLoanHistoryTab && (
+            <button
+              onClick={() => setActiveTab('loan_history')}
+              className={`px-5 py-2.5 rounded-2xl font-bold text-xs transition-all flex items-center gap-2 whitespace-nowrap cursor-pointer ${activeTab === 'loan_history' ? 'bg-indigo-600 text-white shadow-lg shadow-indigo-100' : 'bg-slate-50 text-slate-600 hover:bg-slate-100'}`}
+            >
+              <History size={15} />
+              Loan History ({loanHistory.length})
             </button>
           )}
         </div>
@@ -2527,6 +2597,212 @@ const PendingApprovals = () => {
         <div className="bg-white rounded-3xl p-16 text-center border border-slate-200 shadow-sm flex flex-col items-center justify-center gap-3">
           <div className="w-10 h-10 border-4 border-indigo-600 border-t-transparent rounded-full animate-spin" />
           <p className="text-sm font-bold text-slate-500">Loading pending requests queue...</p>
+        </div>
+      ) : activeTab === 'loan_payments' ? (
+        loanPayments.length === 0 ? (
+          <div className="bg-white rounded-3xl p-16 text-center border border-slate-200 shadow-sm flex flex-col items-center justify-center gap-3">
+            <div className="w-16 h-16 rounded-2xl bg-emerald-50 text-emerald-600 flex items-center justify-center">
+              <CheckCircle2 size={32} />
+            </div>
+            <h3 className="text-lg font-bold text-slate-900 m-0">No Pending Loan Payments!</h3>
+            <p className="text-xs font-medium text-slate-400 max-w-sm">
+              CEO-approved employee loan applications awaiting payment will appear here.
+            </p>
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            {loanPayments
+              .filter((l) => {
+                const q = searchTerm.trim().toLowerCase();
+                if (!q) return true;
+                return (
+                  String(l.applicationNo || '').toLowerCase().includes(q) ||
+                  String(l.employeeName || '').toLowerCase().includes(q) ||
+                  String(l.employeeCode || '').toLowerCase().includes(q) ||
+                  String(l.department || '').toLowerCase().includes(q)
+                );
+              })
+              .map((loan) => (
+                <div key={loan._id} className="bg-white rounded-3xl border border-slate-200 p-5 shadow-sm flex flex-col justify-between gap-4">
+                  <div className="space-y-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="px-3 py-1 rounded-full text-[11px] font-extrabold bg-cyan-50 text-cyan-700 border border-cyan-200">
+                        {loan.applicationNo}
+                      </span>
+                      <span className="px-2.5 py-1 rounded-full text-[11px] font-bold bg-amber-50 text-amber-700">
+                        CEO Approved • Payment Pending
+                      </span>
+                    </div>
+                    <div>
+                      <h4 className="text-base font-extrabold text-slate-900 m-0">{loan.employeeName}</h4>
+                      <p className="text-xs font-semibold text-slate-500 mt-0.5">
+                        {loan.employeeCode || '-'} • {loan.designation || '-'} • {loan.department || '-'}
+                      </p>
+                    </div>
+                    <div className="grid grid-cols-3 gap-2 bg-slate-50 rounded-2xl p-3 border border-slate-100">
+                      <div>
+                        <p className="text-[10px] font-bold text-slate-400 uppercase m-0">Sanctioned</p>
+                        <p className="text-sm font-extrabold text-slate-900 m-0">
+                          ₹{Number(loan.sanctionedAmount || loan.requestedAmount || 0).toLocaleString('en-IN')}
+                        </p>
+                      </div>
+                      <div>
+                        <p className="text-[10px] font-bold text-slate-400 uppercase m-0">Tenure</p>
+                        <p className="text-sm font-extrabold text-slate-900 m-0">{loan.tenureMonths} Mo</p>
+                      </div>
+                      <div>
+                        <p className="text-[10px] font-bold text-slate-400 uppercase m-0">EMI / Mo</p>
+                        <p className="text-sm font-extrabold text-cyan-700 m-0">
+                          ₹{Number(loan.monthlyEmi || 0).toLocaleString('en-IN')}
+                        </p>
+                      </div>
+                    </div>
+                    <div className="text-xs text-slate-500 space-y-1">
+                      <p className="m-0">
+                        <span className="font-bold text-slate-700">Dept VP:</span>{' '}
+                        {loan.vpApproval?.decidedBy?.name || loan.vpApproval?.approver?.name || 'Approved'}
+                      </p>
+                      <p className="m-0">
+                        <span className="font-bold text-slate-700">CEO:</span>{' '}
+                        {loan.ceoApproval?.decidedBy?.name || loan.ceoApproval?.approver?.name || 'Approved'}
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 pt-2 border-t border-slate-100">
+                    <button
+                      onClick={() => setLoanJourneyModal(loan)}
+                      className="px-4 py-2.5 rounded-xl border border-slate-200 bg-slate-50 text-slate-700 font-bold text-xs hover:bg-slate-100 cursor-pointer"
+                    >
+                      Journey
+                    </button>
+                    <button
+                      onClick={() => {
+                        setLoanPayModal({ mode: 'pay', loan });
+                        setLoanPayRef('');
+                        setLoanPayRemark('');
+                        setLoanPayProof(null);
+                      }}
+                      className="flex-1 py-2.5 rounded-xl bg-emerald-600 text-white font-bold text-xs hover:bg-emerald-700 cursor-pointer"
+                    >
+                      Mark Paid
+                    </button>
+                  </div>
+                </div>
+              ))}
+          </div>
+        )
+      ) : activeTab === 'loan_history' ? (
+        <div className="space-y-4">
+          <div className="flex flex-wrap items-center gap-2 bg-white p-3 rounded-2xl border border-slate-200">
+            {[
+              { id: 'ALL', label: 'All' },
+              { id: 'VP_PENDING', label: 'VP Pending' },
+              { id: 'CEO_PENDING', label: 'CEO Pending' },
+              { id: 'ACCOUNTS_PENDING', label: 'Accounts Pending' },
+              { id: 'PAID', label: 'Paid' },
+              { id: 'REJECTED', label: 'Rejected' },
+            ].map((st) => (
+              <button
+                key={st.id}
+                onClick={() => setLoanHistoryStatus(st.id)}
+                className={`px-3.5 py-1.5 rounded-xl text-xs font-bold cursor-pointer transition-all ${
+                  loanHistoryStatus === st.id
+                    ? 'bg-indigo-600 text-white'
+                    : 'bg-slate-50 text-slate-600 hover:bg-slate-100'
+                }`}
+              >
+                {st.label}
+              </button>
+            ))}
+          </div>
+          {(() => {
+            const q = searchTerm.trim().toLowerCase();
+            const filteredLoans = loanHistory.filter((l) => {
+              if (loanHistoryStatus !== 'ALL' && String(l.status || '').toUpperCase() !== loanHistoryStatus) return false;
+              if (!q) return true;
+              return (
+                String(l.applicationNo || '').toLowerCase().includes(q) ||
+                String(l.employeeName || '').toLowerCase().includes(q) ||
+                String(l.employeeCode || '').toLowerCase().includes(q) ||
+                String(l.department || '').toLowerCase().includes(q)
+              );
+            });
+            if (filteredLoans.length === 0) {
+              return (
+                <div className="bg-white rounded-3xl p-16 text-center border border-slate-200 shadow-sm flex flex-col items-center justify-center gap-3">
+                  <div className="w-16 h-16 rounded-2xl bg-slate-100 text-slate-500 flex items-center justify-center">
+                    <History size={30} />
+                  </div>
+                  <h3 className="text-lg font-bold text-slate-900 m-0">No Loan History Found</h3>
+                  <p className="text-xs font-medium text-slate-400 max-w-sm">
+                    Submitted employee loan applications and their approval journeys will appear here.
+                  </p>
+                </div>
+              );
+            }
+            return (
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                {filteredLoans.map((loan) => {
+                  const st = String(loan.status || '').toUpperCase();
+                  const statusBadge = st === 'PAID'
+                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                    : st === 'REJECTED'
+                      ? 'bg-rose-50 text-rose-700 border-rose-200'
+                      : st === 'ACCOUNTS_PENDING'
+                        ? 'bg-cyan-50 text-cyan-700 border-cyan-200'
+                        : 'bg-amber-50 text-amber-700 border-amber-200';
+                  return (
+                    <div key={loan._id} className="bg-white rounded-3xl border border-slate-200 p-5 shadow-sm space-y-4">
+                      <div className="flex items-center justify-between gap-2 flex-wrap">
+                        <span className="px-3 py-1 rounded-full text-[11px] font-extrabold bg-indigo-50 text-indigo-700 border border-indigo-200">
+                          {loan.applicationNo}
+                        </span>
+                        <span className={`px-2.5 py-1 rounded-full text-[11px] font-bold border ${statusBadge}`}>
+                          {st.replace('_', ' ')}
+                        </span>
+                      </div>
+                      <div>
+                        <h4 className="text-base font-extrabold text-slate-900 m-0">{loan.employeeName}</h4>
+                        <p className="text-xs font-semibold text-slate-500 mt-0.5">
+                          {loan.employeeCode || '-'} • {loan.designation || '-'} • {loan.department || '-'}
+                        </p>
+                      </div>
+                      <div className="grid grid-cols-3 gap-2 bg-slate-50 rounded-2xl p-3 border border-slate-100">
+                        <div>
+                          <p className="text-[10px] font-bold text-slate-400 uppercase m-0">Amount</p>
+                          <p className="text-sm font-extrabold text-slate-900 m-0">
+                            ₹{Number(loan.sanctionedAmount || loan.requestedAmount || 0).toLocaleString('en-IN')}
+                          </p>
+                        </div>
+                        <div>
+                          <p className="text-[10px] font-bold text-slate-400 uppercase m-0">Tenure</p>
+                          <p className="text-sm font-extrabold text-slate-900 m-0">{loan.tenureMonths} Mo</p>
+                        </div>
+                        <div>
+                          <p className="text-[10px] font-bold text-slate-400 uppercase m-0">EMI / Mo</p>
+                          <p className="text-sm font-extrabold text-indigo-700 m-0">
+                            ₹{Number(loan.monthlyEmi || 0).toLocaleString('en-IN')}
+                          </p>
+                        </div>
+                      </div>
+                      <LoanJourneyTimeline loan={loan} />
+                      {loan.accountsApproval?.paymentProofUrl && (
+                        <a
+                          href={loan.accountsApproval.paymentProofUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1.5 text-xs font-bold text-indigo-600 hover:underline"
+                        >
+                          <FileText size={14} />
+                          View Payment Screenshot
+                        </a>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            );
+          })()}
         </div>
       ) : displayItems.length === 0 ? (
         <div className="bg-white rounded-3xl p-16 text-center border border-slate-200 shadow-sm flex flex-col items-center justify-center gap-3">
@@ -4088,6 +4364,203 @@ const PendingApprovals = () => {
             </div>
           )}
         </AnimatePresence>,
+        document.body
+      )}
+
+      {loanPayModal && createPortal(
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-3xl border border-slate-200 shadow-2xl max-w-md w-full p-6 space-y-4">
+            <h3 className="text-lg font-extrabold text-slate-900 m-0">
+              {loanPayModal.mode === 'reject' ? 'Reject Loan Payment' : 'Mark Loan as Paid'}
+            </h3>
+            <p className="text-xs font-semibold text-slate-500 m-0">
+              {loanPayModal.loan.applicationNo} • {loanPayModal.loan.employeeName} (₹
+              {Number(loanPayModal.loan.sanctionedAmount || loanPayModal.loan.requestedAmount || 0).toLocaleString('en-IN')})
+            </p>
+            {loanPayModal.mode === 'pay' && (
+              <>
+                <input
+                  type="text"
+                  value={loanPayRef}
+                  onChange={(e) => setLoanPayRef(e.target.value)}
+                  placeholder="Payment Reference / UTR (optional)"
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-xs font-semibold text-slate-800 outline-none focus:border-indigo-500"
+                />
+                <div className="space-y-1.5">
+                  <label className="text-[11px] font-extrabold text-slate-800 block">
+                    Payment Screenshot <span className="text-rose-500">*</span>
+                  </label>
+                  {loanPayProof?.url ? (
+                    <div className="flex items-center justify-between p-2.5 bg-emerald-50 border border-emerald-200 rounded-xl">
+                      <a
+                        href={loanPayProof.url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="text-xs font-bold text-indigo-600 hover:underline truncate"
+                      >
+                        {loanPayProof.name || 'Uploaded Screenshot'}
+                      </a>
+                      <button
+                        type="button"
+                        onClick={() => setLoanPayProof(null)}
+                        className="p-1 text-slate-400 hover:text-rose-600 cursor-pointer"
+                        title="Remove screenshot"
+                      >
+                        <Trash2 size={14} />
+                      </button>
+                    </div>
+                  ) : (
+                    <div>
+                      <input
+                        type="file"
+                        id="loan-payment-proof-upload"
+                        accept="image/*,.pdf,application/pdf"
+                        disabled={loanPayUploading}
+                        className="hidden"
+                        onChange={async (e) => {
+                          const file = e.target.files?.[0];
+                          if (!file) return;
+                          if (file.size > 15 * 1024 * 1024) {
+                            toast.error('File size exceeds 15MB limit.');
+                            return;
+                          }
+                          setLoanPayUploading(true);
+                          try {
+                            const formData = new FormData();
+                            formData.append('file', file);
+                            let upRes;
+                            try {
+                              upRes = await api.post('/expense/uploads', formData, {
+                                headers: { 'Content-Type': 'multipart/form-data' },
+                              });
+                            } catch (_) {
+                              upRes = await api.post('/upload', formData, {
+                                headers: { 'Content-Type': 'multipart/form-data' },
+                              });
+                            }
+                            const dataObj = upRes.data?.data || upRes.data || {};
+                            const url = dataObj.url || upRes.data?.fileUrl || '';
+                            if (!url) throw new Error('No URL returned from server.');
+                            setLoanPayProof({
+                              url,
+                              name: dataObj.name || file.name,
+                              type: dataObj.type || file.type || '',
+                              size: dataObj.size || file.size || 0,
+                            });
+                            toast.success('Payment screenshot uploaded!');
+                          } catch (err) {
+                            toast.error(err?.response?.data?.message || 'Failed to upload screenshot.');
+                          } finally {
+                            setLoanPayUploading(false);
+                          }
+                        }}
+                      />
+                      <label
+                        htmlFor="loan-payment-proof-upload"
+                        className={`w-full p-3 border-2 border-dashed rounded-xl flex items-center justify-center gap-2 cursor-pointer text-xs font-bold transition-all ${
+                          loanPayUploading
+                            ? 'border-emerald-300 bg-emerald-50 text-emerald-700 cursor-wait'
+                            : 'border-emerald-300 hover:border-emerald-500 text-slate-700 bg-slate-50'
+                        }`}
+                      >
+                        <UploadCloud size={16} className="text-emerald-600" />
+                        <span>{loanPayUploading ? 'Uploading screenshot...' : 'Upload Payment Screenshot'}</span>
+                      </label>
+                    </div>
+                  )}
+                </div>
+              </>
+            )}
+            <textarea
+              rows={3}
+              value={loanPayRemark}
+              onChange={(e) => setLoanPayRemark(e.target.value)}
+              placeholder={loanPayModal.mode === 'reject' ? 'Rejection reason (required)' : 'Payment remark (required)'}
+              className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-xs font-semibold text-slate-800 outline-none focus:border-indigo-500"
+            />
+            <div className="flex items-center gap-2 pt-1">
+              <button
+                disabled={loanPayBusy}
+                onClick={() => setLoanPayModal(null)}
+                className="flex-1 py-2.5 rounded-xl border border-slate-200 bg-slate-50 text-slate-700 font-bold text-xs cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                disabled={loanPayBusy || loanPayUploading}
+                onClick={async () => {
+                  const text = loanPayRemark.trim();
+                  if (text.length < 3) {
+                    toast.error(
+                      loanPayModal.mode === 'reject'
+                        ? 'Please enter a rejection reason (at least 3 characters).'
+                        : 'Payment remark is required (at least 3 characters).'
+                    );
+                    return;
+                  }
+                  if (loanPayModal.mode === 'pay' && !loanPayProof?.url) {
+                    toast.error('Please upload a payment screenshot before confirming.');
+                    return;
+                  }
+                  setLoanPayBusy(true);
+                  try {
+                    const res = loanPayModal.mode === 'reject'
+                      ? await api.post(`/loans/${loanPayModal.loan._id}/reject`, { remark: text })
+                      : await api.post(`/loans/${loanPayModal.loan._id}/payment`, {
+                          paymentReference: loanPayRef.trim(),
+                          paymentProofUrl: loanPayProof.url,
+                          paymentProof: loanPayProof,
+                          remark: text,
+                        });
+                    if (res.data?.success) {
+                      toast.success(res.data.message || 'Updated successfully');
+                      setLoanPayModal(null);
+                      await Promise.all([
+                        fetchLoanPaymentsData(getReqConfig(selectedCompanyId)),
+                        fetchLoanHistoryData(getReqConfig(selectedCompanyId)),
+                      ]);
+                    } else {
+                      toast.error(res.data?.message || 'Action failed');
+                    }
+                  } catch (err) {
+                    toast.error(err?.response?.data?.message || 'Failed to update loan');
+                  } finally {
+                    setLoanPayBusy(false);
+                  }
+                }}
+                className={`flex-1 py-2.5 rounded-xl text-white font-bold text-xs cursor-pointer ${
+                  loanPayModal.mode === 'reject' ? 'bg-rose-600 hover:bg-rose-700' : 'bg-emerald-600 hover:bg-emerald-700'
+                }`}
+              >
+                {loanPayBusy ? 'Processing...' : loanPayModal.mode === 'reject' ? 'Confirm Reject' : 'Confirm Paid'}
+              </button>
+            </div>
+          </div>
+        </div>,
+        document.body
+      )}
+
+      {loanJourneyModal && createPortal(
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-3xl border border-slate-200 shadow-2xl max-w-lg w-full p-6 space-y-4 max-h-[85vh] overflow-y-auto">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <h3 className="text-lg font-extrabold text-slate-900 m-0">{loanJourneyModal.applicationNo}</h3>
+                <p className="text-xs font-semibold text-slate-500 m-0">
+                  {loanJourneyModal.employeeName} ({loanJourneyModal.employeeCode || '-'}) • ₹
+                  {Number(loanJourneyModal.sanctionedAmount || loanJourneyModal.requestedAmount || 0).toLocaleString('en-IN')}
+                </p>
+              </div>
+              <button
+                onClick={() => setLoanJourneyModal(null)}
+                className="p-2 rounded-xl bg-slate-100 text-slate-600 hover:bg-slate-200 cursor-pointer"
+              >
+                <X size={16} />
+              </button>
+            </div>
+            <LoanJourneyTimeline loan={loanJourneyModal} />
+          </div>
+        </div>,
         document.body
       )}
     </div>

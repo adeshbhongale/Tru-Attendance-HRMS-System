@@ -398,9 +398,47 @@ exports.getMe = async (req, res, next) => {
     };
   }
 
+  const Employee = require('../models/Employee');
+  const Company = require('../models/Company');
+  const compId = user.companyId || user.company;
+  const employeeOr = [{ userId: user._id }];
+  if (user.employeeIdCode) {
+    employeeOr.push({ employeeId: String(user.employeeIdCode).trim().toUpperCase() });
+  }
+  if (user.email) {
+    employeeOr.push({ email: String(user.email).trim().toLowerCase() });
+  }
+  const employeeQuery = compId ? { companyId: compId, $or: employeeOr } : { userId: user._id };
+  const [employeeDoc, companyDoc] = await Promise.all([
+    Employee.findOne(employeeQuery)
+      .select('employeeId basicPay payPerDay joiningDate departmentId designationId')
+      .populate('departmentId', 'name')
+      .populate('designationId', 'name')
+      .lean(),
+    compId ? Company.findById(compId).select('companyName name').lean() : Promise.resolve(null),
+  ]);
+
+  const userData = user.toObject();
+  userData.basicPay = Number(employeeDoc?.basicPay) || 0;
+  if (!userData.joiningDate && employeeDoc?.joiningDate) {
+    userData.joiningDate = employeeDoc.joiningDate;
+  }
+  if (!userData.employeeIdCode && employeeDoc?.employeeId) {
+    userData.employeeIdCode = employeeDoc.employeeId;
+  }
+  if (!userData.department && employeeDoc?.departmentId?.name) {
+    userData.department = employeeDoc.departmentId.name;
+  }
+  if (!userData.designation && employeeDoc?.designationId?.name) {
+    userData.designation = employeeDoc.designationId.name;
+  }
+  if (companyDoc) {
+    userData.companyName = companyDoc.companyName || companyDoc.name || userData.companyName;
+  }
+
   res.status(200).json({
     success: true,
-    data: user,
+    data: userData,
     todayAttendance: todayAttendanceMapped,
     shiftStatus
   });

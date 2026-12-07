@@ -91,6 +91,30 @@ export function formatShortDate(value) {
 }
 
 /**
+ * Format a Date (or ISO string) as "DD / MM / YYYY" for application forms.
+ */
+export function formatSlashDate(value) {
+  if (!value) return '';
+  const d = value instanceof Date ? value : new Date(value);
+  if (isNaN(d.getTime())) return '';
+  const day = String(d.getDate()).padStart(2, '0');
+  const month = String(d.getMonth() + 1).padStart(2, '0');
+  return `${day} / ${month} / ${d.getFullYear()}`;
+}
+
+/**
+ * Generate a random loan application number (e.g. "LA-20261207-4829").
+ */
+export function generateLoanApplicationNumber(referenceDate = new Date()) {
+  const d = referenceDate instanceof Date ? referenceDate : new Date(referenceDate);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  const rand = String(Math.floor(1000 + Math.random() * 9000));
+  return `LA-${y}${m}${day}-${rand}`;
+}
+
+/**
  * Check whether an employee has completed at least 1 year of service
  * from their Employee Master joiningDate.
  *
@@ -147,6 +171,92 @@ export function checkLoanServiceEligibility(joiningDateInput, referenceDate = ne
     eligibilityDate,
     daysRemaining,
     message: `You cannot apply for a loan yet. You must complete 1 year of service from your joining date (${formatShortDate(doj)}). You will be eligible on ${formatShortDate(eligibilityDate)}.`,
+  };
+}
+
+export const LOAN_SALARY_RULES = {
+  threshold: 50000,
+  maxBelowThreshold: 100000,
+  maxAtOrAboveThreshold: 200000,
+};
+
+export const LOAN_TENURE_RULES = {
+  serviceMonthsThreshold: 18,
+  lessThan18Months: { min: 6, max: 15 },
+  atLeast18Months: { min: 8, max: 18 },
+};
+
+function addMonthsClamped(date, months) {
+  const targetMonthIndex = date.getMonth() + months;
+  const targetYear = date.getFullYear() + Math.floor(targetMonthIndex / 12);
+  const targetMonth = ((targetMonthIndex % 12) + 12) % 12;
+  const lastDayOfTargetMonth = new Date(targetYear, targetMonth + 1, 0).getDate();
+  return new Date(targetYear, targetMonth, Math.min(date.getDate(), lastDayOfTargetMonth));
+}
+
+/**
+ * Determine allowed loan tenure bounds (min/max months) based on completed service:
+ * - 18 months or more -> 8 to 18 months
+ * - Less than 18 months -> 6 to 15 months
+ *
+ * @param {string|Date|null|undefined} joiningDateInput
+ * @param {Date} [referenceDate]
+ * @returns {{ minTenure: number, maxTenure: number, hasAtLeast18Months: boolean }}
+ */
+export function getLoanTenureBoundsByService(joiningDateInput, referenceDate = new Date()) {
+  if (!joiningDateInput) {
+    return {
+      minTenure: LOAN_TENURE_RULES.lessThan18Months.min,
+      maxTenure: LOAN_TENURE_RULES.lessThan18Months.max,
+      hasAtLeast18Months: false,
+    };
+  }
+
+  const parsedDoj = joiningDateInput instanceof Date ? joiningDateInput : new Date(joiningDateInput);
+  if (isNaN(parsedDoj.getTime())) {
+    return {
+      minTenure: LOAN_TENURE_RULES.lessThan18Months.min,
+      maxTenure: LOAN_TENURE_RULES.lessThan18Months.max,
+      hasAtLeast18Months: false,
+    };
+  }
+
+  const doj = new Date(parsedDoj.getFullYear(), parsedDoj.getMonth(), parsedDoj.getDate());
+  const today = new Date(referenceDate.getFullYear(), referenceDate.getMonth(), referenceDate.getDate());
+  const eighteenMonthsDate = addMonthsClamped(doj, LOAN_TENURE_RULES.serviceMonthsThreshold);
+  const hasAtLeast18Months = today >= eighteenMonthsDate;
+
+  const bounds = hasAtLeast18Months
+    ? LOAN_TENURE_RULES.atLeast18Months
+    : LOAN_TENURE_RULES.lessThan18Months;
+
+  return {
+    minTenure: bounds.min,
+    maxTenure: bounds.max,
+    hasAtLeast18Months,
+  };
+}
+
+/**
+ * Determine maximum eligible loan amount based on monthly salary (basicPay).
+ * - Less than Rs. 50,000  -> Rs. 1,00,000
+ * - Rs. 50,000 and above  -> Rs. 2,00,000
+ *
+ * @param {number|string|null|undefined} basicPayInput
+ * @returns {{ basicPay: number, maxLoanAmount: number, tierLabel: string }}
+ */
+export function getMaxLoanAmountBySalary(basicPayInput) {
+  const parsed = Number(basicPayInput);
+  const basicPay = Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+  const isHigherTier = basicPay >= LOAN_SALARY_RULES.threshold;
+  const maxLoanAmount = isHigherTier
+    ? LOAN_SALARY_RULES.maxAtOrAboveThreshold
+    : LOAN_SALARY_RULES.maxBelowThreshold;
+
+  return {
+    basicPay,
+    maxLoanAmount,
+    tierLabel: isHigherTier ? 'Rs. 50,000 and above' : 'Less than Rs. 50,000',
   };
 }
 

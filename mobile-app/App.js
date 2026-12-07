@@ -48,6 +48,9 @@ import ExpenseClaimDetailScreen from "./src/modules/hr/expense/screens/ExpenseCl
 import OtherApprovalsScreen from "./src/modules/hr/expense/screens/OtherApprovalsScreen";
 import PettyCashWalletScreen from "./src/modules/hr/expense/screens/PettyCashWalletScreen";
 
+// Loan Management (HR Module) Screens
+import LoanCalculatorScreen from "./src/modules/hr/loan/screens/LoanCalculatorScreen";
+
 if (!__DEV__) {
   LogBox.ignoreAllLogs(true);
 }
@@ -399,6 +402,12 @@ export default function App() {
                   <RootStack.Screen
                     name="PettyCashWallet"
                     component={PettyCashWalletScreen}
+                  />
+
+                  {/* Loan Management Module */}
+                  <RootStack.Screen
+                    name="LoanCalculator"
+                    component={LoanCalculatorScreen}
                   />
 
                   {/* Reports Module */}

@@ -17,6 +17,7 @@ import {
     Network,
     CheckSquare,
     ShieldCheck,
+    IndianRupee,
 } from "lucide-react-native";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import api from "../api/axios";
@@ -185,6 +186,14 @@ const HRScreen = ({ navigation }) => {
             iconColor: "#ff9800",
             bg: "#fff3eb",
             onPress: () => navigation.navigate("ExpenseDashboard"),
+        },
+        {
+            key: "loan",
+            label: "Loan",
+            icon: IndianRupee,
+            iconColor: "#0891b2",
+            bg: "#ecfeff",
+            onPress: () => navigation.navigate("LoanCalculator"),
         },
     ].filter(item => !isScreenBlocked(item.key));
 

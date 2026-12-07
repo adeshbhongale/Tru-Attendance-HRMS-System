@@ -1,0 +1,265 @@
+/**
+ * Pure loan EMI & reducing-balance amortization calculator utilities.
+ * No React or platform imports so this module can be reused across UI and business logic.
+ */
+
+export const LOAN_CONSTRAINTS = {
+  amount: {
+    min: 10000,
+    max: 200000,
+    step: 5000,
+    defaultValue: 100000,
+  },
+  rate: {
+    min: 1,
+    max: 30,
+    step: 0.5,
+    defaultValue: 14,
+  },
+  tenure: {
+    min: 1,
+    max: 18,
+    step: 1,
+    defaultValue: 12,
+  },
+};
+
+/**
+ * Clamp a numeric value within [min, max]. Falls back to min if non-finite.
+ */
+export function clamp(value, min, max) {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return min;
+  if (num < min) return min;
+  if (num > max) return max;
+  return num;
+}
+
+/**
+ * Snap a value to the nearest step relative to min and clamp to [min, max].
+ */
+export function snapToStep(value, step, min, max) {
+  const clamped = clamp(value, min, max);
+  if (!step || step <= 0) return clamped;
+  const steps = Math.round((clamped - min) / step);
+  // Avoid floating-point drift (e.g. 14.500000000000002)
+  const snapped = Number((min + steps * step).toFixed(4));
+  return clamp(snapped, min, max);
+}
+
+/**
+ * Format a number using Indian digit grouping (1,00,000) without Intl/toLocaleString.
+ */
+export function formatIndianNumber(value) {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return '0';
+
+  const rounded = Math.round(num);
+  const sign = rounded < 0 ? '-' : '';
+  const str = String(Math.abs(rounded));
+
+  if (str.length <= 3) {
+    return `${sign}${str}`;
+  }
+
+  const lastThree = str.slice(-3);
+  const remaining = str.slice(0, -3);
+  const groupedRemaining = remaining.replace(/\B(?=(\d{2})+(?!\d))/g, ',');
+  return `${sign}${groupedRemaining},${lastThree}`;
+}
+
+/**
+ * Format an amount in Indian Rupees ("Rs. 1,00,000").
+ */
+export function formatINR(value) {
+  return `Rs. ${formatIndianNumber(value)}`;
+}
+
+const SHORT_MONTHS = [
+  'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+  'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
+];
+
+/**
+ * Format a Date (or ISO string) as "15 Mar 2025" without Intl reliance.
+ */
+export function formatShortDate(value) {
+  if (!value) return '';
+  const d = value instanceof Date ? value : new Date(value);
+  if (isNaN(d.getTime())) return '';
+  return `${String(d.getDate()).padStart(2, '0')} ${SHORT_MONTHS[d.getMonth()]} ${d.getFullYear()}`;
+}
+
+/**
+ * Check whether an employee has completed at least 1 year of service
+ * from their Employee Master joiningDate.
+ *
+ * @param {string|Date|null|undefined} joiningDateInput
+ * @param {Date} [referenceDate]
+ * @returns {{ eligible: boolean, reason: string, joiningDate: Date|null, eligibilityDate: Date|null, daysRemaining: number, message: string }}
+ */
+export function checkLoanServiceEligibility(joiningDateInput, referenceDate = new Date()) {
+  if (!joiningDateInput) {
+    return {
+      eligible: false,
+      reason: 'MISSING_JOINING_DATE',
+      joiningDate: null,
+      eligibilityDate: null,
+      daysRemaining: 0,
+      message: 'Your date of joining is not available in Employee Master. Please contact HR.',
+    };
+  }
+
+  const parsedDoj = joiningDateInput instanceof Date ? joiningDateInput : new Date(joiningDateInput);
+  if (isNaN(parsedDoj.getTime())) {
+    return {
+      eligible: false,
+      reason: 'MISSING_JOINING_DATE',
+      joiningDate: null,
+      eligibilityDate: null,
+      daysRemaining: 0,
+      message: 'Your date of joining is invalid in Employee Master. Please contact HR.',
+    };
+  }
+
+  const doj = new Date(parsedDoj.getFullYear(), parsedDoj.getMonth(), parsedDoj.getDate());
+  const today = new Date(referenceDate.getFullYear(), referenceDate.getMonth(), referenceDate.getDate());
+  const eligibilityDate = new Date(doj.getFullYear() + 1, doj.getMonth(), doj.getDate());
+
+  if (today >= eligibilityDate) {
+    return {
+      eligible: true,
+      reason: 'ELIGIBLE',
+      joiningDate: doj,
+      eligibilityDate,
+      daysRemaining: 0,
+      message: 'You have completed 1 year of service and are eligible for a loan.',
+    };
+  }
+
+  const msPerDay = 1000 * 60 * 60 * 24;
+  const daysRemaining = Math.max(1, Math.ceil((eligibilityDate.getTime() - today.getTime()) / msPerDay));
+
+  return {
+    eligible: false,
+    reason: 'UNDER_ONE_YEAR',
+    joiningDate: doj,
+    eligibilityDate,
+    daysRemaining,
+    message: `You cannot apply for a loan yet. You must complete 1 year of service from your joining date (${formatShortDate(doj)}). You will be eligible on ${formatShortDate(eligibilityDate)}.`,
+  };
+}
+
+/**
+ * Calculate reducing-balance monthly EMI and full repayment schedule.
+ *
+ * @param {Object} params
+ * @param {number} params.principal - Loan principal in rupees.
+ * @param {number} params.annualRate - Annual interest rate in % (e.g. 14 for 14%).
+ * @param {number} params.tenureMonths - Loan tenure in months (>= 1).
+ * @returns {Object} Calculated summary and month-by-month schedule.
+ */
+export function calculateLoan({ principal, annualRate, tenureMonths }) {
+  const safePrincipal = Number.isFinite(Number(principal)) && Number(principal) > 0
+    ? Math.round(Number(principal))
+    : 0;
+  const safeRate = Number.isFinite(Number(annualRate)) && Number(annualRate) > 0
+    ? Number(annualRate)
+    : 0;
+  const safeTenure = Number.isFinite(Number(tenureMonths)) && Number(tenureMonths) >= 1
+    ? Math.max(1, Math.round(Number(tenureMonths)))
+    : 1;
+
+  if (safePrincipal === 0) {
+    return {
+      principal: 0,
+      annualRate: safeRate,
+      tenureMonths: safeTenure,
+      monthlyEmi: 0,
+      finalEmi: 0,
+      totalInterest: 0,
+      totalPayable: 0,
+      principalPercent: 100,
+      interestPercent: 0,
+      schedule: [],
+    };
+  }
+
+  const monthlyRate = safeRate / 12 / 100;
+  let rawEmi;
+
+  if (monthlyRate === 0) {
+    rawEmi = safePrincipal / safeTenure;
+  } else {
+    const growthFactor = Math.pow(1 + monthlyRate, safeTenure);
+    rawEmi = (safePrincipal * monthlyRate * growthFactor) / (growthFactor - 1);
+  }
+
+  // Round EMI UP to a whole rupee
+  const standardEmi = Number.isFinite(rawEmi) ? Math.ceil(rawEmi) : safePrincipal;
+
+  const schedule = [];
+  let opening = safePrincipal;
+  let totalPayable = 0;
+
+  for (let month = 1; month <= safeTenure; month++) {
+    const interest = monthlyRate === 0 ? 0 : Math.round(opening * monthlyRate);
+    const isLastMonth = month === safeTenure;
+
+    let emi;
+    let principalPart;
+    let closing;
+
+    if (isLastMonth || standardEmi >= opening + interest) {
+      // Final month (or early payoff): set EMI to opening + interest so closing is exactly 0
+      emi = opening + interest;
+      principalPart = opening;
+      closing = 0;
+    } else {
+      emi = standardEmi;
+      principalPart = emi - interest;
+      closing = opening - principalPart;
+    }
+
+    schedule.push({
+      month,
+      opening,
+      interest,
+      emi,
+      principalPart,
+      closing,
+    });
+
+    totalPayable += emi;
+    opening = closing;
+
+    if (closing === 0 && !isLastMonth) {
+      // Break early only if balance reached 0 ahead of schedule (e.g. extreme rounding edge case)
+      break;
+    }
+  }
+
+  const totalInterest = Math.max(0, totalPayable - safePrincipal);
+  const monthlyEmi = schedule.length > 0 ? schedule[0].emi : standardEmi;
+  const finalEmi = schedule.length > 0 ? schedule[schedule.length - 1].emi : standardEmi;
+
+  const principalPercent = totalPayable > 0
+    ? Number(((safePrincipal / totalPayable) * 100).toFixed(1))
+    : 100;
+  const interestPercent = totalPayable > 0
+    ? Number((100 - principalPercent).toFixed(1))
+    : 0;
+
+  return {
+    principal: safePrincipal,
+    annualRate: safeRate,
+    tenureMonths: safeTenure,
+    monthlyEmi,
+    finalEmi,
+    totalInterest,
+    totalPayable,
+    principalPercent,
+    interestPercent,
+    schedule,
+  };
+}

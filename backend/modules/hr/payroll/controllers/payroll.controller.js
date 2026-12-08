@@ -5,6 +5,7 @@ const Employee = require('../../../../models/Employee');
 const CompanySetting = require('../../../../models/CompanySetting');
 const PayrollEntry = require('../models/PayrollEntry');
 const { getPayrollData, recalculateSingleRow } = require('../services/payrollService');
+const { closeCompletedLoansForVerifiedPayroll } = require('../../loan/services/loanClosureService');
 const { formatDateDDMMYYYY } = require('../services/calendarService');
 const { PAY_PER_DAY_DIVISOR, parseTime, roundUpRupee } = require('../services/payrollCalculator');
 
@@ -361,6 +362,20 @@ exports.updatePayrollEntry = async (req, res) => {
           runValidators: true,
         }
       );
+
+      if (verified === true) {
+        try {
+          await closeCompletedLoansForVerifiedPayroll({
+            req,
+            companyId,
+            employee,
+            month,
+            year,
+          });
+        } catch (closureErr) {
+          console.error('[Payroll] Loan closure check failed:', closureErr.message);
+        }
+      }
     }
 
     const updatedRow = await recalculateSingleRow({

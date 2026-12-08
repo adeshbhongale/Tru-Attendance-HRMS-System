@@ -44,7 +44,7 @@ import { useSelector } from 'react-redux';
 import { useLocation, useSearchParams } from 'react-router-dom';
 import api from '../api/axios';
 import ExpenseClaimDetailContent from '../components/ExpenseClaimDetailContent';
-import LoanJourneyTimeline from '../components/loan/LoanJourneyTimeline';
+import LoanJourneyTimeline, { getLoanRepaymentProgress, LoanRepaymentScheduleTable } from '../components/loan/LoanJourneyTimeline';
 import SearchableDropdown from '../components/SearchableDropdown';
 const normStr = (v) => String(v || '').trim().toLowerCase();
 const roundRupee = (n) => {
@@ -2622,15 +2622,28 @@ const PendingApprovals = () => {
                   String(l.department || '').toLowerCase().includes(q)
                 );
               })
-              .map((loan) => (
+              .map((loan) => {
+                const isFullRepayVerify =
+                  String(loan.status || '').toUpperCase() === 'PAID' &&
+                  String(loan.fullRepaymentRequest?.status || '').toUpperCase() === 'PENDING_VERIFICATION';
+                const pendingPartial = String(loan.status || '').toUpperCase() === 'PAID'
+                  ? (loan.partialRepayments || []).find((p) => String(p.status || '').toUpperCase() === 'PENDING_VERIFICATION')
+                  : null;
+                const isPartialRepayVerify = Boolean(pendingPartial);
+                const fullReq = loan.fullRepaymentRequest || {};
+                return (
                 <div key={loan._id} className="bg-white rounded-3xl border border-slate-200 p-5 shadow-sm flex flex-col justify-between gap-4">
                   <div className="space-y-3">
                     <div className="flex items-center justify-between gap-2">
                       <span className="px-3 py-1 rounded-full text-[11px] font-extrabold bg-cyan-50 text-cyan-700 border border-cyan-200">
                         {loan.applicationNo}
                       </span>
-                      <span className="px-2.5 py-1 rounded-full text-[11px] font-bold bg-amber-50 text-amber-700">
-                        CEO Approved • Payment Pending
+                      <span className={`px-2.5 py-1 rounded-full text-[11px] font-bold ${isFullRepayVerify || isPartialRepayVerify ? 'bg-indigo-50 text-indigo-700' : 'bg-amber-50 text-amber-700'}`}>
+                        {isFullRepayVerify
+                          ? 'Full Repay • Verify & Close'
+                          : isPartialRepayVerify
+                            ? 'Partial Repay • Revise EMI'
+                            : 'CEO Approved • Payment Pending'}
                       </span>
                     </div>
                     <div>
@@ -2639,24 +2652,94 @@ const PendingApprovals = () => {
                         {loan.employeeCode || '-'} • {loan.designation || '-'} • {loan.department || '-'}
                       </p>
                     </div>
-                    <div className="grid grid-cols-3 gap-2 bg-slate-50 rounded-2xl p-3 border border-slate-100">
-                      <div>
-                        <p className="text-[10px] font-bold text-slate-400 uppercase m-0">Sanctioned</p>
-                        <p className="text-sm font-extrabold text-slate-900 m-0">
-                          ₹{Number(loan.sanctionedAmount || loan.requestedAmount || 0).toLocaleString('en-IN')}
-                        </p>
+                    {isFullRepayVerify ? (
+                      <div className="space-y-2 bg-emerald-50/70 rounded-2xl p-3 border border-emerald-200">
+                        <div className="grid grid-cols-3 gap-2">
+                          <div>
+                            <p className="text-[10px] font-bold text-slate-500 uppercase m-0">Outstanding</p>
+                            <p className="text-sm font-extrabold text-slate-900 m-0">
+                              ₹{Number(fullReq.outstandingAmount || 0).toLocaleString('en-IN')}
+                            </p>
+                          </div>
+                          <div>
+                            <p className="text-[10px] font-bold text-slate-500 uppercase m-0">Interest</p>
+                            <p className="text-sm font-extrabold text-slate-900 m-0">
+                              ₹{Number(fullReq.interestApplied || 0).toLocaleString('en-IN')}
+                            </p>
+                          </div>
+                          <div>
+                            <p className="text-[10px] font-bold text-emerald-700 uppercase m-0">Total Paid</p>
+                            <p className="text-sm font-extrabold text-emerald-700 m-0">
+                              ₹{Number(fullReq.totalAmount || 0).toLocaleString('en-IN')}
+                            </p>
+                          </div>
+                        </div>
+                        {fullReq.proofUrl && (
+                          <a
+                            href={fullReq.proofUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1.5 text-xs font-bold text-indigo-600 hover:underline"
+                          >
+                            <FileText size={14} />
+                            View Employee Payment Screenshot
+                          </a>
+                        )}
                       </div>
-                      <div>
-                        <p className="text-[10px] font-bold text-slate-400 uppercase m-0">Tenure</p>
-                        <p className="text-sm font-extrabold text-slate-900 m-0">{loan.tenureMonths} Mo</p>
+                    ) : isPartialRepayVerify ? (
+                      <div className="space-y-2 bg-indigo-50/70 rounded-2xl p-3 border border-indigo-200">
+                        <div className="grid grid-cols-3 gap-2">
+                          <div>
+                            <p className="text-[10px] font-bold text-slate-500 uppercase m-0">Partial Pay</p>
+                            <p className="text-sm font-extrabold text-slate-900 m-0">
+                              ₹{Number(pendingPartial.amount || 0).toLocaleString('en-IN')}
+                            </p>
+                          </div>
+                          <div>
+                            <p className="text-[10px] font-bold text-slate-500 uppercase m-0">New Balance</p>
+                            <p className="text-sm font-extrabold text-slate-900 m-0">
+                              ₹{Number(pendingPartial.newOutstanding || 0).toLocaleString('en-IN')}
+                            </p>
+                          </div>
+                          <div>
+                            <p className="text-[10px] font-bold text-indigo-700 uppercase m-0">Revised EMI</p>
+                            <p className="text-sm font-extrabold text-indigo-700 m-0">
+                              ₹{Number(pendingPartial.revisedEmi || 0).toLocaleString('en-IN')}
+                            </p>
+                          </div>
+                        </div>
+                        {pendingPartial.proofUrl && (
+                          <a
+                            href={pendingPartial.proofUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1.5 text-xs font-bold text-indigo-600 hover:underline"
+                          >
+                            <FileText size={14} />
+                            View Employee Payment Screenshot
+                          </a>
+                        )}
                       </div>
-                      <div>
-                        <p className="text-[10px] font-bold text-slate-400 uppercase m-0">EMI / Mo</p>
-                        <p className="text-sm font-extrabold text-cyan-700 m-0">
-                          ₹{Number(loan.monthlyEmi || 0).toLocaleString('en-IN')}
-                        </p>
+                    ) : (
+                      <div className="grid grid-cols-3 gap-2 bg-slate-50 rounded-2xl p-3 border border-slate-100">
+                        <div>
+                          <p className="text-[10px] font-bold text-slate-400 uppercase m-0">Sanctioned</p>
+                          <p className="text-sm font-extrabold text-slate-900 m-0">
+                            ₹{Number(loan.sanctionedAmount || loan.requestedAmount || 0).toLocaleString('en-IN')}
+                          </p>
+                        </div>
+                        <div>
+                          <p className="text-[10px] font-bold text-slate-400 uppercase m-0">Tenure</p>
+                          <p className="text-sm font-extrabold text-slate-900 m-0">{loan.tenureMonths} Mo</p>
+                        </div>
+                        <div>
+                          <p className="text-[10px] font-bold text-slate-400 uppercase m-0">EMI / Mo</p>
+                          <p className="text-sm font-extrabold text-cyan-700 m-0">
+                            ₹{Number(loan.monthlyEmi || 0).toLocaleString('en-IN')}
+                          </p>
+                        </div>
                       </div>
-                    </div>
+                    )}
                     <div className="text-xs text-slate-500 space-y-1">
                       <p className="m-0">
                         <span className="font-bold text-slate-700">Dept VP:</span>{' '}
@@ -2675,20 +2758,73 @@ const PendingApprovals = () => {
                     >
                       Journey
                     </button>
-                    <button
-                      onClick={() => {
-                        setLoanPayModal({ mode: 'pay', loan });
-                        setLoanPayRef('');
-                        setLoanPayRemark('');
-                        setLoanPayProof(null);
-                      }}
-                      className="flex-1 py-2.5 rounded-xl bg-emerald-600 text-white font-bold text-xs hover:bg-emerald-700 cursor-pointer"
-                    >
-                      Mark Paid
-                    </button>
+                    {isFullRepayVerify ? (
+                      <>
+                        <button
+                          onClick={() => {
+                            setLoanPayModal({ mode: 'reject_full_repay', loan });
+                            setLoanPayRef('');
+                            setLoanPayRemark('');
+                            setLoanPayProof(null);
+                          }}
+                          className="px-3.5 py-2.5 rounded-xl border border-rose-200 bg-rose-50 text-rose-700 font-bold text-xs hover:bg-rose-100 cursor-pointer"
+                        >
+                          Reject Proof
+                        </button>
+                        <button
+                          onClick={() => {
+                            setLoanPayModal({ mode: 'verify_full_repay', loan });
+                            setLoanPayRef('');
+                            setLoanPayRemark('');
+                            setLoanPayProof(null);
+                          }}
+                          className="flex-1 py-2.5 rounded-xl bg-emerald-600 text-white font-bold text-xs hover:bg-emerald-700 cursor-pointer"
+                        >
+                          Verify &amp; Close Loan
+                        </button>
+                      </>
+                    ) : isPartialRepayVerify ? (
+                      <>
+                        <button
+                          onClick={() => {
+                            setLoanPayModal({ mode: 'reject_partial_repay', loan, partial: pendingPartial });
+                            setLoanPayRef('');
+                            setLoanPayRemark('');
+                            setLoanPayProof(null);
+                          }}
+                          className="px-3.5 py-2.5 rounded-xl border border-rose-200 bg-rose-50 text-rose-700 font-bold text-xs hover:bg-rose-100 cursor-pointer"
+                        >
+                          Reject Proof
+                        </button>
+                        <button
+                          onClick={() => {
+                            setLoanPayModal({ mode: 'verify_partial_repay', loan, partial: pendingPartial });
+                            setLoanPayRef('');
+                            setLoanPayRemark('');
+                            setLoanPayProof(null);
+                          }}
+                          className="flex-1 py-2.5 rounded-xl bg-indigo-600 text-white font-bold text-xs hover:bg-indigo-700 cursor-pointer"
+                        >
+                          Verify &amp; Revise EMI
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        onClick={() => {
+                          setLoanPayModal({ mode: 'pay', loan });
+                          setLoanPayRef('');
+                          setLoanPayRemark('');
+                          setLoanPayProof(null);
+                        }}
+                        className="flex-1 py-2.5 rounded-xl bg-emerald-600 text-white font-bold text-xs hover:bg-emerald-700 cursor-pointer"
+                      >
+                        Mark Paid
+                      </button>
+                    )}
                   </div>
                 </div>
-              ))}
+                );
+              })}
           </div>
         )
       ) : activeTab === 'loan_history' ? (
@@ -2700,6 +2836,7 @@ const PendingApprovals = () => {
               { id: 'CEO_PENDING', label: 'CEO Pending' },
               { id: 'ACCOUNTS_PENDING', label: 'Accounts Pending' },
               { id: 'PAID', label: 'Paid' },
+              { id: 'CLOSED', label: 'Closed' },
               { id: 'REJECTED', label: 'Rejected' },
             ].map((st) => (
               <button
@@ -2744,7 +2881,7 @@ const PendingApprovals = () => {
               <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
                 {filteredLoans.map((loan) => {
                   const st = String(loan.status || '').toUpperCase();
-                  const statusBadge = st === 'PAID'
+                  const statusBadge = st === 'PAID' || st === 'CLOSED'
                     ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
                     : st === 'REJECTED'
                       ? 'bg-rose-50 text-rose-700 border-rose-200'
@@ -2767,16 +2904,12 @@ const PendingApprovals = () => {
                           {loan.employeeCode || '-'} • {loan.designation || '-'} • {loan.department || '-'}
                         </p>
                       </div>
-                      <div className="grid grid-cols-3 gap-2 bg-slate-50 rounded-2xl p-3 border border-slate-100">
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 bg-slate-50 rounded-2xl p-3 border border-slate-100">
                         <div>
-                          <p className="text-[10px] font-bold text-slate-400 uppercase m-0">Amount</p>
+                          <p className="text-[10px] font-bold text-slate-400 uppercase m-0">Loan Taken</p>
                           <p className="text-sm font-extrabold text-slate-900 m-0">
                             ₹{Number(loan.sanctionedAmount || loan.requestedAmount || 0).toLocaleString('en-IN')}
                           </p>
-                        </div>
-                        <div>
-                          <p className="text-[10px] font-bold text-slate-400 uppercase m-0">Tenure</p>
-                          <p className="text-sm font-extrabold text-slate-900 m-0">{loan.tenureMonths} Mo</p>
                         </div>
                         <div>
                           <p className="text-[10px] font-bold text-slate-400 uppercase m-0">EMI / Mo</p>
@@ -2784,8 +2917,28 @@ const PendingApprovals = () => {
                             ₹{Number(loan.monthlyEmi || 0).toLocaleString('en-IN')}
                           </p>
                         </div>
+                        {(() => {
+                          const prog = getLoanRepaymentProgress(loan);
+                          return (
+                            <>
+                              <div>
+                                <p className="text-[10px] font-bold text-slate-400 uppercase m-0">EMIs Paid</p>
+                                <p className="text-sm font-extrabold text-emerald-700 m-0">
+                                  {prog?.paidEmis ?? 0} / {loan.tenureMonths}
+                                </p>
+                              </div>
+                              <div>
+                                <p className="text-[10px] font-bold text-slate-400 uppercase m-0">Remaining</p>
+                                <p className="text-sm font-extrabold text-amber-700 m-0">
+                                  {prog?.remainingEmis ?? loan.tenureMonths} Mo
+                                </p>
+                              </div>
+                            </>
+                          );
+                        })()}
                       </div>
                       <LoanJourneyTimeline loan={loan} />
+                      <LoanRepaymentScheduleTable loan={loan} />
                       {loan.accountsApproval?.paymentProofUrl && (
                         <a
                           href={loan.accountsApproval.paymentProofUrl}
@@ -4371,12 +4524,50 @@ const PendingApprovals = () => {
         <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
           <div className="bg-white rounded-3xl border border-slate-200 shadow-2xl max-w-md w-full p-6 space-y-4">
             <h3 className="text-lg font-extrabold text-slate-900 m-0">
-              {loanPayModal.mode === 'reject' ? 'Reject Loan Payment' : 'Mark Loan as Paid'}
+              {loanPayModal.mode === 'reject'
+                ? 'Reject Loan Payment'
+                : loanPayModal.mode === 'verify_full_repay'
+                  ? 'Verify Full Repayment & Close Loan'
+                  : loanPayModal.mode === 'reject_full_repay'
+                    ? 'Reject Full Repayment Proof'
+                    : loanPayModal.mode === 'verify_partial_repay'
+                      ? 'Verify Partial Repayment & Revise EMI'
+                      : loanPayModal.mode === 'reject_partial_repay'
+                        ? 'Reject Partial Repayment Proof'
+                        : 'Mark Loan as Paid'}
             </h3>
             <p className="text-xs font-semibold text-slate-500 m-0">
               {loanPayModal.loan.applicationNo} • {loanPayModal.loan.employeeName} (₹
-              {Number(loanPayModal.loan.sanctionedAmount || loanPayModal.loan.requestedAmount || 0).toLocaleString('en-IN')})
+              {Number(
+                loanPayModal.mode === 'verify_full_repay' || loanPayModal.mode === 'reject_full_repay'
+                  ? loanPayModal.loan.fullRepaymentRequest?.totalAmount || 0
+                  : loanPayModal.mode === 'verify_partial_repay' || loanPayModal.mode === 'reject_partial_repay'
+                    ? loanPayModal.partial?.amount || 0
+                    : loanPayModal.loan.sanctionedAmount || loanPayModal.loan.requestedAmount || 0
+              ).toLocaleString('en-IN')})
             </p>
+            {(loanPayModal.mode === 'verify_full_repay' || loanPayModal.mode === 'reject_full_repay') && loanPayModal.loan.fullRepaymentRequest?.proofUrl && (
+              <a
+                href={loanPayModal.loan.fullRepaymentRequest.proofUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 text-xs font-bold text-indigo-600 hover:underline"
+              >
+                <FileText size={14} />
+                View Employee Payment Screenshot
+              </a>
+            )}
+            {(loanPayModal.mode === 'verify_partial_repay' || loanPayModal.mode === 'reject_partial_repay') && loanPayModal.partial?.proofUrl && (
+              <a
+                href={loanPayModal.partial.proofUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 text-xs font-bold text-indigo-600 hover:underline"
+              >
+                <FileText size={14} />
+                View Employee Payment Screenshot
+              </a>
+            )}
             {loanPayModal.mode === 'pay' && (
               <>
                 <input
@@ -4475,7 +4666,13 @@ const PendingApprovals = () => {
               rows={3}
               value={loanPayRemark}
               onChange={(e) => setLoanPayRemark(e.target.value)}
-              placeholder={loanPayModal.mode === 'reject' ? 'Rejection reason (required)' : 'Payment remark (required)'}
+              placeholder={
+                loanPayModal.mode === 'reject' || loanPayModal.mode === 'reject_full_repay' || loanPayModal.mode === 'reject_partial_repay'
+                  ? 'Rejection reason (required)'
+                  : loanPayModal.mode === 'verify_full_repay' || loanPayModal.mode === 'verify_partial_repay'
+                    ? 'Verification remark (required)'
+                    : 'Payment remark (required)'
+              }
               className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-xs font-semibold text-slate-800 outline-none focus:border-indigo-500"
             />
             <div className="flex items-center gap-2 pt-1">
@@ -4491,11 +4688,7 @@ const PendingApprovals = () => {
                 onClick={async () => {
                   const text = loanPayRemark.trim();
                   if (text.length < 3) {
-                    toast.error(
-                      loanPayModal.mode === 'reject'
-                        ? 'Please enter a rejection reason (at least 3 characters).'
-                        : 'Payment remark is required (at least 3 characters).'
-                    );
+                    toast.error('Please enter a remark (at least 3 characters).');
                     return;
                   }
                   if (loanPayModal.mode === 'pay' && !loanPayProof?.url) {
@@ -4506,12 +4699,20 @@ const PendingApprovals = () => {
                   try {
                     const res = loanPayModal.mode === 'reject'
                       ? await api.post(`/loans/${loanPayModal.loan._id}/reject`, { remark: text })
-                      : await api.post(`/loans/${loanPayModal.loan._id}/payment`, {
-                          paymentReference: loanPayRef.trim(),
-                          paymentProofUrl: loanPayProof.url,
-                          paymentProof: loanPayProof,
-                          remark: text,
-                        });
+                      : loanPayModal.mode === 'verify_full_repay'
+                        ? await api.post(`/loans/${loanPayModal.loan._id}/verify-full-repay`, { action: 'VERIFY', remark: text })
+                        : loanPayModal.mode === 'reject_full_repay'
+                          ? await api.post(`/loans/${loanPayModal.loan._id}/verify-full-repay`, { action: 'REJECT', remark: text })
+                          : loanPayModal.mode === 'verify_partial_repay'
+                            ? await api.post(`/loans/${loanPayModal.loan._id}/verify-partial-repay`, { action: 'VERIFY', repayId: loanPayModal.partial?._id, remark: text })
+                            : loanPayModal.mode === 'reject_partial_repay'
+                              ? await api.post(`/loans/${loanPayModal.loan._id}/verify-partial-repay`, { action: 'REJECT', repayId: loanPayModal.partial?._id, remark: text })
+                              : await api.post(`/loans/${loanPayModal.loan._id}/payment`, {
+                                  paymentReference: loanPayRef.trim(),
+                                  paymentProofUrl: loanPayProof.url,
+                                  paymentProof: loanPayProof,
+                                  remark: text,
+                                });
                     if (res.data?.success) {
                       toast.success(res.data.message || 'Updated successfully');
                       setLoanPayModal(null);
@@ -4529,10 +4730,20 @@ const PendingApprovals = () => {
                   }
                 }}
                 className={`flex-1 py-2.5 rounded-xl text-white font-bold text-xs cursor-pointer ${
-                  loanPayModal.mode === 'reject' ? 'bg-rose-600 hover:bg-rose-700' : 'bg-emerald-600 hover:bg-emerald-700'
+                  loanPayModal.mode === 'reject' || loanPayModal.mode === 'reject_full_repay' || loanPayModal.mode === 'reject_partial_repay'
+                    ? 'bg-rose-600 hover:bg-rose-700'
+                    : 'bg-emerald-600 hover:bg-emerald-700'
                 }`}
               >
-                {loanPayBusy ? 'Processing...' : loanPayModal.mode === 'reject' ? 'Confirm Reject' : 'Confirm Paid'}
+                {loanPayBusy
+                  ? 'Processing...'
+                  : loanPayModal.mode === 'reject' || loanPayModal.mode === 'reject_full_repay' || loanPayModal.mode === 'reject_partial_repay'
+                    ? 'Confirm Reject'
+                    : loanPayModal.mode === 'verify_full_repay'
+                      ? 'Verify & Close Loan'
+                      : loanPayModal.mode === 'verify_partial_repay'
+                        ? 'Verify & Revise EMI'
+                        : 'Confirm Paid'}
               </button>
             </div>
           </div>
@@ -4559,6 +4770,7 @@ const PendingApprovals = () => {
               </button>
             </div>
             <LoanJourneyTimeline loan={loanJourneyModal} />
+            <LoanRepaymentScheduleTable loan={loanJourneyModal} defaultExpanded />
           </div>
         </div>,
         document.body

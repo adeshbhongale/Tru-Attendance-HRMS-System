@@ -373,3 +373,164 @@ export function calculateLoan({ principal, annualRate, tenureMonths }) {
     schedule,
   };
 }
+
+/**
+ * Compute outstanding principal up to previous month, remaining EMIs, and interest rate
+ * for an active/existing loan.
+ */
+export function getExistingLoanSummary(loan, referenceDate = new Date()) {
+  if (!loan) return null;
+  const principal = Number(loan.sanctionedAmount || loan.requestedAmount) || 0;
+  const annualRate = Number(loan.interestRate) || 14;
+  const tenureMonths = Math.max(1, Number(loan.tenureMonths) || 1);
+  const status = String(loan.status || '').toUpperCase();
+
+  const istOffsetMs = 5.5 * 60 * 60 * 1000;
+  const nowIst = new Date(referenceDate.getTime() + istOffsetMs);
+  const nowYear = nowIst.getUTCFullYear();
+  const nowMonth = nowIst.getUTCMonth() + 1;
+
+  // Previous month label (e.g. "Nov 2026")
+  const prevMonthDate = new Date(Date.UTC(nowYear, nowMonth - 2, 1));
+  const prevMonthLabel = `${SHORT_MONTHS[prevMonthDate.getUTCMonth()]} ${prevMonthDate.getUTCFullYear()}`;
+
+  let paidMonthsCount = 0;
+  if (status === 'CLOSED') {
+    paidMonthsCount = tenureMonths;
+  } else if (status === 'PAID') {
+    const paidDate = loan.accountsApproval?.paidAt || loan.applicationDate || loan.createdAt;
+    if (paidDate) {
+      const paidIst = new Date(new Date(paidDate).getTime() + istOffsetMs);
+      const monthsElapsed =
+        (nowYear - paidIst.getUTCFullYear()) * 12 +
+        (nowMonth - (paidIst.getUTCMonth() + 1));
+      paidMonthsCount = Math.min(tenureMonths, Math.max(0, monthsElapsed));
+    }
+  }
+
+  let startYear = null;
+  let startMonth = null;
+  if (status === 'PAID' || status === 'CLOSED') {
+    const paidDate = loan.accountsApproval?.paidAt || loan.applicationDate || loan.createdAt;
+    if (paidDate) {
+      const paidIst = new Date(new Date(paidDate).getTime() + istOffsetMs);
+      startYear = paidIst.getUTCFullYear();
+      startMonth = paidIst.getUTCMonth() + 1;
+    }
+  }
+
+  const verifiedPartials = (loan.partialRepayments || [])
+    .filter((p) => String(p.status || '').toUpperCase() === 'VERIFIED');
+  const partialByMonth = new Map();
+  for (const p of verifiedPartials) {
+    const k = Math.max(0, Math.min(tenureMonths - 1, Number(p.paidMonthsAtRequest) || 0));
+    partialByMonth.set(k, (partialByMonth.get(k) || 0) + (Number(p.amount) || 0));
+  }
+
+  const monthlyRate = annualRate / 12 / 100;
+  const calcEmi = (p, months) => {
+    if (p <= 0 || months <= 0) return 0;
+    if (monthlyRate === 0) return Math.ceil(p / months);
+    const gf = Math.pow(1 + monthlyRate, months);
+    const raw = (p * monthlyRate * gf) / (gf - 1);
+    return Number.isFinite(raw) ? Math.ceil(raw) : p;
+  };
+
+  let opening = Math.round(principal);
+  let currentStdEmi = calcEmi(opening, tenureMonths);
+  if (partialByMonth.has(0)) {
+    opening = Math.max(0, opening - partialByMonth.get(0));
+    currentStdEmi = calcEmi(opening, tenureMonths);
+  }
+
+  let currentOutstanding = opening;
+  const schedule = [];
+  for (let m = 1; m <= tenureMonths; m += 1) {
+    const isLast = m === tenureMonths;
+    const interest = monthlyRate > 0 ? Math.round(opening * monthlyRate) : 0;
+    let emi;
+    let principalPart;
+    if (isLast) {
+      principalPart = opening;
+      emi = opening + interest;
+    } else {
+      emi = Math.min(currentStdEmi, opening + interest);
+      principalPart = Math.max(0, emi - interest);
+    }
+    const closing = Math.max(0, opening - principalPart);
+
+    let monthLabel = `Mo ${m}`;
+    if (startYear !== null && startMonth !== null) {
+      const d = new Date(Date.UTC(startYear, startMonth - 1 + (m - 1), 1));
+      monthLabel = `${SHORT_MONTHS[d.getUTCMonth()]} ${d.getUTCFullYear()}`;
+    }
+
+    schedule.push({
+      month: m,
+      monthLabel,
+      opening,
+      interest,
+      emi,
+      principalPart,
+      closing,
+      paid: m <= paidMonthsCount,
+    });
+
+    opening = closing;
+    if (partialByMonth.has(m) && m < tenureMonths) {
+      opening = Math.max(0, opening - partialByMonth.get(m));
+      currentStdEmi = calcEmi(opening, tenureMonths - m);
+    }
+    if (m === paidMonthsCount) {
+      currentOutstanding = opening;
+    }
+  }
+
+  if (status === 'CLOSED') {
+    currentOutstanding = 0;
+  }
+  const remainingEmis = Math.max(0, tenureMonths - paidMonthsCount);
+  const monthlyEmi = Number(loan.monthlyEmi) || currentStdEmi;
+
+  return {
+    principal,
+    annualRate,
+    tenureMonths,
+    paidMonthsCount,
+    remainingEmis,
+    monthlyEmi,
+    currentOutstanding,
+    prevMonthLabel,
+    schedule,
+  };
+}
+
+/**
+ * Compute Full Payment (foreclosure) quote:
+ * - On or before 10th of month (IST): no current-month interest (only outstanding principal)
+ * - After 10th of month (IST): full current-month interest on outstanding principal
+ */
+export function getFullRepaymentQuote(loan, referenceDate = new Date()) {
+  const summary = getExistingLoanSummary(loan, referenceDate);
+  if (!summary) return null;
+
+  const istOffsetMs = 5.5 * 60 * 60 * 1000;
+  const nowIst = new Date(referenceDate.getTime() + istOffsetMs);
+  const dayOfMonth = nowIst.getUTCDate();
+  const monthlyRate = summary.annualRate / 12 / 100;
+  const interestApplied = dayOfMonth > 10 && monthlyRate > 0
+    ? Math.round(summary.currentOutstanding * monthlyRate)
+    : 0;
+  const totalAmount = summary.currentOutstanding + interestApplied;
+
+  return {
+    dayOfMonth,
+    outstandingAmount: summary.currentOutstanding,
+    interestApplied,
+    totalAmount,
+    hasInterest: interestApplied > 0,
+    interestNote: dayOfMonth > 10
+      ? `After 10th (${dayOfMonth}th): full month interest (${summary.annualRate}% p.a.) applied`
+      : `On/before 10th (${dayOfMonth}th): no interest applied for this month`,
+  };
+}

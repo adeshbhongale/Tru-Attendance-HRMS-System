@@ -1,6 +1,7 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { ArrowRight, CalendarClock, History } from 'lucide-react-native';
-import React, { useEffect, useMemo, useState } from 'react';
+import { useFocusEffect } from '@react-navigation/native';
+import { AlertCircle, ArrowRight, CalendarClock, History } from 'lucide-react-native';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
   KeyboardAvoidingView,
@@ -16,7 +17,9 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import api from '../../../../api/axios';
 import { theme } from '../../../../theme';
 import ExpenseHeader from '../../expense/components/ExpenseHeader';
+import loanApi from '../api/loanApi';
 import LoanDonutChart from '../components/LoanDonutChart';
+import LoanRepayModal from '../components/LoanRepayModal';
 import LoanScheduleTable from '../components/LoanScheduleTable';
 import LoanSliderInput from '../components/LoanSliderInput';
 import LoanSummaryCard from '../components/LoanSummaryCard';
@@ -25,6 +28,7 @@ import {
   checkLoanServiceEligibility,
   formatIndianNumber,
   formatShortDate,
+  getExistingLoanSummary,
   getLoanTenureBoundsByService,
   getMaxLoanAmountBySalary,
   LOAN_CONSTRAINTS,
@@ -43,6 +47,23 @@ const LoanCalculatorScreen = ({ navigation }) => {
   const [checkingEligibility, setCheckingEligibility] = useState(true);
   const [eligibility, setEligibility] = useState(null);
   const [basicPay, setBasicPay] = useState(0);
+  const [activeLoan, setActiveLoan] = useState(null);
+  const [repayModalVisible, setRepayModalVisible] = useState(false);
+
+  useFocusEffect(
+    useCallback(() => {
+      let active = true;
+      loanApi.getMyLoans().then((res) => {
+        if (!active) return;
+        if (res?.success) {
+          setActiveLoan(res.activeLoan || null);
+        }
+      });
+      return () => {
+        active = false;
+      };
+    }, [])
+  );
 
   const salaryEligibility = useMemo(
     () => getMaxLoanAmountBySalary(basicPay),
@@ -53,6 +74,11 @@ const LoanCalculatorScreen = ({ navigation }) => {
   const tenureBounds = useMemo(
     () => getLoanTenureBoundsByService(eligibility?.joiningDate),
     [eligibility?.joiningDate]
+  );
+
+  const existingLoanSummary = useMemo(
+    () => getExistingLoanSummary(activeLoan),
+    [activeLoan]
   );
 
   useEffect(() => {
@@ -210,6 +236,64 @@ const LoanCalculatorScreen = ({ navigation }) => {
           keyboardShouldPersistTaps="handled"
           showsVerticalScrollIndicator={false}
         >
+          {activeLoan && existingLoanSummary ? (
+            <View style={styles.existingLoanCard}>
+              <View style={styles.existingLoanHeader}>
+                <Text style={styles.existingLoanTitle}>
+                  Existing Loan ({activeLoan.applicationNo})
+                </Text>
+                <View style={styles.existingLoanBadge}>
+                  <Text style={styles.existingLoanBadgeText}>
+                    {String(activeLoan.status || '').replace('_', ' ')}
+                  </Text>
+                </View>
+              </View>
+              <View style={styles.existingLoanMetrics}>
+                <View style={styles.existingLoanCol}>
+                  <Text style={styles.existingLoanLabel}>
+                    Outstanding ({existingLoanSummary.prevMonthLabel})
+                  </Text>
+                  <Text style={styles.existingLoanValue}>
+                    Rs. {formatIndianNumber(existingLoanSummary.currentOutstanding)}
+                  </Text>
+                </View>
+                <View style={styles.existingLoanCol}>
+                  <Text style={styles.existingLoanLabel}>EMI Outstanding</Text>
+                  <Text style={styles.existingLoanValue}>
+                    {existingLoanSummary.remainingEmis} / {existingLoanSummary.tenureMonths} Mo
+                  </Text>
+                  <Text style={styles.existingLoanSubValue}>
+                    Rs. {formatIndianNumber(existingLoanSummary.monthlyEmi)}/mo
+                  </Text>
+                </View>
+                <View style={[styles.existingLoanCol, styles.existingLoanColLast]}>
+                  <Text style={styles.existingLoanLabel}>Interest Rate</Text>
+                  <Text style={styles.existingLoanValue}>
+                    {existingLoanSummary.annualRate}% p.a.
+                  </Text>
+                </View>
+              </View>
+              {String(activeLoan.status || '').toUpperCase() === 'PAID' ? (
+                String(activeLoan.fullRepaymentRequest?.status || '').toUpperCase() === 'PENDING_VERIFICATION' ||
+                (activeLoan.partialRepayments || []).some((p) => String(p.status || '').toUpperCase() === 'PENDING_VERIFICATION') ? (
+                  <View style={styles.pendingVerifyBanner}>
+                    <Text style={styles.pendingVerifyText}>
+                      Repayment Submitted • Awaiting Accounts Verification
+                    </Text>
+                  </View>
+                ) : (
+                  <TouchableOpacity
+                    activeOpacity={0.85}
+                    onPress={() => setRepayModalVisible(true)}
+                    style={styles.repayButton}
+                  >
+                    <Text style={styles.repayButtonText}>Repay</Text>
+                  </TouchableOpacity>
+                )
+              ) : null}
+            </View>
+          ) : null}
+
           {/* Inputs Card */}
           <View style={styles.inputCard}>
             <LoanSliderInput
@@ -286,9 +370,19 @@ const LoanCalculatorScreen = ({ navigation }) => {
           {/* Collapsible Repayment Schedule */}
           <LoanScheduleTable schedule={result.schedule} />
 
+          {activeLoan ? (
+            <View style={styles.blockedNotice}>
+              <AlertCircle size={16} color="#b91c1c" />
+              <Text style={styles.blockedNoticeText}>
+                You cannot apply for another loan until your existing loan ({activeLoan.applicationNo}) is cleared or completed.
+              </Text>
+            </View>
+          ) : null}
+
           {/* Proceed Button */}
           <TouchableOpacity
             activeOpacity={0.85}
+            disabled={Boolean(activeLoan)}
             onPress={() =>
               navigation.navigate('LoanApplication', {
                 requestedAmount: amount,
@@ -300,7 +394,7 @@ const LoanCalculatorScreen = ({ navigation }) => {
                 basicPay,
               })
             }
-            style={styles.proceedButton}
+            style={[styles.proceedButton, activeLoan && styles.proceedButtonDisabled]}
           >
             <Text style={styles.proceedButtonText}>Proceed</Text>
             <ArrowRight size={18} color="#ffffff" />
@@ -313,6 +407,15 @@ const LoanCalculatorScreen = ({ navigation }) => {
         </ScrollView>
       </KeyboardAvoidingView>
       )}
+      <LoanRepayModal
+        visible={repayModalVisible}
+        loan={activeLoan}
+        outstandingAmount={existingLoanSummary?.currentOutstanding || 0}
+        onClose={() => setRepayModalVisible(false)}
+        onSubmitted={(updatedLoan) => {
+          if (updatedLoan) setActiveLoan(updatedLoan);
+        }}
+      />
     </SafeAreaView>
   );
 };
@@ -523,6 +626,124 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: '700',
     color: theme.colors.primary,
+  },
+  existingLoanCard: {
+    backgroundColor: '#fffbeb',
+    borderRadius: 16,
+    borderWidth: 1,
+    borderColor: '#fde68a',
+    padding: 14,
+    marginBottom: 14,
+  },
+  existingLoanHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 10,
+    gap: 8,
+  },
+  existingLoanTitle: {
+    fontSize: 13,
+    fontWeight: '800',
+    color: '#92400e',
+  },
+  existingLoanBadge: {
+    backgroundColor: '#fef3c7',
+    borderWidth: 1,
+    borderColor: '#fcd34d',
+    borderRadius: 999,
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+  },
+  existingLoanBadgeText: {
+    fontSize: 10,
+    fontWeight: '700',
+    color: '#92400e',
+  },
+  existingLoanMetrics: {
+    flexDirection: 'row',
+    backgroundColor: '#ffffff',
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: '#fde68a',
+  },
+  existingLoanCol: {
+    flex: 1,
+    paddingVertical: 8,
+    paddingHorizontal: 10,
+    borderRightWidth: 1,
+    borderRightColor: '#fde68a',
+  },
+  existingLoanColLast: {
+    borderRightWidth: 0,
+  },
+  existingLoanLabel: {
+    fontSize: 10,
+    fontWeight: '700',
+    color: '#78716c',
+    textTransform: 'uppercase',
+  },
+  existingLoanValue: {
+    fontSize: 13,
+    fontWeight: '800',
+    color: '#1e293b',
+    marginTop: 2,
+  },
+  existingLoanSubValue: {
+    fontSize: 10,
+    fontWeight: '600',
+    color: '#64748b',
+    marginTop: 1,
+  },
+  blockedNotice: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    backgroundColor: '#fef2f2',
+    borderWidth: 1,
+    borderColor: '#fecaca',
+    borderRadius: 12,
+    padding: 12,
+    marginTop: 4,
+    marginBottom: 10,
+  },
+  blockedNoticeText: {
+    flex: 1,
+    fontSize: 12,
+    fontWeight: '600',
+    color: '#b91c1c',
+    lineHeight: 17,
+  },
+  proceedButtonDisabled: {
+    backgroundColor: '#94a3b8',
+    opacity: 0.75,
+  },
+  repayButton: {
+    marginTop: 10,
+    backgroundColor: '#047857',
+    borderRadius: 10,
+    paddingVertical: 10,
+    alignItems: 'center',
+  },
+  repayButtonText: {
+    color: '#ffffff',
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  pendingVerifyBanner: {
+    marginTop: 10,
+    backgroundColor: '#e0f2fe',
+    borderWidth: 1,
+    borderColor: '#7dd3fc',
+    borderRadius: 10,
+    paddingVertical: 8,
+    paddingHorizontal: 10,
+    alignItems: 'center',
+  },
+  pendingVerifyText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: '#0369a1',
   },
 });
 

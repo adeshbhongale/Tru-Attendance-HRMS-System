@@ -66,6 +66,42 @@ const loanApi = {
       return fail(err, 'Failed to mark loan as paid.');
     }
   },
+
+  async submitFullRepayment(id, payload = {}) {
+    try {
+      const res = await api.post(`/loans/${id}/repay-full`, payload);
+      return unwrap(res);
+    } catch (err) {
+      return fail(err, 'Failed to submit full repayment.');
+    }
+  },
+
+  async verifyFullRepayment(id, payload = {}) {
+    try {
+      const res = await api.post(`/loans/${id}/verify-full-repay`, payload);
+      return unwrap(res);
+    } catch (err) {
+      return fail(err, 'Failed to verify full repayment.');
+    }
+  },
+
+  async submitPartialRepayment(id, payload = {}) {
+    try {
+      const res = await api.post(`/loans/${id}/repay-partial`, payload);
+      return unwrap(res);
+    } catch (err) {
+      return fail(err, 'Failed to submit partial repayment.');
+    }
+  },
+
+  async verifyPartialRepayment(id, payload = {}) {
+    try {
+      const res = await api.post(`/loans/${id}/verify-partial-repay`, payload);
+      return unwrap(res);
+    } catch (err) {
+      return fail(err, 'Failed to verify partial repayment.');
+    }
+  },
 };
 
 export default loanApi;

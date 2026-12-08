@@ -127,9 +127,93 @@ async function notifyApplicantStatus(req, loan, { title, description, stage }) {
   }
 }
 
+/** Notify Employee, HR, and Accounts when final EMI is recovered and loan is closed */
+async function notifyLoanClosed(req, loan, { hrUsers = [], accountsUsers = [] } = {}) {
+  try {
+    if (!loan) return;
+    const io = req?.app?.get?.('io') || null;
+    const empId = idOf(loan.user);
+    if (empId) {
+      await send({
+        recipients: [empId],
+        title: 'Loan Closed / Completed 🎉',
+        description: `All ${loan.tenureMonths} EMIs for your loan ${loan.applicationNo} (${formatINR(loan.sanctionedAmount || loan.requestedAmount)}) have been recovered. Your loan is now closed.`,
+        templateDescription: 'Sent automatically to the employee when all loan EMIs are recovered.',
+        loan,
+        stage: 'CLOSED',
+        screen: 'MyLoans',
+        io,
+      });
+    }
+
+    const staffIds = [...new Set([...hrUsers, ...accountsUsers].map(idOf).filter(Boolean))]
+      .filter((id) => String(id) !== String(empId || ''));
+    if (staffIds.length) {
+      await send({
+        recipients: staffIds,
+        title: 'Employee Loan Closed ✅',
+        description: `Loan ${loan.applicationNo} for ${loan.employeeName || 'Employee'}${loan.employeeCode ? ` (${loan.employeeCode})` : ''} has completed all ${loan.tenureMonths} EMIs and is now closed.`,
+        templateDescription: 'Sent automatically to HR and Accounts when an employee loan completes its final EMI.',
+        loan,
+        stage: 'CLOSED',
+        screen: 'OtherApprovals',
+        io,
+      });
+    }
+  } catch (err) {
+    console.error('[Loan Notification] Loan closed notify failed:', err.message);
+  }
+}
+
+/** Notify Accounts when an employee submits a Full Loan Repayment screenshot for verification */
+async function notifyAccountsFullRepayRequested(req, loan, accountsUsers = []) {
+  try {
+    if (!loan) return;
+    const recipients = accountsUsers.map((u) => idOf(u)).filter(Boolean);
+    if (!recipients.length) return;
+    const amount = formatINR(loan.fullRepaymentRequest?.totalAmount || 0);
+    await send({
+      recipients,
+      title: 'Full Loan Repayment Verification 💰',
+      description: `${loan.employeeName || 'Employee'} (${loan.employeeCode || ''}) submitted Full Repayment of ${amount} for loan ${loan.applicationNo}. Please verify the payment screenshot and close the loan.`,
+      templateDescription: 'Sent automatically to Accounts when an employee uploads a Full Loan Repayment screenshot.',
+      loan,
+      stage: 'FULL_REPAY_VERIFICATION',
+      screen: 'OtherApprovals',
+      io: req.app?.get?.('io') || null,
+    });
+  } catch (err) {
+    console.error('[Loan Notification] Full repay notify failed:', err.message);
+  }
+}
+
+/** Notify Accounts when an employee submits a Partial Loan Repayment screenshot for verification */
+async function notifyAccountsPartialRepayRequested(req, loan, amount, accountsUsers = []) {
+  try {
+    if (!loan) return;
+    const recipients = accountsUsers.map((u) => idOf(u)).filter(Boolean);
+    if (!recipients.length) return;
+    await send({
+      recipients,
+      title: 'Partial Loan Repayment Verification 💰',
+      description: `${loan.employeeName || 'Employee'} (${loan.employeeCode || ''}) submitted a Partial Repayment of ${formatINR(amount || 0)} for loan ${loan.applicationNo}. Please verify the screenshot to revise EMI.`,
+      templateDescription: 'Sent automatically to Accounts when an employee uploads a Partial Loan Repayment screenshot.',
+      loan,
+      stage: 'PARTIAL_REPAY_VERIFICATION',
+      screen: 'OtherApprovals',
+      io: req.app?.get?.('io') || null,
+    });
+  } catch (err) {
+    console.error('[Loan Notification] Partial repay notify failed:', err.message);
+  }
+}
+
 module.exports = {
   notifyVpApprovalRequested,
   notifyCeoApprovalRequested,
   notifyAccountsPaymentRequested,
   notifyApplicantStatus,
+  notifyLoanClosed,
+  notifyAccountsFullRepayRequested,
+  notifyAccountsPartialRepayRequested,
 };

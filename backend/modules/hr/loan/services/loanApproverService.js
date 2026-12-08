@@ -2,7 +2,7 @@ const mongoose = require('mongoose');
 const User = require('../../../../models/User');
 const { isCeoUser, isExcludedAdmin } = require('../../expense/services/approverService');
 const { ACTIVE_USER_EXCLUDED } = require('../../expense/services/claimRules');
-const { isAccounts } = require('../../expense/services/expenseAccess');
+const { isAccounts, isHR } = require('../../expense/services/expenseAccess');
 
 const SELECT_FIELDS = 'name fullName email employeeIdCode department designation role roleCode roleLevel departmentAdminType adminType levelRef reportsTo approver status';
 
@@ -123,10 +123,36 @@ async function resolveAccountsUsers(companyId) {
   });
 }
 
+/**
+ * Resolve active HR users in the company for loan closure notifications.
+ */
+async function resolveHrUsers(companyId) {
+  const cCond = companyCond(companyId);
+  const candidates = await User.find({
+    ...cCond,
+    status: { $nin: ACTIVE_USER_EXCLUDED },
+  })
+    .select(SELECT_FIELDS)
+    .lean();
+
+  return candidates.filter((u) => {
+    const role = String(u.role || '').trim().toLowerCase();
+    const roleCode = String(u.roleCode || '').trim().toUpperCase();
+    const deptAdminType = String(u.departmentAdminType || u.adminType || '').trim().toLowerCase();
+    return (
+      ['hr', 'hr_admin', 'dept:hr_admin'].includes(role)
+      || ['TCHR1', 'HR_ADMIN', 'HRADMIN', 'TCSF2A', 'TCSFA'].includes(roleCode)
+      || deptAdminType === 'hr'
+      || isHR(u)
+    );
+  });
+}
+
 module.exports = {
   isVpUser,
   isCeoUser,
   resolveDepartmentVp,
   resolveCeo,
   resolveAccountsUsers,
+  resolveHrUsers,
 };

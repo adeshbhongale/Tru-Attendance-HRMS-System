@@ -7,7 +7,7 @@ import { formatIndianNumber } from '../utils/loanCalculator';
 /**
  * Collapsible month-by-month repayment schedule table (collapsed by default).
  */
-const LoanScheduleTable = ({ schedule = [] }) => {
+const LoanScheduleTable = ({ schedule = [], showStatus = false, title = 'Repayment Schedule' }) => {
   const [expanded, setExpanded] = useState(false);
 
   return (
@@ -18,7 +18,7 @@ const LoanScheduleTable = ({ schedule = [] }) => {
         style={styles.headerRow}
       >
         <View style={styles.titleRow}>
-          <Text style={styles.title}>Repayment Schedule</Text>
+          <Text style={styles.title}>{title}</Text>
           <View style={styles.badge}>
             <Text style={styles.badgeText}>{schedule.length} mo</Text>
           </View>
@@ -37,12 +37,13 @@ const LoanScheduleTable = ({ schedule = [] }) => {
             <View>
               {/* Table Header */}
               <View style={styles.tableHeaderRow}>
-                <Text style={[styles.headerCell, styles.colMonth]}>Month</Text>
+                <Text style={[styles.headerCell, showStatus ? styles.colMonthWide : styles.colMonth]}>Month</Text>
                 <Text style={[styles.headerCell, styles.colAmount]}>Opening</Text>
                 <Text style={[styles.headerCell, styles.colSmall]}>Interest</Text>
                 <Text style={[styles.headerCell, styles.colAmount]}>EMI</Text>
                 <Text style={[styles.headerCell, styles.colAmount]}>Principal</Text>
                 <Text style={[styles.headerCell, styles.colAmount]}>Closing</Text>
+                {showStatus && <Text style={[styles.headerCell, styles.colStatus]}>Status</Text>}
               </View>
 
               {/* Table Body */}
@@ -60,10 +61,11 @@ const LoanScheduleTable = ({ schedule = [] }) => {
                         styles.dataRow,
                         idx % 2 === 1 && styles.dataRowAlt,
                         isLast && styles.dataRowLast,
+                        showStatus && row.paid && styles.dataRowPaid,
                       ]}
                     >
-                      <Text style={[styles.dataCell, styles.colMonth, styles.monthText]}>
-                        {row.month}
+                      <Text style={[styles.dataCell, showStatus ? styles.colMonthWide : styles.colMonth, styles.monthText]}>
+                        {row.monthLabel || row.month}
                       </Text>
                       <Text style={[styles.dataCell, styles.colAmount]}>
                         {formatIndianNumber(row.opening)}
@@ -71,7 +73,7 @@ const LoanScheduleTable = ({ schedule = [] }) => {
                       <Text style={[styles.dataCell, styles.colSmall]}>
                         {formatIndianNumber(row.interest)}
                       </Text>
-                      <Text style={[styles.dataCell, styles.colAmount, styles.emiText]}>
+                      <Text style={[styles.dataCell, styles.colAmount, showStatus && row.paid ? styles.emiPaidText : styles.emiText]}>
                         {formatIndianNumber(row.emi)}
                       </Text>
                       <Text style={[styles.dataCell, styles.colAmount]}>
@@ -80,6 +82,17 @@ const LoanScheduleTable = ({ schedule = [] }) => {
                       <Text style={[styles.dataCell, styles.colAmount]}>
                         {formatIndianNumber(row.closing)}
                       </Text>
+                      {showStatus && (
+                        <Text
+                          style={[
+                            styles.dataCell,
+                            styles.colStatus,
+                            row.paid ? styles.statusPaid : styles.statusPending,
+                          ]}
+                        >
+                          {row.paid ? 'Paid' : 'Pending'}
+                        </Text>
+                      )}
                     </View>
                   );
                 })}
@@ -174,6 +187,13 @@ const styles = StyleSheet.create({
     backgroundColor: '#eff6ff',
     borderBottomWidth: 0,
   },
+  dataRowPaid: {
+    backgroundColor: '#dcfce7',
+  },
+  emiPaidText: {
+    fontWeight: '800',
+    color: '#047857',
+  },
   dataCell: {
     fontSize: 12,
     fontWeight: '500',
@@ -191,6 +211,21 @@ const styles = StyleSheet.create({
   colMonth: {
     width: 48,
     textAlign: 'center',
+  },
+  colMonthWide: {
+    width: 78,
+    textAlign: 'left',
+  },
+  colStatus: {
+    width: 68,
+    textAlign: 'right',
+    fontWeight: '700',
+  },
+  statusPaid: {
+    color: '#047857',
+  },
+  statusPending: {
+    color: '#b45309',
   },
   colSmall: {
     width: 78,

@@ -30,6 +30,7 @@ const BADGE_MAP = {
   Submitted: { bg: '#ecfdf5', text: '#047857', border: '#a7f3d0' },
   Approved: { bg: '#ecfdf5', text: '#047857', border: '#a7f3d0' },
   Paid: { bg: '#ecfdf5', text: '#047857', border: '#a7f3d0' },
+  Closed: { bg: '#ecfdf5', text: '#047857', border: '#a7f3d0' },
   'In Review': { bg: '#fffbeb', text: '#b45309', border: '#fde68a' },
   Pending: { bg: '#fffbeb', text: '#b45309', border: '#fde68a' },
   Rejected: { bg: '#fef2f2', text: '#b91c1c', border: '#fecaca' },
@@ -144,7 +145,7 @@ export function buildLoanJourneySteps(loan) {
         state: 'cancelled',
         description: 'Payment cancelled due to earlier rejection.',
       }
-    : (accStatus === 'PAID' || status === 'PAID')
+    : (accStatus === 'PAID' || status === 'PAID' || status === 'CLOSED')
       ? {
           step: 4,
           title: 'Payment & Settlement (Accounts)',
@@ -176,7 +177,34 @@ export function buildLoanJourneySteps(loan) {
               description: 'Payment will be processed after CEO approval.',
             };
 
-  return [step1, step2, step3, step4];
+  const closedTime = fmtDateTime(loan.closedAt);
+  const step5 = (vpStatus === 'REJECTED' || ceoStatus === 'REJECTED' || accStatus === 'REJECTED')
+    ? {
+        step: 5,
+        title: 'Loan Closed',
+        badge: 'Cancelled',
+        state: 'cancelled',
+        description: 'Loan was not disbursed.',
+      }
+    : status === 'CLOSED'
+      ? {
+          step: 5,
+          title: 'Loan Closed',
+          badge: 'Closed',
+          state: 'done',
+          description: loan.closedByFullRepayment
+            ? `Closed via Full Repayment (₹${formatIndianNumber(loan.fullRepaymentRequest?.totalAmount || 0)}) verified by ${actorLabel(loan.fullRepaymentRequest?.verifiedBy) || 'Accounts'}${closedTime ? ` on ${closedTime}` : ''}.${loan.fullRepaymentRequest?.verifyRemark ? ` Remark: "${loan.fullRepaymentRequest.verifyRemark}"` : ''}`
+            : `All ${loan.tenureMonths || 0} EMIs recovered and loan closed${closedTime ? ` on ${closedTime}` : ''}.`,
+        }
+      : {
+          step: 5,
+          title: 'Loan Closed',
+          badge: 'Pending',
+          state: 'pending',
+          description: `Loan will close automatically once all ${loan.tenureMonths || 0} EMIs are verified in payroll.`,
+        };
+
+  return [step1, step2, step3, step4, step5];
 }
 
 const LoanJourneyCard = ({ loan }) => {

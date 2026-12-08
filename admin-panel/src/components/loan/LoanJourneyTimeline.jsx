@@ -1,4 +1,5 @@
-import React from 'react';
+import React, { useState } from 'react';
+import { ChevronDown, ChevronUp } from 'lucide-react';
 
 function fmtDateTime(value) {
   if (!value) return '';
@@ -26,10 +27,11 @@ function actorLabel(userObj, fallbackName = '', fallbackCode = '') {
   return code ? `${name} (${code})` : name;
 }
 
-const BADGE_STYLES = {
+  const BADGE_STYLES = {
   Submitted: 'bg-emerald-50 text-emerald-700 border-emerald-200',
   Approved: 'bg-emerald-50 text-emerald-700 border-emerald-200',
   Paid: 'bg-emerald-50 text-emerald-700 border-emerald-200',
+  Closed: 'bg-emerald-50 text-emerald-700 border-emerald-200',
   'In Review': 'bg-amber-50 text-amber-700 border-amber-200',
   Pending: 'bg-amber-50 text-amber-700 border-amber-200',
   Rejected: 'bg-rose-50 text-rose-700 border-rose-200',
@@ -43,6 +45,39 @@ const CIRCLE_STYLES = {
   pending: 'bg-amber-400 text-white',
   cancelled: 'bg-slate-300 text-slate-600',
 };
+
+export function getLoanRepaymentProgress(loan, referenceDate = new Date()) {
+  if (!loan) return null;
+  const loanTaken = Number(loan.sanctionedAmount || loan.requestedAmount) || 0;
+  const tenureMonths = Math.max(1, Number(loan.tenureMonths) || 1);
+  const monthlyEmi = Number(loan.monthlyEmi) || 0;
+  const status = String(loan.status || '').toUpperCase();
+
+  let paidEmis = 0;
+  if (status === 'CLOSED') {
+    paidEmis = tenureMonths;
+  } else if (status === 'PAID') {
+    const paidDate = loan.accountsApproval?.paidAt || loan.applicationDate || loan.createdAt;
+    if (paidDate) {
+      const istOffsetMs = 5.5 * 60 * 60 * 1000;
+      const nowIst = new Date(referenceDate.getTime() + istOffsetMs);
+      const paidIst = new Date(new Date(paidDate).getTime() + istOffsetMs);
+      const monthsElapsed =
+        (nowIst.getUTCFullYear() - paidIst.getUTCFullYear()) * 12 +
+        (nowIst.getUTCMonth() - paidIst.getUTCMonth());
+      paidEmis = Math.min(tenureMonths, Math.max(0, monthsElapsed));
+    }
+  }
+  const remainingEmis = Math.max(0, tenureMonths - paidEmis);
+
+  return {
+    loanTaken,
+    monthlyEmi,
+    tenureMonths,
+    paidEmis,
+    remainingEmis,
+  };
+}
 
 export function buildLoanJourneySteps(loan) {
   if (!loan) return [];
@@ -155,7 +190,7 @@ export function buildLoanJourneySteps(loan) {
       state: 'cancelled',
       description: 'Payment cancelled due to earlier rejection.',
     };
-  } else if (accStatus === 'PAID' || status === 'PAID') {
+  } else if (accStatus === 'PAID' || status === 'PAID' || status === 'CLOSED') {
     step4 = {
       step: 4,
       title: 'Payment & Settlement (Accounts)',
@@ -189,7 +224,41 @@ export function buildLoanJourneySteps(loan) {
     };
   }
 
-  return [step1, step2, step3, step4];
+  // Step 5: Loan Closed (all EMIs recovered)
+  const closedTime = fmtDateTime(loan.closedAt);
+  let step5;
+  if (vpStatus === 'REJECTED' || ceoStatus === 'REJECTED' || accStatus === 'REJECTED') {
+    step5 = {
+      step: 5,
+      title: 'Loan Closed',
+      badge: 'Cancelled',
+      state: 'cancelled',
+      description: 'Loan was not disbursed.',
+    };
+  } else if (status === 'CLOSED') {
+    const fullRepay = loan.fullRepaymentRequest || {};
+    const verifier = actorLabel(fullRepay.verifiedBy) || 'Accounts';
+    const closedDesc = loan.closedByFullRepayment
+      ? `Closed via Full Repayment (₹${Number(fullRepay.totalAmount || 0).toLocaleString('en-IN')}) verified by ${verifier}${closedTime ? ` on ${closedTime}` : ''}.${fullRepay.verifyRemark ? ` Remark: "${fullRepay.verifyRemark}"` : ''}`
+      : `All ${loan.tenureMonths || 0} EMIs recovered and loan closed${closedTime ? ` on ${closedTime}` : ''}.`;
+    step5 = {
+      step: 5,
+      title: 'Loan Closed',
+      badge: 'Closed',
+      state: 'done',
+      description: closedDesc,
+    };
+  } else {
+    step5 = {
+      step: 5,
+      title: 'Loan Closed',
+      badge: 'Pending',
+      state: 'pending',
+      description: `Loan will close automatically once all ${loan.tenureMonths || 0} EMIs are verified in payroll.`,
+    };
+  }
+
+  return [step1, step2, step3, step4, step5];
 }
 
 const LoanJourneyTimeline = ({ loan }) => {
@@ -233,6 +302,159 @@ const LoanJourneyTimeline = ({ loan }) => {
           );
         })}
       </div>
+    </div>
+  );
+};
+
+const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+export function buildLoanRepaymentSchedule(loan, referenceDate = new Date()) {
+  if (!loan) return [];
+  const principal = Math.round(Number(loan.sanctionedAmount || loan.requestedAmount) || 0);
+  const annualRate = Number(loan.interestRate) || 14;
+  const tenureMonths = Math.max(1, Math.round(Number(loan.tenureMonths) || 1));
+  if (principal <= 0) return [];
+
+  const monthlyRate = annualRate / 12 / 100;
+  const calcEmi = (p, months) => {
+    if (p <= 0 || months <= 0) return 0;
+    if (monthlyRate === 0) return Math.ceil(p / months);
+    const gf = Math.pow(1 + monthlyRate, months);
+    const raw = (p * monthlyRate * gf) / (gf - 1);
+    return Number.isFinite(raw) ? Math.ceil(raw) : p;
+  };
+
+  const progress = getLoanRepaymentProgress(loan, referenceDate);
+  const paidEmis = progress?.paidEmis ?? 0;
+
+  let startYear = null;
+  let startMonth = null;
+  const stUpper = String(loan.status || '').toUpperCase();
+  if (stUpper === 'PAID' || stUpper === 'CLOSED') {
+    const paidDate = loan.accountsApproval?.paidAt || loan.applicationDate || loan.createdAt;
+    if (paidDate) {
+      const paidIst = new Date(new Date(paidDate).getTime() + 5.5 * 60 * 60 * 1000);
+      startYear = paidIst.getUTCFullYear();
+      startMonth = paidIst.getUTCMonth() + 1;
+    }
+  }
+
+  const verifiedPartials = (loan.partialRepayments || [])
+    .filter((p) => String(p.status || '').toUpperCase() === 'VERIFIED');
+  const partialByMonth = new Map();
+  for (const p of verifiedPartials) {
+    const k = Math.max(0, Math.min(tenureMonths - 1, Number(p.paidMonthsAtRequest) || 0));
+    partialByMonth.set(k, (partialByMonth.get(k) || 0) + (Number(p.amount) || 0));
+  }
+
+  let opening = principal;
+  let currentStdEmi = calcEmi(opening, tenureMonths);
+  if (partialByMonth.has(0)) {
+    opening = Math.max(0, opening - partialByMonth.get(0));
+    currentStdEmi = calcEmi(opening, tenureMonths);
+  }
+
+  const rows = [];
+  for (let m = 1; m <= tenureMonths; m += 1) {
+    const isLast = m === tenureMonths;
+    const interest = monthlyRate > 0 ? Math.round(opening * monthlyRate) : 0;
+    let emi;
+    let principalPart;
+    if (isLast) {
+      principalPart = opening;
+      emi = opening + interest;
+    } else {
+      emi = Math.min(currentStdEmi, opening + interest);
+      principalPart = Math.max(0, emi - interest);
+    }
+    const closing = Math.max(0, opening - principalPart);
+    let period = `Month ${m}`;
+    if (startYear !== null && startMonth !== null) {
+      const d = new Date(Date.UTC(startYear, startMonth - 1 + (m - 1), 1));
+      period = `${SHORT_MONTHS[d.getUTCMonth()]} ${d.getUTCFullYear()}`;
+    }
+    rows.push({
+      month: m,
+      period,
+      opening,
+      interest,
+      emi,
+      principalPart,
+      closing,
+      paid: m <= paidEmis,
+    });
+    opening = closing;
+    if (partialByMonth.has(m) && m < tenureMonths) {
+      opening = Math.max(0, opening - partialByMonth.get(m));
+      currentStdEmi = calcEmi(opening, tenureMonths - m);
+    }
+    if (closing === 0 && !isLast && !partialByMonth.has(m)) break;
+  }
+  return rows;
+}
+
+export const LoanRepaymentScheduleTable = ({ loan, defaultExpanded = false }) => {
+  const [expanded, setExpanded] = useState(defaultExpanded);
+  if (String(loan?.status || '').toUpperCase() === 'REJECTED') return null;
+  const schedule = buildLoanRepaymentSchedule(loan);
+  const progress = getLoanRepaymentProgress(loan);
+  if (!schedule.length) return null;
+
+  return (
+    <div className="border border-slate-200 rounded-2xl overflow-hidden bg-slate-50/70">
+      <button
+        type="button"
+        onClick={() => setExpanded((p) => !p)}
+        className="w-full px-3.5 py-2.5 flex items-center justify-between text-left bg-white hover:bg-slate-50 cursor-pointer"
+      >
+        <div className="flex items-center gap-2">
+          <span className="text-xs font-extrabold text-slate-900">Repayment Schedule</span>
+          <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-indigo-50 text-indigo-700 border border-indigo-200">
+            {progress?.paidEmis ?? 0}/{schedule.length} Paid
+          </span>
+        </div>
+        {expanded ? <ChevronUp size={16} className="text-slate-500" /> : <ChevronDown size={16} className="text-slate-500" />}
+      </button>
+      {expanded && (
+        <div className="overflow-x-auto max-h-64 overflow-y-auto border-t border-slate-200 bg-white">
+          <table className="w-full text-right border-collapse text-[11px]">
+            <thead className="bg-slate-100 sticky top-0 z-10 text-slate-600 font-bold uppercase">
+              <tr>
+                <th className="py-2 px-2.5 text-left">Month</th>
+                <th className="py-2 px-2.5">Opening</th>
+                <th className="py-2 px-2.5">Interest</th>
+                <th className="py-2 px-2.5">EMI</th>
+                <th className="py-2 px-2.5">Principal</th>
+                <th className="py-2 px-2.5">Closing</th>
+                <th className="py-2 px-2.5 text-center">Status</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {schedule.map((r) => (
+                <tr key={r.month} className={r.paid ? 'bg-emerald-100/70' : 'hover:bg-slate-50'}>
+                  <td className="py-1.5 px-2.5 text-left font-bold text-slate-700 whitespace-nowrap">{r.period}</td>
+                  <td className="py-1.5 px-2.5 tabular-nums">₹{r.opening.toLocaleString('en-IN')}</td>
+                  <td className="py-1.5 px-2.5 tabular-nums text-slate-500">₹{r.interest.toLocaleString('en-IN')}</td>
+                  <td className={`py-1.5 px-2.5 tabular-nums font-bold ${r.paid ? 'text-emerald-700' : 'text-indigo-700'}`}>
+                    ₹{r.emi.toLocaleString('en-IN')}
+                  </td>
+                  <td className="py-1.5 px-2.5 tabular-nums">₹{r.principalPart.toLocaleString('en-IN')}</td>
+                  <td className="py-1.5 px-2.5 tabular-nums font-semibold">₹{r.closing.toLocaleString('en-IN')}</td>
+                  <td className="py-1.5 px-2.5 text-center">
+                    <span
+                      className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                        r.paid ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-700'
+                      }`}
+                    >
+                      {r.paid ? 'Paid' : 'Pending'}
+                    </span>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
     </div>
   );
 };

@@ -13,5 +13,9 @@ router.get('/accounts/pending', loan.accountsPendingLoans);
 router.post('/:id/approve', loan.approveLoan);
 router.post('/:id/reject', loan.rejectLoan);
 router.post('/:id/payment', loan.markLoanPaid);
+router.post('/:id/repay-full', loan.submitFullRepayment);
+router.post('/:id/verify-full-repay', loan.verifyFullRepayment);
+router.post('/:id/repay-partial', loan.submitPartialRepayment);
+router.post('/:id/verify-partial-repay', loan.verifyPartialRepayment);
 
 module.exports = router;

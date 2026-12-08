@@ -17,13 +17,16 @@ import { theme } from '../../../../theme';
 import ExpenseHeader from '../../expense/components/ExpenseHeader';
 import loanApi from '../api/loanApi';
 import LoanJourneyCard from '../components/LoanJourneyCard';
-import { formatIndianNumber, formatShortDate } from '../utils/loanCalculator';
+import LoanRepayModal from '../components/LoanRepayModal';
+import LoanScheduleTable from '../components/LoanScheduleTable';
+import { formatIndianNumber, formatShortDate, getExistingLoanSummary } from '../utils/loanCalculator';
 
 const STATUS_BADGE = {
   VP_PENDING: { label: 'VP Pending', bg: '#eef2ff', text: '#4f46e5' },
   CEO_PENDING: { label: 'CEO Pending', bg: '#fef3c7', text: '#b45309' },
   ACCOUNTS_PENDING: { label: 'Accounts Pending', bg: '#e0f2fe', text: '#0369a1' },
   PAID: { label: 'Paid', bg: '#d1fae5', text: '#047857' },
+  CLOSED: { label: 'Closed', bg: '#d1fae5', text: '#047857' },
   REJECTED: { label: 'Rejected', bg: '#fee2e2', text: '#b91c1c' },
 };
 
@@ -31,6 +34,7 @@ const MyLoansScreen = ({ navigation }) => {
   const [loans, setLoans] = useState([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
+  const [repayTarget, setRepayTarget] = useState(null);
 
   const loadLoans = useCallback(async (spinner = true) => {
     if (spinner) setLoading(true);
@@ -93,6 +97,7 @@ const MyLoansScreen = ({ navigation }) => {
             loans.map((loan) => {
               const st = String(loan.status || '').toUpperCase();
               const badge = STATUS_BADGE[st] || STATUS_BADGE.VP_PENDING;
+              const progress = getExistingLoanSummary(loan);
               return (
                 <View key={loan._id} style={styles.card}>
                   <View style={styles.headerRow}>
@@ -109,22 +114,71 @@ const MyLoansScreen = ({ navigation }) => {
 
                   <View style={styles.metricsRow}>
                     <View style={styles.metricBox}>
-                      <Text style={styles.metricLabel}>Requested</Text>
-                      <Text style={styles.metricValue}>Rs. {formatIndianNumber(loan.requestedAmount)}</Text>
+                      <Text style={styles.metricLabel}>Loan Taken</Text>
+                      <Text style={styles.metricValue}>Rs. {formatIndianNumber(progress?.principal || loan.requestedAmount)}</Text>
                     </View>
                     <View style={styles.metricBox}>
+                      <Text style={styles.metricLabel}>EMI / Mo</Text>
+                      <Text style={[styles.metricValue, { color: theme.colors.primary }]}>
+                        Rs. {formatIndianNumber(progress?.monthlyEmi || loan.monthlyEmi)}
+                      </Text>
+                    </View>
+                    <View style={[styles.metricBox, styles.metricBoxLast]}>
                       <Text style={styles.metricLabel}>Tenure</Text>
                       <Text style={styles.metricValue}>{loan.tenureMonths} Mo</Text>
                     </View>
+                  </View>
+
+                  <View style={[styles.metricsRow, { marginTop: 8 }]}>
+                    <View style={styles.metricBox}>
+                      <Text style={styles.metricLabel}>EMIs Paid</Text>
+                      <Text style={[styles.metricValue, { color: '#047857' }]}>
+                        {progress?.paidMonthsCount ?? 0} / {loan.tenureMonths}
+                      </Text>
+                    </View>
+                    <View style={styles.metricBox}>
+                      <Text style={styles.metricLabel}>Remaining</Text>
+                      <Text style={[styles.metricValue, { color: '#b45309' }]}>
+                        {progress?.remainingEmis ?? loan.tenureMonths} Mo
+                      </Text>
+                    </View>
                     <View style={[styles.metricBox, styles.metricBoxLast]}>
-                      <Text style={styles.metricLabel}>EMI / Mo</Text>
-                      <Text style={[styles.metricValue, { color: theme.colors.primary }]}>
-                        Rs. {formatIndianNumber(loan.monthlyEmi)}
+                      <Text style={styles.metricLabel}>Outstanding ({progress?.prevMonthLabel})</Text>
+                      <Text style={styles.metricValue}>
+                        Rs. {formatIndianNumber(progress?.currentOutstanding ?? loan.requestedAmount)}
                       </Text>
                     </View>
                   </View>
 
                   <LoanJourneyCard loan={loan} />
+
+                  {st !== 'REJECTED' && progress?.schedule?.length ? (
+                    <View style={{ marginTop: 12 }}>
+                      <LoanScheduleTable
+                        schedule={progress.schedule}
+                        showStatus
+                        title={`Repayment Schedule (${progress.paidMonthsCount}/${loan.tenureMonths} Paid)`}
+                      />
+                    </View>
+                  ) : null}
+
+                  {st === 'PAID' ? (
+                    String(loan.fullRepaymentRequest?.status || '').toUpperCase() === 'PENDING_VERIFICATION' ||
+                    (loan.partialRepayments || []).some((p) => String(p.status || '').toUpperCase() === 'PENDING_VERIFICATION') ? (
+                      <View style={styles.pendingVerifyBanner}>
+                        <Text style={styles.pendingVerifyText}>
+                          Repayment Submitted • Awaiting Accounts Verification
+                        </Text>
+                      </View>
+                    ) : (
+                      <TouchableOpacity
+                        style={styles.repayBtn}
+                        onPress={() => setRepayTarget({ loan, outstanding: progress?.currentOutstanding ?? 0 })}
+                      >
+                        <Text style={styles.repayBtnText}>Repay</Text>
+                      </TouchableOpacity>
+                    )
+                  ) : null}
 
                   {loan.accountsApproval?.paymentProofUrl ? (
                     <TouchableOpacity
@@ -141,6 +195,13 @@ const MyLoansScreen = ({ navigation }) => {
           )}
         </ScrollView>
       )}
+      <LoanRepayModal
+        visible={Boolean(repayTarget)}
+        loan={repayTarget?.loan}
+        outstandingAmount={repayTarget?.outstanding || 0}
+        onClose={() => setRepayTarget(null)}
+        onSubmitted={() => loadLoans(false)}
+      />
     </SafeAreaView>
   );
 };
@@ -216,6 +277,25 @@ const styles = StyleSheet.create({
     borderColor: '#bfdbfe',
   },
   proofBtnText: { fontSize: 12, fontWeight: '700', color: theme.colors.primary },
+  repayBtn: {
+    marginTop: 12,
+    paddingVertical: 11,
+    borderRadius: 10,
+    backgroundColor: '#047857',
+    alignItems: 'center',
+  },
+  repayBtnText: { fontSize: 13, fontWeight: '700', color: '#ffffff' },
+  pendingVerifyBanner: {
+    marginTop: 12,
+    paddingVertical: 9,
+    paddingHorizontal: 10,
+    borderRadius: 10,
+    backgroundColor: '#e0f2fe',
+    borderWidth: 1,
+    borderColor: '#7dd3fc',
+    alignItems: 'center',
+  },
+  pendingVerifyText: { fontSize: 12, fontWeight: '700', color: '#0369a1' },
 });
 
 export default MyLoansScreen;

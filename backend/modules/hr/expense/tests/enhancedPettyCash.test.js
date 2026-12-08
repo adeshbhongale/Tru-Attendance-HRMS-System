@@ -1363,3 +1363,138 @@ it('15. Expired Normal Draft (> normalClaimMaxPastDays) is strictly blocked on s
     await ExpensePolicy.deleteOne({ _id: policy._id });
   }
 });
+
+it('16. Pending Approvals pagination (15/page), exact counts for Sidebar, and History tab date-filtered pagination', async () => {
+  await ExpenseClaim.deleteMany({ companyId });
+
+  const makeClaim = (idx, overrides = {}) => ({
+    companyId,
+    claimNumber: `CLM-PAG-${idx}-${Date.now()}`,
+    claimMode: 'NORMAL',
+    claimType: 'FOOD',
+    claimDate: new Date(Date.UTC(2026, 10, 1 + (idx % 20))),
+    submittedBy: U.emp._id,
+    submittedByName: U.emp.name,
+    employeeCount: 1,
+    employeeClaims: [{ employee: { employeeId: U.emp._id, name: U.emp.name }, items: [{ expenseType: 'FOOD', requestedAmount: 100, allowedAmount: 100 }], requestedTotal: 100, allowedTotal: 100 }],
+    grandRequested: 100,
+    grandAllowed: 100,
+    grandExcess: 0,
+    status: 'SUBMITTED',
+    submittedAt: new Date(Date.UTC(2026, 10, 1, 10, idx)),
+    calcVersion: 2,
+    ...overrides,
+  });
+
+  // Seed 18 SUBMITTED + 2 ACCOUNTS_APPROVED + 17 RM_PENDING + 18 PAID/REJECTED history claims (10 in Nov 2026, 8 in Oct 2026)
+  const docs = [];
+  for (let i = 0; i < 18; i++) docs.push(makeClaim(i, { status: 'SUBMITTED' }));
+  for (let i = 0; i < 2; i++) docs.push(makeClaim(100 + i, { status: 'ACCOUNTS_APPROVED', accountsApproval: { status: 'APPROVED' } }));
+  for (let i = 0; i < 17; i++) docs.push(makeClaim(200 + i, { status: 'APPROVAL_PENDING', managerApproval: { status: 'PENDING', approver: U.rm._id, approverName: U.rm.name } }));
+  for (let i = 0; i < 10; i++) docs.push(makeClaim(300 + i, { status: i % 2 === 0 ? 'PAID' : 'REJECTED', claimDate: new Date(Date.UTC(2026, 10, 5 + i)) }));
+  for (let i = 0; i < 8; i++) docs.push(makeClaim(400 + i, { status: 'PAID', claimDate: new Date(Date.UTC(2026, 9, 5 + i)) }));
+  await ExpenseClaim.insertMany(docs);
+
+  // 1) Sidebar countOnly=true returns exact total (18 + 2 = 20)
+  const cntRes = await request(app).get('/api/expense/accounts/pending?countOnly=true').set(as('accounts'));
+  assert.equal(cntRes.status, 200);
+  assert.equal(cntRes.body.count, 20);
+
+  // 2) Accounts pending stage=PENDING_APPROVAL -> page 1 (15) & page 2 (3) + exact counts (including historyCount!)
+  const p1 = await request(app).get('/api/expense/accounts/pending?stage=PENDING_APPROVAL&page=1&limit=15').set(as('accounts'));
+  assert.equal(p1.status, 200);
+  assert.equal(p1.body.data.length, 15);
+  assert.equal(p1.body.pendingApprovalCount, 18);
+  assert.equal(p1.body.approvedPendingCount, 2);
+  assert.equal(p1.body.historyCount, 18, 'historyCount must be returned on page 1 so Expense History badge is exact on any tab');
+  assert.equal(p1.body.totalCount, 20);
+  assert.equal(p1.body.hasMore, true);
+  assert.equal(p1.body.data[0].submittedBy?.name, U.emp.name);
+
+  const p2 = await request(app).get('/api/expense/accounts/pending?stage=PENDING_APPROVAL&page=2&offset=15&limit=15&skipCounts=true').set(as('accounts'));
+  assert.equal(p2.status, 200);
+  assert.equal(p2.body.data.length, 3);
+  assert.equal(p2.body.hasMore, false);
+  assert.equal(p2.body.data[0].submittedBy?.name, U.emp.name);
+
+  // Offset after removing items on page 1 (e.g. 5 acted on -> 10 remain -> offset=10 catches shifted items without skipping)
+  const pOffset = await request(app).get('/api/expense/accounts/pending?stage=PENDING_APPROVAL&offset=10&limit=15&skipCounts=true').set(as('accounts'));
+  assert.equal(pOffset.status, 200);
+  assert.equal(pOffset.body.data.length, 8);
+  assert.equal(pOffset.body.hasMore, false);
+
+  // 3) stage=APPROVED -> returns the 2 ACCOUNTS_APPROVED claims + historyCount
+  const appStage = await request(app).get('/api/expense/accounts/pending?stage=APPROVED&page=1&limit=15').set(as('accounts'));
+  assert.equal(appStage.status, 200);
+  assert.equal(appStage.body.data.length, 2);
+  assert.equal(appStage.body.total, 2);
+  assert.equal(appStage.body.historyCount, 18);
+  assert.equal(appStage.body.hasMore, false);
+
+  // 4) RM Pending pagination (17 total -> 15 on page 1, 2 on page 2 with skipCounts=true)
+  const rm1 = await request(app).get('/api/expense/approvals/reporting-manager-pending?page=1&limit=15').set(as('admin'));
+  assert.equal(rm1.status, 200);
+  assert.equal(rm1.body.data.length, 15);
+  assert.equal(rm1.body.total, 17);
+  assert.equal(rm1.body.hasMore, true);
+  assert.equal(rm1.body.data[0].managerApproval?.approver?.name, U.rm.name);
+
+  const rm2 = await request(app).get('/api/expense/approvals/reporting-manager-pending?page=2&limit=15&skipCounts=true').set(as('admin'));
+  assert.equal(rm2.status, 200);
+  assert.equal(rm2.body.data.length, 2);
+  assert.equal(rm2.body.hasMore, false);
+
+  // 5) Expense History pagination (18 total -> 15 on page 1, 3 on page 2 with lite+skipCounts) + Date filter (Nov 2026 -> 10 only)
+  const hist1 = await request(app).get('/api/expense/claims?status=HISTORY&historyOnly=true&lite=true&page=1&limit=15').set(as('accounts'));
+  assert.equal(hist1.status, 200);
+  assert.equal(hist1.body.data.length, 15);
+  assert.equal(hist1.body.total, 18);
+  assert.equal(hist1.body.hasMore, true);
+  assert.equal(hist1.body.data[0].submittedBy?.name, U.emp.name);
+
+  const hist2 = await request(app).get('/api/expense/claims?status=HISTORY&historyOnly=true&lite=true&skipCounts=true&page=2&limit=15').set(as('accounts'));
+  assert.equal(hist2.status, 200);
+  assert.equal(hist2.body.data.length, 3);
+  assert.equal(hist2.body.hasMore, false);
+
+  const histNov = await request(app).get('/api/expense/claims?status=HISTORY&historyOnly=true&lite=true&dateFrom=2026-11-01&dateTo=2026-11-30&page=1&limit=15').set(as('accounts'));
+  assert.equal(histNov.status, 200);
+  assert.equal(histNov.body.data.length, 10);
+  assert.equal(histNov.body.total, 10);
+  assert.equal(histNov.body.hasMore, false);
+
+  // 6) Server-side filtering ALWAYS returns a full 15-item page (never truncated to 4 out of first 15!)
+  // Seed 20 APPROVED claims in Pune + 20 APPROVED claims in Mumbai (interleaved by submittedAt)
+  const filterDocs = [];
+  for (let i = 0; i < 20; i++) {
+    filterDocs.push(makeClaim(500 + i, {
+      status: 'ACCOUNTS_APPROVED',
+      accountsApproval: { status: 'APPROVED' },
+      trip: { destination: 'Mumbai' },
+      submittedAt: new Date(Date.UTC(2026, 11, 2, 12, i)),
+    }));
+    filterDocs.push(makeClaim(600 + i, {
+      status: 'ACCOUNTS_APPROVED',
+      accountsApproval: { status: 'APPROVED' },
+      trip: { destination: 'Pune' },
+      submittedAt: new Date(Date.UTC(2026, 11, 1, 12, i)),
+    }));
+  }
+  await ExpenseClaim.insertMany(filterDocs);
+
+  // Filter APPROVED tab by city=Pune -> even though all 20 Mumbai claims are newer, Pune MUST return 15 on page 1 and 5 on page 2!
+  const pune1 = await request(app)
+    .get('/api/expense/accounts/pending?stage=APPROVED&city=Pune&page=1&limit=15')
+    .set(as('accounts'));
+  assert.equal(pune1.status, 200);
+  assert.equal(pune1.body.data.length, 15, 'Filtered query must return full 15 matching items on page 1');
+  assert.equal(pune1.body.filteredTotal, 20);
+  assert.equal(pune1.body.hasMore, true);
+
+  const pune2 = await request(app)
+    .get('/api/expense/accounts/pending?stage=APPROVED&city=Pune&page=2&offset=15&limit=15&skipCounts=true')
+    .set(as('accounts'));
+  assert.equal(pune2.status, 200);
+  assert.equal(pune2.body.data.length, 5, 'Load More on filtered query returns remaining 5 items');
+  assert.equal(pune2.body.hasMore, false);
+});

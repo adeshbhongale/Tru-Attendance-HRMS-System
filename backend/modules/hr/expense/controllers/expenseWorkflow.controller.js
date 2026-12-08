@@ -80,26 +80,194 @@ const flagForClaim = (map, c) => {
   return map && map.has(cid) ? map.get(cid) : true;
 };
 
+const Company = mongoose.models.Company || require('../../../../models/Company');
+const USER_QUEUE_SELECT = 'name employeeIdCode department designation role roleCode';
+
+async function hydrateQueueClaims(claims, preloadedCompany = null) {
+  if (!Array.isArray(claims) || claims.length === 0) return claims;
+  const userIds = new Set();
+  const companyIds = new Set();
+  const extractId = (v) => (v && typeof v === 'object' ? (v._id || v) : v);
+  const addUser = (v) => {
+    const id = extractId(v);
+    if (id) userIds.add(String(id));
+  };
+  for (const c of claims) {
+    addUser(c.submittedBy);
+    addUser(c.managerApproval?.approver);
+    addUser(c.financeApproval?.approver);
+    addUser(c.accountsApproval?.approvedBy);
+    addUser(c.fullPayment?.decidedBy);
+    addUser(c.disbursement?.recordedBy);
+    addUser(c.rejection?.rejectedBy);
+    if (!preloadedCompany && c.companyId && !c.companyId.name) {
+      const cid = extractId(c.companyId);
+      if (cid) companyIds.add(String(cid));
+    }
+  }
+  const [users, companies] = await Promise.all([
+    userIds.size > 0
+      ? User.find({ _id: { $in: Array.from(userIds) } }).select(USER_QUEUE_SELECT).lean()
+      : Promise.resolve([]),
+    !preloadedCompany && companyIds.size > 0
+      ? Company.find({ _id: { $in: Array.from(companyIds) } }).select('name code').lean()
+      : Promise.resolve([]),
+  ]);
+  const userMap = new Map(users.map((u) => [String(u._id), u]));
+  const compMap = new Map(companies.map((co) => [String(co._id), co]));
+  if (preloadedCompany?._id) compMap.set(String(preloadedCompany._id), preloadedCompany);
+
+  const pickUser = (v) => {
+    if (!v) return v;
+    const id = extractId(v);
+    return id ? (userMap.get(String(id)) || v) : v;
+  };
+  for (const c of claims) {
+    if (c.submittedBy) c.submittedBy = pickUser(c.submittedBy);
+    if (c.companyId) {
+      const cid = extractId(c.companyId);
+      if (cid && compMap.has(String(cid))) c.companyId = compMap.get(String(cid));
+    }
+    if (c.managerApproval?.approver) c.managerApproval.approver = pickUser(c.managerApproval.approver);
+    if (c.financeApproval?.approver) c.financeApproval.approver = pickUser(c.financeApproval.approver);
+    if (c.accountsApproval?.approvedBy) c.accountsApproval.approvedBy = pickUser(c.accountsApproval.approvedBy);
+    if (c.fullPayment?.decidedBy) c.fullPayment.decidedBy = pickUser(c.fullPayment.decidedBy);
+    if (c.disbursement?.recordedBy) c.disbursement.recordedBy = pickUser(c.disbursement.recordedBy);
+    if (c.rejection?.rejectedBy) c.rejection.rejectedBy = pickUser(c.rejection.rejectedBy);
+  }
+  return claims;
+}
+
 /**
  * GET /api/expense/accounts/pending — Pending claims waiting for a Paid / Rejected decision.
+ * Supports optional server-side pagination (?page=1&limit=15&stage=PENDING_APPROVAL|APPROVED|ALL&skipCounts=true)
+ * while preserving full backward compatibility for countOnly=true (Sidebar) and unpaginated callers.
  */
 exports.pendingQueue = async (req, res) => {
   try {
     if (!isAccounts(req.user) && !isHR(req.user)) return fail(res, 403, 'Accounts, HR or Admin role required.');
     const companyId = await resolveTenantCompanyId(req);
-    const filter = {
-      status: { $in: access.PENDING_STATUSES },
+    const baseFilter = {
       'managerApproval.status': { $nin: ['PENDING', 'REJECTED'] },
       'financeApproval.status': { $nin: ['PENDING', 'REJECTED'] },
     };
-    if (companyId && companyId !== 'ALL') filter.companyId = companyId;
+    if (companyId && companyId !== 'ALL') baseFilter.companyId = companyId;
+
+    const fullFilter = { ...baseFilter, status: { $in: access.PENDING_STATUSES } };
     if (req.query.countOnly === 'true') {
-      const count = await ExpenseClaim.countDocuments(filter);
+      const count = await ExpenseClaim.countDocuments(fullFilter);
       return res.json({ success: true, count });
     }
-    const claims = await ExpenseClaim.find(filter).populate(POPULATE_QUEUE).sort({ submittedAt: 1, createdAt: 1 }).lean();
-    const accReqMap = await access.getAccountsApprovalRequiredMap(claims);
-    res.json({ success: true, data: claims.map((c) => withPermissions(req, c, { accountsApprovalRequired: flagForClaim(accReqMap, c) })) });
+
+    const stage = String(req.query.stage || 'ALL').toUpperCase();
+    const stageFilter = stage === 'PENDING_APPROVAL'
+      ? { ...baseFilter, status: { $in: access.ACCOUNTS_APPROVAL_PENDING_STATUSES } }
+      : stage === 'APPROVED'
+        ? { ...baseFilter, status: { $in: access.ACCOUNTS_APPROVED_STATUSES } }
+        : fullFilter;
+
+    const { conditions: extraConditions, hasFilters } = await access.buildPendingClaimFilters(req.query, {
+      companyId,
+      includeDate: true,
+      includeStatusFilter: true,
+    });
+    const effectiveStageFilter = hasFilters
+      ? { $and: [stageFilter, ...extraConditions] }
+      : stageFilter;
+
+    const hasPagination = req.query.limit !== undefined && req.query.limit !== '';
+    const limit = hasPagination ? Math.min(200, Math.max(1, parseInt(req.query.limit, 10) || 15)) : null;
+    const page = hasPagination ? Math.max(1, parseInt(req.query.page, 10) || 1) : 1;
+    const hasOffset = req.query.offset !== undefined && req.query.offset !== '';
+    const skip = hasPagination ? (hasOffset ? Math.max(0, parseInt(req.query.offset, 10) || 0) : (page - 1) * limit) : 0;
+    const skipCounts = hasPagination && req.query.skipCounts === 'true';
+    const hasSingleCompany = Boolean(companyId && companyId !== 'ALL');
+
+    let findQuery = ExpenseClaim.find(effectiveStageFilter)
+      .sort(hasPagination ? { submittedAt: -1, createdAt: -1 } : { submittedAt: 1, createdAt: 1 });
+    if (hasPagination) {
+      findQuery = findQuery.select('-timeline').skip(skip).limit(skipCounts ? limit + 1 : limit);
+    }
+
+    const pendingApprovalFilter = { ...baseFilter, status: { $in: access.ACCOUNTS_APPROVAL_PENDING_STATUSES } };
+    const approvedPendingFilter = { ...baseFilter, status: { $in: access.ACCOUNTS_APPROVED_STATUSES } };
+    const historyFilter = { ...baseFilter, status: { $in: [...access.PAID_STATUSES, ...access.REJECTED_STATUSES] } };
+
+    const [rawClaims, pendingApprovalCount, approvedPendingCount, historyCount, filteredTotal, preloadedCompany, preloadedAccReqMap] = await Promise.all([
+      findQuery.lean(),
+      (skipCounts || hasFilters) ? Promise.resolve(null) : ExpenseClaim.countDocuments(pendingApprovalFilter),
+      (skipCounts || hasFilters) ? Promise.resolve(null) : ExpenseClaim.countDocuments(approvedPendingFilter),
+      (skipCounts || hasFilters) ? Promise.resolve(null) : ExpenseClaim.countDocuments(historyFilter),
+      (!skipCounts && hasFilters) ? ExpenseClaim.countDocuments(effectiveStageFilter) : Promise.resolve(null),
+      hasSingleCompany ? Company.findById(companyId).select('name code').lean() : Promise.resolve(null),
+      hasSingleCompany ? access.getAccountsApprovalRequiredMap([companyId]) : Promise.resolve(null),
+    ]);
+
+    const effectiveStageTotal = hasFilters
+      ? filteredTotal
+      : (stage === 'PENDING_APPROVAL' ? pendingApprovalCount : stage === 'APPROVED' ? approvedPendingCount : (pendingApprovalCount + approvedPendingCount));
+    const hasMore = hasPagination
+      ? (skipCounts ? rawClaims.length > limit : skip + rawClaims.length < effectiveStageTotal)
+      : false;
+    const claims = skipCounts && rawClaims.length > limit ? rawClaims.slice(0, limit) : rawClaims;
+
+    const [, accReqMap] = await Promise.all([
+      hydrateQueueClaims(claims, preloadedCompany),
+      preloadedAccReqMap ? Promise.resolve(preloadedAccReqMap) : access.getAccountsApprovalRequiredMap(claims),
+    ]);
+
+    const companyAccountsApprovalRequired = hasSingleCompany
+      ? (accReqMap.has(String(companyId)) ? accReqMap.get(String(companyId)) : true)
+      : undefined;
+
+    if (skipCounts) {
+      return res.json({
+        success: true,
+        data: claims.map((c) => withPermissions(req, c, { accountsApprovalRequired: flagForClaim(accReqMap, c) })),
+        page,
+        limit,
+        hasMore,
+        filtered: hasFilters,
+        ...(companyAccountsApprovalRequired !== undefined ? { accountsApprovalRequired: companyAccountsApprovalRequired } : {}),
+      });
+    }
+
+    if (hasFilters) {
+      return res.json({
+        success: true,
+        data: claims.map((c) => withPermissions(req, c, { accountsApprovalRequired: flagForClaim(accReqMap, c) })),
+        total: filteredTotal,
+        filteredTotal,
+        filtered: true,
+        page,
+        limit: limit || filteredTotal,
+        hasMore,
+        ...(companyAccountsApprovalRequired !== undefined ? { accountsApprovalRequired: companyAccountsApprovalRequired } : {}),
+      });
+    }
+
+    const totalCount = pendingApprovalCount + approvedPendingCount;
+    const total = stage === 'PENDING_APPROVAL'
+      ? pendingApprovalCount
+      : stage === 'APPROVED'
+        ? approvedPendingCount
+        : totalCount;
+
+    res.json({
+      success: true,
+      data: claims.map((c) => withPermissions(req, c, { accountsApprovalRequired: flagForClaim(accReqMap, c) })),
+      total,
+      totalCount,
+      count: totalCount,
+      pendingApprovalCount,
+      approvedPendingCount,
+      historyCount,
+      filtered: false,
+      page,
+      limit: limit || total,
+      hasMore,
+      ...(companyAccountsApprovalRequired !== undefined ? { accountsApprovalRequired: companyAccountsApprovalRequired } : {}),
+    });
   } catch (err) {
     res.status(err.status || 500).json({ success: false, message: err.message });
   }

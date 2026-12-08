@@ -1,3 +1,4 @@
+const mongoose = require('mongoose');
 const ExpenseAuditLog = require('../models/ExpenseAuditLog');
 const ExpensePolicy = require('../models/ExpensePolicy');
 
@@ -411,6 +412,225 @@ async function audit({ req, action, claim, description, before, after, metadata,
   } catch (err) { /* audit must never break the flow */ }
 }
 
+const escapeRegex = (s) => String(s || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+function parseFilterDateRange(dateFrom, dateTo) {
+  const parseYmd = (raw, endOfDay = false) => {
+    const s = String(raw || '').trim();
+    const m = s.match(/^(\d{4})-(\d{2})-(\d{2})/);
+    if (!m) return null;
+    const y = Number(m[1]);
+    const mo = Number(m[2]) - 1;
+    const d = Number(m[3]);
+    return endOfDay
+      ? new Date(Date.UTC(y, mo, d, 23, 59, 59, 999))
+      : new Date(Date.UTC(y, mo, d, 0, 0, 0, 0));
+  };
+  return { fromD: parseYmd(dateFrom, false), toDEnd: parseYmd(dateTo, true) };
+}
+
+/**
+ * Shared MongoDB filter builder for Pending Approvals tabs (All, Expense Claims,
+ * Approved • Payment Pending, Reporting Manager Pending, Expense History).
+ * Guarantees every filtered query returns a full 15-item page directly from MongoDB.
+ */
+async function buildPendingClaimFilters(
+  query = {},
+  { companyId = null, includeDate = true, includeStatusFilter = true, includeRmSearch = false } = {}
+) {
+  const conditions = [];
+  const UserModel = mongoose.models.User || require('../../../../models/User');
+  const hasCompany = Boolean(companyId && companyId !== 'ALL' && mongoose.Types.ObjectId.isValid(String(companyId)));
+
+  const empStr = String(query.employee || '').trim();
+  const searchStr = String(query.search || '').trim();
+
+  const findUserIds = async (text) => {
+    if (!text) return [];
+    const rx = new RegExp(escapeRegex(text), 'i');
+    const uFilter = { $or: [{ name: rx }, { fullName: rx }, { employeeIdCode: rx }] };
+    if (hasCompany) uFilter.companyId = companyId;
+    const rows = await UserModel.find(uFilter).select('_id').limit(200).lean();
+    return rows.map((u) => u._id);
+  };
+
+  const [empUserIds, searchUserIds] = await Promise.all([
+    empStr && empStr.toUpperCase() !== 'ALL' ? findUserIds(empStr) : Promise.resolve([]),
+    searchStr ? findUserIds(searchStr) : Promise.resolve([]),
+  ]);
+
+  if (empStr && empStr.toUpperCase() !== 'ALL') {
+    const rx = { $regex: escapeRegex(empStr), $options: 'i' };
+    conditions.push({
+      $or: [
+        { submittedByName: rx },
+        { 'employeeClaims.employee.name': rx },
+        ...(empUserIds.length > 0
+          ? [{ submittedBy: { $in: empUserIds } }, { 'employeeClaims.employee.employeeId': { $in: empUserIds } }]
+          : []),
+      ],
+    });
+  }
+
+  const cityStr = String(query.city || '').trim();
+  if (cityStr) {
+    const rx = { $regex: escapeRegex(cityStr), $options: 'i' };
+    conditions.push({
+      $or: [
+        { 'trip.destination': rx },
+        { destinationCity: rx },
+        { destination: rx },
+        { city: rx },
+        { location: rx },
+      ],
+    });
+  }
+
+  const expType = String(query.expenseType || '').trim().toUpperCase();
+  if (expType && expType !== 'ALL') {
+    const combineOr = [
+      { claimType: { $in: ['COMBINE', 'COMBINED'] } },
+      { 'entries.1': { $exists: true } },
+      { 'employeeClaims.0.items.1': { $exists: true } },
+      { claimMode: 'LODGING', includeFood: true },
+      { claimMode: 'LODGING', 'foodEntries.0': { $exists: true } },
+    ];
+    if (expType === 'COMBINE' || expType === 'COMBINED') {
+      conditions.push({ $or: combineOr });
+    } else {
+      conditions.push({
+        'entries.1': { $exists: false },
+        'employeeClaims.0.items.1': { $exists: false },
+        claimType: { $nin: ['COMBINE', 'COMBINED'] },
+        $nor: [
+          { claimMode: 'LODGING', includeFood: true },
+          { claimMode: 'LODGING', 'foodEntries.0': { $exists: true } },
+        ],
+      });
+      const matchTypes = (vals) => ({
+        $or: [
+          { claimType: { $in: vals } },
+          { 'entries.0.expenseType': { $in: vals } },
+          { 'employeeClaims.0.items.0.expenseType': { $in: vals } },
+        ],
+      });
+      if (expType === 'LODGING') {
+        conditions.push({
+          $or: [
+            { claimMode: 'LODGING' },
+            { claimType: { $in: ['LODGING', 'LODGING_EXPENSE'] } },
+            { 'entries.0.expenseType': { $in: ['LODGING', 'LODGING_EXPENSE'] } },
+            { 'employeeClaims.0.items.0.expenseType': { $in: ['LODGING', 'LODGING_EXPENSE'] } },
+          ],
+        });
+      } else if (expType === 'FOOD') {
+        conditions.push(matchTypes(['FOOD', 'FOOD_DA', 'FOOD_EXPENSE']));
+      } else if (expType === 'TRAVEL') {
+        conditions.push(matchTypes(['TRAVEL', 'TRAVEL_EXPENSE']));
+      } else if (expType === 'CONVEYANCE') {
+        conditions.push(matchTypes(['CONVEYANCE', 'LOCAL_CONVEYANCE', 'LOCAL_TRAVEL', 'LOCAL']));
+      } else if (expType === 'STOCK_PURCHASE') {
+        conditions.push({
+          $or: [
+            { claimType: 'STOCK_PURCHASE' },
+            { 'entries.0.expenseType': 'STOCK_PURCHASE' },
+            { 'employeeClaims.0.items.0.expenseType': 'STOCK_PURCHASE' },
+            { otherSubType: { $in: ['PURCHASE', 'STOCK_PURCHASE'] } },
+            { 'entries.0.otherSubType': { $in: ['PURCHASE', 'STOCK_PURCHASE'] } },
+            { 'entries.0.subType': { $in: ['PURCHASE', 'STOCK_PURCHASE'] } },
+          ],
+        });
+      } else if (expType === 'OTHER') {
+        conditions.push({
+          ...matchTypes(['OTHER', 'OTHER_EXPENSE']),
+          otherSubType: { $nin: ['PURCHASE', 'STOCK_PURCHASE'] },
+          'entries.0.otherSubType': { $nin: ['PURCHASE', 'STOCK_PURCHASE'] },
+          'entries.0.subType': { $nin: ['PURCHASE', 'STOCK_PURCHASE'] },
+        });
+      } else {
+        conditions.push(matchTypes([expType]));
+      }
+    }
+  }
+
+  const visitType = String(query.visitType || '').trim().toUpperCase();
+  if (visitType === 'VISIT' || visitType === 'NO_VISIT') {
+    conditions.push({
+      claimMode: { $ne: 'LODGING' },
+      claimType: { $nin: ['LODGING', 'LODGING_EXPENSE'] },
+    });
+    const visitOr = [
+      { isVisit: true },
+      { visitType: /^VISIT$/i },
+      { 'serviceReports.0': { $exists: true } },
+      { 'entries.isVisit': true },
+      { 'entries.visitType': /^VISIT$/i },
+      { 'employeeClaims.items.isVisit': true },
+      { 'employeeClaims.items.visitType': /^VISIT$/i },
+    ];
+    conditions.push(visitType === 'VISIT' ? { $or: visitOr } : { $nor: visitOr });
+  }
+
+  if (includeStatusFilter) {
+    const stFilter = String(query.statusFilter || '').trim().toUpperCase();
+    if (stFilter === 'PENDING_APPROVAL') {
+      conditions.push({ status: { $in: ACCOUNTS_APPROVAL_PENDING_STATUSES } });
+    } else if (stFilter === 'ACCOUNTS_APPROVED') {
+      conditions.push({ status: { $in: ACCOUNTS_APPROVED_STATUSES } });
+    } else if (stFilter === 'FULL_PAYMENT') {
+      conditions.push({ $or: [{ 'fullPayment.requested': true }, { fullPaymentRequested: true }] });
+    }
+  }
+
+  if (includeDate && (query.dateFrom || query.dateTo)) {
+    const { fromD, toDEnd } = parseFilterDateRange(query.dateFrom, query.dateTo);
+    if (fromD || toDEnd) {
+      const range = {};
+      if (fromD) range.$gte = fromD;
+      if (toDEnd) range.$lte = toDEnd;
+      conditions.push({
+        $or: [
+          { claimDate: range },
+          { claimDate: null, fromDate: range },
+          { claimDate: null, fromDate: null, 'trip.fromDate': range },
+          { claimDate: null, fromDate: null, 'trip.fromDate': null, submittedAt: range },
+          { claimDate: null, fromDate: null, 'trip.fromDate': null, submittedAt: null, createdAt: range },
+        ],
+      });
+    }
+  }
+
+  if (searchStr) {
+    const rx = { $regex: escapeRegex(searchStr), $options: 'i' };
+    conditions.push({
+      $or: [
+        { claimNumber: rx },
+        { submittedByName: rx },
+        { 'employeeClaims.employee.name': rx },
+        { 'employeeClaims.employee.employeeIdCode': rx },
+        { 'trip.customerName': rx },
+        { 'trip.destination': rx },
+        { destinationCity: rx },
+        { 'trip.purpose': rx },
+        { purpose: rx },
+        { claimType: rx },
+        { accountsRemarks: rx },
+        { decisionRemarks: rx },
+        { 'managerApproval.approverName': rx },
+        ...(searchUserIds.length > 0
+          ? [
+              { submittedBy: { $in: searchUserIds } },
+              { 'employeeClaims.employee.employeeId': { $in: searchUserIds } },
+              ...(includeRmSearch ? [{ 'managerApproval.approver': { $in: searchUserIds } }] : []),
+            ]
+          : []),
+      ],
+    });
+  }
+
+  return { conditions, hasFilters: conditions.length > 0 };
+}
+
 module.exports = {
   isRole,
   isSuperAdmin,
@@ -450,4 +670,5 @@ module.exports = {
   REJECTED_STATUSES,
   snapshot,
   audit,
+  buildPendingClaimFilters,
 };

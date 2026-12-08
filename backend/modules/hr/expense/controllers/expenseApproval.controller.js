@@ -310,18 +310,105 @@ exports.reportingManagerPending = async (req, res) => {
     };
     if (companyId && companyId !== 'ALL') filter.companyId = companyId;
 
-    const claims = await ExpenseClaim.find(filter)
-      .populate([
+    const { conditions: extraConditions, hasFilters } = await access.buildPendingClaimFilters(req.query, {
+      companyId,
+      includeDate: true,
+      includeStatusFilter: false,
+      includeRmSearch: true,
+    });
+    const effectiveFilter = hasFilters ? { $and: [filter, ...extraConditions] } : filter;
+
+    const hasPagination = req.query.limit !== undefined && req.query.limit !== '';
+    const limit = hasPagination ? Math.min(200, Math.max(1, parseInt(req.query.limit, 10) || 15)) : 500;
+    const page = hasPagination ? Math.max(1, parseInt(req.query.page, 10) || 1) : 1;
+    const hasOffset = req.query.offset !== undefined && req.query.offset !== '';
+    const skip = hasPagination ? (hasOffset ? Math.max(0, parseInt(req.query.offset, 10) || 0) : (page - 1) * limit) : 0;
+    const skipCounts = hasPagination && req.query.skipCounts === 'true';
+
+    let findQuery = ExpenseClaim.find(effectiveFilter)
+      .sort({ submittedAt: -1, createdAt: -1 })
+      .skip(skip)
+      .limit(skipCounts ? limit + 1 : limit);
+    if (hasPagination) {
+      findQuery = findQuery.select('-timeline');
+    } else {
+      findQuery = findQuery.populate([
         ...POPULATE,
         { path: 'companyId', select: 'name code' },
-      ])
-      .sort({ submittedAt: -1, createdAt: -1 })
-      .limit(500)
-      .lean();
+      ]);
+    }
+
+    const [rawClaims, total] = await Promise.all([
+      findQuery.lean(),
+      skipCounts ? Promise.resolve(null) : ExpenseClaim.countDocuments(effectiveFilter),
+    ]);
+    const hasMore = hasPagination
+      ? (skipCounts ? rawClaims.length > limit : skip + rawClaims.length < total)
+      : false;
+    const claims = skipCounts && rawClaims.length > limit ? rawClaims.slice(0, limit) : rawClaims;
+
+    if (hasPagination && claims.length > 0) {
+      const UserModel = mongoose.models.User || require('../../../../models/User');
+      const CompanyModel = mongoose.models.Company || require('../../../../models/Company');
+      const userIds = new Set();
+      const compIds = new Set();
+      const extractId = (v) => (v && typeof v === 'object' ? (v._id || v) : v);
+      const addU = (v) => {
+        const id = extractId(v);
+        if (id) userIds.add(String(id));
+      };
+      for (const c of claims) {
+        addU(c.submittedBy);
+        addU(c.managerApproval?.approver);
+        addU(c.financeApproval?.approver);
+        addU(c.accountsApproval?.approvedBy);
+        if (Array.isArray(c.employeeClaims)) {
+          for (const ec of c.employeeClaims) addU(ec?.employee?.employeeId);
+        }
+        if (c.companyId && !c.companyId.name) {
+          const cid = extractId(c.companyId);
+          if (cid) compIds.add(String(cid));
+        }
+      }
+      const [users, companies] = await Promise.all([
+        userIds.size > 0
+          ? UserModel.find({ _id: { $in: Array.from(userIds) } }).select('name employeeIdCode department designation role roleCode').lean()
+          : Promise.resolve([]),
+        compIds.size > 0
+          ? CompanyModel.find({ _id: { $in: Array.from(compIds) } }).select('name code').lean()
+          : Promise.resolve([]),
+      ]);
+      const uMap = new Map(users.map((u) => [String(u._id), u]));
+      const cMap = new Map(companies.map((co) => [String(co._id), co]));
+      const pickU = (v) => {
+        if (!v) return v;
+        const id = extractId(v);
+        return id ? (uMap.get(String(id)) || v) : v;
+      };
+      for (const c of claims) {
+        if (c.submittedBy) c.submittedBy = pickU(c.submittedBy);
+        if (c.companyId) {
+          const cid = extractId(c.companyId);
+          if (cid && cMap.has(String(cid))) c.companyId = cMap.get(String(cid));
+        }
+        if (c.managerApproval?.approver) c.managerApproval.approver = pickU(c.managerApproval.approver);
+        if (c.financeApproval?.approver) c.financeApproval.approver = pickU(c.financeApproval.approver);
+        if (c.accountsApproval?.approvedBy) c.accountsApproval.approvedBy = pickU(c.accountsApproval.approvedBy);
+        if (Array.isArray(c.employeeClaims)) {
+          for (const ec of c.employeeClaims) {
+            if (ec?.employee?.employeeId) ec.employee.employeeId = pickU(ec.employee.employeeId);
+          }
+        }
+      }
+    }
 
     res.json({
       success: true,
-      count: claims.length,
+      ...(skipCounts ? {} : (hasFilters ? { filteredTotal: total, total } : { count: total, total })),
+      filtered: hasFilters,
+      page,
+      limit,
+      hasMore,
       data: claims.map((c) => withPermissions(req, c)),
     });
   } catch (err) {

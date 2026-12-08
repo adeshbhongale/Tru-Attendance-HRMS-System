@@ -46,7 +46,13 @@ const Sidebar = ({ isOpen, toggleSidebar }) => {
   const location = useLocation();
   const { user, unreadCount } = useSelector((state) => state.auth);
   const [pendingApprovalsCount, setPendingApprovalsCount] = useState(0);
+  const [pettyCashPendingCount, setPettyCashPendingCount] = useState(0);
   const lastBadgeFetchAtRef = useRef(0);
+  const lastCompanyIdRef = useRef(null);
+
+  const selectedCompanyId = (() => {
+    try { return localStorage.getItem('selectedCompanyId') || ''; } catch (_) { return ''; }
+  })();
 
   const userRole = (user?.role || '').trim().toLowerCase().replace(/[-\s]/g, '_');
   const userRoleCode = (user?.roleCode || '').trim().toUpperCase().replace(/[-\s]/g, '_');
@@ -75,19 +81,32 @@ const Sidebar = ({ isOpen, toggleSidebar }) => {
       }
     };
 
+    const handlePettyCashPendingUpdate = (e) => {
+      if (e.detail && typeof e.detail.count === 'number') {
+        setPettyCashPendingCount(e.detail.count);
+      }
+    };
+
     socket.on(`notificationBadgeUpdate:${user._id}`, handleBadgeUpdate);
     window.addEventListener('pendingApprovalsCountUpdated', handlePendingApprovalsUpdate);
+    window.addEventListener('pettyCashPendingCountUpdated', handlePettyCashPendingUpdate);
 
     return () => {
       socket.off(`notificationBadgeUpdate:${user._id}`, handleBadgeUpdate);
       window.removeEventListener('pendingApprovalsCountUpdated', handlePendingApprovalsUpdate);
+      window.removeEventListener('pettyCashPendingCountUpdated', handlePettyCashPendingUpdate);
     };
   }, [user?._id, dispatch]);
 
   useEffect(() => {
     if (!user?._id) return;
-    // Throttle route-change badge polling to once per 30s (real-time events still update instantly)
-    if (Date.now() - lastBadgeFetchAtRef.current < 30000) return;
+    const companyChanged = lastCompanyIdRef.current !== selectedCompanyId;
+    if (companyChanged) {
+      lastCompanyIdRef.current = selectedCompanyId;
+      if (isSuperAdmin && !selectedCompanyId) setPettyCashPendingCount(0);
+    }
+    // Throttle route-change badge polling to once per 30s (real-time events & company switch still update instantly)
+    if (!companyChanged && Date.now() - lastBadgeFetchAtRef.current < 30000) return;
 
     const controller = new AbortController();
     const { signal } = controller;
@@ -110,6 +129,7 @@ const Sidebar = ({ isOpen, toggleSidebar }) => {
       try {
         const promises = [];
         let count = 0;
+        let pettyCashCount = null;
 
         if (isSuperAdmin || isCompanyAdmin || isAccountAdmin) {
           promises.push(
@@ -169,10 +189,24 @@ const Sidebar = ({ isOpen, toggleSidebar }) => {
           );
         }
 
+        // Petty Cash Wallet pending count (ONLY Enhancement Requests + Return Requests)
+        if ((isSuperAdmin && selectedCompanyId) || isCompanyAdmin || isAccountAdmin || isHRAdmin) {
+          promises.push(
+            api.get('/expense/petty-cash/admin/summary', { params: { countOnly: true }, signal }).then((res) => {
+              if (typeof res.data?.count === 'number') {
+                pettyCashCount = res.data.count;
+              }
+            }).catch(() => { })
+          );
+        }
+
         await Promise.all(promises);
         if (!signal.aborted) {
           lastBadgeFetchAtRef.current = Date.now();
           setPendingApprovalsCount(count);
+          if (pettyCashCount !== null) {
+            setPettyCashPendingCount(pettyCashCount);
+          }
         }
       } catch (err) {
         if (!signal.aborted) {
@@ -187,7 +221,7 @@ const Sidebar = ({ isOpen, toggleSidebar }) => {
     return () => {
       controller.abort();
     };
-  }, [user?._id, isSuperAdmin, isCompanyAdmin, isHRAdmin, isStoreAdmin, isAccountAdmin, location.pathname, dispatch]);
+  }, [user?._id, isSuperAdmin, isCompanyAdmin, isHRAdmin, isStoreAdmin, isAccountAdmin, selectedCompanyId, location.pathname, dispatch]);
 
   const SETUP_PATHS = ['/admin-console', '/shift-setup', '/departments', '/designations', '/working-places', '/week-offs', '/leave-types', '/leave-policies', '/holidays', '/customers', '/vendors', '/products', '/materials', '/material-activity-log', '/store-configuration', '/expense-management', '/role-permissions', '/notifications'];
   const isOnSetupPage = useCallback(() => SETUP_PATHS.some(p => location.pathname.startsWith(p)), [location.pathname]);
@@ -242,10 +276,6 @@ const Sidebar = ({ isOpen, toggleSidebar }) => {
     { name: 'Super Admin Console', icon: <Shield size={16} />, path: '/super-admin-console' },
     { name: 'Notifications', icon: <Bell size={16} />, path: '/notifications' },
   ];
-
-  const selectedCompanyId = (() => {
-    try { return localStorage.getItem('selectedCompanyId') || ''; } catch (_) { return ''; }
-  })();
 
   const visibleNavItems = (() => {
     if (isSuperAdmin) {
@@ -335,6 +365,12 @@ const Sidebar = ({ isOpen, toggleSidebar }) => {
         <nav className="flex flex-col gap-1 flex-1 overflow-y-auto no-scrollbar">
           {visibleNavItems.map((item) => {
             const isPendingApprovals = item.name === 'Pending Approvals';
+            const isPettyCashWallet = item.name === 'Petty Cash Wallet';
+            const badgeCount = isPendingApprovals
+              ? pendingApprovalsCount
+              : isPettyCashWallet
+                ? pettyCashPendingCount
+                : 0;
             return (
               <NavLink
                 key={item.name}
@@ -354,9 +390,9 @@ const Sidebar = ({ isOpen, toggleSidebar }) => {
                   <span>{item.name}</span>
                 </div>
 
-                {isPendingApprovals && pendingApprovalsCount > 0 && (
+                {badgeCount > 0 && (
                   <span className="min-w-[20px] h-5 px-1.5 rounded-full bg-rose-500 text-white text-[10.5px] font-bold flex items-center justify-center shadow-md shadow-rose-200">
-                    {pendingApprovalsCount > 99 ? '99+' : pendingApprovalsCount}
+                    {badgeCount > 99 ? '99+' : badgeCount}
                   </span>
                 )}
               </NavLink>

@@ -796,6 +796,13 @@ const escapeRegex = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 function statusCondition(status) {
   if (!status || status === 'ALL') return null;
   const key = String(status).toUpperCase();
+  if (key === 'HISTORY') {
+    return {
+      status: { $in: [...access.PAID_STATUSES, ...access.REJECTED_STATUSES] },
+      'managerApproval.status': { $nin: ['PENDING', 'REJECTED'] },
+      'financeApproval.status': { $nin: ['PENDING', 'REJECTED'] },
+    };
+  }
   if (key === 'LOCKED') return { $or: [{ lockedAt: { $ne: null } }, { status: { $in: access.PAID_STATUSES } }] };
   if (STATUS_GROUPS[key]) return { status: { $in: STATUS_GROUPS[key] } };
   const list = key.split(',').map((s) => s.trim()).filter(Boolean);
@@ -839,7 +846,7 @@ function buildFilters(q) {
     const rx = { $regex: escapeRegex(q.search), $options: 'i' };
     and.push({ $or: [{ claimNumber: rx }, { submittedByName: rx }, { 'employeeClaims.employee.name': rx }, { 'employeeClaims.employee.employeeIdCode': rx }, { 'trip.customerName': rx }] });
   }
-  // Rule-date range: claimDate (NORMAL) or overlapping fromDate/toDate (LODGING)
+  // Rule-date range: claimDate (NORMAL), overlapping fromDate/toDate (LODGING), or submittedAt/createdAt fallback for legacy claims
   const from = rules.parseDateOnly(q.dateFrom);
   const to = rules.parseDateOnly(q.dateTo);
   if (from || to) {
@@ -849,7 +856,17 @@ function buildFilters(q) {
     const lodging = { claimMode: 'LODGING' };
     if (to) lodging.fromDate = { $lte: to };
     if (from) lodging.toDate = { $gte: from };
-    and.push({ $or: [{ claimDate }, lodging] });
+    const fallbackRange = {};
+    if (from) fallbackRange.$gte = from;
+    if (to) fallbackRange.$lte = new Date(to.getTime() + 24 * 60 * 60 * 1000 - 1);
+    and.push({
+      $or: [
+        { claimDate },
+        lodging,
+        { claimDate: null, fromDate: null, submittedAt: fallbackRange },
+        { claimDate: null, fromDate: null, submittedAt: null, createdAt: fallbackRange },
+      ],
+    });
   }
   // Legacy: created-at window (used by the mobile reports screen)
   if (q.startDate || q.endDate) {
@@ -901,7 +918,11 @@ exports.listClaims = async (req, res) => {
     const page = Math.max(1, parseInt(req.query.page, 10) || 1);
     const limit = Math.min(5000, Math.max(1, parseInt(req.query.limit, 10) || 20));
     const uid = req.user._id;
-    const and = buildFilters(req.query);
+    const isLite = req.query.lite === 'true';
+    const baseQueryForFilters = isLite
+      ? { ...req.query, expenseType: undefined, search: undefined }
+      : req.query;
+    const and = buildFilters(baseQueryForFilters);
     if (companyId && companyId !== 'ALL') and.push({ companyId });
 
     const isMyScope = req.query.scope === 'my' || !access.isStaff(req.user);
@@ -935,17 +956,131 @@ exports.listClaims = async (req, res) => {
         ],
       });
     }
+    const isHistoryQuery = String(req.query.status || req.query.group || '').toUpperCase() === 'HISTORY'
+      || req.query.historyOnly === 'true';
+    if (req.query.historyOnly === 'true') {
+      and.push({
+        status: { $in: [...access.PAID_STATUSES, ...access.REJECTED_STATUSES] },
+        'managerApproval.status': { $nin: ['PENDING', 'REJECTED'] },
+        'financeApproval.status': { $nin: ['PENDING', 'REJECTED'] },
+      });
+    }
+    if (isLite) {
+      const { conditions: extraConditions } = await access.buildPendingClaimFilters(req.query, {
+        companyId,
+        includeDate: false,
+        includeStatusFilter: false,
+      });
+      if (extraConditions.length) and.push(...extraConditions);
+    }
     const filter = and.length ? { $and: and } : {};
+    const hasOffset = req.query.offset !== undefined && req.query.offset !== '';
+    const skip = hasOffset ? Math.max(0, parseInt(req.query.offset, 10) || 0) : (page - 1) * limit;
+    const skipCounts = req.query.skipCounts === 'true';
+    const hasSingleCompany = Boolean(companyId && companyId !== 'ALL');
 
-    const [claims, total] = await Promise.all([
+    if (isLite) {
+      const UserModel = mongoose.models.User || require('../../../../models/User');
+      const [rawClaims, total, preloadedCompany, preloadedAccReqMap] = await Promise.all([
+        ExpenseClaim.find(filter)
+          .select('-timeline')
+          .sort(isHistoryQuery ? { submittedAt: -1, createdAt: -1 } : { createdAt: -1 })
+          .skip(skip)
+          .limit(skipCounts ? limit + 1 : limit)
+          .lean(),
+        skipCounts ? Promise.resolve(null) : ExpenseClaim.countDocuments(filter),
+        hasSingleCompany ? Company.findById(companyId).select('name code').lean() : Promise.resolve(null),
+        hasSingleCompany ? access.getAccountsApprovalRequiredMap([companyId]) : Promise.resolve(null),
+      ]);
+
+      const hasMore = skipCounts ? rawClaims.length > limit : skip + rawClaims.length < total;
+      const claims = skipCounts && rawClaims.length > limit ? rawClaims.slice(0, limit) : rawClaims;
+
+      const userIds = new Set();
+      const compIds = new Set();
+      const extractId = (v) => (v && typeof v === 'object' ? (v._id || v) : v);
+      const addU = (v) => {
+        const id = extractId(v);
+        if (id) userIds.add(String(id));
+      };
+      for (const c of claims) {
+        addU(c.submittedBy);
+        addU(c.managerApproval?.approver);
+        addU(c.financeApproval?.approver);
+        addU(c.accountsApproval?.approvedBy);
+        addU(c.fullPayment?.decidedBy);
+        addU(c.disbursement?.recordedBy);
+        addU(c.rejection?.rejectedBy);
+        if (Array.isArray(c.employeeClaims)) {
+          for (const ec of c.employeeClaims) addU(ec?.employee?.employeeId);
+        }
+        if (!preloadedCompany && c.companyId && !c.companyId.name) {
+          const cid = extractId(c.companyId);
+          if (cid) compIds.add(String(cid));
+        }
+      }
+
+      const [users, companies, accReqMap] = await Promise.all([
+        userIds.size > 0
+          ? UserModel.find({ _id: { $in: Array.from(userIds) } }).select('name employeeIdCode department designation role roleCode').lean()
+          : Promise.resolve([]),
+        !preloadedCompany && compIds.size > 0
+          ? Company.find({ _id: { $in: Array.from(compIds) } }).select('name code').lean()
+          : Promise.resolve([]),
+        preloadedAccReqMap ? Promise.resolve(preloadedAccReqMap) : access.getAccountsApprovalRequiredMap(claims),
+      ]);
+      const uMap = new Map(users.map((u) => [String(u._id), u]));
+      const cMap = new Map(companies.map((co) => [String(co._id), co]));
+      if (preloadedCompany?._id) cMap.set(String(preloadedCompany._id), preloadedCompany);
+      const pickU = (v) => {
+        if (!v) return v;
+        const id = extractId(v);
+        return id ? (uMap.get(String(id)) || v) : v;
+      };
+      for (const c of claims) {
+        if (c.submittedBy) c.submittedBy = pickU(c.submittedBy);
+        if (c.companyId) {
+          const cid = extractId(c.companyId);
+          if (cid && cMap.has(String(cid))) c.companyId = cMap.get(String(cid));
+        }
+        if (c.managerApproval?.approver) c.managerApproval.approver = pickU(c.managerApproval.approver);
+        if (c.financeApproval?.approver) c.financeApproval.approver = pickU(c.financeApproval.approver);
+        if (c.accountsApproval?.approvedBy) c.accountsApproval.approvedBy = pickU(c.accountsApproval.approvedBy);
+        if (c.fullPayment?.decidedBy) c.fullPayment.decidedBy = pickU(c.fullPayment.decidedBy);
+        if (c.disbursement?.recordedBy) c.disbursement.recordedBy = pickU(c.disbursement.recordedBy);
+        if (c.rejection?.rejectedBy) c.rejection.rejectedBy = pickU(c.rejection.rejectedBy);
+        if (Array.isArray(c.employeeClaims)) {
+          for (const ec of c.employeeClaims) {
+            if (ec?.employee?.employeeId) ec.employee.employeeId = pickU(ec.employee.employeeId);
+          }
+        }
+      }
+
+      return res.json({
+        success: true,
+        data: claims.map((c) => {
+          const cid = String(c?.companyId?._id || c?.companyId || c?.company?._id || c?.company || '');
+          const accountsApprovalRequired = accReqMap.has(cid) ? accReqMap.get(cid) : true;
+          return userShare(c, uid, req, { accountsApprovalRequired });
+        }),
+        ...(skipCounts ? {} : { total, pages: Math.ceil(total / limit) }),
+        page,
+        limit,
+        hasMore,
+      });
+    }
+
+    const [rawClaims, total] = await Promise.all([
       ExpenseClaim.find(filter)
         .populate(LIST_POPULATE)
-        .sort({ createdAt: -1 })
-        .skip((page - 1) * limit)
-        .limit(limit)
+        .sort(isHistoryQuery ? { submittedAt: -1, createdAt: -1 } : { createdAt: -1 })
+        .skip(skip)
+        .limit(skipCounts ? limit + 1 : limit)
         .lean(),
-      ExpenseClaim.countDocuments(filter),
+      skipCounts ? Promise.resolve(null) : ExpenseClaim.countDocuments(filter),
     ]);
+    const hasMore = skipCounts ? rawClaims.length > limit : skip + rawClaims.length < total;
+    const claims = skipCounts && rawClaims.length > limit ? rawClaims.slice(0, limit) : rawClaims;
 
     const accReqMap = await access.getAccountsApprovalRequiredMap(claims);
     res.json({
@@ -955,9 +1090,10 @@ exports.listClaims = async (req, res) => {
         const accountsApprovalRequired = accReqMap.has(cid) ? accReqMap.get(cid) : true;
         return userShare(c, uid, req, { accountsApprovalRequired });
       }),
-      total,
+      ...(skipCounts ? {} : { total, pages: Math.ceil(total / limit) }),
       page,
-      pages: Math.ceil(total / limit),
+      limit,
+      hasMore,
     });
   } catch (err) {
     res.status(err.status || 500).json({ success: false, message: err.message });

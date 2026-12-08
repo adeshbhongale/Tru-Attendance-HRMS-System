@@ -1075,6 +1075,31 @@ exports.rejectTeamLeadReturnRequest = handle(async (req, res) => {
 exports.adminSummary = handle(async (req, res) => {
   requirePettyCashViewer(req);
   const companyId = companyOf(req);
+  const isSuperOrCoAdmin = canReverseLedger(req.user);
+  const pendingEnhancementFilter = isSuperOrCoAdmin
+    ? {
+        companyId,
+        $or: [
+          { providerType: { $ne: 'TEAM_LEAD' }, status: { $in: ['PENDING', 'PENDING_RM_APPROVAL', 'PENDING_VP_APPROVAL'] } },
+          { providerType: 'TEAM_LEAD', status: 'PENDING' },
+        ],
+      }
+    : { companyId, status: 'PENDING', providerType: { $ne: 'TEAM_LEAD' } };
+  const pendingReturnFilter = { companyId, status: 'PENDING', recipientType: { $ne: 'TEAM_LEAD' } };
+
+  if (req.query.countOnly === 'true') {
+    const [pendingRequests, pendingReturnRequests] = await Promise.all([
+      PettyCashRequest.countDocuments(pendingEnhancementFilter),
+      PettyCashReturnRequest.countDocuments(pendingReturnFilter),
+    ]);
+    return res.json({
+      success: true,
+      count: pendingRequests + pendingReturnRequests,
+      pendingRequests,
+      pendingReturnRequests,
+    });
+  }
+
   await svc.ensureCompanyWallets(companyId);
   const [agg] = await PettyCashWallet.aggregate([
     { $match: { companyId: oid(companyId) } },
@@ -1099,9 +1124,9 @@ exports.adminSummary = handle(async (req, res) => {
     },
   ]);
   const [pendingRequests, pendingTeamLeadRequests, pendingReturnRequests, pendingTeamLeadReturnRequests] = await Promise.all([
-    PettyCashRequest.countDocuments({ companyId, status: 'PENDING', providerType: { $ne: 'TEAM_LEAD' } }),
+    PettyCashRequest.countDocuments(pendingEnhancementFilter),
     PettyCashRequest.countDocuments({ companyId, providerType: 'TEAM_LEAD', status: { $in: ['PENDING', 'AWAITING_EMPLOYEE_ACCEPTANCE'] } }),
-    PettyCashReturnRequest.countDocuments({ companyId, status: 'PENDING', recipientType: { $ne: 'TEAM_LEAD' } }),
+    PettyCashReturnRequest.countDocuments(pendingReturnFilter),
     PettyCashReturnRequest.countDocuments({ companyId, status: 'PENDING', recipientType: 'TEAM_LEAD' }),
   ]);
   const a = agg || {};

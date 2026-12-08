@@ -286,7 +286,13 @@ const PettyCashManagement = () => {
     try {
       setLoadingSummary(true);
       const res = await api.get('/expense/petty-cash/admin/summary');
-      setSummary(res.data.data);
+      const data = res.data.data;
+      setSummary(data);
+      if (data) {
+        window.dispatchEvent(new CustomEvent('pettyCashPendingCountUpdated', {
+          detail: { count: (data.pendingRequests || 0) + (data.pendingReturnRequests || 0) },
+        }));
+      }
     } catch (err) {
       toast.error(err.response?.data?.message || 'Failed to load petty cash summary');
     } finally {
@@ -915,84 +921,88 @@ const PettyCashManagement = () => {
 
       {/* Dynamic Company Enhancement Approval & Enhanced Penalty Rules Bar (Super Admin & Company Admin ONLY) */}
       {canConfigureRules && (
-      <div className="bg-white border border-slate-200 rounded-2xl p-3.5 sm:p-4 shadow-xs flex flex-col xl:flex-row xl:items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="text-[11px] font-extrabold text-slate-500 tracking-wider whitespace-nowrap">
-            Company Enhancement Approvals:
-          </span>
-          <button
-            type="button"
-            disabled={savingSettings}
-            onClick={() => handleSaveSettings({ requireRmApproval: !pcSettings.requireRmApproval })}
-            className={`px-3 py-1.5 rounded-xl text-[11px] font-extrabold border transition-all whitespace-nowrap cursor-pointer hover:opacity-90 ${
-              pcSettings.requireRmApproval
-                ? 'bg-indigo-600 text-white border-indigo-600'
-                : 'bg-slate-100 text-slate-500 border-slate-200'
-            }`}
-            title="Click to toggle Reporting Manager approval for Company Enhancement requests"
-          >
-            1. Reporting Manager: {pcSettings.requireRmApproval ? 'ON' : 'OFF'}
-          </button>
-          <button
-            type="button"
-            disabled={savingSettings}
-            onClick={() => handleSaveSettings({ requireVpApproval: !pcSettings.requireVpApproval })}
-            className={`px-3 py-1.5 rounded-xl text-[11px] font-extrabold border transition-all whitespace-nowrap cursor-pointer hover:opacity-90 ${
-              pcSettings.requireVpApproval
-                ? 'bg-indigo-600 text-white border-indigo-600'
-                : 'bg-slate-100 text-slate-500 border-slate-200'
-            }`}
-            title="Click to toggle Departmental VP approval for Company Enhancement requests"
-          >
-            2. Dept. VP: {pcSettings.requireVpApproval ? 'ON' : 'OFF'}
-          </button>
-          <span className="px-2.5 py-1 rounded-lg bg-slate-50 border border-slate-200 text-[10px] font-extrabold text-slate-600 whitespace-nowrap">
-            Flow:{' '}
-            {pcSettings.requireRmApproval && pcSettings.requireVpApproval
-              ? 'RM → Dept. VP → Accounts'
-              : pcSettings.requireRmApproval
-                ? 'RM → Accounts'
-                : pcSettings.requireVpApproval
-                  ? 'Dept. VP → Accounts'
-                  : 'Direct to Accounts'}
-          </span>
-        </div>
+      <div className="bg-white border border-slate-200 rounded-2xl px-3 py-2 shadow-xs overflow-x-auto no-scrollbar">
+        <div className="flex flex-nowrap items-center justify-between gap-2 min-w-max">
+          <div className="flex flex-nowrap items-center gap-1.5 shrink-0">
+            <span className="text-[11px] font-extrabold text-slate-600 whitespace-nowrap">
+              Company Enhancement Approvals:
+            </span>
+            <button
+              type="button"
+              disabled={savingSettings}
+              onClick={() => handleSaveSettings({ requireRmApproval: !pcSettings.requireRmApproval })}
+              className={`px-2.5 py-1 rounded-lg text-[11px] font-extrabold border transition-all whitespace-nowrap shrink-0 cursor-pointer hover:opacity-90 ${
+                pcSettings.requireRmApproval
+                  ? 'bg-indigo-600 text-white border-indigo-600'
+                  : 'bg-slate-100 text-slate-500 border-slate-200'
+              }`}
+              title="Click to toggle Reporting Manager approval for Company Enhancement requests"
+            >
+              1. Reporting Manager: {pcSettings.requireRmApproval ? 'ON' : 'OFF'}
+            </button>
+            <button
+              type="button"
+              disabled={savingSettings}
+              onClick={() => handleSaveSettings({ requireVpApproval: !pcSettings.requireVpApproval })}
+              className={`px-2.5 py-1 rounded-lg text-[11px] font-extrabold border transition-all whitespace-nowrap shrink-0 cursor-pointer hover:opacity-90 ${
+                pcSettings.requireVpApproval
+                  ? 'bg-indigo-600 text-white border-indigo-600'
+                  : 'bg-slate-100 text-slate-500 border-slate-200'
+              }`}
+              title="Click to toggle Departmental VP approval for Company Enhancement requests"
+            >
+              2. Dept. VP: {pcSettings.requireVpApproval ? 'ON' : 'OFF'}
+            </button>
+            <span className="px-2 py-1 rounded-lg bg-slate-50 border border-slate-200 text-[10.5px] font-bold text-slate-600 whitespace-nowrap shrink-0">
+              Flow:{' '}
+              {pcSettings.requireRmApproval && pcSettings.requireVpApproval
+                ? 'RM → Dept. VP → Accounts'
+                : pcSettings.requireRmApproval
+                  ? 'RM → Accounts'
+                  : pcSettings.requireVpApproval
+                    ? 'Dept. VP → Accounts'
+                    : 'Direct to Accounts'}
+            </span>
+          </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="flex items-center gap-1.5 bg-slate-50 border border-slate-200 rounded-xl px-2.5 py-1">
-            <label className="text-[11px] font-extrabold text-slate-500 whitespace-nowrap">Daily Penalty (%):</label>
-            <input
-              type="number"
-              min="0"
-              max="100"
-              step="0.5"
+          <div className="h-5 w-px bg-slate-200 shrink-0" />
+
+          <div className="flex flex-nowrap items-center gap-1.5 shrink-0">
+            <div className="flex flex-nowrap items-center gap-1.5 bg-slate-50 border border-slate-200 rounded-lg px-2 py-0.5 shrink-0">
+              <label className="text-[11px] font-extrabold text-slate-500 whitespace-nowrap">Daily Penalty (%):</label>
+              <input
+                type="number"
+                min="0"
+                max="100"
+                step="0.5"
+                disabled={savingSettings}
+                value={pcSettings.penaltyRatePercent}
+                onChange={(e) => setPcSettings((prev) => ({ ...prev, penaltyRatePercent: e.target.value }))}
+                className="w-12 px-1.5 py-0.5 bg-white border border-slate-200 rounded-md text-xs font-extrabold text-rose-600 text-right focus:outline-none focus:border-indigo-500 disabled:bg-slate-100 disabled:text-slate-500"
+              />
+            </div>
+            <div className="flex flex-nowrap items-center gap-1.5 bg-slate-50 border border-slate-200 rounded-lg px-2 py-0.5 shrink-0">
+              <label className="text-[11px] font-extrabold text-slate-500 whitespace-nowrap">Concession (Days):</label>
+              <input
+                type="number"
+                min="0"
+                max="60"
+                step="1"
+                disabled={savingSettings}
+                value={pcSettings.gracePeriodDays}
+                onChange={(e) => setPcSettings((prev) => ({ ...prev, gracePeriodDays: e.target.value }))}
+                className="w-11 px-1.5 py-0.5 bg-white border border-slate-200 rounded-md text-xs font-extrabold text-indigo-700 text-right focus:outline-none focus:border-indigo-500 disabled:bg-slate-100 disabled:text-slate-500"
+              />
+            </div>
+            <button
+              type="button"
               disabled={savingSettings}
-              value={pcSettings.penaltyRatePercent}
-              onChange={(e) => setPcSettings((prev) => ({ ...prev, penaltyRatePercent: e.target.value }))}
-              className="w-16 px-2 py-1 bg-white border border-slate-200 rounded-lg text-xs font-extrabold text-rose-600 text-right focus:outline-none focus:border-indigo-500 disabled:bg-slate-100 disabled:text-slate-500"
-            />
+              onClick={() => handleSaveSettings()}
+              className="px-3 py-1 bg-teal-600 hover:bg-teal-700 disabled:opacity-60 text-white rounded-lg text-[11px] font-extrabold cursor-pointer whitespace-nowrap shrink-0 transition-colors"
+            >
+              {savingSettings ? 'Saving…' : 'Save Rules'}
+            </button>
           </div>
-          <div className="flex items-center gap-1.5 bg-slate-50 border border-slate-200 rounded-xl px-2.5 py-1">
-            <label className="text-[11px] font-extrabold text-slate-500 whitespace-nowrap">Concession (Days):</label>
-            <input
-              type="number"
-              min="0"
-              max="60"
-              step="1"
-              disabled={savingSettings}
-              value={pcSettings.gracePeriodDays}
-              onChange={(e) => setPcSettings((prev) => ({ ...prev, gracePeriodDays: e.target.value }))}
-              className="w-14 px-2 py-1 bg-white border border-slate-200 rounded-lg text-xs font-extrabold text-indigo-700 text-right focus:outline-none focus:border-indigo-500 disabled:bg-slate-100 disabled:text-slate-500"
-            />
-          </div>
-          <button
-            type="button"
-            disabled={savingSettings}
-            onClick={() => handleSaveSettings()}
-            className="px-3 py-1.5 bg-teal-600 hover:bg-teal-700 disabled:opacity-60 text-white rounded-xl text-xs font-extrabold cursor-pointer whitespace-nowrap transition-colors"
-          >
-            {savingSettings ? 'Saving…' : 'Save Rules'}
-          </button>
         </div>
       </div>
       )}

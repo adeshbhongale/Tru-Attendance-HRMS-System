@@ -324,6 +324,7 @@ const expenseClaimSchema = new mongoose.Schema(
 );
 
 expenseClaimSchema.index({ companyId: 1, status: 1 });
+expenseClaimSchema.index({ companyId: 1, status: 1, submittedAt: -1, createdAt: -1 });
 expenseClaimSchema.index({ companyId: 1, approvalStatus: 1, paymentStatus: 1 });
 expenseClaimSchema.index({ submittedBy: 1, createdAt: -1 });
 expenseClaimSchema.index({ 'managerApproval.approver': 1, status: 1 });

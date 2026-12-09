@@ -426,12 +426,22 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
     closeDecision();
     if (res.data) setClaim(res.data);
     const sentToFinanceHead = approved && res.data?.status === "APPROVAL_PENDING" && res.data?.financeApproval?.status === "PENDING";
+    const awaitingOtherVps = approved && res.data?.status === "APPROVAL_PENDING" && !sentToFinanceHead;
+    const remainingVpNames = awaitingOtherVps && Array.isArray(res.data?.managerApproval?.approvers)
+      ? res.data.managerApproval.approvers
+          .filter((s) => String(s?.status || "PENDING").toUpperCase() !== "APPROVED")
+          .map((s) => s?.approver?.name || s?.approverName)
+          .filter(Boolean)
+          .join(", ")
+      : "";
     Alert.alert(
       approved ? "Approved" : "Rejected",
       approved
         ? (sentToFinanceHead
           ? `Claim approved and sent to ${res.data.financeApproval.approverName || "the CFO / Finance Head"} for 2nd approval.`
-          : "Claim approved and sent to Accounts.")
+          : awaitingOtherVps
+            ? `Claim approved by you.${remainingVpNames ? ` Awaiting approval from ${remainingVpNames}.` : " Awaiting remaining approver(s)."}`
+            : "Claim approved and sent to Accounts.")
         : "Claim rejected."
     );
     load(false);
@@ -1308,11 +1318,17 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
   const financeStatusUpper = String(financeApproval.status || "").toUpperCase();
 
   // 2nd approval (CFO / Finance Head) for configured claims
-  const requiresSecondApproval = Boolean(
-    (!effectiveClaimantManagement && isCfoApplicableByRule) ||
+  const hasFinanceRecord = Boolean(
     (financeStatusUpper && financeStatusUpper !== "NOT_REQUIRED") ||
     financeApproval.approver ||
     financeApproval.approverName
+  );
+  const cfoSkippedAfterStep1 =
+    !hasFinanceRecord &&
+    ["SUBMITTED", "ACCOUNTS_APPROVED", "APPROVED", "PAID", "DISBURSED", "SETTLED"].includes(statusUpper);
+  const requiresSecondApproval = Boolean(
+    hasFinanceRecord ||
+    (!effectiveClaimantManagement && !cfoSkippedAfterStep1 && isCfoApplicableByRule)
   );
 
   const isMgrExplicitlyNotRequired =
@@ -1360,7 +1376,7 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
     APPROVED: { label: "Approved", shortLabel: "Approved", color: "#059669", bg: "#d1fae5", border: "#a7f3d0" },
     REJECTED: { label: "Rejected", shortLabel: "Rejected", color: "#dc2626", bg: "#fee2e2", border: "#fecaca" },
   }[effectiveApprovalStatus] || { label: "Pending", shortLabel: "Pending", color: "#d97706", bg: "#fef3c7", border: "#fde68a" };
-  const canApprove = Boolean(claim.permissions?.canApprove);
+  const canApprove = Boolean(claim.permissions?.canApprove) && !isOwner;
 
   const showFinanceCard = Boolean(requiresSecondApproval && statusUpper !== "DRAFT");
   const isFinanceStage = statusUpper === "APPROVAL_PENDING" && financeStatusUpper === "PENDING";

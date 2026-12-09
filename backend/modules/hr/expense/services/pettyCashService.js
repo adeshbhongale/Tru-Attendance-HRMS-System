@@ -953,11 +953,15 @@ async function decideEnhancementApproval({ companyId, requestId, approverUser, a
   const isAssigned = isMultiVp
     ? Boolean(myPendingVpSlot)
     : Boolean(stageObj.approver && String(stageObj.approver) === uidStr);
+  const requesterIdStr = String(existing.employeeId?._id || existing.employeeId || '');
+  if (requesterIdStr && requesterIdStr === uidStr) {
+    throw new PettyCashError(403, 'You cannot approve or reject your own enhancement request.');
+  }
+  if (myAlreadyDecidedVpSlot && !myPendingVpSlot) {
+    throw new PettyCashError(409, 'You have already decided this enhancement request.');
+  }
   const isAdminOverride = access.isSuperAdmin(approverUser) || access.isCompanyAdmin(approverUser);
   if (!isAssigned && !isAdminOverride) {
-    if (myAlreadyDecidedVpSlot) {
-      throw new PettyCashError(409, 'You have already decided this enhancement request.');
-    }
     throw new PettyCashError(
       403,
       stage === 'RM'

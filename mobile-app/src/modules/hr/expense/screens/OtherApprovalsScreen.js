@@ -310,12 +310,22 @@ const OtherApprovalsScreen = ({ navigation }) => {
     }
     closeDecision();
     const sentToFinanceHead = mode === "approve" && res.data?.status === "APPROVAL_PENDING" && res.data?.financeApproval?.status === "PENDING";
+    const awaitingOtherVps = mode === "approve" && res.data?.status === "APPROVAL_PENDING" && !sentToFinanceHead;
+    const remainingVpNames = awaitingOtherVps && Array.isArray(res.data?.managerApproval?.approvers)
+      ? res.data.managerApproval.approvers
+          .filter((s) => String(s?.status || "PENDING").toUpperCase() !== "APPROVED")
+          .map((s) => s?.approver?.name || s?.approverName)
+          .filter(Boolean)
+          .join(", ")
+      : "";
     Alert.alert(
       mode === "approve" ? "Approved" : "Rejected",
       mode === "approve"
         ? (sentToFinanceHead
           ? `${claim.claimNumber || "Claim"} approved and sent to ${res.data.financeApproval.approverName || "the CFO / Finance Head"} for 2nd approval.`
-          : `${claim.claimNumber || "Claim"} approved and sent to Accounts.`)
+          : awaitingOtherVps
+            ? `${claim.claimNumber || "Claim"} approved by you.${remainingVpNames ? ` Awaiting approval from ${remainingVpNames}.` : " Awaiting remaining approver(s)."}`
+            : `${claim.claimNumber || "Claim"} approved and sent to Accounts.`)
         : `${claim.claimNumber || "Claim"} rejected. The employee has been informed.`
     );
     load(tab, false);
@@ -1432,7 +1442,7 @@ const OtherApprovalsScreen = ({ navigation }) => {
     const empDeptOrDesig = [c.submittedBy?.designation, c.submittedBy?.department].filter(Boolean).join(" • ");
     const claimDate = fmtDate(c.claimDate || c.fromDate || c.submittedAt || c.createdAt);
     const busy = busyId === c._id;
-    const pending = c.status === "APPROVAL_PENDING" && c.permissions?.canApprove;
+    const pending = tab === "PENDING" && c.status === "APPROVAL_PENDING" && c.permissions?.canApprove;
 
     // Build complete entries list (including Lodging + Food when includeFood is active)
     const rawEntries = Array.isArray(c.entries) && c.entries.length > 0 ? c.entries : (c.employeeClaims?.[0]?.items || []);

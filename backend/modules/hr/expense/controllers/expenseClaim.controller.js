@@ -847,17 +847,31 @@ async function attachFinanceHeadPreview(claim) {
   if (!needsCfo) return claim;
   const fin = claim.financeApproval || {};
   if (fin.approver || fin.approverName) return claim;
+  const stUpper = String(claim.status || '').toUpperCase();
+  const finStUpper = String(fin.status || 'NOT_REQUIRED').toUpperCase();
+  // Once a claim has already moved past APPROVAL_PENDING without entering financeApproval
+  // (e.g. CFO already approved in Step 1 Cross-VP), do not attach a misleading "Pending" CFO preview.
+  if (stUpper !== 'APPROVAL_PENDING' && finStUpper === 'NOT_REQUIRED') return claim;
   if (!companyId) return claim;
   const head = headRec?.employee && !rules.ACTIVE_USER_EXCLUDED.includes(headRec.employee.status)
     ? headRec.employee
     : await finance.getFinanceHead(companyId).catch(() => null);
   if (head) {
-    claim.financeApproval = {
-      ...fin,
-      status: fin.status || 'NOT_REQUIRED',
-      approver: head,
-      approverName: head.name || '',
-    };
+    const headId = String(head._id);
+    const mgrSlots = Array.isArray(claim.managerApproval?.approvers) ? claim.managerApproval.approvers : [];
+    const allMgrIds = new Set([
+      String(claim.managerApproval?.approver?._id || claim.managerApproval?.approver || ''),
+      ...mgrSlots.map((s) => String(s?.approver?._id || s?.approver || '')),
+    ].filter(Boolean));
+    const headOnClaim = access.isCreator(claim, headId) || access.isOnClaim(claim, headId);
+    if (!headOnClaim && !allMgrIds.has(headId)) {
+      claim.financeApproval = {
+        ...fin,
+        status: fin.status || 'NOT_REQUIRED',
+        approver: head,
+        approverName: head.name || '',
+      };
+    }
   }
   return claim;
 }

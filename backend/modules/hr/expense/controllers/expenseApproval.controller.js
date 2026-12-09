@@ -291,13 +291,27 @@ exports.myApprovals = async (req, res) => {
     ]);
     const pettyCashPendingCount = pettyCashAdvPendingCount + pettyCashRetPendingCount + enhancedDeferPendingCount + enhancementApprovalPendingCount;
     const data = claims.map((c) => {
-      const needsSecond = Boolean(
-        finance.needsFinanceApproval(c, { financeHead: headRec }) ||
-        (c.financeApproval?.status && c.financeApproval.status !== 'NOT_REQUIRED') ||
-        c.financeApproval?.approver ||
-        c.financeApproval?.approverName
-      );
       const fin = c.financeApproval || {};
+      const hasActualFinance = Boolean(
+        (fin.status && fin.status !== 'NOT_REQUIRED') ||
+        fin.approver ||
+        fin.approverName
+      );
+      const headId = headRec?.employee?._id ? String(headRec.employee._id) : '';
+      const cSlots = Array.isArray(c.managerApproval?.approvers) ? c.managerApproval.approvers : [];
+      const allMgrIds = new Set([
+        String(c.managerApproval?.approver?._id || c.managerApproval?.approver || ''),
+        ...cSlots.map((s) => String(s?.approver?._id || s?.approver || '')),
+      ].filter(Boolean));
+      const cfoSkippedByDedupe = Boolean(
+        !hasActualFinance &&
+        headId &&
+        (access.isCreator(c, headId) || access.isOnClaim(c, headId) || allMgrIds.has(headId))
+      );
+      const needsSecond = Boolean(
+        hasActualFinance ||
+        (!cfoSkippedByDedupe && finance.needsFinanceApproval(c, { financeHead: headRec }))
+      );
       const enrichedFin = needsSecond && !fin.approver && !fin.approverName && headRec?.employee
         ? { ...fin, status: fin.status || 'NOT_REQUIRED', approver: headRec.employee, approverName: headRec.employee.name || '' }
         : fin;
@@ -463,15 +477,22 @@ async function loadForDecision(req, res) {
   if (!mongoose.Types.ObjectId.isValid(req.params.id)) { fail(res, 404, 'Claim not found'); return null; }
   const claim = await ExpenseClaim.findById(req.params.id);
   if (!claim || !access.canViewClaim(req, claim)) { fail(res, 404, 'Claim not found'); return null; }
+  const uid = access.userId(req);
   const perms = access.claimPermissions(req, claim);
   if (!perms.canApprove) {
-    if (!access.isCurrentStageApprover(claim, access.userId(req)) && !access.isCompanyAdmin(req.user)) {
+    if (!perms.awaitingApproval) {
+      fail(res, 409, 'This claim is no longer waiting for approval.');
+    } else if (access.isCreator(claim, uid) || access.isOnClaim(claim, uid)) {
+      fail(res, 403, 'You cannot approve a claim you are part of.');
+    } else if (!access.isFinanceStage(claim) && access.isDecidedManagerApprover(claim, uid)) {
+      fail(res, 409, 'You have already approved this claim. Awaiting approval from remaining approver(s).');
+    } else if (!access.isCurrentStageApprover(claim, uid) && !access.isCompanyAdmin(req.user)) {
       fail(res, 403, access.isFinanceStage(claim)
         ? 'This claim is waiting for the CFO / Finance Head approval.'
         : 'Only the approver selected on this claim can decide it.');
+    } else {
+      fail(res, 403, 'You cannot approve a claim you are part of.');
     }
-    else if (!perms.awaitingApproval) fail(res, 409, 'This claim is no longer waiting for approval.');
-    else fail(res, 403, 'You cannot approve a claim you are part of.');
     return null;
   }
   return claim;
@@ -508,6 +529,9 @@ exports.approveClaim = async (req, res) => {
     const uidStr = String(req.user._id);
     const myPendingSlot = isMultiVp
       ? maSlots.find((s) => String(s?.approver?._id || s?.approver || '') === uidStr && String(s?.status || 'PENDING').toUpperCase() === 'PENDING')
+      : null;
+    const myAlreadyDecidedSlot = isMultiVp
+      ? maSlots.find((s) => String(s?.approver?._id || s?.approver || '') === uidStr && String(s?.status || 'PENDING').toUpperCase() !== 'PENDING')
       : null;
 
     // 1st approval of a Full Payment / Stock Purchase claim: forward to the company's
@@ -581,6 +605,8 @@ exports.approveClaim = async (req, res) => {
           });
           return res.json({ success: true, data: withPermissions(req, currentClaim) });
         }
+      } else if (myAlreadyDecidedSlot) {
+        return fail(res, 409, 'You have already approved this claim. Awaiting approval from remaining approver(s).');
       } else if (!access.isCompanyAdmin(req.user)) {
         return fail(res, 409, 'You have already approved this claim or are not assigned.');
       }
@@ -867,6 +893,12 @@ exports.rejectApproval = async (req, res) => {
     const myPendingSlot = isMultiVp
       ? maSlots.find((s) => String(s?.approver?._id || s?.approver || '') === uidStr && String(s?.status || 'PENDING').toUpperCase() === 'PENDING')
       : null;
+    const myAlreadyDecidedSlot = isMultiVp
+      ? maSlots.find((s) => String(s?.approver?._id || s?.approver || '') === uidStr && String(s?.status || 'PENDING').toUpperCase() !== 'PENDING')
+      : null;
+    if (isMultiVp && !myPendingSlot && myAlreadyDecidedSlot) {
+      return fail(res, 409, 'You have already decided this claim. Awaiting decision from remaining approver(s).');
+    }
 
     const set = {
       status: 'REJECTED',

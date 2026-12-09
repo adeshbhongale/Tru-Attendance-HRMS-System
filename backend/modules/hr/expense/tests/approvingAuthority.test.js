@@ -162,6 +162,11 @@ const ids = {
   rm: id(),
   salesEmp: id(),
   opsEmp: id(),
+  vpAditya: id(),
+  vpPreetam: id(),
+  ceoMinal: id(),
+  vpNikhil: id(),
+  realCompanyAdmin: id(),
 };
 
 const U = {
@@ -174,6 +179,12 @@ const U = {
   rm: { _id: ids.rm, name: 'Ramesh RM', role: 'manager', designation: 'Sales Manager', department: 'Sales', companyId },
   salesEmp: { _id: ids.salesEmp, name: 'Esha Sales', role: 'employee', designation: 'Sales Engineer', department: 'Sales', reportsTo: ids.rm, companyId },
   opsEmp: { _id: ids.opsEmp, name: 'Omkar Ops', role: 'employee', designation: 'Ops Engineer', department: 'Operations', reportsTo: ids.rm, companyId },
+  // Production-realistic VP/CEO users stored with role: 'admin' + roleCode + roleLevel
+  vpAditya: { _id: ids.vpAditya, name: 'Aditya Kashyap', role: 'admin', roleCode: 'TCSS3A', roleLevel: 3, designation: 'management', department: 'Software & Systems', companyId },
+  vpPreetam: { _id: ids.vpPreetam, name: 'Preetam Dige', role: 'admin', roleCode: 'TCAC3A', roleLevel: 3, designation: 'management', department: 'Accounts & Purchase Department', companyId },
+  ceoMinal: { _id: ids.ceoMinal, name: 'Minal patil', role: 'admin', roleCode: 'TCDR2A', roleLevel: 2, designation: 'management', department: 'director', companyId },
+  vpNikhil: { _id: ids.vpNikhil, name: 'Nikhil Doshi', role: 'admin', roleCode: 'TCPA3A', roleLevel: 3, designation: 'management', department: 'Purchase & Audits', companyId },
+  realCompanyAdmin: { _id: ids.realCompanyAdmin, name: 'Trucode Admin', role: 'company_admin', roleCode: 'TCCA1', roleLevel: null, designation: 'Company Admin', department: 'Management', companyId },
 };
 
 let replSet;
@@ -595,4 +606,133 @@ it('E2E 9. Double-claim prevention: concurrent taps with requestId OR identical 
     'trip.customerName': 'DoubleCheck Ltd',
   });
   assert.equal(totalCreated, 1, 'Strictly ONE claim must exist in the database');
+});
+
+it('E2E 10. Production VP Cross-VP flow (role="admin" VPs): NO self-approval, NO 2nd-click override by 1st VP, strict 2nd VP approval', async () => {
+  const access = require('../services/expenseAccess');
+
+  // Verify VPs/CEO with role:"admin" + roleLevel/roleCode are NOT treated as Company Admin
+  assert.equal(access.isCompanyAdmin(U.vpAditya), false, 'VP Aditya (role:admin, TCSS3A) must NOT be Company Admin');
+  assert.equal(access.isCompanyAdmin(U.vpPreetam), false, 'VP Preetam (role:admin, TCAC3A) must NOT be Company Admin');
+  assert.equal(access.isCompanyAdmin(U.ceoMinal), false, 'CEO Minal (role:admin, TCDR2A) must NOT be Company Admin');
+  assert.equal(access.isCompanyAdmin(U.vpNikhil), false, 'VP Nikhil (role:admin, TCPA3A) must NOT be Company Admin');
+  assert.equal(access.isCompanyAdmin(U.realCompanyAdmin), true, 'Real Company Admin (TCCA1) MUST be Company Admin');
+
+  // Configure production-matching Cross-VP mappings and Preetam as CFO
+  await CompanyExecutiveConfig.updateOne(
+    { companyId },
+    {
+      $set: {
+        ceo: ids.ceoMinal,
+        cfo: ids.vpPreetam,
+        defaultVp: ids.vpAditya,
+        crossVpApprovals: [
+          { vp: ids.vpAditya, approverVps: [ids.vpPreetam, ids.ceoMinal] },
+          { vp: ids.vpNikhil, approverVps: [ids.vpAditya, ids.ceoMinal] },
+        ],
+      },
+    }
+  );
+  await ExpenseFinanceHead.updateOne(
+    { companyId },
+    { $set: { employee: ids.vpPreetam, employeeName: 'Preetam Dige' } }
+  );
+
+  try {
+    // 10a. Aditya submits Combine Full Payment (FOOD + OTHER) -> must route to [Preetam, Minal]
+    const cAditya = await createClaim('vpAditya', {
+      expenseType: 'FOOD',
+      requestedAmount: 2285,
+      entries: [
+        { expenseType: 'FOOD', requestedAmount: 1585, remark: 'Meals', receipts: [receipt('f1.jpg')] },
+        { expenseType: 'OTHER', otherSubType: 'NORMAL', requestedAmount: 700, remark: 'Fuel', receipts: [receipt('o1.jpg')] },
+      ],
+      fullPayment: { requested: true, reason: 'Client visit combined' },
+    });
+
+    let db = await load(cAditya._id);
+    assert.equal(db.status, 'APPROVAL_PENDING');
+    assert.equal(db.managerApproval.approvers.length, 2);
+    assert.deepEqual(
+      db.managerApproval.approvers.map((s) => String(s.approver)),
+      [String(ids.vpPreetam), String(ids.ceoMinal)]
+    );
+
+    // 10b. Aditya opens own claim -> MUST NOT see canApprove, and POST /approve MUST fail with 403
+    const selfView = await request(app).get(`/api/expense/claims/${cAditya._id}`).set(as('vpAditya'));
+    assert.equal(selfView.status, 200);
+    assert.equal(selfView.body.data.permissions.canApprove, false, 'VP Aditya MUST NOT have canApprove on own claim');
+    const selfApprove = await approve('vpAditya', cAditya._id, 'Self approve attempt');
+    assert.equal(selfApprove.status, 403, 'VP Aditya MUST be blocked from approving own claim');
+
+    // 10c. Preetam approves 1st -> Slot 1 APPROVED, Slot 2 (Minal) STILL PENDING, status STILL APPROVAL_PENDING
+    const p1 = await approve('vpPreetam', cAditya._id, 'Okay');
+    assert.equal(p1.status, 200);
+    assert.equal(p1.body.data.status, 'APPROVAL_PENDING');
+    assert.equal(p1.body.data.permissions.canApprove, false, 'Preetam MUST NOT have canApprove after approving his own slot');
+
+    // Verify Preetam viewing claim detail also has canApprove === false
+    const preetamView = await request(app).get(`/api/expense/claims/${cAditya._id}`).set(as('vpPreetam'));
+    assert.equal(preetamView.status, 200);
+    assert.equal(preetamView.body.data.permissions.canApprove, false, 'Preetam detail view MUST have canApprove === false after 1st approval');
+
+    // 10d. Preetam tries to approve a 2nd time -> MUST return 409 and MUST NOT override Minal!
+    const p2 = await approve('vpPreetam', cAditya._id, 'Okay again');
+    assert.equal(p2.status, 409, 'Preetam MUST be rejected with 409 on 2nd approval attempt');
+    db = await load(cAditya._id);
+    assert.equal(db.status, 'APPROVAL_PENDING', 'Claim must remain APPROVAL_PENDING waiting for Minal');
+    assert.equal(db.managerApproval.approvers[0].status, 'APPROVED');
+    assert.equal(db.managerApproval.approvers[1].status, 'PENDING', 'Minal slot must remain PENDING');
+
+    // 10e. Minal views claim -> canApprove === true; Minal approves 2nd -> moves to SUBMITTED (Preetam is CFO & already approved)
+    const minalView = await request(app).get(`/api/expense/claims/${cAditya._id}`).set(as('ceoMinal'));
+    assert.equal(minalView.status, 200);
+    assert.equal(minalView.body.data.permissions.canApprove, true, 'Minal MUST have canApprove === true');
+    const m1 = await approve('ceoMinal', cAditya._id, 'Approved by CEO');
+    assert.equal(m1.status, 200);
+
+    db = await load(cAditya._id);
+    assert.equal(db.status, 'SUBMITTED', 'Claim moves to Accounts only after BOTH Preetam and Minal approve');
+    assert.equal(String(db.managerApproval.approvers[0].decidedBy), String(ids.vpPreetam));
+    assert.equal(String(db.managerApproval.approvers[1].decidedBy), String(ids.ceoMinal));
+    assert.equal(db.financeApproval.status, 'NOT_REQUIRED');
+
+    // Verify GET /claims/:id does NOT attach a fake pending CFO preview once at Accounts
+    const finalView = await request(app).get(`/api/expense/claims/${cAditya._id}`).set(as('vpAditya'));
+    assert.equal(finalView.status, 200);
+    assert.equal(finalView.body.data.financeApproval.approver, null, 'Skipped CFO must not be injected as fake pending preview');
+
+    // 10f. Nikhil (Cross-VPs = [Aditya, Minal], neither is CFO Preetam) -> Aditya + Minal -> then Preetam CFO -> Accounts
+    const cNikhil = await createClaim('vpNikhil', {
+      expenseType: 'FOOD',
+      requestedAmount: 2100,
+      entries: [
+        { expenseType: 'FOOD', requestedAmount: 1500, remark: 'Lunch', receipts: [receipt('nf1.jpg')] },
+        { expenseType: 'OTHER', otherSubType: 'NORMAL', requestedAmount: 600, remark: 'Tools', receipts: [receipt('no1.jpg')] },
+      ],
+      fullPayment: { requested: true, reason: 'Audit visit' },
+    });
+    assert.equal((await approve('vpNikhil', cNikhil._id, 'Self try')).status, 403);
+    assert.equal((await approve('vpAditya', cNikhil._id, 'Aditya ok')).status, 200);
+    assert.equal((await approve('vpAditya', cNikhil._id, 'Aditya duplicate try')).status, 409);
+    assert.equal((await approve('ceoMinal', cNikhil._id, 'Minal ok')).status, 200);
+    let dbNikhil = await load(cNikhil._id);
+    assert.equal(dbNikhil.status, 'APPROVAL_PENDING', 'After both non-CFO Cross-VPs approve, must route to CFO');
+    assert.equal(dbNikhil.financeApproval.status, 'PENDING');
+    assert.equal(String(dbNikhil.financeApproval.approver), String(ids.vpPreetam));
+    assert.equal((await approve('vpPreetam', cNikhil._id, 'CFO ok')).status, 200);
+    dbNikhil = await load(cNikhil._id);
+    assert.equal(dbNikhil.status, 'SUBMITTED', 'Moves to Accounts after CFO approval');
+    assert.equal(dbNikhil.financeApproval.status, 'APPROVED');
+  } finally {
+    // Restore original executive config for clean state
+    await CompanyExecutiveConfig.updateOne(
+      { companyId },
+      { $set: { ceo: ids.ceo, cfo: ids.cfo, defaultVp: ids.defaultVp, crossVpApprovals: [] } }
+    );
+    await ExpenseFinanceHead.updateOne(
+      { companyId },
+      { $set: { employee: ids.cfo, employeeName: 'Chitra CFO' } }
+    );
+  }
 });

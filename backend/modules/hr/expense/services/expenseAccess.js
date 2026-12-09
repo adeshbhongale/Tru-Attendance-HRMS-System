@@ -19,8 +19,8 @@ function isRole(user, targets) {
 
 const SUPER_ADMIN_ROLES = ['superadmin', 'super_admin', 'tcsa1'];
 const COMPANY_ADMIN_ROLES = [
-  'admin', 'company_admin', 'companyadmin', 'tcca1',
-  'dept:management_admin', 'management_admin', 'director', 'ceo'
+  'company_admin', 'companyadmin', 'tcca1',
+  'dept:management_admin', 'management_admin'
 ];
 const HR_ROLES = ['hr', 'hr_admin', 'dept:hr_admin', 'tcsf2a', 'tcsfa'];
 const ACCOUNTS_ROLES = [
@@ -28,8 +28,27 @@ const ACCOUNTS_ROLES = [
   'dept:finance_admin', 'tcacc1', 'tcacc2', 'accountant'
 ];
 
+// Executive / hierarchy employees (VP, CEO, BOD, etc.) are stored with `role: "admin"`
+// alongside an employee `roleLevel` / structured `roleCode` (e.g. TCSS3A, TCAC3A, TCDR2A).
+// They must NEVER be treated as Company Admin (which grants Admin Override & self-approval).
+const isExecutiveOrHierarchyEmployee = (u) => {
+  if (!u) return false;
+  const rc = String(u.roleCode || '').trim().toUpperCase();
+  if (['TCCA1', 'TCSA1', 'COMPANY_ADMIN', 'COMPANYADMIN', 'SUPER_ADMIN', 'SUPERADMIN', 'APEXCA1'].includes(rc)) {
+    return false;
+  }
+  if (/^[A-Z]{2,5}[A-Z]{2}\d{1,2}[A-Z]$/i.test(rc)) return true;
+  if (Number.isFinite(Number(u.roleLevel)) && Number(u.roleLevel) >= 1) return true;
+  if (u.levelRef) return true;
+  if (isManagementUser(u)) return true;
+  const desig = norm(u.designation);
+  if (desig === 'management' || /\b(director|bod|board of directors)\b/i.test(desig)) return true;
+  return false;
+};
+
 const isSuperAdmin = (u) => !!u && (u.scope === 'GLOBAL' || isRole(u, SUPER_ADMIN_ROLES));
 const isCompanyAdmin = (u) => isSuperAdmin(u) || isRole(u, COMPANY_ADMIN_ROLES) ||
+  (norm(u?.role) === 'admin' && !isExecutiveOrHierarchyEmployee(u)) ||
   (norm(u?.role) === 'department_admin' && ['management', ''].includes(norm(u?.departmentAdminType || u?.adminType)));
 const isHR = (u) => isCompanyAdmin(u) || isRole(u, HR_ROLES) ||
   (norm(u?.role) === 'department_admin' && ['hr'].includes(norm(u?.departmentAdminType || u?.adminType)));
@@ -131,6 +150,18 @@ const isPendingManagerApprover = (claim, uid) => {
   }
   const a = claim?.managerApproval?.approver;
   return !!a && String(a._id || a) === uidStr && String(claim?.managerApproval?.status || '').toUpperCase() === 'PENDING';
+};
+
+const isDecidedManagerApprover = (claim, uid) => {
+  if (!uid) return false;
+  const uidStr = String(uid);
+  const slots = claim?.managerApproval?.approvers;
+  if (Array.isArray(slots) && slots.length > 0) {
+    const mySlots = slots.filter((s) => s?.approver && String(s.approver._id || s.approver) === uidStr);
+    if (mySlots.length === 0) return false;
+    return mySlots.every((s) => String(s.status || 'PENDING').toUpperCase() !== 'PENDING');
+  }
+  return false;
 };
 
 // CFO / Finance Head assigned for the 2nd approval (Full Payment / Stock Purchase).
@@ -311,7 +342,10 @@ function claimPermissions(req, claim, options = {}) {
   const reachedAccounts = hasReachedAccounts(claim);
   // Accounts only acts once the claim has cleared the approval stage (Reporting Manager & CFO), OR admin override.
   const accountsStage = bs === 'PENDING' && ((reachedAccounts && !awaitingApproval) || superAdmin || companyAdmin);
-  const approverCanDecide = awaitingApproval && companyOk && (isCurrentStageApprover(claim, uid) || superAdmin || companyAdmin) && notSelf;
+  const alreadyDecidedMySlot = !isFinanceStage(claim) && isDecidedManagerApprover(claim, uid);
+  // Strict approval guard: creator / tagged employees can NEVER self-approve, and an assigned
+  // co-approver who already approved their slot can NEVER approve a 2nd time to override other VPs.
+  const approverCanDecide = awaitingApproval && companyOk && !involved && !alreadyDecidedMySlot && (isCurrentStageApprover(claim, uid) || superAdmin || companyAdmin);
   const hiddenForUser = !!claim.deletedByUser;
   const creatorCanModify = creator && !hiddenForUser && ['DRAFT', 'PENDING', 'REJECTED'].includes(bs)
     && !isLocked(claim) && !accountsApproved && !firstApprovalDone && !lockedAtAccountsDirectPay;
@@ -670,6 +704,7 @@ module.exports = {
   isCreator,
   isAssignedApprover,
   isPendingManagerApprover,
+  isDecidedManagerApprover,
   isFinanceApprover,
   isFinanceStage,
   isCurrentStageApprover,

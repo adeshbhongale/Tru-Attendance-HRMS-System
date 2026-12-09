@@ -372,9 +372,16 @@ const PendingApprovals = () => {
 
   const userRole = (user?.role || '').toLowerCase();
   const userRoleCode = (user?.roleCode || '').toUpperCase();
+  const userDesig = (user?.designation || '').trim().toLowerCase();
+  const isExecutiveHierarchyUser =
+    !['TCCA1', 'TCSA1', 'COMPANY_ADMIN', 'SUPER_ADMIN'].includes(userRoleCode) && (
+      /^[A-Z]{2,5}[A-Z]{2}\d{1,2}[A-Z]$/i.test(userRoleCode) ||
+      (Number.isFinite(Number(user?.roleLevel)) && Number(user?.roleLevel) >= 1) ||
+      userDesig === 'management'
+    );
 
   const isSuperAdmin = userRole === 'superadmin' || userRole === 'super_admin' || userRoleCode === 'TCSA1' || user?.scope === 'GLOBAL';
-  const isCompanyAdmin = userRole === 'company_admin' || userRole === 'companyadmin' || userRole === 'admin' || userRoleCode === 'TCCA1';
+  const isCompanyAdmin = userRole === 'company_admin' || userRole === 'companyadmin' || userRoleCode === 'TCCA1' || (userRole === 'admin' && !isExecutiveHierarchyUser);
   const isHRAdmin = userRole === 'hr' || userRole === 'hr_admin' || userRoleCode === 'TCSF2A' || userRoleCode === 'TCSFA' || userRoleCode === 'HR_ADMIN';
   const isStoreAdmin = userRole === 'store' || userRole === 'store_admin' || userRole === 'store_manager' || userRoleCode === 'TCST7A';
   const isAccountAdmin = userRole === 'accounts' || userRole === 'account_admin' || userRole === 'finance' || userRoleCode === 'TCACC1' || userRoleCode === 'TCACC2' || userRoleCode === 'ACCOUNT_ADMIN';

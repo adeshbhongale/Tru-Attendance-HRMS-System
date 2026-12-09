@@ -530,16 +530,19 @@ export default function ExpenseClaimDetailContent({ claim }) {
     combinedEntries.some((e) => isOtherCode(e?.expenseType) || isOtherSub(e?.otherSubType))
   );
 
+  const hasFinanceRecord = Boolean(
+    (fin.status && fin.status !== 'NOT_REQUIRED') ||
+    fin.approver ||
+    fin.approverName ||
+    fin.decidedAt ||
+    fin.remarks
+  );
+  const cfoSkippedAfterStep1 =
+    !hasFinanceRecord &&
+    ['SUBMITTED', 'ACCOUNTS_APPROVED', 'APPROVED', 'PAID', 'DISBURSED', 'SETTLED'].includes(statusUpper);
   const showFinanceCard =
     !isClaimantManagement &&
-    Boolean(
-      isCfoApplicableByRule ||
-      (fin.status && fin.status !== 'NOT_REQUIRED') ||
-      fin.approver ||
-      fin.approverName ||
-      fin.decidedAt ||
-      fin.remarks
-    );
+    Boolean(hasFinanceRecord || (!cfoSkippedAfterStep1 && isCfoApplicableByRule));
 
   const isMgrExplicitlyNotRequired =
     mgr.status === 'NOT_REQUIRED' &&

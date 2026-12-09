@@ -1971,7 +1971,7 @@ const ExpenseManagement = () => {
                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 text-[11px]">
                   {getPolicyConveyanceOptions(activePolicy).map((opt, oIdx) => (
                     <div key={`${opt.key || opt.label}_${oIdx}`} className="bg-black/25 p-2 rounded-lg text-center">
-                      <span className="text-indigo-300 block text-[9px] font-bold uppercase truncate" title={opt.label}>{opt.label}</span>
+                      <span className="text-indigo-300 block text-[9px] font-bold truncate" title={opt.label}>{opt.label}</span>
                       <span className="font-extrabold text-white text-xs">₹{opt.ratePerKm || 0}/km</span>
                       {Number(opt.maxKmPerDay) > 0 && (
                         <span className="block text-[9px] font-bold text-amber-300">{opt.maxKmPerDay} km/d</span>

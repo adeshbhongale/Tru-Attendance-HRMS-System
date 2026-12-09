@@ -27,6 +27,18 @@ const departmentalVpSchema = new mongoose.Schema({
   },
 }, { _id: false });
 
+const crossVpApprovalSchema = new mongoose.Schema({
+  vp: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'User',
+    required: true,
+  },
+  approverVps: [{
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'User',
+  }],
+}, { _id: false });
+
 const companyExecutiveConfigSchema = new mongoose.Schema({
   companyId: {
     type: mongoose.Schema.Types.ObjectId,
@@ -57,6 +69,10 @@ const companyExecutiveConfigSchema = new mongoose.Schema({
   },
   departmentalVps: {
     type: [departmentalVpSchema],
+    default: [],
+  },
+  crossVpApprovals: {
+    type: [crossVpApprovalSchema],
     default: [],
   },
   updatedBy: {

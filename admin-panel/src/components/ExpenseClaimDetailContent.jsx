@@ -1,5 +1,6 @@
 import { ChevronDown, ChevronRight, ExternalLink, FileText } from 'lucide-react';
 import { useState } from 'react';
+import { getViewableProofUrl, isPdfProof, openProofDocument, resolveProofUrl } from '../utils/proofUrl';
 
 const EXPENSE_TYPE_LABELS = {
   FOOD: 'Food / Daily Allowance',
@@ -54,12 +55,6 @@ const formatDateTime = (val) => {
     minute: '2-digit',
     hour12: true,
   });
-};
-
-const resolveProofUrl = (f) => {
-  if (!f) return '';
-  if (typeof f === 'string') return f;
-  return f.url || f.secure_url || f.fileUrl || f.path || f.uri || '';
 };
 
 const cleanExplanationText = (text) => {
@@ -120,22 +115,30 @@ function ProofGrid({ items, accent = 'slate' }) {
       {items.map((r, i) => {
         const url = resolveProofUrl(r);
         const name = (typeof r === 'object' && (r.name || r.fileName || r.originalName)) || `Attachment #${i + 1}`;
+        const isPdf = isPdfProof(r, name);
+        const viewHref = getViewableProofUrl(r, name);
         const sizeKb = typeof r === 'object' && r.size ? `${(Number(r.size) / 1024).toFixed(1)} KB` : '';
+        const handleOpenProof = (e) => openProofDocument(r, name, e);
         return (
           <a
             key={i}
-            href={url || '#'}
-            target={url ? '_blank' : undefined}
+            href={viewHref || '#'}
+            target={viewHref ? '_blank' : undefined}
             rel="noreferrer"
-            onClick={(e) => {
-              if (!url) e.preventDefault();
-            }}
+            onClick={handleOpenProof}
             className={`flex items-center justify-between gap-2 px-3 py-2 rounded-lg border transition-colors ${borderClass}`}
           >
             <div className="flex items-center gap-2 min-w-0">
-              <FileText className="w-4 h-4 text-indigo-600 shrink-0" />
+              <FileText className={`w-4 h-4 shrink-0 ${isPdf ? 'text-rose-600' : 'text-indigo-600'}`} />
               <div className="min-w-0">
-                <p className="text-xs font-semibold text-slate-800 truncate">{name}</p>
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <p className="text-xs font-semibold text-slate-800 truncate">{name}</p>
+                  {isPdf ? (
+                    <span className="px-1.5 py-0.5 rounded bg-rose-100 text-rose-700 text-[9px] font-extrabold shrink-0">
+                      PDF
+                    </span>
+                  ) : null}
+                </div>
                 {sizeKb ? <p className="text-[10px] text-slate-500">{sizeKb}</p> : null}
               </div>
             </div>
@@ -1651,6 +1654,67 @@ export default function ExpenseClaimDetailContent({ claim }) {
           {mgr.requestedAt ? <DetailRow label="Requested On" value={formatDateTime(mgr.requestedAt)} /> : null}
           {mgrDecidedAt ? <DetailRow label="Decided On" value={formatDateTime(mgrDecidedAt)} /> : null}
           {mgrRemarks ? <DetailRow label="Decision Remarks" value={mgrRemarks} valueClass="text-sm text-slate-900 font-semibold" /> : null}
+          {Array.isArray(mgr.approvers) && mgr.approvers.length > 0 && (() => {
+            const approvedCnt = mgr.approvers.filter((s) => String(s?.status || '').toUpperCase() === 'APPROVED').length;
+            return (
+              <div className="mt-2 pt-2.5 border-t border-slate-100 space-y-1.5">
+                <div className="flex items-center justify-between text-[11px] font-extrabold text-indigo-700">
+                  <span>
+                    {mgr.approvers.length > 1
+                      ? `Cross-VP Co-Approvals (All ${mgr.approvers.length} must approve)`
+                      : 'Cross-VP Approval'}
+                  </span>
+                  <span className="px-2 py-0.5 rounded-full bg-indigo-50 border border-indigo-200 text-[10px]">
+                    {approvedCnt}/{mgr.approvers.length} Approved
+                  </span>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  {mgr.approvers.map((slot, sIdx) => {
+                    const st = String(slot?.status || 'PENDING').toUpperCase();
+                    const slotUser = slot?.approver && typeof slot.approver === 'object' ? slot.approver : null;
+                    const slotName = slotUser?.name || slot?.approverName || 'Dept. VP';
+                    const slotCode = slotUser?.employeeIdCode ? ` (${slotUser.employeeIdCode})` : '';
+                    return (
+                      <div
+                        key={`vp_slot_${sIdx}`}
+                        className={`rounded-lg border px-2.5 py-2 text-xs ${
+                          st === 'APPROVED'
+                            ? 'bg-emerald-50/70 border-emerald-200'
+                            : st === 'REJECTED'
+                              ? 'bg-rose-50/70 border-rose-200'
+                              : 'bg-amber-50/60 border-amber-200'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-bold text-slate-900 truncate">
+                            {slotName}{slotCode}
+                            {slot?.isPrimary ? <span className="ml-1 text-[10px] font-semibold text-indigo-600">(Primary)</span> : null}
+                          </span>
+                          <span
+                            className={`px-1.5 py-0.5 rounded text-[10px] font-extrabold shrink-0 ${
+                              st === 'APPROVED'
+                                ? 'bg-emerald-100 text-emerald-800'
+                                : st === 'REJECTED'
+                                  ? 'bg-rose-100 text-rose-800'
+                                  : 'bg-amber-100 text-amber-800'
+                            }`}
+                          >
+                            {st}
+                          </span>
+                        </div>
+                        {slot?.decidedAt && (
+                          <div className="text-[10px] text-slate-500 mt-0.5">{formatDateTime(slot.decidedAt)}</div>
+                        )}
+                        {slot?.remarks && (
+                          <div className="text-[11px] text-slate-700 mt-1 break-words">Remark: {slot.remarks}</div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            );
+          })()}
         </div>
       )}
 

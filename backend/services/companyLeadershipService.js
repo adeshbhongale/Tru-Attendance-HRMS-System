@@ -39,6 +39,7 @@ async function getCompanyLeadership(companyId) {
       cfo: null,
       defaultVp: null,
       departmentalVps: [],
+      crossVpApprovals: [],
       updatedAt: null,
       updatedByName: '',
     };
@@ -50,6 +51,8 @@ async function getCompanyLeadership(companyId) {
     .populate('defaultVp', USER_SELECT)
     .populate('departmentalVps.vp', USER_SELECT)
     .populate('departmentalVps.departmentId', 'name prefix status')
+    .populate('crossVpApprovals.vp', USER_SELECT)
+    .populate('crossVpApprovals.approverVps', USER_SELECT)
     .lean();
 
   if (!doc) {
@@ -73,6 +76,7 @@ async function getCompanyLeadership(companyId) {
       cfo: legacyCfo,
       defaultVp: null,
       departmentalVps: [],
+      crossVpApprovals: [],
       updatedAt: null,
       updatedByName: '',
     };
@@ -91,6 +95,22 @@ async function getCompanyLeadership(companyId) {
     })
     .filter((entry) => entry.departmentName && entry.vp);
 
+  const crossVpApprovals = (Array.isArray(doc.crossVpApprovals) ? doc.crossVpApprovals : [])
+    .map((entry) => {
+      const vpUser = validEmp(entry.vp);
+      if (!vpUser) return null;
+      const seen = new Set([String(vpUser._id)]);
+      const approverVps = (Array.isArray(entry.approverVps) ? entry.approverVps : [])
+        .map((u) => validEmp(u))
+        .filter((u) => {
+          if (!u || seen.has(String(u._id))) return false;
+          seen.add(String(u._id));
+          return true;
+        });
+      return approverVps.length > 0 ? { vp: vpUser, approverVps } : null;
+    })
+    .filter(Boolean);
+
   return {
     configured: true,
     companyId: cid,
@@ -98,6 +118,7 @@ async function getCompanyLeadership(companyId) {
     cfo: validEmp(doc.cfo),
     defaultVp: validEmp(doc.defaultVp),
     departmentalVps,
+    crossVpApprovals,
     updatedAt: doc.updatedAt || null,
     updatedByName: doc.updatedByName || '',
   };
@@ -127,12 +148,25 @@ async function getDepartmentalVp(companyId, departmentNameOrId = '') {
   return leadership.defaultVp || null;
 }
 
+function getCrossApproversForVp(leadership, vpUserOrId) {
+  const vpId = vpUserOrId && typeof vpUserOrId === 'object' ? String(vpUserOrId._id || vpUserOrId.id || '') : String(vpUserOrId || '');
+  if (!vpId || !leadership || !Array.isArray(leadership.crossVpApprovals)) return [];
+  const entry = leadership.crossVpApprovals.find((row) => row?.vp && String(row.vp._id) === vpId);
+  return Array.isArray(entry?.approverVps) ? entry.approverVps : [];
+}
+
 async function getAllCompanyVps(companyId) {
   const leadership = await getCompanyLeadership(companyId);
   const byId = new Map();
   if (leadership.defaultVp?._id) byId.set(String(leadership.defaultVp._id), leadership.defaultVp);
   (leadership.departmentalVps || []).forEach((d) => {
     if (d.vp?._id) byId.set(String(d.vp._id), d.vp);
+  });
+  (leadership.crossVpApprovals || []).forEach((row) => {
+    if (row.vp?._id) byId.set(String(row.vp._id), row.vp);
+    (row.approverVps || []).forEach((u) => {
+      if (u?._id) byId.set(String(u._id), u);
+    });
   });
   return Array.from(byId.values());
 }
@@ -226,6 +260,7 @@ module.exports = {
   getCompanyCeo,
   getCompanyCfo,
   getDepartmentalVp,
+  getCrossApproversForVp,
   getAllCompanyVps,
   getAllLeadershipUserIds,
   isConfiguredCeo,

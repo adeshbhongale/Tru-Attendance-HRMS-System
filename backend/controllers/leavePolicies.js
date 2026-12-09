@@ -44,7 +44,24 @@ exports.getPolicies = async (req, res, next) => {
 // @access  Private/Admin
 exports.createPolicy = async (req, res, next) => {
   try {
-    const { leaveTypeRef, periodType, carryForward, maxCarryForward, prorateNewJoiner, name, allowedDays, maxAdvanceDays } = req.body;
+    const {
+      leaveTypeRef,
+      periodType,
+      carryForward,
+      maxCarryForward,
+      prorateNewJoiner,
+      name,
+      allowedDays,
+      maxAdvanceDays,
+      sandwichRule,
+      minServiceMonths,
+      halfYearCaps,
+      cannotClubWith,
+      maxAnnualUsage,
+      encashmentMinYears,
+      isBirthdayLeave,
+      allowSameDay,
+    } = req.body;
 
     if (!leaveTypeRef) {
       return res.status(400).json({ success: false, message: 'leaveTypeRef is required' });
@@ -56,6 +73,19 @@ exports.createPolicy = async (req, res, next) => {
     const parsedMaxAdvance = (maxAdvanceDays !== undefined && maxAdvanceDays !== null && maxAdvanceDays !== '')
       ? Math.max(0, Number(maxAdvanceDays) || 0)
       : undefined;
+    const cleanCannotClub = Array.isArray(cannotClubWith)
+      ? cannotClubWith.map((c) => String(c || '').trim().toUpperCase()).filter(Boolean)
+      : undefined;
+    const cleanHalfYearCaps = halfYearCaps && typeof halfYearCaps === 'object'
+      ? {
+        enabled: Boolean(halfYearCaps.enabled),
+        h1Max: Math.max(0, Number(halfYearCaps.h1Max) || 0),
+        h2Max: Math.max(0, Number(halfYearCaps.h2Max) || 0),
+      }
+      : undefined;
+    const cleanMaxAnnualUsage = maxAnnualUsage !== undefined
+      ? (maxAnnualUsage === null || maxAnnualUsage === '' || Number(maxAnnualUsage) <= 0 ? null : Math.max(1, Number(maxAnnualUsage)))
+      : undefined;
 
     let existing = await LeavePolicy.findOne({ companyId, leaveTypeRef });
     if (existing) {
@@ -66,6 +96,14 @@ exports.createPolicy = async (req, res, next) => {
       if (name !== undefined) existing.name = name;
       if (allowedDays !== undefined) existing.allowedDays = Array.isArray(allowedDays) ? allowedDays : [];
       if (parsedMaxAdvance !== undefined) existing.maxAdvanceDays = parsedMaxAdvance;
+      if (sandwichRule !== undefined) existing.sandwichRule = Boolean(sandwichRule);
+      if (minServiceMonths !== undefined) existing.minServiceMonths = Math.max(0, Number(minServiceMonths) || 0);
+      if (cleanHalfYearCaps !== undefined) existing.halfYearCaps = cleanHalfYearCaps;
+      if (cleanCannotClub !== undefined) existing.cannotClubWith = cleanCannotClub;
+      if (cleanMaxAnnualUsage !== undefined) existing.maxAnnualUsage = cleanMaxAnnualUsage;
+      if (encashmentMinYears !== undefined) existing.encashmentMinYears = Math.max(0, Number(encashmentMinYears) || 0);
+      if (isBirthdayLeave !== undefined) existing.isBirthdayLeave = Boolean(isBirthdayLeave);
+      if (allowSameDay !== undefined) existing.allowSameDay = Boolean(allowSameDay);
       await existing.save();
       if (allowedDays !== undefined || parsedMaxAdvance !== undefined) {
         await LeaveType.findByIdAndUpdate(leaveTypeRef, {
@@ -88,6 +126,14 @@ exports.createPolicy = async (req, res, next) => {
       carryForward: carryForward || false,
       maxCarryForward: maxCarryForward || 0,
       prorateNewJoiner: prorateNewJoiner !== undefined ? prorateNewJoiner : true,
+      sandwichRule: Boolean(sandwichRule),
+      minServiceMonths: Math.max(0, Number(minServiceMonths) || 0),
+      halfYearCaps: cleanHalfYearCaps || { enabled: false, h1Max: 0, h2Max: 0 },
+      cannotClubWith: cleanCannotClub || [],
+      maxAnnualUsage: cleanMaxAnnualUsage ?? null,
+      encashmentMinYears: Math.max(0, Number(encashmentMinYears) || 0),
+      isBirthdayLeave: Boolean(isBirthdayLeave),
+      allowSameDay: allowSameDay !== undefined ? Boolean(allowSameDay) : true,
       allowedDays: cleanAllowedDays,
       maxAdvanceDays: initialMaxAdvance,
     });
@@ -108,7 +154,24 @@ exports.createPolicy = async (req, res, next) => {
 exports.updatePolicy = async (req, res, next) => {
   try {
     const companyId = req.tenant?.companyId || req.companyId || null;
-    const { periodType, carryForward, maxCarryForward, prorateNewJoiner, name, status, allowedDays, maxAdvanceDays } = req.body;
+    const {
+      periodType,
+      carryForward,
+      maxCarryForward,
+      prorateNewJoiner,
+      name,
+      status,
+      allowedDays,
+      maxAdvanceDays,
+      sandwichRule,
+      minServiceMonths,
+      halfYearCaps,
+      cannotClubWith,
+      maxAnnualUsage,
+      encashmentMinYears,
+      isBirthdayLeave,
+      allowSameDay,
+    } = req.body;
 
     const policy = await LeavePolicy.findOne({ _id: req.params.id, ...(companyId ? { companyId } : {}) });
     if (!policy) return res.status(404).json({ success: false, message: 'Policy not found' });
@@ -120,6 +183,28 @@ exports.updatePolicy = async (req, res, next) => {
     if (name !== undefined) policy.name = name;
     if (status !== undefined) policy.status = status;
     if (allowedDays !== undefined) policy.allowedDays = Array.isArray(allowedDays) ? allowedDays : [];
+    if (sandwichRule !== undefined) policy.sandwichRule = Boolean(sandwichRule);
+    if (minServiceMonths !== undefined) policy.minServiceMonths = Math.max(0, Number(minServiceMonths) || 0);
+    if (halfYearCaps && typeof halfYearCaps === 'object') {
+      policy.halfYearCaps = {
+        enabled: Boolean(halfYearCaps.enabled),
+        h1Max: Math.max(0, Number(halfYearCaps.h1Max) || 0),
+        h2Max: Math.max(0, Number(halfYearCaps.h2Max) || 0),
+      };
+    }
+    if (cannotClubWith !== undefined) {
+      policy.cannotClubWith = Array.isArray(cannotClubWith)
+        ? cannotClubWith.map((c) => String(c || '').trim().toUpperCase()).filter(Boolean)
+        : [];
+    }
+    if (maxAnnualUsage !== undefined) {
+      policy.maxAnnualUsage = (maxAnnualUsage === null || maxAnnualUsage === '' || Number(maxAnnualUsage) <= 0)
+        ? null
+        : Math.max(1, Number(maxAnnualUsage));
+    }
+    if (encashmentMinYears !== undefined) policy.encashmentMinYears = Math.max(0, Number(encashmentMinYears) || 0);
+    if (isBirthdayLeave !== undefined) policy.isBirthdayLeave = Boolean(isBirthdayLeave);
+    if (allowSameDay !== undefined) policy.allowSameDay = Boolean(allowSameDay);
     const hasMaxAdvanceUpdate = maxAdvanceDays !== undefined && maxAdvanceDays !== null && maxAdvanceDays !== '';
     if (hasMaxAdvanceUpdate) {
       policy.maxAdvanceDays = Math.max(0, Number(maxAdvanceDays) || 0);
@@ -408,7 +493,7 @@ exports.getPolicyBalances = async (req, res, next) => {
 exports.getPolicyMeta = async (req, res, next) => {
   try {
     const companyId = req.tenant?.companyId || null;
-    const [levels, grades, departments, roles, employees] = await Promise.all([
+    const [levels, grades, departments, roles, employees, companySetting] = await Promise.all([
       require('../models/Level').find(companyId ? { companyId } : {}).select('_id name').lean(),
       require('../models/Grade').find(companyId ? { companyId } : {}).select('_id name').lean(),
       require('../models/Department').find(companyId ? { companyId } : {}).select('_id name').lean(),
@@ -431,7 +516,16 @@ exports.getPolicyMeta = async (req, res, next) => {
         .select('name designation department roleCode')
         .sort('name')
         .lean(),
+      companyId ? require('../models/CompanySetting').findOne({ companyId }).select('leaveYearCycle').lean() : Promise.resolve(null),
     ]);
+
+    const leaveYearCycle = companySetting?.leaveYearCycle === 'JAN_DEC' ? 'JAN_DEC' : 'APRIL_MARCH';
+    const activeYearWindow = periodService.getPeriodWindow(
+      leaveYearCycle === 'APRIL_MARCH' ? 'FISCAL_YEAR' : 'YEARLY',
+      new Date(),
+      leaveYearCycle
+    );
+    const activeHalfWindow = periodService.getPeriodWindow('HALF_YEARLY', new Date(), leaveYearCycle);
 
     res.status(200).json({
       success: true,
@@ -441,7 +535,44 @@ exports.getPolicyMeta = async (req, res, next) => {
         departments,
         roles: roles.map((r) => r._id),
         employees,
+        leaveYearCycle,
+        activeYearWindow,
+        activeHalfWindow,
       },
+    });
+  } catch (err) {
+    res.status(400).json({ success: false, message: err.message });
+  }
+};
+
+// @desc    Update company leave year cycle (APRIL_MARCH vs JAN_DEC)
+// @route   PUT /api/leave/admin/year-cycle
+// @access  Private/Admin
+exports.updateLeaveYearCycle = async (req, res) => {
+  try {
+    const companyId = req.tenant?.companyId || req.companyId || null;
+    if (!companyId) {
+      return res.status(400).json({ success: false, message: 'Company context is required' });
+    }
+    const cycle = String(req.body?.leaveYearCycle || '').trim().toUpperCase();
+    if (!['APRIL_MARCH', 'JAN_DEC'].includes(cycle)) {
+      return res.status(400).json({ success: false, message: 'leaveYearCycle must be APRIL_MARCH or JAN_DEC' });
+    }
+    const CompanySetting = require('../models/CompanySetting');
+    await CompanySetting.findOneAndUpdate(
+      { companyId },
+      { $set: { leaveYearCycle: cycle, updatedAt: new Date() }, $setOnInsert: { companyId } },
+      { upsert: true, new: true }
+    );
+    const activeYearWindow = periodService.getPeriodWindow(
+      cycle === 'APRIL_MARCH' ? 'FISCAL_YEAR' : 'YEARLY',
+      new Date(),
+      cycle
+    );
+    const activeHalfWindow = periodService.getPeriodWindow('HALF_YEARLY', new Date(), cycle);
+    res.status(200).json({
+      success: true,
+      data: { leaveYearCycle: cycle, activeYearWindow, activeHalfWindow },
     });
   } catch (err) {
     res.status(400).json({ success: false, message: err.message });

@@ -580,28 +580,14 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
   };
 
   const openEnhancedReturnModal = (credit) => {
-    const isDeferRejected = credit?.deadlineTrigger === "DEFER_REJECTED";
-    const exactAmt = isDeferRejected
-      ? excessAboveBase
-      : Number(credit?.outstandingAmount || 0);
-    if (isDeferRejected && exactAmt <= 0) {
-      notifyAlert(
-        "No Extra Above Base Limit",
-        `Your Petty Cash Balance (${fmtINR(currentBalance)}) is already at or below your Base Limit (${fmtINR(currentBaseLimit)}). There is no extra amount above Base Limit to return.`
-      );
-      return;
-    }
+    const exactAmt = Number(credit?.outstandingAmount || 0);
     setEditingReturnRequest(null);
     setRetEnhancedCredit(credit);
     setRetConfirmVisible(false);
     setRetRecipientType("COMPANY");
     setRetRecipientId("");
     setRetAmount(String(exactAmt || ""));
-    setRetRemarks(
-      isDeferRejected
-        ? `Returning exact extra amount above Base Limit (${fmtINR(exactAmt)}) after Defer rejection`
-        : `Returning complete Enhanced Petty Cash of ${fmtINR(exactAmt)}`
-    );
+    setRetRemarks(`Returning complete Enhanced Petty Cash of ${fmtINR(exactAmt)}`);
     setRetProofs([]);
     setRetModal(true);
   };
@@ -626,16 +612,11 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
       return;
     }
     if (retEnhancedCredit) {
-      const isDeferRejected = retEnhancedCredit.deadlineTrigger === "DEFER_REJECTED";
-      const requiredAmt = isDeferRejected
-        ? excessAboveBase
-        : Number(retEnhancedCredit.outstandingAmount || 0);
+      const requiredAmt = Number(retEnhancedCredit.outstandingAmount || 0);
       if (Math.round(amt * 100) !== Math.round(requiredAmt * 100)) {
         notifyAlert(
-          isDeferRejected ? "Exact Extra Amount Required" : "Complete Return Required",
-          isDeferRejected
-            ? `Defer was rejected. You must return the exact extra amount above your Base Limit (${fmtINR(requiredAmt)}).`
-            : `You must return the complete outstanding enhanced amount (${fmtINR(requiredAmt)}).`
+          "Complete Return Required",
+          `You must return the complete outstanding enhanced amount (${fmtINR(requiredAmt)}).`
         );
         return;
       }
@@ -806,23 +787,42 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
                 </View>
               </TouchableOpacity>
 
+              {(() => {
+                const enhCredits = enhancedData?.credits || [];
+                const activeEnhancedForReturn =
+                  enhCredits.find(
+                    (c) =>
+                      c.status === "RETURN_DUE" &&
+                      Number(c.outstandingAmount || 0) > 0
+                  ) ||
+                  enhCredits.find(
+                    (c) =>
+                      Number(c.outstandingAmount || 0) > 0 &&
+                      c.status !== "RETURNED" &&
+                      c.status !== "REVERSED" &&
+                      c.status !== "RETURN_REQUEST_PENDING_ACCOUNTS"
+                  ) ||
+                  null;
+                const canTriggerReturn = availableForReturn > 0 || Boolean(activeEnhancedForReturn);
+                return (
               <TouchableOpacity
                 style={[
                   styles.returnActionBtn,
-                  availableForReturn <= 0 && styles.returnActionBtnDisabled,
+                  !canTriggerReturn && styles.returnActionBtnDisabled,
                 ]}
                 onPress={() => {
-                  const dueDeferRejected = (enhancedData?.credits || []).find(
-                    (c) =>
-                      c.status === "RETURN_DUE"
-                      && c.deadlineTrigger === "DEFER_REJECTED"
-                      && Number(c.outstandingAmount || 0) > 0
+                  const dueEnhanced = enhCredits.find(
+                    (c) => c.status === "RETURN_DUE" && Number(c.outstandingAmount || 0) > 0
                   );
-                  if (dueDeferRejected) {
-                    openEnhancedReturnModal(dueDeferRejected);
+                  if (dueEnhanced) {
+                    openEnhancedReturnModal(dueEnhanced);
                     return;
                   }
                   if (currentBalance <= currentBaseLimit || availableForReturn <= 0) {
+                    if (activeEnhancedForReturn) {
+                      openEnhancedReturnModal(activeEnhancedForReturn);
+                      return;
+                    }
                     notifyAlert(
                       "No Excess Above Base Limit",
                       `You can only return excess petty cash when your Petty Cash Balance (${fmtINR(currentBalance)}) is greater than your Base Limit (${fmtINR(currentBaseLimit)}).`
@@ -844,25 +844,27 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
                 <View
                   style={[
                     styles.returnIconCircle,
-                    availableForReturn <= 0 && styles.returnIconCircleDisabled,
+                    !canTriggerReturn && styles.returnIconCircleDisabled,
                   ]}
                 >
                   <CornerUpLeft
                     size={15}
-                    color={availableForReturn > 0 ? "#b91c1c" : "#e0e7ff"}
+                    color={canTriggerReturn ? "#b91c1c" : "#e0e7ff"}
                   />
                 </View>
                 <View style={styles.actionTextCol}>
                   <Text
                     style={[
                       styles.returnActionBtnText,
-                      availableForReturn <= 0 && styles.returnActionBtnTextDisabled,
+                      !canTriggerReturn && styles.returnActionBtnTextDisabled,
                     ]}
                   >
                     Return Request
                   </Text>
                 </View>
               </TouchableOpacity>
+                );
+              })()}
             </View>
           </View>
         </View>
@@ -1013,23 +1015,16 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
                         Submitted to Accounts on {fmtDate(c.pendingAccountsSince)}. Daily penalty is paused during Accounts review.
                       </Text>
                     )}
-                    {canReturnNow && (() => {
-                      const isDeferRej = c.deadlineTrigger === "DEFER_REJECTED" && c.status === "RETURN_DUE";
-                      const btnAmt = isDeferRej ? excessAboveBase : c.outstandingAmount;
-                      if (isDeferRej && btnAmt <= 0) return null;
-                      return (
-                        <TouchableOpacity
-                          onPress={() => openEnhancedReturnModal(c)}
-                          style={{ marginTop: 10, backgroundColor: "#4f46e5", borderRadius: 10, paddingVertical: 9, alignItems: "center" }}
-                        >
-                          <Text style={{ color: "#ffffff", fontSize: 12, fontWeight: "800" }}>
-                            {isDeferRej
-                              ? `Return Exact Extra Above Base Limit (${fmtINR(btnAmt)})`
-                              : `Submit Complete Return (${fmtINR(btnAmt)}) to Accounts`}
-                          </Text>
-                        </TouchableOpacity>
-                      );
-                    })()}
+                    {canReturnNow && (
+                      <TouchableOpacity
+                        onPress={() => openEnhancedReturnModal(c)}
+                        style={{ marginTop: 10, backgroundColor: "#4f46e5", borderRadius: 10, paddingVertical: 9, alignItems: "center" }}
+                      >
+                        <Text style={{ color: "#ffffff", fontSize: 12, fontWeight: "800" }}>
+                          Submit Complete Return ({fmtINR(c.outstandingAmount)}) to Accounts
+                        </Text>
+                      </TouchableOpacity>
+                    )}
                   </View>
                 );
               })
@@ -1331,7 +1326,7 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
                       </TouchableOpacity>
                     )}
 
-                    {!isTL && (
+                    {!isTL && !(Array.isArray(r.vpApproval?.approvers) && r.vpApproval.approvers.some((s) => String(s?.status || "").toUpperCase() === "APPROVED")) && (
                       r.status === "PENDING_RM_APPROVAL"
                       || (r.status === "PENDING_VP_APPROVAL" && (!r.rmApproval || r.rmApproval.status === "NOT_REQUIRED"))
                       || (r.status === "PENDING" && (!r.rmApproval || r.rmApproval.status === "NOT_REQUIRED") && (!r.vpApproval || r.vpApproval.status === "NOT_REQUIRED"))
@@ -1762,10 +1757,12 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
               </TouchableOpacity>
             </View>
             <Text style={styles.modalSub}>
-              Return the extra petty cash above your Base Limit ({fmtINR(currentBalance)} − {fmtINR(currentBaseLimit)} = {fmtINR(excessAboveBase)}) to the company.
+              {retEnhancedCredit
+                ? `Return your outstanding Enhanced Petty Cash (${fmtINR(retEnhancedCredit.outstandingAmount)}) to the company. Allowed even if your wallet balance is negative.`
+                : `Return the extra petty cash above your Base Limit (${fmtINR(currentBalance)} − ${fmtINR(currentBaseLimit)} = ${fmtINR(excessAboveBase)}) to the company.`}
             </Text>
 
-            {/* Read-only Current Base Limit, Current Petty Cash Balance & Returnable Excess */}
+            {/* Read-only Current Base Limit, Current Petty Cash Balance & Return Amount */}
             <View style={styles.summaryReadOnlyRow}>
               <View style={styles.summaryReadOnlyBox}>
                 <Text style={styles.summaryReadOnlyLabel}>Base Limit</Text>
@@ -1773,14 +1770,16 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
               </View>
               <View style={styles.summaryReadOnlyBox}>
                 <Text style={styles.summaryReadOnlyLabel}>Petty Cash Balance</Text>
-                <Text style={[styles.summaryReadOnlyValue, { color: "#059669" }]}>
+                <Text style={[styles.summaryReadOnlyValue, { color: currentBalance < 0 ? "#dc2626" : "#059669" }]}>
                   {fmtINR(currentBalance)}
                 </Text>
               </View>
               <View style={styles.summaryReadOnlyBox}>
-                <Text style={styles.summaryReadOnlyLabel}>Extra to Return</Text>
+                <Text style={styles.summaryReadOnlyLabel}>
+                  {retEnhancedCredit ? "Enhanced Return" : "Extra to Return"}
+                </Text>
                 <Text style={[styles.summaryReadOnlyValue, { color: "#dc2626" }]}>
-                  {fmtINR(effectiveAvailableForReturn)}
+                  {fmtINR(retEnhancedCredit ? Number(retEnhancedCredit.outstandingAmount || 0) : effectiveAvailableForReturn)}
                 </Text>
               </View>
             </View>
@@ -1824,14 +1823,10 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
                 ) : (
                   <View style={{ backgroundColor: "#eef2ff", borderColor: "#c7d2fe", borderWidth: 1, borderRadius: 10, padding: 10, marginBottom: 10 }}>
                     <Text style={{ fontSize: 11.5, fontWeight: "800", color: "#3730a3" }}>
-                      {retEnhancedCredit.deadlineTrigger === "DEFER_REJECTED"
-                        ? "Defer Rejected — Exact Extra Above Base Limit Return"
-                        : "Enhanced Petty Cash Return (Company / Accounts)"}
+                      Enhanced Petty Cash Return (Company / Accounts)
                     </Text>
                     <Text style={{ fontSize: 11, color: "#4338ca", marginTop: 2 }}>
-                      {retEnhancedCredit.deadlineTrigger === "DEFER_REJECTED"
-                        ? `Exact extra above Base Limit (${fmtINR(currentBalance)} − ${fmtINR(currentBaseLimit)} = ${fmtINR(excessAboveBase)}) will be submitted to Accounts.`
-                        : "Complete outstanding enhanced amount will be submitted to Accounts."}
+                      Complete outstanding enhanced amount ({fmtINR(retEnhancedCredit.outstandingAmount)}) will be submitted to Accounts (allowed regardless of wallet balance, even if negative).
                     </Text>
                   </View>
                 )}
@@ -1873,9 +1868,7 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
 
                 <Text style={styles.inputLabel}>
                   {retEnhancedCredit
-                    ? (retEnhancedCredit.deadlineTrigger === "DEFER_REJECTED"
-                        ? `Exact Return Amount Above Base Limit (₹) *`
-                        : `Exact Enhanced Return Amount (₹) *`)
+                    ? `Exact Enhanced Return Amount (₹) *`
                     : `Return Amount (₹) * (Max ${fmtINR(effectiveAvailableForReturn)})`}
                 </Text>
                 <TextInput
@@ -2288,6 +2281,33 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
                           {item.vpApproval?.remarks ? (
                             <Text style={styles.detailStepRemark}>Remark: {item.vpApproval.remarks}</Text>
                           ) : null}
+                          {Array.isArray(item.vpApproval?.approvers) && item.vpApproval.approvers.length > 1 && (
+                            <View style={{ marginTop: 6, paddingTop: 6, borderTopWidth: 1, borderTopColor: "#e2e8f0", gap: 4 }}>
+                              <Text style={{ fontSize: 10.5, fontWeight: "800", color: "#4338ca" }}>
+                                Cross-VP Approvals ({item.vpApproval.approvers.filter((s) => String(s?.status || "").toUpperCase() === "APPROVED").length}/{item.vpApproval.approvers.length})
+                              </Text>
+                              {item.vpApproval.approvers.map((slot, sIdx) => {
+                                const st = String(slot?.status || "PENDING").toUpperCase();
+                                const sc = stepBadgeColors(st);
+                                return (
+                                  <View key={`w_vp_${sIdx}`} style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                                    <View style={{ flex: 1 }}>
+                                      <Text style={{ fontSize: 11, fontWeight: "700", color: "#0f172a" }}>
+                                        {slot?.approverName || "Departmental VP"}
+                                        {slot?.decidedAt ? ` • ${fmtDate(slot.decidedAt)}` : ""}
+                                      </Text>
+                                      {slot?.remarks ? (
+                                        <Text style={{ fontSize: 10, color: "#475569" }}>Remark: {slot.remarks}</Text>
+                                      ) : null}
+                                    </View>
+                                    <View style={[styles.reqStatusBadge, { backgroundColor: sc.bg }]}>
+                                      <Text style={[styles.reqStatusText, { color: sc.fg }]}>{st}</Text>
+                                    </View>
+                                  </View>
+                                );
+                              })}
+                            </View>
+                          )}
                         </View>
                       )}
                     </View>

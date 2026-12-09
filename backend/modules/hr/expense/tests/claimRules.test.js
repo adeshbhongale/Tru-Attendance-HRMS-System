@@ -3239,4 +3239,94 @@ test('Shared daily Food entitlement across separate same-day claims: 3 engineers
   assert.equal(calc2Over.grandExcess, 50);
 });
 
+test('Day Allowance enforces 2-days previous calendar rule (maxPastDaysNormal=2) while standard Lodging stay is unaffected', () => {
+  const dayBody = (dateStr) => lodgingBody({
+    lodgingType: 'DAY_ALLOWANCE',
+    fromDate: dateStr,
+    toDate: dateStr,
+    receipts: [receipt('hotel_invoice.pdf', 'application/pdf')],
+  });
+  // Today (2026-10-08), 1 day ago (2026-10-07), and 2 days ago (2026-10-06) MUST pass (with PDF invoice too!)
+  assert.deepEqual(validate(dayBody('2026-10-08'), { maxPastDaysNormal: 2 }), []);
+  assert.deepEqual(validate(dayBody('2026-10-07'), { maxPastDaysNormal: 2 }), []);
+  assert.deepEqual(validate(dayBody('2026-10-06'), { maxPastDaysNormal: 2 }), []);
+
+  // 3 days ago (2026-10-05) MUST fail with PAST_DATE_LIMIT_EXCEEDED
+  const errs = validate(dayBody('2026-10-05'), { maxPastDaysNormal: 2 });
+  assert.ok(codes(errs).includes('PAST_DATE_LIMIT_EXCEEDED'), `Expected PAST_DATE_LIMIT_EXCEEDED, got ${JSON.stringify(errs)}`);
+  const pastErr = errs.find((e) => e.code === 'PAST_DATE_LIMIT_EXCEEDED');
+  assert.equal(pastErr.field, 'fromDate');
+  assert.match(pastErr.message, /Day Allowance.*previous 2 days/i);
+
+  // Standard multi-day Lodging stay older than 2 days is NOT blocked by normalClaimMaxPastDays
+  const stdLodging = lodgingBody({
+    lodgingType: 'LODGING',
+    fromDate: '2026-10-01',
+    toDate: '2026-10-03',
+    receipts: [receipt('stay_bill.pdf', 'application/pdf')],
+  });
+  assert.deepEqual(validate(stdLodging, { maxPastDaysNormal: 2 }), []);
+});
+
+test('PDF base64 upload preserves original .pdf format & MIME (NEVER converts to .webp)', async () => {
+  const cloudCfg = require('../../../../config/cloudinary');
+  const uploadCtrl = require('../controllers/expenseUpload.controller');
+  const origUpload = cloudCfg.cloudinary.uploader.upload;
+  const origEnv = {
+    CLOUDINARY_CLOUD_NAME: process.env.CLOUDINARY_CLOUD_NAME,
+    CLOUDINARY_API_KEY: process.env.CLOUDINARY_API_KEY,
+    CLOUDINARY_API_SECRET: process.env.CLOUDINARY_API_SECRET,
+  };
+  let capturedOpts = null;
+  try {
+    process.env.CLOUDINARY_CLOUD_NAME = process.env.CLOUDINARY_CLOUD_NAME || 'test_cloud';
+    process.env.CLOUDINARY_API_KEY = process.env.CLOUDINARY_API_KEY || '123456789';
+    process.env.CLOUDINARY_API_SECRET = process.env.CLOUDINARY_API_SECRET || 'test_secret';
+    cloudCfg.cloudinary.uploader.upload = async (_dataUri, opts) => {
+      capturedOpts = opts;
+      return {
+        secure_url: `https://res.cloudinary.com/demo/raw/upload/v1/${opts.folder}/${opts.public_id}`,
+        public_id: `${opts.folder}/${opts.public_id}`,
+      };
+    };
+
+    const fakePdfB64 = Buffer.from('%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF').toString('base64');
+    const out = { statusCode: 200, body: null };
+    const res = {
+      status(c) { out.statusCode = c; return this; },
+      json(b) { out.body = b; return this; },
+    };
+    await uploadCtrl.uploadProofBase64(
+      {
+        body: {
+          image: `data:application/pdf;base64,${fakePdfB64}`,
+          name: 'Hotel_Invoice_104.pdf',
+          type: 'application/pdf',
+          geoTag: { latitude: 18.52, longitude: 73.85 },
+        },
+        tenant: { companyId: 'comp1' },
+      },
+      res
+    );
+
+    assert.equal(out.statusCode, 200, JSON.stringify(out.body));
+    assert.equal(out.body.success, true);
+    assert.equal(capturedOpts.resource_type, 'raw');
+    assert.equal(capturedOpts.fetch_format, undefined);
+    assert.equal(capturedOpts.quality, undefined);
+    assert.equal(capturedOpts.transformation, undefined);
+    assert.ok(String(capturedOpts.public_id).endsWith('.pdf'), `Cloudinary public_id must end in .pdf, got ${capturedOpts.public_id}`);
+    assert.equal(out.body.data.type, 'application/pdf');
+    assert.equal(out.body.data.name, 'Hotel_Invoice_104.pdf');
+    assert.ok(out.body.data.url.endsWith('.pdf'), 'Returned URL must end in .pdf');
+    assert.ok(!out.body.data.name.endsWith('.webp'), 'PDF must NEVER be converted to .webp');
+  } finally {
+    cloudCfg.cloudinary.uploader.upload = origUpload;
+    Object.entries(origEnv).forEach(([k, v]) => {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    });
+  }
+});
+
 }

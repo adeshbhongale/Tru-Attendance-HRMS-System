@@ -13,7 +13,7 @@ const LeavePeriodSchema = new mongoose.Schema({
   },
   periodType: {
     type: String,
-    enum: ['MONTHLY', 'QUARTERLY', 'YEARLY'],
+    enum: ['MONTHLY', 'QUARTERLY', 'HALF_YEARLY', 'YEARLY', 'FISCAL_YEAR'],
     required: true,
   },
   year: {

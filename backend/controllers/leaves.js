@@ -119,8 +119,8 @@ exports.applyLeave = async (req, res, next) => {
     const allowMulti = lt.allowMultipleDays !== false && allowed.includes('Multiple Days');
 
     const effectiveDuration = duration || 'Full Day';
-    const startStr = new Date(startDate).toISOString().slice(0, 10);
-    const endStr = new Date(endDate || startDate).toISOString().slice(0, 10);
+    const startStr = parseDateUTC(startDate).toISOString().slice(0, 10);
+    const endStr = parseDateUTC(endDate || startDate).toISOString().slice(0, 10);
     const isMultiDay = effectiveDuration === 'Multiple Days' || (effectiveDuration === 'Full Day' && startStr !== endStr);
 
     const actualEndDate = (effectiveDuration === 'Half Day' || (effectiveDuration === 'Full Day' && !isMultiDay))
@@ -198,33 +198,255 @@ exports.applyLeave = async (req, res, next) => {
       }
     }
 
-    const requestedDays = effectiveDuration === 'Half Day' ? 0.5 : leaveBalanceService.calculateLeaveDays(
-      { startDate, endDate: actualEndDate, duration: effectiveDuration },
-      await leaveBalanceService.getCompanyLeaveContext(companyId)
-    );
+    const leaveContext = await leaveBalanceService.getCompanyLeaveContext(companyId, req.user);
+    const policy = await policyService.policyForType(companyId, lt._id);
 
-    // Policy-aware over-limit guard: approved + pending + this request must
+    // 0. Dynamic Policy Rule: Same-Day Leave Application allowed or blocked
+    const isSameDayReq = parseDateUTC(startDate).getTime() === parseDateUTC(new Date()).getTime();
+    if (policy && policy.allowSameDay === false && isSameDayReq) {
+      return res.status(400).json({
+        success: false,
+        message: `${lt.name} cannot be applied on the same day. Please apply at least 1 day in advance.`,
+      });
+    }
+
+    // Fetch employee's full profile (for DOB / joiningDate) & active leaves (for Sandwich, Clubbing & Half-Year checks)
+    const [fullUserDoc, existingActiveLeaves, allCompanyPolicies, allCompanyLeaveTypes] = await Promise.all([
+      User.findById(userId).select('dob joiningDate').lean(),
+      Leave.find({
+        user: userId,
+        ...(companyId ? { companyId } : {}),
+        status: { $in: ['Approved', 'Pending'] },
+      })
+        .select('leaveType leaveTypeRef startDate endDate duration durationDays status sandwichedDates revertedDateKeys')
+        .lean(),
+      policyService.policiesForCompany(companyId),
+      LeaveType.find(companyId ? { companyId } : {}).select('_id code name').lean(),
+    ]);
+
+    // 1. Dynamic Policy Rule: Birthday Leave (actual DOB only; lapses on weekly off / holiday)
+    if (policy?.isBirthdayLeave) {
+      if (effectiveDuration !== 'Full Day' || isMultiDay) {
+        return res.status(400).json({
+          success: false,
+          message: `${lt.name} can only be availed as a single Full Day on your actual date of birth.`,
+        });
+      }
+      if (!fullUserDoc?.dob) {
+        return res.status(400).json({
+          success: false,
+          message: `Your Date of Birth is not recorded in company records. Please contact HR before applying for ${lt.name}.`,
+        });
+      }
+      const { getISTDateComponents } = require('../utils/timezone');
+      const dobIST = getISTDateComponents(new Date(fullUserDoc.dob));
+      const reqIST = getISTDateComponents(new Date(startDate));
+      if (dobIST.month !== reqIST.month || dobIST.date !== reqIST.date) {
+        return res.status(400).json({
+          success: false,
+          message: `${lt.name} must be availed on your actual Date of Birth as recorded in company records.`,
+        });
+      }
+      if (leaveBalanceService.isOffDayIST(new Date(startDate), leaveContext)) {
+        return res.status(400).json({
+          success: false,
+          message: `Your birthday falls on a weekly off or holiday. ${lt.name} automatically lapses and cannot be substituted.`,
+        });
+      }
+    }
+
+    // 2. Dynamic Policy Rule: Cannot Club With (bidirectional across adjacent working days / weekends / holidays)
+    const ltCodeUpper = String(lt.code || '').trim().toUpperCase();
+    const ltById = new Map(allCompanyLeaveTypes.map((t) => [String(t._id), String(t.code || '').trim().toUpperCase()]));
+    const ltByName = new Map(allCompanyLeaveTypes.map((t) => [String(t.name || '').trim().toLowerCase(), String(t.code || '').trim().toUpperCase()]));
+    const getLeaveCode = (lv) => {
+      if (lv.leaveTypeRef && ltById.has(String(lv.leaveTypeRef))) return ltById.get(String(lv.leaveTypeRef));
+      const nm = String(lv.leaveType || '').trim().toLowerCase();
+      return ltByName.get(nm) || nm.toUpperCase();
+    };
+
+    const forbiddenCodes = new Set(
+      (Array.isArray(policy?.cannotClubWith) ? policy.cannotClubWith : []).map((c) => String(c).trim().toUpperCase())
+    );
+    // Also check reverse: if another active policy forbids clubbing with this leave type code
+    for (const p of allCompanyPolicies || []) {
+      if (!p || p.status !== 'active' || !Array.isArray(p.cannotClubWith)) continue;
+      if (p.cannotClubWith.map((c) => String(c).trim().toUpperCase()).includes(ltCodeUpper)) {
+        const otherCode = ltById.get(String(p.leaveTypeRef));
+        if (otherCode) forbiddenCodes.add(otherCode);
+      }
+    }
+
+    if (forbiddenCodes.size > 0 && existingActiveLeaves.length > 0) {
+      const ONE_DAY_MS = 24 * 60 * 60 * 1000;
+      const reqStartDay = getStartOfDayIST(new Date(startDate));
+      const reqEndDay = getStartOfDayIST(new Date(actualEndDate));
+
+      // Build set of dates covered by forbidden-type leaves
+      const forbiddenDateToCode = new Map();
+      for (const lv of existingActiveLeaves) {
+        const code = getLeaveCode(lv);
+        if (!forbiddenCodes.has(code)) continue;
+        const revSet = new Set(Array.isArray(lv.revertedDateKeys) ? lv.revertedDateKeys : []);
+        const s = getStartOfDayIST(new Date(lv.startDate));
+        const e = getStartOfDayIST(new Date(lv.endDate || lv.startDate));
+        for (let ts = s.getTime(); ts <= e.getTime(); ts += ONE_DAY_MS) {
+          const k = leaveBalanceService.toISTDateKey(new Date(ts));
+          if (!revSet.has(k)) forbiddenDateToCode.set(k, lv.leaveType || code);
+        }
+      }
+
+      if (forbiddenDateToCode.size > 0) {
+        let clubbedWithName = null;
+        // Check overlapping dates
+        for (let ts = reqStartDay.getTime(); ts <= reqEndDay.getTime(); ts += ONE_DAY_MS) {
+          const k = leaveBalanceService.toISTDateKey(new Date(ts));
+          if (forbiddenDateToCode.has(k)) {
+            clubbedWithName = forbiddenDateToCode.get(k);
+            break;
+          }
+        }
+        // Check immediate previous working day (walking past Sundays/holidays)
+        if (!clubbedWithName) {
+          for (let step = 1; step <= 14; step++) {
+            const d = new Date(reqStartDay.getTime() - step * ONE_DAY_MS);
+            const k = leaveBalanceService.toISTDateKey(d);
+            if (forbiddenDateToCode.has(k)) {
+              clubbedWithName = forbiddenDateToCode.get(k);
+              break;
+            }
+            if (!leaveBalanceService.isOffDayIST(d, leaveContext)) break;
+          }
+        }
+        // Check immediate next working day (walking past Sundays/holidays)
+        if (!clubbedWithName) {
+          for (let step = 1; step <= 14; step++) {
+            const d = new Date(reqEndDay.getTime() + step * ONE_DAY_MS);
+            const k = leaveBalanceService.toISTDateKey(d);
+            if (forbiddenDateToCode.has(k)) {
+              clubbedWithName = forbiddenDateToCode.get(k);
+              break;
+            }
+            if (!leaveBalanceService.isOffDayIST(d, leaveContext)) break;
+          }
+        }
+        if (clubbedWithName) {
+          return res.status(400).json({
+            success: false,
+            message: `${lt.name} cannot be clubbed with ${clubbedWithName}.`,
+          });
+        }
+      }
+    }
+
+    // 3. Sandwich Leave Calculation (single range spanning off-days + adjacent leaves flanking off-days)
+    const sandwichCalc = leaveBalanceService.calculateSandwichLeaveDays({
+      startDate,
+      endDate: actualEndDate,
+      duration: effectiveDuration,
+      context: leaveContext,
+      existingLeaves: existingActiveLeaves,
+      sandwichEnabled: Boolean(policy?.sandwichRule),
+    });
+    const requestedDays = sandwichCalc.totalDays;
+    const sandwichedDays = sandwichCalc.sandwichedDays;
+    const sandwichedDates = sandwichCalc.sandwichedDates;
+    const workingDays = sandwichCalc.workingDays;
+    const sandwichDetail = sandwichedDays > 0
+      ? ` (${workingDays} working + ${sandwichedDays} sandwich day(s): ${sandwichedDates.join(', ')})`
+      : '';
+
+    // 4. Dynamic Policy Rule: Half-Year Utilization Split (Apr-Sep / Oct-Mar or Jan-Jun / Jul-Dec)
+    if (policy?.halfYearCaps?.enabled) {
+      const halfWin = leaveBalanceService.getHalfYearWindow(new Date(startDate), leaveContext.leaveYearCycle);
+      const halfCap = halfWin.half === 'H1'
+        ? Number(policy.halfYearCaps.h1Max || 0)
+        : Number(policy.halfYearCaps.h2Max || 0);
+      if (halfCap > 0) {
+        const sameTypeHalfUsed = existingActiveLeaves
+          .filter((lv) => {
+            const sameType =
+              (lv.leaveTypeRef && String(lv.leaveTypeRef) === String(lt._id)) ||
+              String(lv.leaveType || '').trim().toLowerCase() === String(lt.name || '').trim().toLowerCase();
+            if (!sameType || !lv.startDate) return false;
+            const t = getStartOfDayIST(new Date(lv.startDate)).getTime();
+            return t >= halfWin.start.getTime() && t <= halfWin.end.getTime();
+          })
+          .reduce((acc, lv) => acc + leaveBalanceService.calculateLeaveDays(lv, leaveContext), 0);
+
+        if (sameTypeHalfUsed + requestedDays > halfCap) {
+          const halfRemaining = Math.max(0, halfCap - sameTypeHalfUsed);
+          return res.status(400).json({
+            success: false,
+            code: sandwichedDays > 0 ? 'SANDWICH_LIMIT_EXCEEDED' : 'HALF_YEAR_LIMIT_EXCEEDED',
+            title: sandwichedDays > 0 ? 'Sandwich Leave Limit Exceeded' : 'Half-Quarter Limit Exceeded',
+            sandwichedDays,
+            sandwichedDates,
+            workingDays,
+            requestedDays,
+            availableDays: halfRemaining,
+            message: `${lt.name} limit for ${halfWin.label} is max ${halfCap} day(s). Available: ${halfRemaining.toFixed(1)} day(s) (Used/Pending: ${sameTypeHalfUsed}), but this request requires ${requestedDays} day(s)${sandwichDetail}.`,
+          });
+        }
+      }
+    }
+
+    // Policy-aware over-limit guard: approved + pending + this request (including sandwich days) must
     // fit within the effective entitlement (policy rule or legacy limit).
     const isMonthly = (lt.limitType || '').toLowerCase() === 'monthly' || (lt.code || '').toUpperCase() === 'CL';
     const leaveRefDate = new Date(startDate);
     const check = await leaveBalanceService.canApplyForLeave(userId, companyId, lt, requestedDays, leaveRefDate);
     if (!check.allowed && check.hasLimit !== false) {
-      const limitLabel = isMonthly ? 'monthly' : 'yearly';
+      if (check.reason === 'annual_cap') {
+        const capRem = Math.max(0, Number(check.remaining || 0));
+        return res.status(400).json({
+          success: false,
+          code: sandwichedDays > 0 ? 'SANDWICH_LIMIT_EXCEEDED' : 'ANNUAL_CAP_EXCEEDED',
+          title: sandwichedDays > 0 ? 'Sandwich Leave Limit Exceeded' : 'Annual Usage Cap Exceeded',
+          sandwichedDays,
+          sandwichedDates,
+          workingDays,
+          requestedDays,
+          availableDays: capRem,
+          message: `${lt.name} allows max ${check.limit} day(s) per period. Available: ${capRem.toFixed(1)} day(s), but this request requires ${requestedDays} day(s)${sandwichDetail}.`,
+        });
+      }
+      if (check.message) {
+        return res.status(400).json({
+          success: false,
+          code: check.reason || 'POLICY_BLOCKED',
+          title: 'Leave Policy Restriction',
+          message: check.message,
+        });
+      }
+      const limitLabel = policy?.periodType === 'HALF_YEARLY'
+        ? 'half-quarter'
+        : (policy?.periodType === 'FISCAL_YEAR' ? 'fiscal year' : (isMonthly ? 'monthly' : 'yearly'));
+      const rem = Math.max(0, Number(check.remaining || 0));
       return res.status(400).json({
         success: false,
-        message: `${lt.name} limit reached (Max ${check.limit} per ${limitLabel}). Available: ${Math.max(0, check.remaining).toFixed(1)} day(s).`,
+        code: sandwichedDays > 0 ? 'SANDWICH_LIMIT_EXCEEDED' : 'LEAVE_LIMIT_EXCEEDED',
+        title: sandwichedDays > 0 ? 'Sandwich Leave Limit Exceeded' : 'Leave Limit Reached',
+        sandwichedDays,
+        sandwichedDates,
+        workingDays,
+        requestedDays,
+        availableDays: rem,
+        message: `${lt.name} ${limitLabel} limit exceeded (Max ${check.limit} day(s)). Available: ${rem.toFixed(1)} day(s), but this request requires ${requestedDays} day(s)${sandwichDetail}.`,
       });
     }
 
     // Determine the allocation period + policy snapshot at application time.
-    const policy = await policyService.policyForType(companyId, lt._id);
     const period = policy
-      ? periodService.getPeriodWindow(policy.periodType, leaveRefDate)
-      : periodService.getPeriodWindow(isMonthly ? 'MONTHLY' : 'YEARLY', leaveRefDate);
+      ? periodService.getPeriodWindow(policy.periodType, leaveRefDate, leaveContext.leaveYearCycle)
+      : periodService.getPeriodWindow(isMonthly ? 'MONTHLY' : 'YEARLY', leaveRefDate, leaveContext.leaveYearCycle);
     const policySnapshot = await policyService.buildPolicySnapshot(req.user, companyId, lt._id, leaveRefDate);
 
     // Freeze the reporting manager as approver at creation time.
     const approverId = req.user.reportsTo || req.user.approver || null;
+
+    // Check whether this leave is applied on the same IST calendar day as its startDate
+    const isSameDayApplied = parseDateUTC(startDate).getTime() === parseDateUTC(new Date()).getTime();
 
     const leave = await Leave.create({
       user: userId,
@@ -242,6 +464,9 @@ exports.applyLeave = async (req, res, next) => {
       periodKey: period.periodKey,
       policySnapshot,
       durationDays: requestedDays,
+      sandwichedDays,
+      sandwichedDates,
+      isSameDayApplied,
       approverId,
     });
 
@@ -252,7 +477,7 @@ exports.applyLeave = async (req, res, next) => {
       await autoNotif.triggerLeaveRequested(
         approverId,
         `${req.user.name || 'Staff'}`,
-        `${lt.name} (${duration})`,
+        `${lt.name} (${effectiveDuration}${isSameDayApplied ? ' • Same-Day' : ''})`,
         io,
         req.tenant?.companyId || req.user?.companyId || null,
         leave._id
@@ -335,7 +560,7 @@ exports.getAllLeaves = async (req, res, next) => {
   try {
     const { startDate, endDate } = req.query;
     const companyId = req.tenant?.companyId || req.user?.companyId || null;
-    let filter = { ...(companyId ? { companyId : companyId } : {}) };
+    let filter = { ...(companyId ? { companyId: companyId } : {}) };
     if (startDate && endDate) {
       const start = new Date(startDate);
       const end = new Date(endDate);
@@ -487,6 +712,10 @@ exports.updateLeaveStatus = async (req, res, next) => {
       leave.actionedAt = new Date();
     }
     if (status === 'Approved' && oldStatus !== 'Approved') {
+      const reqMult = Number(req.body?.payrollDeductionMultiplier);
+      if (reqMult === 1 || reqMult === 1.25) {
+        leave.payrollDeductionMultiplier = reqMult;
+      }
       const posted = await approvalService.recordTransition(leave, 'Approved', effectiveCompanyId);
       if (posted) leave.ledgerPosted = true;
       const days = leave.duration === 'Half Day' ? 0.5 : (leave.durationDays || (Math.ceil((new Date(leave.endDate) - new Date(leave.startDate)) / (1000 * 60 * 60 * 24)) + 1));
@@ -700,6 +929,10 @@ exports.approveLeave = async (req, res, next) => {
     if (posted) leave.ledgerPosted = true;
 
     const noteText = String(req.body.reason ?? req.body.adminNote ?? '').trim();
+    const reqMult = Number(req.body?.payrollDeductionMultiplier);
+    if (reqMult === 1 || reqMult === 1.25) {
+      leave.payrollDeductionMultiplier = reqMult;
+    }
     leave.status = 'Approved';
     leave.actionedBy = req.user._id || req.user.id;
     leave.actionedByName = req.user.fullName || req.user.name || 'Admin';
@@ -721,7 +954,7 @@ exports.approveLeave = async (req, res, next) => {
       const autoNotif = require('../services/autoNotificationService');
       const io = req.app.get('io');
       autoNotif.triggerLeaveApproved(leave.user, leave.leaveType, io, leave._id);
-    } catch (_) {}
+    } catch (_) { }
   } catch (err) {
     res.status(err.statusCode || 400).json({ success: false, message: err.message });
   }
@@ -758,7 +991,7 @@ exports.rejectLeave = async (req, res, next) => {
       const autoNotif = require('../services/autoNotificationService');
       const io = req.app.get('io');
       autoNotif.triggerLeaveRejected(leave.user, leave.leaveType, noteText, io, leave._id);
-    } catch (_) {}
+    } catch (_) { }
   } catch (err) {
     res.status(err.statusCode || 400).json({ success: false, message: err.message });
   }
@@ -883,8 +1116,109 @@ exports.updateLeave = async (req, res, next) => {
           message: advanceRuleError,
         });
       }
+      const updatePolicy = ltForUpdate._id ? await policyService.policyForType(companyId, ltForUpdate._id) : null;
+      if (updatePolicy && updatePolicy.allowSameDay === false && parseDateUTC(calcStart).getTime() === parseDateUTC(new Date()).getTime()) {
+        return res.status(400).json({
+          success: false,
+          title: 'Same-Day Leave Not Allowed',
+          message: `${ltForUpdate.name} cannot be applied on the same day. Please apply at least 1 day in advance.`,
+        });
+      }
+
+      // Recalculate sandwich days & re-enforce half-year cap + period balance on update
+      const [updateLeaveContext, otherActiveLeaves] = await Promise.all([
+        leaveBalanceService.getCompanyLeaveContext(companyId, req.user),
+        Leave.find({
+          user: req.user.id,
+          ...(companyId ? { companyId } : {}),
+          _id: { $ne: leave._id },
+          status: { $in: ['Approved', 'Pending'] },
+        })
+          .select('leaveType leaveTypeRef startDate endDate duration durationDays status sandwichedDates revertedDateKeys')
+          .lean(),
+      ]);
+
+      const updSandwich = leaveBalanceService.calculateSandwichLeaveDays({
+        startDate: calcStart,
+        endDate: calcEnd,
+        duration: effDuration,
+        context: updateLeaveContext,
+        existingLeaves: otherActiveLeaves,
+        sandwichEnabled: Boolean(updatePolicy?.sandwichRule),
+      });
+      const updReqDays = updSandwich.totalDays;
+      const updSandDays = updSandwich.sandwichedDays;
+      const updSandDates = updSandwich.sandwichedDates;
+      const updDetail = updSandDays > 0
+        ? ` (${updSandwich.workingDays} working + ${updSandDays} sandwich day(s): ${updSandDates.join(', ')})`
+        : '';
+
+      if (updatePolicy?.halfYearCaps?.enabled) {
+        const halfWin = leaveBalanceService.getHalfYearWindow(new Date(calcStart), updateLeaveContext.leaveYearCycle);
+        const halfCap = halfWin.half === 'H1'
+          ? Number(updatePolicy.halfYearCaps.h1Max || 0)
+          : Number(updatePolicy.halfYearCaps.h2Max || 0);
+        if (halfCap > 0) {
+          const sameTypeHalfUsed = otherActiveLeaves
+            .filter((lv) => {
+              const sameType =
+                (lv.leaveTypeRef && String(lv.leaveTypeRef) === String(ltForUpdate._id)) ||
+                String(lv.leaveType || '').trim().toLowerCase() === String(ltForUpdate.name || '').trim().toLowerCase();
+              if (!sameType || !lv.startDate) return false;
+              const t = getStartOfDayIST(new Date(lv.startDate)).getTime();
+              return t >= halfWin.start.getTime() && t <= halfWin.end.getTime();
+            })
+            .reduce((acc, lv) => acc + leaveBalanceService.calculateLeaveDays(lv, updateLeaveContext), 0);
+
+          if (sameTypeHalfUsed + updReqDays > halfCap) {
+            const halfRem = Math.max(0, halfCap - sameTypeHalfUsed);
+            return res.status(400).json({
+              success: false,
+              code: updSandDays > 0 ? 'SANDWICH_LIMIT_EXCEEDED' : 'HALF_YEAR_LIMIT_EXCEEDED',
+              title: updSandDays > 0 ? 'Sandwich Leave Limit Exceeded' : 'Half-Quarter Limit Exceeded',
+              sandwichedDays: updSandDays,
+              sandwichedDates: updSandDates,
+              workingDays: updSandwich.workingDays,
+              requestedDays: updReqDays,
+              availableDays: halfRem,
+              message: `${ltForUpdate.name} limit for ${halfWin.label} is max ${halfCap} day(s). Available: ${halfRem.toFixed(1)} day(s), but this request requires ${updReqDays} day(s)${updDetail}.`,
+            });
+          }
+        }
+      }
+
+      const updCheck = await leaveBalanceService.canApplyForLeave(
+        req.user.id,
+        companyId,
+        ltForUpdate,
+        updReqDays,
+        new Date(calcStart),
+        leave._id
+      );
+      if (!updCheck.allowed && updCheck.hasLimit !== false) {
+        const rem = Math.max(0, Number(updCheck.remaining || 0));
+        return res.status(400).json({
+          success: false,
+          code: updSandDays > 0 ? 'SANDWICH_LIMIT_EXCEEDED' : 'LEAVE_LIMIT_EXCEEDED',
+          title: updSandDays > 0 ? 'Sandwich Leave Limit Exceeded' : 'Leave Limit Reached',
+          sandwichedDays: updSandDays,
+          sandwichedDates: updSandDates,
+          workingDays: updSandwich.workingDays,
+          requestedDays: updReqDays,
+          availableDays: rem,
+          message: updCheck.reason && updCheck.reason !== 'annual_cap' && updCheck.message
+            ? updCheck.message
+            : `${ltForUpdate.name} limit exceeded (Max ${updCheck.limit} day(s)). Available: ${rem.toFixed(1)} day(s), but this request requires ${updReqDays} day(s)${updDetail}.`,
+        });
+      }
+
+      updateData.durationDays = updReqDays;
+      updateData.sandwichedDays = updSandDays;
+      updateData.sandwichedDates = updSandDates;
+    } else {
+      updateData.durationDays = effDuration === 'Half Day' ? 0.5 : (Math.max(1, Math.ceil((new Date(calcEnd) - new Date(calcStart)) / (1000 * 60 * 60 * 24)) + 1));
     }
-    updateData.durationDays = effDuration === 'Half Day' ? 0.5 : (Math.max(1, Math.ceil((new Date(calcEnd) - new Date(calcStart)) / (1000 * 60 * 60 * 24)) + 1));
+    updateData.isSameDayApplied = parseDateUTC(calcStart).getTime() === parseDateUTC(leave.appliedOn || leave.createdAt || new Date()).getTime();
 
     const updated = await Leave.findOneAndUpdate({ _id: req.params.id, ...(companyId ? { companyId } : {}) }, updateData, { new: true, runValidators: true });
     res.status(200).json({ success: true, data: updated });
@@ -902,7 +1236,7 @@ exports.getLeaveDashboard = async (req, res, next) => {
     const limit = Math.min(100, Math.max(1, parseInt(req.query.limit) || 10));
     const companyId = req.tenant?.companyId || req.user?.companyId || null;
 
-    let filter = { ...(companyId ? { companyId : companyId } : {}) };
+    let filter = { ...(companyId ? { companyId: companyId } : {}) };
     if (startDate && endDate) {
       const start = new Date(startDate);
       start.setHours(0, 0, 0, 0);
@@ -936,7 +1270,7 @@ exports.getLeaveDashboard = async (req, res, next) => {
       }
       return item;
     });
-    
+
     let activeLeaveTypes = await LeaveType.find({ status: 'active', ...(companyId ? { companyId } : {}) }).lean();
     if (!activeLeaveTypes || activeLeaveTypes.length === 0) {
       activeLeaveTypes = await LeaveType.find({ status: 'active' }).lean();
@@ -1066,4 +1400,4 @@ exports.getLeaveDashboard = async (req, res, next) => {
   } catch (err) {
     res.status(400).json({ success: false, message: err.message });
   }
-};
+};

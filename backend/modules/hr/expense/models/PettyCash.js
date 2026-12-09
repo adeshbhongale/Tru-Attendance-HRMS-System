@@ -74,10 +74,23 @@ const REQUEST_STATUSES = [
 const REQUEST_PROVIDER_TYPES = ['COMPANY', 'TEAM_LEAD'];
 const RETURN_REQUEST_STATUSES = ['PENDING', 'APPROVED', 'REJECTED', 'PROCESSED'];
 
+const vpApproverSlotSchema = new mongoose.Schema({
+  approver: { type: ObjectId, ref: 'User', default: null },
+  approverName: { type: String, default: '' },
+  approverRole: { type: String, default: 'DEPARTMENTAL_VP' },
+  isPrimary: { type: Boolean, default: false },
+  status: { type: String, enum: ['PENDING', 'APPROVED', 'REJECTED'], default: 'PENDING' },
+  decidedBy: { type: ObjectId, ref: 'User', default: null },
+  decidedByName: { type: String, default: '' },
+  decidedAt: { type: Date, default: null },
+  remarks: { type: String, default: '', maxlength: 500 },
+}, { _id: false });
+
 const enhancementApprovalStepSchema = new mongoose.Schema({
   approver: { type: ObjectId, ref: 'User', default: null },
   approverName: { type: String, default: '' },
   approverRole: { type: String, default: '' },
+  approvers: { type: [vpApproverSlotSchema], default: [] },
   status: { type: String, enum: ['NOT_REQUIRED', 'PENDING', 'APPROVED', 'REJECTED'], default: 'NOT_REQUIRED' },
   decidedBy: { type: ObjectId, ref: 'User', default: null },
   decidedByName: { type: String, default: '' },
@@ -158,6 +171,7 @@ const requestSchema = new mongoose.Schema({
 }, { timestamps: true });
 requestSchema.index({ companyId: 1, status: 1, createdAt: -1 });
 requestSchema.index({ companyId: 1, providerType: 1, providerEmployeeId: 1, status: 1, createdAt: -1 });
+requestSchema.index({ companyId: 1, 'vpApproval.approvers.approver': 1, status: 1, createdAt: -1 });
 requestSchema.index({ companyId: 1, 'rmApproval.approver': 1, status: 1, createdAt: -1 });
 requestSchema.index({ companyId: 1, 'vpApproval.approver': 1, status: 1, createdAt: -1 });
 requestSchema.index({ employeeId: 1, createdAt: -1 });

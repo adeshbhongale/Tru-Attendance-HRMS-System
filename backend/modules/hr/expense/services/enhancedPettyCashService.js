@@ -553,19 +553,9 @@ async function decideDeferRequest({
   const empName = existing.employeeId?.name || 'Employee';
   const mgrName = approverUser?.name || existing.reportingManagerName || 'Reporting Manager';
 
-  // When a Defer request is REJECTED by the Reporting Manager, employee returns ONLY the exact extra amount above Base Limit.
-  let extraAboveBasePaise = existing.outstandingAmountPaise;
-  let walletBalPaise = 0;
-  let walletBasePaise = 0;
-  if (act === 'REJECT') {
-    const wallet = await PettyCashWallet.findOne({ companyId: oid(companyId), employeeId: oid(empId) })
-      .select('balancePaise baseLimitPaise')
-      .lean();
-    walletBalPaise = Number(wallet?.balancePaise || 0);
-    walletBasePaise = Number(wallet?.baseLimitPaise || 0);
-    extraAboveBasePaise = Math.max(0, walletBalPaise - walletBasePaise);
-  }
-  const deadline = act === 'REJECT' && extraAboveBasePaise > 0 ? addDaysExact(ts, cfg.gracePeriodDays) : null;
+  // When a Defer request is REJECTED by the Reporting Manager, employee returns the outstanding enhanced amount (never limited by Base Limit or negative balance).
+  const enhancedReturnPaise = existing.outstandingAmountPaise;
+  const deadline = act === 'REJECT' && enhancedReturnPaise > 0 ? addDaysExact(ts, cfg.gracePeriodDays) : null;
 
   const deferSetOp = {
     status: nextStatus,
@@ -575,9 +565,6 @@ async function decideDeferRequest({
     decisionRemarks: cleanRemarks,
     returnDeadlineAt: deadline,
   };
-  if (act === 'REJECT') {
-    deferSetOp.outstandingAmountPaise = extraAboveBasePaise;
-  }
 
   const updatedDefer = await EnhancedPettyCashDeferRequest.findOneAndUpdate(
     { _id: existing._id, status: 'PENDING' },
@@ -642,51 +629,12 @@ async function decideDeferRequest({
       description: `${mgrName} approved ${empName}'s defer request for ${rupee(existing.outstandingAmountPaise)}.`,
       metadata: { enhancedCreditId: String(existing.enhancedCreditId), remarks: cleanRemarks },
     });
-  } else if (extraAboveBasePaise <= 0) {
-    updatedCredit = await EnhancedPettyCashCredit.findOneAndUpdate(
-      { _id: existing.enhancedCreditId, outstandingAmountPaise: { $gt: 0 } },
-      {
-        $set: {
-          status: 'RETURNED',
-          outstandingAmountPaise: 0,
-          deadlineTrigger: 'DEFER_REJECTED',
-          deadlineTriggeredAt: ts,
-          returnDeadlineAt: null,
-          activeDeferRequestId: null,
-          returnedAt: ts,
-          confirmedBy: oid(approverUser._id),
-          confirmedByName: mgrName,
-        },
-        $push: {
-          history: {
-            action: 'DEFER_REJECTED',
-            description: `Reporting Manager ${mgrName} rejected defer request. Current wallet balance (${rupee(walletBalPaise)}) is already at or below Base Limit (${rupee(walletBasePaise)}), so no extra amount above Base Limit needs to be returned.${cleanRemarks ? ` Reason: ${cleanRemarks}` : ''}`,
-            timestamp: ts,
-            actorId: oid(approverUser._id),
-            actorName: mgrName,
-            metadata: { deferRequestId: String(existing._id), extraAboveBasePaise: 0, remarks: cleanRemarks },
-          },
-        },
-      },
-      { new: true }
-    ).lean();
-
-    await access.audit({
-      req: req || { user: approverUser },
-      action: 'ENHANCED_PETTY_CASH_DEFER_REJECTED',
-      claim: { companyId },
-      entity: 'PettyCash',
-      entityId: String(updatedDefer._id),
-      description: `${mgrName} rejected ${empName}'s defer request. Wallet balance (${rupee(walletBalPaise)}) is at or below Base Limit (${rupee(walletBasePaise)}); ₹0.00 extra to return.`,
-      metadata: { enhancedCreditId: String(existing.enhancedCreditId), extraAboveBasePaise: 0, remarks: cleanRemarks },
-    });
   } else {
     updatedCredit = await EnhancedPettyCashCredit.findOneAndUpdate(
       { _id: existing.enhancedCreditId, outstandingAmountPaise: { $gt: 0 } },
       {
         $set: {
           status: 'RETURN_DUE',
-          outstandingAmountPaise: extraAboveBasePaise,
           deadlineTrigger: 'DEFER_REJECTED',
           deadlineTriggeredAt: ts,
           returnDeadlineAt: deadline,
@@ -695,11 +643,11 @@ async function decideDeferRequest({
         $push: {
           history: {
             action: 'DEFER_REJECTED',
-            description: `Reporting Manager ${mgrName} rejected defer request. Exact extra amount above Base Limit (${rupee(extraAboveBasePaise)}) must be returned by ${deadline.toISOString()}.${cleanRemarks ? ` Reason: ${cleanRemarks}` : ''}`,
+            description: `Reporting Manager ${mgrName} rejected defer request. Enhanced petty cash (${rupee(enhancedReturnPaise)}) must be returned by ${deadline.toISOString()}.${cleanRemarks ? ` Reason: ${cleanRemarks}` : ''}`,
             timestamp: ts,
             actorId: oid(approverUser._id),
             actorName: mgrName,
-            metadata: { deferRequestId: String(existing._id), extraAboveBasePaise, returnDeadlineAt: deadline, remarks: cleanRemarks },
+            metadata: { deferRequestId: String(existing._id), enhancedReturnPaise, returnDeadlineAt: deadline, remarks: cleanRemarks },
           },
         },
       },
@@ -724,8 +672,8 @@ async function decideDeferRequest({
       claim: { companyId },
       entity: 'PettyCash',
       entityId: String(updatedDefer._id),
-      description: `${mgrName} rejected ${empName}'s defer request. Exact extra above Base Limit (${rupee(extraAboveBasePaise)}) due within ${cfg.gracePeriodDays} day(s): ${deadline.toISOString()}.`,
-      metadata: { enhancedCreditId: String(existing.enhancedCreditId), extraAboveBasePaise, returnDeadlineAt: deadline, remarks: cleanRemarks },
+      description: `${mgrName} rejected ${empName}'s defer request. Enhanced petty cash (${rupee(enhancedReturnPaise)}) due within ${cfg.gracePeriodDays} day(s): ${deadline.toISOString()}.`,
+      metadata: { enhancedCreditId: String(existing.enhancedCreditId), enhancedReturnPaise, returnDeadlineAt: deadline, remarks: cleanRemarks },
     });
   }
 
@@ -751,12 +699,6 @@ async function linkReturnRequestToEnhancedCredit({
     activeReturnRequestId: returnRequest._id,
     pendingAccountsSince: ts,
   };
-  if (returnRequest?.requestedAmountPaise > 0) {
-    const existingCred = await EnhancedPettyCashCredit.findById(oid(enhancedCreditId)).select('deadlineTrigger').lean();
-    if (existingCred?.deadlineTrigger === 'DEFER_REJECTED') {
-      setFields.outstandingAmountPaise = returnRequest.requestedAmountPaise;
-    }
-  }
   const updated = await EnhancedPettyCashCredit.findOneAndUpdate(
     {
       _id: oid(enhancedCreditId),
@@ -1039,20 +981,12 @@ async function runDailyPenaltyCycle({ now = new Date(), companyId = null, io = n
     const ratePercent = Number(companyCfg.penaltyRatePercent) || 0;
     if (ratePercent <= 0) continue;
 
-    // For rejected defer requests, daily penalty applies strictly on the exact extra amount above Base Limit.
-    let effectiveOutstandingPaise = credit.outstandingAmountPaise;
-    if (credit.deadlineTrigger === 'DEFER_REJECTED') {
-      const w = await PettyCashWallet.findById(credit.walletId).select('balancePaise baseLimitPaise').lean();
-      effectiveOutstandingPaise = Math.max(0, Number(w?.balancePaise || 0) - Number(w?.baseLimitPaise || 0));
-      if (effectiveOutstandingPaise <= 0) continue;
-    }
-
+    // Daily penalty always applies on the outstanding enhanced petty cash amount (never capped by Base Limit or wallet balance).
+    const effectiveOutstandingPaise = credit.outstandingAmountPaise;
     const penaltyAmountPaise = Math.round(effectiveOutstandingPaise * (ratePercent / 100));
     if (penaltyAmountPaise <= 0) continue;
 
-    const reason = credit.deadlineTrigger === 'DEFER_REJECTED'
-      ? `Daily ${ratePercent}% penalty for non-remittance of extra amount above Base Limit (${rupee(effectiveOutstandingPaise)}) after ${companyCfg.gracePeriodDays}-day deadline (${deadline.toISOString()}).`
-      : `Daily ${ratePercent}% penalty for non-remittance of outstanding enhanced petty cash (${rupee(effectiveOutstandingPaise)}) after ${companyCfg.gracePeriodDays}-day deadline (${deadline.toISOString()}).`;
+    const reason = `Daily ${ratePercent}% penalty for non-remittance of outstanding enhanced petty cash (${rupee(effectiveOutstandingPaise)}) after ${companyCfg.gracePeriodDays}-day deadline (${deadline.toISOString()}).`;
 
     let penaltyDoc = null;
     try {
@@ -1083,7 +1017,6 @@ async function runDailyPenaltyCycle({ now = new Date(), companyId = null, io = n
         $inc: { totalPenaltyPaise: penaltyAmountPaise },
         $set: {
           lastPenaltyDate: todayKey,
-          ...(credit.deadlineTrigger === 'DEFER_REJECTED' ? { outstandingAmountPaise: effectiveOutstandingPaise } : {}),
         },
         $push: {
           history: {

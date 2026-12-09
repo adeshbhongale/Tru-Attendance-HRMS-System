@@ -493,6 +493,9 @@ exports.updateRequest = handle(async (req, res) => {
   }
   const canModifyInitial = (doc) => {
     if (!doc) return false;
+    const anyVpApproved = Array.isArray(doc.vpApproval?.approvers)
+      && doc.vpApproval.approvers.some((s) => String(s?.status || '').toUpperCase() === 'APPROVED');
+    if (anyVpApproved) return false;
     if (doc.status === 'PENDING_RM_APPROVAL') return true;
     if (doc.status === 'PENDING_VP_APPROVAL' && (!doc.rmApproval || doc.rmApproval.status === 'NOT_REQUIRED')) return true;
     if (doc.status === 'PENDING' && (!doc.rmApproval || doc.rmApproval.status === 'NOT_REQUIRED') && (!doc.vpApproval || doc.vpApproval.status === 'NOT_REQUIRED')) return true;
@@ -607,9 +610,13 @@ exports.deleteRequest = handle(async (req, res) => {
   if (existing.providerType === 'TEAM_LEAD') {
     throw new PettyCashError(409, 'Team Lead petty cash advance requests cannot be deleted once submitted. The Team Lead can accept or reject the request at any time.');
   }
-  const canDeleteInitial = existing.status === 'PENDING_RM_APPROVAL'
+  const anyVpApproved = Array.isArray(existing.vpApproval?.approvers)
+    && existing.vpApproval.approvers.some((s) => String(s?.status || '').toUpperCase() === 'APPROVED');
+  const canDeleteInitial = !anyVpApproved && (
+    existing.status === 'PENDING_RM_APPROVAL'
     || (existing.status === 'PENDING_VP_APPROVAL' && (!existing.rmApproval || existing.rmApproval.status === 'NOT_REQUIRED'))
-    || (existing.status === 'PENDING' && (!existing.rmApproval || existing.rmApproval.status === 'NOT_REQUIRED') && (!existing.vpApproval || existing.vpApproval.status === 'NOT_REQUIRED'));
+    || (existing.status === 'PENDING' && (!existing.rmApproval || existing.rmApproval.status === 'NOT_REQUIRED') && (!existing.vpApproval || existing.vpApproval.status === 'NOT_REQUIRED'))
+  );
   if (!canDeleteInitial) {
     throw new PettyCashError(409, 'This enhancement request has already been reviewed and cannot be deleted.');
   }
@@ -2116,7 +2123,8 @@ exports.enhancementApprovals = handle(async (req, res) => {
     providerType: { $ne: 'TEAM_LEAD' },
     $or: [
       { status: 'PENDING_RM_APPROVAL', 'rmApproval.approver': uid },
-      { status: 'PENDING_VP_APPROVAL', 'vpApproval.approver': uid },
+      { status: 'PENDING_VP_APPROVAL', 'vpApproval.approver': uid, 'vpApproval.approvers.0': { $exists: false } },
+      { status: 'PENDING_VP_APPROVAL', 'vpApproval.approvers': { $elemMatch: { approver: uid, status: 'PENDING' } } },
     ],
   };
 
@@ -2126,7 +2134,14 @@ exports.enhancementApprovals = handle(async (req, res) => {
         providerType: { $ne: 'TEAM_LEAD' },
         $or: [
           { 'rmApproval.decidedBy': uid, 'rmApproval.status': { $in: ['APPROVED', 'REJECTED'] } },
-          { 'vpApproval.decidedBy': uid, 'vpApproval.status': { $in: ['APPROVED', 'REJECTED'] } },
+          {
+            'vpApproval.decidedBy': uid,
+            'vpApproval.approvers.0': { $exists: false },
+            'vpApproval.status': { $in: ['APPROVED', 'REJECTED'] },
+          },
+          {
+            'vpApproval.approvers': { $elemMatch: { approver: uid, status: { $in: ['APPROVED', 'REJECTED'] } } },
+          },
         ],
       }
     : pendingFilter;
@@ -2140,12 +2155,17 @@ exports.enhancementApprovals = handle(async (req, res) => {
     PettyCashRequest.countDocuments(pendingFilter),
   ]);
 
+  const uidStr = String(uid);
   res.json({
     success: true,
     data: rows.map((r) => {
+      const myVpSlot = Array.isArray(r.vpApproval?.approvers)
+        ? r.vpApproval.approvers.find((s) => String(s?.approver?._id || s?.approver || '') === uidStr)
+        : null;
       const myApprovalStage = r.sameRmAndVp
         ? 'RM_AND_VP'
-        : (r.status === 'PENDING_VP_APPROVAL' || (decided && String(r.vpApproval?.decidedBy) === String(uid))
+        : (r.status === 'PENDING_VP_APPROVAL'
+          || (decided && (String(r.vpApproval?.decidedBy) === uidStr || (myVpSlot && ['APPROVED', 'REJECTED'].includes(String(myVpSlot.status || '').toUpperCase()))))
           ? 'VP'
           : 'RM');
       return {

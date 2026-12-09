@@ -1744,6 +1744,44 @@ exports.updateCompanyLeadership = async (req, res) => {
       });
     }
 
+    const rawCrossVp = Array.isArray(body.crossVpApprovals) ? body.crossVpApprovals : [];
+    const crossVpApprovals = [];
+    const seenCrossVps = new Set();
+    for (const row of rawCrossVp) {
+      const vpId = row?.vpId || row?.vp?._id || row?.vp;
+      if (!vpId) continue;
+      const vpKey = String(vpId);
+      if (seenCrossVps.has(vpKey)) continue;
+      // eslint-disable-next-line no-await-in-loop
+      const vpUser = await leadershipService.findSelectableExecutive(cid, vpId);
+      if (!vpUser) {
+        return res.status(422).json({ success: false, message: 'Selected primary VP in Cross-VP Approvals is not an active employee of this company.' });
+      }
+      const rawApprovers = Array.isArray(row?.approverVpIds)
+        ? row.approverVpIds
+        : (Array.isArray(row?.approverVps) ? row.approverVps : []);
+      const validApproverIds = [];
+      const seenApprovers = new Set([String(vpUser._id)]);
+      for (const aItem of rawApprovers) {
+        const aId = aItem && typeof aItem === 'object' ? (aItem._id || aItem.id || aItem.vpId) : aItem;
+        if (!aId || seenApprovers.has(String(aId))) continue;
+        // eslint-disable-next-line no-await-in-loop
+        const aUser = await leadershipService.findSelectableExecutive(cid, aId);
+        if (!aUser) {
+          return res.status(422).json({ success: false, message: `Selected cross-approver VP for ${vpUser.name} is not an active employee of this company.` });
+        }
+        seenApprovers.add(String(aUser._id));
+        validApproverIds.push(aUser._id);
+      }
+      if (validApproverIds.length > 0) {
+        seenCrossVps.add(vpKey);
+        crossVpApprovals.push({
+          vp: vpUser._id,
+          approverVps: validApproverIds,
+        });
+      }
+    }
+
     await CompanyExecutiveConfig.findOneAndUpdate(
       { companyId: cid },
       {
@@ -1754,6 +1792,7 @@ exports.updateCompanyLeadership = async (req, res) => {
           cfo: cfoUser ? cfoUser._id : null,
           defaultVp: defaultVpUser ? defaultVpUser._id : null,
           departmentalVps,
+          crossVpApprovals,
           updatedBy: req.user?._id || null,
           updatedByName: req.user?.name || '',
         },

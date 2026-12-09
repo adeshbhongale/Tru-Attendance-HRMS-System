@@ -398,10 +398,36 @@ exports.getMe = async (req, res, next) => {
     };
   }
 
+  // Monthly break summary for current IST month (excludes today's record so mobile adds today's live timer accurately)
+  let priorMonthBreakMins = 0;
+  try {
+    const nowIST = getISTDateComponents(new Date());
+    const monthStart = createDateFromIST(nowIST.year, nowIST.month, 1, 0, 0, 0, 0);
+    const monthEnd = createDateFromIST(nowIST.year, nowIST.month + 1, 1, 0, 0, 0, 0);
+    const monthQuery = {
+      user: req.user.id,
+      date: { $gte: monthStart, $lt: monthEnd },
+      ...(attendance?._id ? { _id: { $ne: attendance._id } } : {}),
+    };
+    const priorRecs = await AttendanceModel.find(monthQuery).select('breaks').lean();
+    priorMonthBreakMins = priorRecs.reduce((sum, r) => {
+      const daySum = (r.breaks || []).reduce((acc, b) => {
+        if (!b || b.status === 'REJECTED') return acc;
+        return acc + (Number(b.duration) || 0);
+      }, 0);
+      return sum + daySum;
+    }, 0);
+  } catch (_) {}
+
   res.status(200).json({
     success: true,
     data: user,
     todayAttendance: todayAttendanceMapped,
+    monthlyBreakSummary: {
+      priorDaysMins: priorMonthBreakMins,
+      dailyLimitMins: 60,
+      monthlyLimitMins: 120,
+    },
     shiftStatus
   });
 };

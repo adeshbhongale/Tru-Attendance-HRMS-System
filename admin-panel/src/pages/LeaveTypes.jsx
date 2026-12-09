@@ -45,7 +45,8 @@ const resolveMaxAdvance = (lt, pol) => {
 const LeaveTypes = () => {
   const [leaveTypes, setLeaveTypes] = useState([]);
   const [policies, setPolicies] = useState([]);
-  const [meta, setMeta] = useState({ levels: [], grades: [], departments: [], roles: [], employees: [] });
+  const [meta, setMeta] = useState({ levels: [], grades: [], departments: [], roles: [], employees: [], leaveYearCycle: 'APRIL_MARCH', activeYearWindow: null, activeHalfWindow: null });
+  const [savingCycle, setSavingCycle] = useState(false);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
 
@@ -91,11 +92,19 @@ const LeaveTypes = () => {
     status: 'active'
   });
 
-  // Policy Extra Options (Period Window & Carry Forward)
+  // Policy Extra Options (Period Window, Carry Forward & Dynamic Policy Rules — available for ALL leave types)
   const [policyFormData, setPolicyFormData] = useState({
     periodType: 'YEARLY',
     carryForward: false,
     maxCarryForward: 0,
+    sandwichRule: false,
+    minServiceMonths: 0,
+    halfYearCaps: { enabled: false, h1Max: 4, h2Max: 3 },
+    cannotClubWith: [],
+    maxAnnualUsage: '',
+    encashmentMinYears: 0,
+    isBirthdayLeave: false,
+    allowSameDay: true,
     allowedDays: [],
     maxAdvanceDays: 0,
     sequenceOrder: 1
@@ -188,20 +197,47 @@ const LeaveTypes = () => {
         status: type.status || 'active'
       });
 
+      const mapLimitTypeToPeriod = (ltVal) => {
+        if (ltVal === 'Monthly') return 'MONTHLY';
+        if (ltVal === 'Quarterly') return 'QUARTERLY';
+        if (ltVal === 'Half-Quarter') return 'HALF_YEARLY';
+        return 'YEARLY';
+      };
+
       if (existingPol) {
         setPolicyFormData({
-          periodType: existingPol.periodType || (type.limitType === 'Monthly' ? 'MONTHLY' : 'YEARLY'),
+          periodType: existingPol.periodType || mapLimitTypeToPeriod(type.limitType),
           carryForward: !!existingPol.carryForward,
           maxCarryForward: existingPol.maxCarryForward || 0,
+          sandwichRule: Boolean(existingPol.sandwichRule),
+          minServiceMonths: Number(existingPol.minServiceMonths) || 0,
+          halfYearCaps: {
+            enabled: Boolean(existingPol.halfYearCaps?.enabled),
+            h1Max: Number(existingPol.halfYearCaps?.h1Max) || 4,
+            h2Max: Number(existingPol.halfYearCaps?.h2Max) || 3,
+          },
+          cannotClubWith: Array.isArray(existingPol.cannotClubWith) ? existingPol.cannotClubWith : [],
+          maxAnnualUsage: existingPol.maxAnnualUsage > 0 ? existingPol.maxAnnualUsage : '',
+          encashmentMinYears: Number(existingPol.encashmentMinYears) || 0,
+          isBirthdayLeave: Boolean(existingPol.isBirthdayLeave),
+          allowSameDay: existingPol.allowSameDay !== false,
           allowedDays: effectiveAllowedDays,
           maxAdvanceDays: effectiveMaxAdvance,
           sequenceOrder: effectiveSeq
         });
       } else {
         setPolicyFormData({
-          periodType: type.limitType === 'Monthly' ? 'MONTHLY' : 'YEARLY',
+          periodType: mapLimitTypeToPeriod(type.limitType),
           carryForward: false,
           maxCarryForward: 0,
+          sandwichRule: false,
+          minServiceMonths: 0,
+          halfYearCaps: { enabled: false, h1Max: 4, h2Max: 3 },
+          cannotClubWith: [],
+          maxAnnualUsage: '',
+          encashmentMinYears: 0,
+          isBirthdayLeave: false,
+          allowSameDay: true,
           allowedDays: effectiveAllowedDays,
           maxAdvanceDays: effectiveMaxAdvance,
           sequenceOrder: effectiveSeq
@@ -228,6 +264,14 @@ const LeaveTypes = () => {
         periodType: 'YEARLY',
         carryForward: false,
         maxCarryForward: 0,
+        sandwichRule: false,
+        minServiceMonths: 0,
+        halfYearCaps: { enabled: false, h1Max: 4, h2Max: 3 },
+        cannotClubWith: [],
+        maxAnnualUsage: '',
+        encashmentMinYears: 0,
+        isBirthdayLeave: false,
+        allowSameDay: true,
         allowedDays: [],
         maxAdvanceDays: 0,
         sequenceOrder: nextSeq
@@ -300,30 +344,37 @@ const LeaveTypes = () => {
         toast.success('Leave type created!');
       }
 
-      // Sync policy settings including Carry Forward, Allowed Days, Advance Limit & Sequence
+      // Sync policy settings including Carry Forward, Dynamic Policy Rules, Allowed Days, Advance Limit & Sequence
       if (savedType) {
+        const policyPayload = {
+          periodType: policyFormData.periodType,
+          carryForward: policyFormData.carryForward,
+          maxCarryForward: Number(policyFormData.maxCarryForward) || 0,
+          sandwichRule: Boolean(policyFormData.sandwichRule),
+          minServiceMonths: Math.max(0, Number(policyFormData.minServiceMonths) || 0),
+          halfYearCaps: {
+            enabled: Boolean(policyFormData.halfYearCaps?.enabled),
+            h1Max: Math.max(0, Number(policyFormData.halfYearCaps?.h1Max) || 0),
+            h2Max: Math.max(0, Number(policyFormData.halfYearCaps?.h2Max) || 0),
+          },
+          cannotClubWith: Array.isArray(policyFormData.cannotClubWith) ? policyFormData.cannotClubWith : [],
+          maxAnnualUsage: policyFormData.maxAnnualUsage === '' ? null : Number(policyFormData.maxAnnualUsage),
+          encashmentMinYears: Math.max(0, Number(policyFormData.encashmentMinYears) || 0),
+          isBirthdayLeave: Boolean(policyFormData.isBirthdayLeave),
+          allowSameDay: policyFormData.allowSameDay !== false,
+          allowedDays: cleanAllowedDays,
+          maxAdvanceDays: cleanMaxAdvanceDays,
+          sequenceOrder: seqNum,
+          name: `${savedType.name} Policy`
+        };
         let existingPol = createdPolicy || policyByType(savedType._id);
         if (existingPol) {
-          await api.put(`/leave/admin/policies/${existingPol._id}`, {
-            periodType: policyFormData.periodType,
-            carryForward: policyFormData.carryForward,
-            maxCarryForward: Number(policyFormData.maxCarryForward) || 0,
-            allowedDays: cleanAllowedDays,
-            maxAdvanceDays: cleanMaxAdvanceDays,
-            sequenceOrder: seqNum,
-            name: `${savedType.name} Policy`
-          });
+          await api.put(`/leave/admin/policies/${existingPol._id}`, policyPayload);
         } else {
           try {
             await api.post('/leave/admin/policies', {
               leaveTypeRef: savedType._id,
-              name: `${savedType.name} Policy`,
-              periodType: policyFormData.periodType,
-              carryForward: policyFormData.carryForward,
-              maxCarryForward: Number(policyFormData.maxCarryForward) || 0,
-              allowedDays: cleanAllowedDays,
-              maxAdvanceDays: cleanMaxAdvanceDays,
-              sequenceOrder: seqNum
+              ...policyPayload,
             });
           } catch (_) {
             // Already handled by auto-creation
@@ -361,11 +412,24 @@ const LeaveTypes = () => {
           periodType: policyFormData.periodType,
           carryForward: policyFormData.carryForward,
           maxCarryForward: Number(policyFormData.maxCarryForward) || 0,
+          sandwichRule: Boolean(policyFormData.sandwichRule),
+          minServiceMonths: Math.max(0, Number(policyFormData.minServiceMonths) || 0),
+          halfYearCaps: {
+            enabled: Boolean(policyFormData.halfYearCaps?.enabled),
+            h1Max: Math.max(0, Number(policyFormData.halfYearCaps?.h1Max) || 0),
+            h2Max: Math.max(0, Number(policyFormData.halfYearCaps?.h2Max) || 0),
+          },
+          cannotClubWith: Array.isArray(policyFormData.cannotClubWith) ? policyFormData.cannotClubWith : [],
+          maxAnnualUsage: policyFormData.maxAnnualUsage === '' ? null : Number(policyFormData.maxAnnualUsage),
+          encashmentMinYears: Math.max(0, Number(policyFormData.encashmentMinYears) || 0),
+          isBirthdayLeave: Boolean(policyFormData.isBirthdayLeave),
+          allowSameDay: policyFormData.allowSameDay !== false,
           allowedDays: cleanAllowedDays,
           maxAdvanceDays: cleanMaxAdvanceDays,
           sequenceOrder: seqNum,
         }),
         api.put(`/leave-types/${editingType._id}`, {
+          limitType: policyFormData.periodType === 'MONTHLY' ? 'Monthly' : policyFormData.periodType === 'QUARTERLY' ? 'Quarterly' : policyFormData.periodType === 'HALF_YEARLY' ? 'Half-Quarter' : 'Yearly',
           allowedDays: cleanAllowedDays,
           maxAdvanceDays: cleanMaxAdvanceDays,
           sequenceOrder: seqNum,
@@ -722,6 +786,69 @@ const LeaveTypes = () => {
           </div>
         </div>
 
+        {/* Company Leave Year Cycle Indicator & Switcher */}
+        {(() => {
+          const isAprilMarch = (meta.leaveYearCycle || 'APRIL_MARCH') !== 'JAN_DEC';
+          const handleSwitchCycle = async (nextCycle) => {
+            if (savingCycle || (meta.leaveYearCycle || 'APRIL_MARCH') === nextCycle) return;
+            try {
+              setSavingCycle(true);
+              const res = await api.put('/leave/admin/year-cycle', { leaveYearCycle: nextCycle });
+              const d = res.data?.data || {};
+              setMeta((prev) => ({
+                ...prev,
+                leaveYearCycle: d.leaveYearCycle || nextCycle,
+                activeYearWindow: d.activeYearWindow || prev.activeYearWindow,
+                activeHalfWindow: d.activeHalfWindow || prev.activeHalfWindow,
+              }));
+              toast.success(
+                nextCycle === 'APRIL_MARCH'
+                  ? 'Company Leave Year set to April – March (Fiscal Year)'
+                  : 'Company Leave Year set to January – December (Calendar Year)'
+              );
+            } catch (err) {
+              toast.error(err.response?.data?.message || 'Failed to update leave year cycle');
+            } finally {
+              setSavingCycle(false);
+            }
+          };
+          return (
+            <div className="bg-white rounded-3xl border border-indigo-100 shadow-sm px-6 py-4 flex flex-col md:flex-row md:items-center justify-between gap-4">
+              <div>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="text-[11px] font-extrabold tracking-widest text-indigo-600">Company Leave Year</span>
+                  <span className={`px-2.5 py-0.5 rounded-full text-[11px] font-extrabold border ${isAprilMarch ? 'bg-emerald-50 text-emerald-700 border-emerald-200' : 'bg-amber-50 text-amber-700 border-amber-200'}`}>
+                    {isAprilMarch ? 'April – March (Fiscal Year)' : 'January – December (Calendar Year)'}
+                  </span>
+                </div>
+                <p className="text-xs font-bold text-slate-500 mt-1 m-0">
+                  Active Year: <span className="text-slate-800">{meta.activeYearWindow?.label || (isAprilMarch ? 'Apr – Mar' : 'Jan – Dec')}</span>
+                  {' · '}
+                  Active Half-Quarter: <span className="text-slate-800">{meta.activeHalfWindow?.label || (isAprilMarch ? 'Apr–Sep / Oct–Mar' : 'Jan–Jun / Jul–Dec')}</span>
+                </p>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  disabled={savingCycle}
+                  onClick={() => handleSwitchCycle('APRIL_MARCH')}
+                  className={`px-3.5 py-2 rounded-xl text-xs font-extrabold border transition-all ${isAprilMarch ? 'bg-indigo-600 text-white border-indigo-600 shadow-sm' : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'}`}
+                >
+                  April – March
+                </button>
+                <button
+                  type="button"
+                  disabled={savingCycle}
+                  onClick={() => handleSwitchCycle('JAN_DEC')}
+                  className={`px-3.5 py-2 rounded-xl text-xs font-extrabold border transition-all ${!isAprilMarch ? 'bg-indigo-600 text-white border-indigo-600 shadow-sm' : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'}`}
+                >
+                  Jan – Dec
+                </button>
+              </div>
+            </div>
+          );
+        })()}
+
         <div className="bg-white rounded-[2.5rem] border border-slate-100 shadow-xl overflow-hidden">
           <div className="p-6 border-b border-slate-50">
             <div className="relative max-w-md">
@@ -814,9 +941,31 @@ const LeaveTypes = () => {
                         </select>
                       </td>
                       <td className="px-6 py-5 text-center border border-slate-200">
-                        <span className={`px-2.5 py-1 rounded-lg text-[10px] font-bold tracking-widest ${lt.limitType === 'Monthly' ? 'bg-indigo-50 text-indigo-600' : 'bg-amber-50 text-amber-600'}`}>
-                          {pol?.periodType || (lt.limitType === 'Monthly' ? 'MONTHLY' : 'YEARLY')}
-                        </span>
+                        {(() => {
+                          const pt = pol?.periodType || (lt.limitType === 'Monthly' ? 'MONTHLY' : lt.limitType === 'Quarterly' ? 'QUARTERLY' : lt.limitType === 'Half-Quarter' ? 'HALF_YEARLY' : 'YEARLY');
+                          const isAM = (meta.leaveYearCycle || 'APRIL_MARCH') !== 'JAN_DEC';
+                          const label = pt === 'HALF_YEARLY'
+                            ? (isAM ? 'HALF-QUARTER (Apr–Sep / Oct–Mar)' : 'HALF-QUARTER (Jan–Jun / Jul–Dec)')
+                            : pt === 'FISCAL_YEAR'
+                              ? 'FISCAL YEAR (Apr–Mar)'
+                              : pt === 'YEARLY'
+                                ? (isAM ? 'YEARLY (Apr–Mar)' : 'YEARLY (Jan–Dec)')
+                                : pt === 'QUARTERLY'
+                                  ? (isAM ? 'QUARTERLY (Apr–Mar)' : 'QUARTERLY (Jan–Dec)')
+                                  : pt;
+                          return (
+                            <div className="flex flex-col items-center gap-1">
+                              <span className={`px-2.5 py-1 rounded-lg text-[10px] font-bold tracking-wider ${pt === 'MONTHLY' ? 'bg-indigo-50 text-indigo-600' : pt === 'HALF_YEARLY' ? 'bg-emerald-50 text-emerald-700' : pt === 'QUARTERLY' ? 'bg-violet-50 text-violet-600' : 'bg-amber-50 text-amber-700'}`}>
+                                {label}
+                              </span>
+                              {pol?.halfYearCaps?.enabled && (
+                                <span className="text-[10px] font-bold text-slate-500">
+                                  H1: {pol.halfYearCaps.h1Max} · H2: {pol.halfYearCaps.h2Max}
+                                </span>
+                              )}
+                            </div>
+                          );
+                        })()}
                       </td>
                       <td className="px-6 py-5 text-center border border-slate-200">
                         <span className={`px-2.5 py-1 rounded-full text-[10px] font-bold border ${pol?.carryForward ? 'bg-blue-50 text-blue-700 border-blue-200' : 'bg-slate-50 text-slate-400 border-slate-200'}`}>
@@ -1109,18 +1258,23 @@ const LeaveTypes = () => {
                       </button>
                       {limitTypeDropdownOpen && (
                         <div className="absolute left-0 right-0 mt-1 bg-white border border-slate-100 rounded-2xl shadow-xl z-50 py-1 overflow-hidden">
-                          {['Yearly', 'Monthly'].map(opt => (
+                          {[
+                            { label: 'Yearly', period: 'YEARLY' },
+                            { label: 'Half-Quarter', period: 'HALF_YEARLY' },
+                            { label: 'Quarterly', period: 'QUARTERLY' },
+                            { label: 'Monthly', period: 'MONTHLY' },
+                          ].map(opt => (
                             <button
-                              key={opt}
+                              key={opt.label}
                               type="button"
                               onClick={() => {
-                                setFormData({ ...formData, limitType: opt });
-                                setPolicyFormData(prev => ({ ...prev, periodType: opt === 'Monthly' ? 'MONTHLY' : 'YEARLY' }));
+                                setFormData({ ...formData, limitType: opt.label });
+                                setPolicyFormData(prev => ({ ...prev, periodType: opt.period }));
                                 setLimitTypeDropdownOpen(false);
                               }}
                               className="w-full px-4 py-2 text-left text-xs font-bold text-slate-700 hover:bg-indigo-50 hover:text-indigo-600 transition-colors"
                             >
-                              {opt}
+                              {opt.label}
                             </button>
                           ))}
                         </div>
@@ -1433,6 +1587,224 @@ const LeaveTypes = () => {
                               />
                             )}
                           </div>
+                        </div>
+
+                        {/* Allocation Period Selector inside Tab 2 (Available for ALL Leave Types) */}
+                        <div className="bg-white p-3.5 rounded-xl border border-slate-200 flex items-center justify-between flex-wrap gap-3">
+                          <div>
+                            <label className="text-[10px] font-bold text-slate-500 tracking-wider block">
+                              Allocation Period
+                            </label>
+                            <p className="text-[11px] text-slate-400 font-medium m-0">
+                              Applies to any leave type — follows Company Leave Year ({(meta.leaveYearCycle || 'APRIL_MARCH') !== 'JAN_DEC' ? 'Apr–Mar' : 'Jan–Dec'}).
+                            </p>
+                          </div>
+                          <select
+                            value={policyFormData.periodType || 'YEARLY'}
+                            onChange={(e) => {
+                              const pt = e.target.value;
+                              setPolicyFormData((prev) => ({ ...prev, periodType: pt }));
+                              setFormData((prev) => ({
+                                ...prev,
+                                limitType: pt === 'MONTHLY' ? 'Monthly' : pt === 'QUARTERLY' ? 'Quarterly' : pt === 'HALF_YEARLY' ? 'Half-Quarter' : 'Yearly',
+                              }));
+                            }}
+                            className="bg-slate-50 border border-slate-200 px-3 py-2 rounded-xl text-xs font-bold text-slate-800 outline-none focus:border-indigo-400"
+                          >
+                            <option value="MONTHLY">Monthly</option>
+                            <option value="QUARTERLY">Quarterly (3 Months)</option>
+                            <option value="HALF_YEARLY">
+                              {(meta.leaveYearCycle || 'APRIL_MARCH') !== 'JAN_DEC'
+                                ? 'Half-Quarter (6 Months: Apr–Sep / Oct–Mar)'
+                                : 'Half-Quarter (6 Months: Jan–Jun / Jul–Dec)'}
+                            </option>
+                            <option value="YEARLY">
+                              {(meta.leaveYearCycle || 'APRIL_MARCH') !== 'JAN_DEC' ? 'Yearly (Apr–Mar)' : 'Yearly (Jan–Dec)'}
+                            </option>
+                            <option value="FISCAL_YEAR">Fiscal Year (Apr–Mar)</option>
+                          </select>
+                        </div>
+
+                        {/* Allow Same-Day Leave Application Toggle (Available for ALL Leave Types) */}
+                        <div className="bg-white p-3.5 rounded-xl border border-slate-200 flex items-center justify-between gap-4">
+                          <div>
+                            <label className="text-[10px] font-bold text-slate-500 tracking-wider block">
+                              Allow Same-Day Leave Application
+                            </label>
+                            <p className="text-[11px] text-slate-400 font-medium m-0">
+                              When OFF, employees cannot apply for today&apos;s date (must apply at least 1 day before).
+                            </p>
+                          </div>
+                          <input
+                            type="checkbox"
+                            checked={policyFormData.allowSameDay !== false}
+                            onChange={(e) => setPolicyFormData((prev) => ({ ...prev, allowSameDay: e.target.checked }))}
+                            className="w-4 h-4 text-indigo-600 rounded focus:ring-indigo-500 shrink-0"
+                          />
+                        </div>
+
+                        {/* Sandwich Leave Policy Toggle (Available for ALL Leave Types) */}
+                        <div className="bg-white p-3.5 rounded-xl border border-slate-200 flex items-center justify-between gap-4">
+                          <div>
+                            <label className="text-[10px] font-bold text-slate-500 tracking-wider block">
+                              Sandwich Leave Policy
+                            </label>
+                            <p className="text-[11px] text-slate-400 font-medium m-0">
+                              Intervening weekly offs / holidays between leaves (e.g. Sat &amp; Mon) also deduct from balance.
+                            </p>
+                          </div>
+                          <input
+                            type="checkbox"
+                            checked={Boolean(policyFormData.sandwichRule)}
+                            onChange={(e) => setPolicyFormData((prev) => ({ ...prev, sandwichRule: e.target.checked }))}
+                            className="w-4 h-4 text-indigo-600 rounded focus:ring-indigo-500 shrink-0"
+                          />
+                        </div>
+
+                        {/* Half-Quarter Utilization Caps (Available for ALL Leave Types) */}
+                        <div className="bg-white p-3.5 rounded-xl border border-slate-200 space-y-2.5">
+                          <div className="flex items-center justify-between gap-4">
+                            <div>
+                              <label className="text-[10px] font-bold text-slate-500 tracking-wider block">
+                                Half-Quarter Utilization Caps ({(meta.leaveYearCycle || 'APRIL_MARCH') !== 'JAN_DEC' ? 'Apr–Sep / Oct–Mar' : 'Jan–Jun / Jul–Dec'})
+                              </label>
+                              <p className="text-[11px] text-slate-400 font-medium m-0">
+                                Limit max leaves allowed in each 6-month half-quarter (e.g. 4 in H1, 3 in H2).
+                              </p>
+                            </div>
+                            <input
+                              type="checkbox"
+                              checked={Boolean(policyFormData.halfYearCaps?.enabled)}
+                              onChange={(e) => setPolicyFormData((prev) => ({
+                                ...prev,
+                                halfYearCaps: { ...(prev.halfYearCaps || { h1Max: 4, h2Max: 3 }), enabled: e.target.checked }
+                              }))}
+                              className="w-4 h-4 text-indigo-600 rounded focus:ring-indigo-500 shrink-0"
+                            />
+                          </div>
+                          {policyFormData.halfYearCaps?.enabled && (
+                            <div className="grid grid-cols-2 gap-3 pt-1">
+                              <div>
+                                <label className="text-[10px] font-bold text-slate-500 block mb-1">
+                                  {(meta.leaveYearCycle || 'APRIL_MARCH') !== 'JAN_DEC' ? 'Apr – Sep Max (H1)' : 'Jan – Jun Max (H1)'}
+                                </label>
+                                <input
+                                  type="number"
+                                  min="0"
+                                  value={policyFormData.halfYearCaps.h1Max}
+                                  onChange={(e) => setPolicyFormData((prev) => ({
+                                    ...prev,
+                                    halfYearCaps: { ...prev.halfYearCaps, h1Max: Math.max(0, parseInt(e.target.value, 10) || 0) }
+                                  }))}
+                                  className="w-full bg-slate-50 border border-slate-200 px-3 py-1.5 rounded-xl text-xs font-bold text-slate-800 outline-none focus:border-indigo-400"
+                                />
+                              </div>
+                              <div>
+                                <label className="text-[10px] font-bold text-slate-500 block mb-1">
+                                  {(meta.leaveYearCycle || 'APRIL_MARCH') !== 'JAN_DEC' ? 'Oct – Mar Max (H2)' : 'Jul – Dec Max (H2)'}
+                                </label>
+                                <input
+                                  type="number"
+                                  min="0"
+                                  value={policyFormData.halfYearCaps.h2Max}
+                                  onChange={(e) => setPolicyFormData((prev) => ({
+                                    ...prev,
+                                    halfYearCaps: { ...prev.halfYearCaps, h2Max: Math.max(0, parseInt(e.target.value, 10) || 0) }
+                                  }))}
+                                  className="w-full bg-slate-50 border border-slate-200 px-3 py-1.5 rounded-xl text-xs font-bold text-slate-800 outline-none focus:border-indigo-400"
+                                />
+                              </div>
+                            </div>
+                          )}
+                        </div>
+
+                        {/* Min Service / Annual Cap / Encashment (Available for ALL Leave Types) */}
+                        <div className="grid grid-cols-3 gap-3">
+                          <div className="bg-white p-3 rounded-xl border border-slate-200 space-y-1">
+                            <label className="text-[10px] font-bold text-slate-500 block">Min Service (Months)</label>
+                            <input
+                              type="number"
+                              min="0"
+                              value={policyFormData.minServiceMonths ?? 0}
+                              onChange={(e) => setPolicyFormData((prev) => ({ ...prev, minServiceMonths: Math.max(0, parseInt(e.target.value, 10) || 0) }))}
+                              placeholder="0"
+                              className="w-full bg-slate-50 border border-slate-200 px-2.5 py-1.5 rounded-xl text-xs font-bold text-slate-800 outline-none focus:border-indigo-400"
+                            />
+                          </div>
+                          <div className="bg-white p-3 rounded-xl border border-slate-200 space-y-1">
+                            <label className="text-[10px] font-bold text-slate-500 block">Annual Usage Cap</label>
+                            <input
+                              type="number"
+                              min="0"
+                              value={policyFormData.maxAnnualUsage ?? ''}
+                              onChange={(e) => setPolicyFormData((prev) => ({ ...prev, maxAnnualUsage: e.target.value === '' ? '' : Math.max(0, parseInt(e.target.value, 10) || 0) }))}
+                              placeholder="None"
+                              className="w-full bg-slate-50 border border-slate-200 px-2.5 py-1.5 rounded-xl text-xs font-bold text-slate-800 outline-none focus:border-indigo-400"
+                            />
+                          </div>
+                          <div className="bg-white p-3 rounded-xl border border-slate-200 space-y-1">
+                            <label className="text-[10px] font-bold text-slate-500 block">Encash After (Yrs)</label>
+                            <input
+                              type="number"
+                              min="0"
+                              value={policyFormData.encashmentMinYears ?? 0}
+                              onChange={(e) => setPolicyFormData((prev) => ({ ...prev, encashmentMinYears: Math.max(0, parseInt(e.target.value, 10) || 0) }))}
+                              placeholder="0"
+                              className="w-full bg-slate-50 border border-slate-200 px-2.5 py-1.5 rounded-xl text-xs font-bold text-slate-800 outline-none focus:border-indigo-400"
+                            />
+                          </div>
+                        </div>
+
+                        {/* Cannot Be Clubbed With (Available for ALL Leave Types) */}
+                        <div className="bg-white p-3.5 rounded-xl border border-slate-200 space-y-2">
+                          <div>
+                            <label className="text-[10px] font-bold text-slate-500 tracking-wider block">
+                              Cannot Be Clubbed With
+                            </label>
+                            <p className="text-[11px] text-slate-400 font-medium m-0">
+                              Select leave types that cannot be combined or placed adjacent to this leave.
+                            </p>
+                          </div>
+                          <div className="flex flex-wrap gap-2">
+                            {leaveTypes
+                              .filter((t) => t._id !== editingType?._id)
+                              .map((t) => {
+                                const code = String(t.code || '').toUpperCase();
+                                const selected = (policyFormData.cannotClubWith || []).includes(code);
+                                return (
+                                  <button
+                                    key={t._id}
+                                    type="button"
+                                    onClick={() => {
+                                      const cur = policyFormData.cannotClubWith || [];
+                                      const next = selected ? cur.filter((c) => c !== code) : [...cur, code];
+                                      setPolicyFormData((prev) => ({ ...prev, cannotClubWith: next }));
+                                    }}
+                                    className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition-all ${selected ? 'bg-rose-600 text-white border-rose-600' : 'bg-slate-50 text-slate-700 border-slate-200'}`}
+                                  >
+                                    {t.name} ({code})
+                                  </button>
+                                );
+                              })}
+                          </div>
+                        </div>
+
+                        {/* Birthday Leave Rules Toggle (Available for ALL Leave Types) */}
+                        <div className="bg-white p-3.5 rounded-xl border border-slate-200 flex items-center justify-between gap-4">
+                          <div>
+                            <label className="text-[10px] font-bold text-slate-500 tracking-wider block">
+                              Birthday Leave Rules (Actual DOB Only)
+                            </label>
+                            <p className="text-[11px] text-slate-400 font-medium m-0">
+                              Restrict leave to employee&apos;s recorded DOB; lapses if DOB falls on weekly off or holiday.
+                            </p>
+                          </div>
+                          <input
+                            type="checkbox"
+                            checked={Boolean(policyFormData.isBirthdayLeave)}
+                            onChange={(e) => setPolicyFormData((prev) => ({ ...prev, isBirthdayLeave: e.target.checked }))}
+                            className="w-4 h-4 text-indigo-600 rounded focus:ring-indigo-500 shrink-0"
+                          />
                         </div>
 
                         <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-center">

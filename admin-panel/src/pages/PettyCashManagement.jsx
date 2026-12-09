@@ -25,6 +25,7 @@ import toast from 'react-hot-toast';
 import { useSelector } from 'react-redux';
 import { useNavigate } from 'react-router-dom';
 import api from '../api/axios';
+import { getViewableProofUrl, isPdfProof, openProofDocument } from '../utils/proofUrl';
 
 const fmtINR = (n) => {
   const v = Number(n) || 0;
@@ -1739,12 +1740,17 @@ const PettyCashManagement = () => {
                     const isTL = r.providerType === 'TEAM_LEAD';
                     const tlName = r.providerEmployee?.name || r.providerEmployeeName || 'Team Lead';
                     const tlCode = r.providerEmployee?.employeeIdCode;
+                    const vpSlots = Array.isArray(r.vpApproval?.approvers) ? r.vpApproval.approvers : [];
+                    const isMultiVpReq = vpSlots.length > 1;
+                    const vpApprovedCnt = isMultiVpReq
+                      ? vpSlots.filter((s) => String(s?.status || '').toUpperCase() === 'APPROVED').length
+                      : 0;
                     const statusLabel = r.status === 'AWAITING_EMPLOYEE_ACCEPTANCE'
                       ? 'AWAITING ACCEPT'
                       : r.status === 'PENDING_RM_APPROVAL'
                         ? (r.sameRmAndVp ? 'AWAITING RM & VP' : 'AWAITING RM')
                         : r.status === 'PENDING_VP_APPROVAL'
-                          ? 'AWAITING DEPT. VP'
+                          ? (isMultiVpReq ? `AWAITING VPs (${vpApprovedCnt}/${vpSlots.length})` : 'AWAITING DEPT. VP')
                           : (r.status === 'PENDING' && isTL ? 'PENDING (TL)' : r.status);
                     return (
                       <tr key={r._id} className="hover:bg-slate-50/80 transition-colors">
@@ -1786,14 +1792,37 @@ const PettyCashManagement = () => {
                           {!isTL && r.remarks && (
                             <div className="text-[11px] text-indigo-600 font-semibold mt-0.5 break-words">Accounts: {r.remarks}</div>
                           )}
+                          {!isTL && isMultiVpReq && (
+                            <div className="flex flex-wrap gap-1 mt-1">
+                              {vpSlots.map((slot, sIdx) => {
+                                const st = String(slot?.status || 'PENDING').toUpperCase();
+                                return (
+                                  <span
+                                    key={`${r._id}_vps_${sIdx}`}
+                                    className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-bold border ${
+                                      st === 'APPROVED'
+                                        ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                        : st === 'REJECTED'
+                                          ? 'bg-rose-50 text-rose-700 border-rose-200'
+                                          : 'bg-amber-50 text-amber-700 border-amber-200'
+                                    }`}
+                                    title={slot?.remarks || ''}
+                                  >
+                                    {st === 'APPROVED' ? '✓' : st === 'REJECTED' ? '✕' : '⏳'} {slot?.approverName || 'VP'}
+                                  </span>
+                                );
+                              })}
+                            </div>
+                          )}
                           {Array.isArray(r.tlProofs) && r.tlProofs.length > 0 && (
                             <div className="flex flex-wrap gap-1 mt-1">
                               {r.tlProofs.map((url, idx) => (
                                 <a
                                   key={`${r._id}_tlp_${idx}`}
-                                  href={url}
+                                  href={getViewableProofUrl(url, `TL_Proof_${idx + 1}.pdf`)}
                                   target="_blank"
                                   rel="noopener noreferrer"
+                                  onClick={(e) => openProofDocument(url, `TL_Proof_${idx + 1}.pdf`, e)}
                                   className="text-[10px] font-bold text-purple-700 bg-purple-50 border border-purple-200 px-2 py-0.5 rounded hover:bg-purple-100 whitespace-nowrap"
                                 >
                                   Proof #{idx + 1}
@@ -2007,12 +2036,14 @@ const PettyCashManagement = () => {
                               {r.attachments.map((att, idx) => {
                                 const url = typeof att === 'string' ? att : att?.url;
                                 if (!url) return null;
+                                const pName = (typeof att === 'object' && att?.name) || `Proof_${idx + 1}.pdf`;
                                 return (
                                   <a
                                     key={`${r._id}_att_${idx}`}
-                                    href={url}
+                                    href={getViewableProofUrl(att, pName)}
                                     target="_blank"
                                     rel="noopener noreferrer"
+                                    onClick={(e) => openProofDocument(att, pName, e)}
                                     className="text-[10px] font-bold text-indigo-600 bg-indigo-50 border border-indigo-200 px-2 py-0.5 rounded hover:bg-indigo-100 whitespace-nowrap"
                                   >
                                     Proof #{idx + 1}
@@ -2726,15 +2757,22 @@ const PettyCashManagement = () => {
                       {returnModal.req.attachments.map((att, idx) => {
                         const url = typeof att === 'string' ? att : att?.url;
                         if (!url) return null;
+                        const pName = (typeof att === 'object' && att?.name) || `Proof_${idx + 1}.pdf`;
+                        const pdf = isPdfProof(att, pName);
                         return (
                           <a
                             key={`modal_att_${idx}`}
-                            href={url}
+                            href={getViewableProofUrl(att, pName)}
                             target="_blank"
                             rel="noopener noreferrer"
-                            className="block w-16 h-16 rounded-lg overflow-hidden border border-slate-200 hover:border-indigo-500"
+                            onClick={(e) => openProofDocument(att, pName, e)}
+                            className="flex items-center justify-center w-16 h-16 rounded-lg overflow-hidden border border-slate-200 hover:border-indigo-500 bg-slate-50"
                           >
-                            <img src={url} alt={`Proof ${idx + 1}`} className="w-full h-full object-cover" />
+                            {pdf ? (
+                              <span className="text-[10px] font-extrabold text-rose-700">PDF</span>
+                            ) : (
+                              <img src={url} alt={`Proof ${idx + 1}`} className="w-full h-full object-cover" />
+                            )}
                           </a>
                         );
                       })}

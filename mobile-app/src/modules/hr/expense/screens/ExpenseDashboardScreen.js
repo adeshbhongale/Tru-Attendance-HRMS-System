@@ -12,7 +12,7 @@ import {
   X,
   Zap,
 } from "lucide-react-native";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
@@ -163,17 +163,41 @@ const getClaimTypeInfo = (claim) => {
   }
 };
 
+const PAGE_SIZE = 10;
+
 const ExpenseDashboardScreen = ({ navigation }) => {
   const [claims, setClaims] = useState([]);
   const [selectedTypeFilter, setSelectedTypeFilter] = useState("ALL");
+  const selectedTypeFilterRef = useRef("ALL");
   const [currentUserId, setCurrentUserId] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [listLoading, setListLoading] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState(null);
   const [activePolicy, setActivePolicy] = useState(null);
   const [wallet, setWallet] = useState(null);
+  const [page, setPage] = useState(1);
+  const [hasMore, setHasMore] = useState(false);
+  const [totalFiltered, setTotalFiltered] = useState(0);
+  const [serverSummary, setServerSummary] = useState(null);
 
-  const load = useCallback(async (showSpinner = true) => {
+  const filterVisibleClaims = (list, uid) =>
+    (list || []).filter((c) => {
+      const creatorId = String(c.submittedBy?._id || c.submittedBy || c.createdBy?._id || c.createdBy || "");
+      const statusUpper = String(c.status || "").toUpperCase();
+      if (statusUpper === "DRAFT") {
+        return uid ? creatorId === String(uid) : true;
+      }
+      if (uid && creatorId === String(uid)) return true;
+      const isTagged = (c.employeeClaims || []).some(
+        (ec) => String(ec.employee?.employeeId?._id || ec.employee?.employeeId || "") === String(uid)
+      );
+      return isTagged || (creatorId === String(uid));
+    });
+
+  const load = useCallback(async (showSpinner = true, typeOverride = null) => {
+    const activeType = typeOverride !== null ? typeOverride : selectedTypeFilterRef.current;
     if (showSpinner) setLoading(true);
     setError(null);
     try {
@@ -190,38 +214,113 @@ const ExpenseDashboardScreen = ({ navigation }) => {
       setCurrentUserId(uid ? String(uid) : null);
 
       const [claimsRes, policy, walletRes] = await Promise.all([
-        expenseApi.getMyClaims("ALL"),
+        expenseApi.getMyClaims("ALL", {
+          page: 1,
+          limit: PAGE_SIZE,
+          claimType: activeType,
+          includeSummary: true,
+        }),
         expenseApi.getActivePolicy(),
         expenseApi.getMyPettyCashWallet(),
       ]);
       if (walletRes?.success) setWallet(walletRes.data);
 
-      const list = claimsRes?.data?.claims || claimsRes?.data || claimsRes?.claims || (Array.isArray(claimsRes) ? claimsRes : []);
-
-      // Defense-in-depth: Never render another user's draft claim
-      const filtered = (list || []).filter((c) => {
-        const creatorId = String(c.submittedBy?._id || c.submittedBy || c.createdBy?._id || c.createdBy || "");
-        const statusUpper = String(c.status || "").toUpperCase();
-        if (statusUpper === "DRAFT") {
-          return uid ? creatorId === String(uid) : true;
+      if (claimsRes && claimsRes.success === false) {
+        setError(claimsRes.message || "Unable to load expense claims. Please check your network connection.");
+      } else {
+        const list = claimsRes?.data?.claims || claimsRes?.data || claimsRes?.claims || (Array.isArray(claimsRes) ? claimsRes : []);
+        const filtered = filterVisibleClaims(list, uid);
+        setClaims(filtered);
+        setPage(1);
+        const pag = claimsRes?.pagination;
+        setHasMore(Boolean(pag?.hasMore));
+        setTotalFiltered(typeof pag?.total === "number" ? pag.total : filtered.length);
+        if (claimsRes?.summary) {
+          setServerSummary(claimsRes.summary);
         }
-        if (uid && creatorId === String(uid)) return true;
-        const isTagged = (c.employeeClaims || []).some(
-          (ec) => String(ec.employee?.employeeId?._id || ec.employee?.employeeId || "") === String(uid)
-        );
-        return isTagged || (creatorId === String(uid));
-      });
-
-      setClaims(filtered);
+      }
       setActivePolicy(policy);
     } catch (err) {
       console.warn("Load expense dashboard error", err);
       setError(err?.response?.data?.message || err?.message || "Unable to load expense claims. Please check your network connection.");
     } finally {
       setLoading(false);
+      setListLoading(false);
       setRefreshing(false);
     }
   }, []);
+
+  const handleSelectTypeFilter = async (code) => {
+    if (code === selectedTypeFilter) return;
+    selectedTypeFilterRef.current = code;
+    setSelectedTypeFilter(code);
+    setListLoading(true);
+    setError(null);
+    try {
+      const claimsRes = await expenseApi.getMyClaims("ALL", {
+        page: 1,
+        limit: PAGE_SIZE,
+        claimType: code,
+        includeSummary: false,
+      });
+      if (claimsRes && claimsRes.success === false) {
+        setError(claimsRes.message || "Unable to filter expense claims.");
+      } else {
+        const list = claimsRes?.data?.claims || claimsRes?.data || claimsRes?.claims || (Array.isArray(claimsRes) ? claimsRes : []);
+        const filtered = filterVisibleClaims(list, currentUserId);
+        setClaims(filtered);
+        setPage(1);
+        const pag = claimsRes?.pagination;
+        setHasMore(Boolean(pag?.hasMore));
+        setTotalFiltered(typeof pag?.total === "number" ? pag.total : filtered.length);
+      }
+    } catch (err) {
+      setError(err?.response?.data?.message || err?.message || "Unable to filter expense claims.");
+    } finally {
+      setListLoading(false);
+    }
+  };
+
+  const handleLoadMore = async () => {
+    if (loadingMore || !hasMore || loading || listLoading) return;
+    const nextPage = page + 1;
+    setLoadingMore(true);
+    try {
+      const claimsRes = await expenseApi.getMyClaims("ALL", {
+        page: nextPage,
+        limit: PAGE_SIZE,
+        claimType: selectedTypeFilterRef.current,
+        includeSummary: false,
+      });
+      if (claimsRes && claimsRes.success === false) {
+        Alert.alert("Load Failed", claimsRes.message || "Could not load more claims.");
+      } else {
+        const list = claimsRes?.data?.claims || claimsRes?.data || claimsRes?.claims || (Array.isArray(claimsRes) ? claimsRes : []);
+        const filtered = filterVisibleClaims(list, currentUserId);
+        setClaims((prev) => {
+          const seen = new Set(prev.map((item) => String(item._id)));
+          const merged = [...prev];
+          for (const item of filtered) {
+            if (!seen.has(String(item._id))) {
+              seen.add(String(item._id));
+              merged.push(item);
+            }
+          }
+          return merged;
+        });
+        setPage(nextPage);
+        const pag = claimsRes?.pagination;
+        setHasMore(Boolean(pag?.hasMore));
+        if (typeof pag?.total === "number") {
+          setTotalFiltered(pag.total);
+        }
+      }
+    } catch (err) {
+      Alert.alert("Load Failed", err?.message || "Could not load more claims.");
+    } finally {
+      setLoadingMore(false);
+    }
+  };
 
   useEffect(() => {
     const unsubscribe = navigation.addListener("focus", () => load(false));
@@ -244,6 +343,8 @@ const ExpenseDashboardScreen = ({ navigation }) => {
               const res = await expenseApi.deleteClaim(c._id);
               if (res.success) {
                 setClaims((prev) => prev.filter((item) => item._id !== c._id));
+                setTotalFiltered((prev) => Math.max(0, prev - 1));
+                load(false);
                 Alert.alert("Deleted", "Claim deleted successfully.");
               } else {
                 Alert.alert("Delete Failed", res.message || "Could not delete claim.");
@@ -262,7 +363,7 @@ const ExpenseDashboardScreen = ({ navigation }) => {
     return Boolean(c);
   };
 
-  const summary = {
+  const fallbackSummary = {
     total: claims.length,
     draft: claims.filter(c => {
       const creatorId = String(c.submittedBy?._id || c.submittedBy || c.createdBy?._id || c.createdBy || "");
@@ -286,7 +387,22 @@ const ExpenseDashboardScreen = ({ navigation }) => {
       const ps = String(c.paymentStatus || "").toUpperCase();
       return ["PAID", "DISBURSED"].includes(ps) || ["PAID", "DISBURSED", "SETTLED", "FULLY_PAID"].includes(st);
     }).length,
+    rejected: claims.filter(c => {
+      const st = String(c.status || "").toUpperCase();
+      const ps = String(c.paymentStatus || "").toUpperCase();
+      return ["REJECTED", "HR_REJECTED", "ACCOUNTS_REJECTED", "CANCELLED"].includes(st) || ps === "REJECTED";
+    }).length,
   };
+
+  const summary = serverSummary
+    ? {
+        total: Number(serverSummary.total) || 0,
+        draft: Number(serverSummary.draft) || 0,
+        pending: Number(serverSummary.pending) || 0,
+        disbursed: Number(serverSummary.disbursed ?? serverSummary.paid) || 0,
+        rejected: Number(serverSummary.rejected) || 0,
+      }
+    : fallbackSummary;
 
   const claimsEnabled = activePolicy?.claimRules?.claimsEnabled !== false;
   const showClaimsPausedAlert = () =>
@@ -354,6 +470,7 @@ const ExpenseDashboardScreen = ({ navigation }) => {
           {renderStat("Drafts", summary.draft, "#64748b")}
           {renderStat("Pending", summary.pending, "#d97706")}
           {renderStat("Paid", summary.disbursed, "#059669")}
+          {summary.rejected > 0 ? renderStat("Rejected", summary.rejected, "#dc2626") : null}
         </View>
 
         {!claimsEnabled && (
@@ -420,7 +537,7 @@ const ExpenseDashboardScreen = ({ navigation }) => {
             return (
               <TouchableOpacity
                 key={f.code}
-                onPress={() => setSelectedTypeFilter(f.code)}
+                onPress={() => handleSelectTypeFilter(f.code)}
                 activeOpacity={0.8}
                 style={{
                   paddingHorizontal: 12,
@@ -454,9 +571,9 @@ const ExpenseDashboardScreen = ({ navigation }) => {
               <Text style={styles.retryBtnText}>Retry Now</Text>
             </TouchableOpacity>
           </View>
-        ) : loading ? (
+        ) : loading || listLoading ? (
           <ActivityIndicator size="large" color="#4f46e5" style={{ marginTop: 30 }} />
-        ) : claims.filter((c) => selectedTypeFilter === "ALL" || getClaimTypeInfo(c).code === selectedTypeFilter).length === 0 ? (
+        ) : claims.length === 0 ? (
           <View style={styles.emptyBox}>
             <Receipt size={36} color="#cbd5e1" />
             <Text style={styles.emptyText}>
@@ -469,9 +586,8 @@ const ExpenseDashboardScreen = ({ navigation }) => {
             </Text>
           </View>
         ) : (
-          claims
-            .filter((c) => selectedTypeFilter === "ALL" || getClaimTypeInfo(c).code === selectedTypeFilter)
-            .map((c) => {
+          <>
+          {claims.map((c) => {
             const statusInfo = getDisplayStatus(c.status, c);
             const typeInfo = getClaimTypeInfo(c);
             const claimTypeCode = (typeInfo.code || "").toUpperCase();
@@ -645,7 +761,49 @@ const ExpenseDashboardScreen = ({ navigation }) => {
                 )}
               </TouchableOpacity>
             );
-          })
+          })}
+
+          {claims.length > 0 && (
+            <View style={{ alignItems: "center", marginTop: 8, marginBottom: 12 }}>
+              <Text style={{ fontSize: 11, fontWeight: "700", color: "#64748b", marginBottom: hasMore ? 10 : 0 }}>
+                Showing {claims.length} of {Math.max(claims.length, totalFiltered)} claim{Math.max(claims.length, totalFiltered) === 1 ? "" : "s"}
+              </Text>
+              {hasMore && (
+                <TouchableOpacity
+                  onPress={handleLoadMore}
+                  disabled={loadingMore}
+                  activeOpacity={0.85}
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    gap: 8,
+                    backgroundColor: "#eef2ff",
+                    borderWidth: 1,
+                    borderColor: "#c7d2fe",
+                    borderRadius: 12,
+                    paddingVertical: 12,
+                    paddingHorizontal: 22,
+                    width: "100%",
+                  }}
+                >
+                  {loadingMore ? (
+                    <>
+                      <ActivityIndicator size="small" color="#4f46e5" />
+                      <Text style={{ fontSize: 13, fontWeight: "800", color: "#4f46e5" }}>
+                        Loading more claims...
+                      </Text>
+                    </>
+                  ) : (
+                    <Text style={{ fontSize: 13, fontWeight: "800", color: "#4f46e5" }}>
+                      Load More ({Math.min(PAGE_SIZE, Math.max(0, totalFiltered - claims.length))} more)
+                    </Text>
+                  )}
+                </TouchableOpacity>
+              )}
+            </View>
+          )}
+          </>
         )}
       </ScrollView>
 

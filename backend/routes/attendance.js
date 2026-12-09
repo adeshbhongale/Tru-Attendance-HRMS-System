@@ -12,7 +12,9 @@ const {
   gpsStatusUpdate,
   uploadPunchSelfie,
   getEarlyPunchOutApprovals,
-  decideEarlyPunchOut
+  decideEarlyPunchOut,
+  getBreakApprovals,
+  decideBreakRequest
 } = require('../controllers/attendance');
 
 const router = express.Router();
@@ -25,6 +27,8 @@ router.post('/punch-in', punchIn);
 router.post('/punch-out', punchOut);
 router.get('/early-punchout-approvals', getEarlyPunchOutApprovals);
 router.post('/early-punchout-approvals/:id/decide', decideEarlyPunchOut);
+router.get('/break-approvals', getBreakApprovals);
+router.post('/break-approvals/:attendanceId/:breakId/decide', decideBreakRequest);
 router.post('/upload-selfie', uploadPunchSelfie);
 router.post('/break', toggleBreak);
 router.get('/history', getHistory);

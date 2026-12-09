@@ -25,6 +25,7 @@ const DEFAULT_SETTINGS = {
   lateStartTime: '09:30', // m <= 570 -> on time
   halfDayTime: '10:30',   // 571..630 -> flat amount; >= 631 -> half day
   lateFlatAmount: 300,
+  allowedLateMarks: 2,
   approvedLeaveMultiplier: 1,
   uninformedAbsentMultiplier: 2,
   rejectedLeaveAbsentMultiplier: 2.5,
@@ -53,6 +54,9 @@ function resolveSettings(settings = {}) {
       : fallback;
 
   const lateFlatAmount = pickNonNeg(settings?.lateFlatAmount, DEFAULT_SETTINGS.lateFlatAmount);
+  const allowedLateMarks = Math.floor(
+    pickNonNeg(settings?.allowedLateMarks, DEFAULT_SETTINGS.allowedLateMarks)
+  );
   const approvedLeaveMultiplier = pickNonNeg(
     settings?.approvedLeaveMultiplier,
     DEFAULT_SETTINGS.approvedLeaveMultiplier
@@ -72,6 +76,7 @@ function resolveSettings(settings = {}) {
     lateStartMinutes,
     halfDayMinutes,
     lateFlatAmount,
+    allowedLateMarks,
     approvedLeaveMultiplier,
     uninformedAbsentMultiplier,
     rejectedLeaveAbsentMultiplier,
@@ -253,6 +258,8 @@ function calculateRow({
   daysOfMonth,
   countedDays = 0,
   sunday = 0,
+  sundayPayDays = 0,
+  breakExcessMinutes = 0,
   leaves = 0,
   leaveUnitsExact = null,
   flatDays = 0,
@@ -306,8 +313,14 @@ function calculateRow({
   const safeApprovedHalfDays = Number.isFinite(Number(approvedHalfDays)) && Number(approvedHalfDays) > 0
     ? Math.round(Number(approvedHalfDays))
     : 0;
+  const safeSundayPayDays = Number.isFinite(Number(sundayPayDays)) && Number(sundayPayDays) > 0
+    ? Math.round(Number(sundayPayDays) * 100) / 100
+    : 0;
+  const safeBreakExcessMinutes = Number.isFinite(Number(breakExcessMinutes)) && Number(breakExcessMinutes) > 0
+    ? Math.round(Number(breakExcessMinutes))
+    : 0;
 
-  const { lateFlatAmount } = resolveSettings(settings);
+  const { lateFlatAmount, allowedLateMarks } = resolveSettings(settings);
 
   const workingDays = Math.max(0, safeCountedDays - safeSunday);
 
@@ -317,8 +330,13 @@ function calculateRow({
   // Displayed pay per day (rounded up integer)
   const payPerDay = roundUpRupee(payPerDayExact);
 
-  // Gross pay (exact Pay Per Day * Working Days, rounded up to whole rupee)
-  const total = workingDays > 0 ? roundUpRupee(payPerDayExact * workingDays) : 0;
+  // Sunday working extra pay (5-8 hrs = 0.5 day, 8+ hrs = 1 day)
+  const sundayWorkPay = safeSundayPayDays > 0 ? roundUpRupee(safeSundayPayDays * payPerDayExact) : 0;
+
+  // Gross pay (exact Pay Per Day * (Working Days + Sunday Pay Days), rounded to whole rupee)
+  const total = workingDays > 0 || safeSundayPayDays > 0
+    ? roundUpRupee((workingDays + safeSundayPayDays) * payPerDayExact)
+    : 0;
 
   // Leave deduction (uses exact leave units when auto-computed from half-day / 2.5x rules, or integer safeLeaves when manually entered)
   const leaveDeduction = roundUpRupee(effectiveLeaveUnits * payPerDayExact);
@@ -336,8 +354,9 @@ function calculateRow({
     ? roundUpRupee(Number(halfDayDeductionOverride))
     : halfDayDeductionComputed;
 
-  // Computed late-marks deduction (flat late marks only; half-days are in Half Day column)
-  const lateDeductionComputed = roundUpRupee(safeFlatDays * lateFlatAmount);
+  // Computed late-marks deduction (subtract allowed free late marks per month; half-days are in Half Day column)
+  const chargeableFlatDays = Math.max(0, safeFlatDays - allowedLateMarks);
+  const lateDeductionComputed = roundUpRupee(chargeableFlatDays * lateFlatAmount);
 
   // Override handling
   const lateDeductionOverridden =
@@ -355,8 +374,13 @@ function calculateRow({
     ? roundUpRupee(Number(otherDeduction))
     : 0;
 
+  // Excess monthly break deduction (> 2 hrs/month deducted on hourly basis: 8.5 actual working hrs/day)
+  const breakDeduction = safeBreakExcessMinutes > 0 && payPerDayExact > 0
+    ? roundUpRupee((safeBreakExcessMinutes / 60) * (payPerDayExact / 8.5))
+    : 0;
+
   // Net pay uses rounded displayed values so every row visibly adds up; never clamped to 0
-  const netPay = total - leaveDeduction - halfDayDeduction - lateDeduction - safeOtherDeduction;
+  const netPay = total - leaveDeduction - halfDayDeduction - lateDeduction - safeOtherDeduction - breakDeduction;
 
   // Employment status rule:
   // - Training / Probation -> Retention applies (5% of Basic Pay, editable); NO PF / ESIC / PT
@@ -442,6 +466,8 @@ function calculateRow({
     daysOfMonth: safeDaysOfMonth,
     payPerDay,
     sunday: safeSunday,
+    sundayPayDays: safeSundayPayDays,
+    sundayWorkPay,
     leaves: safeLeaves,
     workingDays,
     total,
@@ -453,9 +479,13 @@ function calculateRow({
     lateDeductionComputed,
     lateDeductionOverridden,
     otherDeduction: safeOtherDeduction,
+    breakExcessMinutes: safeBreakExcessMinutes,
+    breakDeduction,
     lateCounts: {
       flatDays: safeFlatDays,
       halfDays: safeHalfDays,
+      allowedLateMarks,
+      chargeableFlatDays,
     },
     netPay,
     employmentStatus: normalizedEmploymentStatus,

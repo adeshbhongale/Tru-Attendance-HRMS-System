@@ -109,8 +109,28 @@ const isCreator = (claim, uid) => {
 };
 
 const isAssignedApprover = (claim, uid) => {
+  if (!uid) return false;
+  const uidStr = String(uid);
   const a = claim?.managerApproval?.approver;
-  return !!a && !!uid && String(a._id || a) === String(uid);
+  if (a && String(a._id || a) === uidStr) return true;
+  const slots = claim?.managerApproval?.approvers;
+  if (Array.isArray(slots) && slots.some((s) => s?.approver && String(s.approver._id || s.approver) === uidStr)) {
+    return true;
+  }
+  return false;
+};
+
+const isPendingManagerApprover = (claim, uid) => {
+  if (!uid) return false;
+  const uidStr = String(uid);
+  const slots = claim?.managerApproval?.approvers;
+  if (Array.isArray(slots) && slots.length > 0) {
+    return slots.some(
+      (s) => s?.approver && String(s.approver._id || s.approver) === uidStr && String(s.status || 'PENDING').toUpperCase() === 'PENDING'
+    );
+  }
+  const a = claim?.managerApproval?.approver;
+  return !!a && String(a._id || a) === uidStr && String(claim?.managerApproval?.status || '').toUpperCase() === 'PENDING';
 };
 
 // CFO / Finance Head assigned for the 2nd approval (Full Payment / Stock Purchase).
@@ -125,7 +145,7 @@ const isFinanceStage = (claim) =>
   && String(claim?.financeApproval?.status || '').toUpperCase() === 'PENDING';
 
 // The approver who decides the claim at its current approval stage.
-const isCurrentStageApprover = (claim, uid) => (isFinanceStage(claim) ? isFinanceApprover(claim, uid) : isAssignedApprover(claim, uid));
+const isCurrentStageApprover = (claim, uid) => (isFinanceStage(claim) ? isFinanceApprover(claim, uid) : isPendingManagerApprover(claim, uid));
 
 // ─── Business status: DRAFT | PENDING | PAID | REJECTED ─────────────────────
 // New claims only use DRAFT / APPROVAL_PENDING / SUBMITTED / PAID / REJECTED. Legacy statuses from the
@@ -180,6 +200,9 @@ function isFirstApprovalApproved(claim) {
     maKind === 'NONE' &&
     String(claim?.managerApproval?.remarks || '').toLowerCase().includes('not applicable for management');
   if (maStatus === 'APPROVED' && !isMgmtAutoSkip && (maKind !== 'NONE' || !!claim?.managerApproval?.decidedAt || !!claim?.managerApproval?.approver)) {
+    return true;
+  }
+  if (Array.isArray(claim?.managerApproval?.approvers) && claim.managerApproval.approvers.some((s) => String(s?.status || '').toUpperCase() === 'APPROVED')) {
     return true;
   }
   if (String(claim?.fullPayment?.status || '').toUpperCase() === 'APPROVED' && !isManagementUser(claim?.submittedBy)) {
@@ -646,6 +669,7 @@ module.exports = {
   isOnClaim,
   isCreator,
   isAssignedApprover,
+  isPendingManagerApprover,
   isFinanceApprover,
   isFinanceStage,
   isCurrentStageApprover,

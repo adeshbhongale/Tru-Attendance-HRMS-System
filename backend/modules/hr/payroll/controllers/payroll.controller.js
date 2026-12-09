@@ -95,6 +95,11 @@ const payrollSettingsSchema = z
       .int('lateFlatAmount must be a whole rupee integer')
       .min(0, 'lateFlatAmount must be >= 0')
       .optional(),
+    allowedLateMarks: z
+      .number()
+      .int('allowedLateMarks must be a whole integer')
+      .min(0, 'allowedLateMarks must be >= 0')
+      .optional(),
     approvedLeaveMultiplier: z
       .number()
       .min(0, 'approvedLeaveMultiplier must be >= 0')
@@ -761,6 +766,7 @@ exports.updatePayrollSettings = async (req, res) => {
       lateStartTime: req.body?.lateStartTime,
       halfDayTime: req.body?.halfDayTime,
       lateFlatAmount: toOptNum(req.body?.lateFlatAmount),
+      allowedLateMarks: toOptNum(req.body?.allowedLateMarks),
       approvedLeaveMultiplier: toOptNum(req.body?.approvedLeaveMultiplier),
       uninformedAbsentMultiplier: toOptNum(req.body?.uninformedAbsentMultiplier),
       rejectedLeaveAbsentMultiplier: toOptNum(req.body?.rejectedLeaveAbsentMultiplier),
@@ -778,6 +784,7 @@ exports.updatePayrollSettings = async (req, res) => {
       lateStartTime,
       halfDayTime,
       lateFlatAmount,
+      allowedLateMarks,
       approvedLeaveMultiplier,
       uninformedAbsentMultiplier,
       rejectedLeaveAbsentMultiplier,
@@ -787,6 +794,7 @@ exports.updatePayrollSettings = async (req, res) => {
     if (lateStartTime !== undefined) setPayload['payroll.lateStartTime'] = lateStartTime;
     if (halfDayTime !== undefined) setPayload['payroll.halfDayTime'] = halfDayTime;
     if (lateFlatAmount !== undefined) setPayload['payroll.lateFlatAmount'] = Math.round(lateFlatAmount);
+    if (allowedLateMarks !== undefined) setPayload['payroll.allowedLateMarks'] = Math.floor(allowedLateMarks);
     if (approvedLeaveMultiplier !== undefined) {
       setPayload['payroll.approvedLeaveMultiplier'] = Math.round(approvedLeaveMultiplier * 100) / 100;
     }
@@ -818,6 +826,7 @@ exports.updatePayrollSettings = async (req, res) => {
         lateStartTime: updated?.payroll?.lateStartTime || '09:30',
         halfDayTime: updated?.payroll?.halfDayTime || '10:30',
         lateFlatAmount: updated?.payroll?.lateFlatAmount ?? 300,
+        allowedLateMarks: updated?.payroll?.allowedLateMarks ?? 2,
         approvedLeaveMultiplier: updated?.payroll?.approvedLeaveMultiplier ?? 1,
         uninformedAbsentMultiplier: updated?.payroll?.uninformedAbsentMultiplier ?? 2,
         rejectedLeaveAbsentMultiplier: updated?.payroll?.rejectedLeaveAbsentMultiplier ?? 2.5,

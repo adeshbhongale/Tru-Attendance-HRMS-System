@@ -54,15 +54,15 @@ const PayrollPage = () => {
     lateStartTime: '09:30',
     halfDayTime: '10:30',
     lateFlatAmount: 300,
+    allowedLateMarks: 2,
     approvedLeaveMultiplier: 1,
     uninformedAbsentMultiplier: 2,
     rejectedLeaveAbsentMultiplier: 2.5,
   });
   const [isRuleModalOpen, setIsRuleModalOpen] = useState(false);
   const [ruleForm, setRuleForm] = useState({
-    lateStartTime: '09:30',
-    halfDayTime: '10:30',
     lateFlatAmount: '300',
+    allowedLateMarks: '2',
   });
   const [savingRules, setSavingRules] = useState(false);
 
@@ -116,6 +116,10 @@ const PayrollPage = () => {
               payload.settings.lateFlatAmount !== undefined
                 ? Number(payload.settings.lateFlatAmount)
                 : 300,
+            allowedLateMarks:
+              payload.settings.allowedLateMarks !== undefined
+                ? Number(payload.settings.allowedLateMarks)
+                : 2,
             approvedLeaveMultiplier:
               payload.settings.approvedLeaveMultiplier !== undefined
                 ? Number(payload.settings.approvedLeaveMultiplier)
@@ -342,9 +346,8 @@ const PayrollPage = () => {
 
   const openRuleModal = () => {
     setRuleForm({
-      lateStartTime: lateSettings.lateStartTime || '09:30',
-      halfDayTime: lateSettings.halfDayTime || '10:30',
       lateFlatAmount: String(lateSettings.lateFlatAmount ?? 300),
+      allowedLateMarks: String(lateSettings.allowedLateMarks ?? 2),
     });
     setIsRuleModalOpen(true);
   };
@@ -352,26 +355,25 @@ const PayrollPage = () => {
   const handleSaveLateRules = async (e) => {
     e.preventDefault();
     const flatNum = Number(ruleForm.lateFlatAmount);
+    const allowedNum = Number(ruleForm.allowedLateMarks);
     if (!Number.isFinite(flatNum) || flatNum < 0) {
       toast.error('Late flat amount must be 0 or greater.');
       return;
     }
-    if (ruleForm.halfDayTime < ruleForm.lateStartTime) {
-      toast.error('Half-day cutoff time must be on or after the late-mark start time.');
+    if (!Number.isFinite(allowedNum) || allowedNum < 0 || !Number.isInteger(allowedNum)) {
+      toast.error('Allowed late marks must be a whole number (0 or greater).');
       return;
     }
 
     try {
       setSavingRules(true);
       const res = await api.post('/payroll/settings', {
-        lateStartTime: ruleForm.lateStartTime,
-        halfDayTime: ruleForm.halfDayTime,
         lateFlatAmount: flatNum,
+        allowedLateMarks: allowedNum,
       });
       const saved = res.data?.data || {
-        lateStartTime: ruleForm.lateStartTime,
-        halfDayTime: ruleForm.halfDayTime,
         lateFlatAmount: flatNum,
+        allowedLateMarks: allowedNum,
       };
       setLateSettings((prev) => ({ ...prev, ...saved }));
       setIsRuleModalOpen(false);
@@ -590,9 +592,11 @@ const PayrollPage = () => {
           <div className="flex items-start sm:items-center gap-2.5 min-w-0 flex-1">
             <Clock size={15} className="text-amber-600 shrink-0 mt-0.5 sm:mt-0" />
             <span className="leading-relaxed">
-              <strong className="font-bold">Late-mark rule:</strong> Attendance status{' '}
+              <strong className="font-bold">Late-mark rule:</strong>{' '}
+              <strong className="font-bold">{lateSettings.allowedLateMarks ?? 2}</strong> free/month · Extra{' '}
               <strong className="font-bold">Late</strong> = ₹{formatRupees(lateSettings.lateFlatAmount)} flat ·{' '}
-              <strong className="font-bold">Half Day</strong> = Half-day pay (Sundays ignored)
+              <strong className="font-bold">Half Day</strong> = Half-day pay ·{' '}
+              <strong className="font-bold">Sunday</strong>: 5–8h = ½ day, 8h+ = Full day
             </span>
           </div>
           <button
@@ -860,18 +864,20 @@ const PayrollPage = () => {
             <form onSubmit={handleSaveLateRules} noValidate className="p-6 space-y-4">
               <div>
                 <label className="block text-xs font-bold text-slate-700 mb-1.5">
-                  Late-Mark Start Time (IST)
+                  Allowed Late Marks per Month (Free)
                 </label>
                 <input
-                  type="time"
-                  value={ruleForm.lateStartTime}
+                  type="number"
+                  min="0"
+                  step="1"
+                  value={ruleForm.allowedLateMarks}
                   onChange={(e) =>
-                    setRuleForm((prev) => ({ ...prev, lateStartTime: e.target.value }))
+                    setRuleForm((prev) => ({ ...prev, allowedLateMarks: e.target.value }))
                   }
-                  className="w-full px-3 py-2 text-xs font-semibold text-slate-800 bg-slate-50 focus:bg-white border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  className="w-full px-3 py-2 text-xs font-semibold text-slate-800 bg-slate-50 focus:bg-white border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500 tabular-nums"
                 />
                 <p className="text-[11px] text-slate-500 mt-1">
-                  Punch-ins strictly after this time (HH:MM) incur the flat late-mark amount.
+                  Subtracted from the employee&apos;s monthly total late marks; only remaining late marks are charged.
                 </p>
               </div>
 
@@ -888,23 +894,6 @@ const PayrollPage = () => {
                   }
                   className="w-full px-3 py-2 text-xs font-semibold text-slate-800 bg-slate-50 focus:bg-white border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500 tabular-nums"
                 />
-              </div>
-
-              <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1.5">
-                  Half-Day Cutoff Time (IST)
-                </label>
-                <input
-                  type="time"
-                  value={ruleForm.halfDayTime}
-                  onChange={(e) =>
-                    setRuleForm((prev) => ({ ...prev, halfDayTime: e.target.value }))
-                  }
-                  className="w-full px-3 py-2 text-xs font-semibold text-slate-800 bg-slate-50 focus:bg-white border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500"
-                />
-                <p className="text-[11px] text-slate-500 mt-1">
-                  Punch-ins strictly after this time deduct half-day pay instead of the flat amount.
-                </p>
               </div>
 
               <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-slate-100">

@@ -7,6 +7,12 @@ const HolidaySchema = new mongoose.Schema({
     required: [true, 'Holiday must belong to a company'],
     index: true,
   },
+  holidayPolicyId: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'HolidayPolicy',
+    default: null,
+    index: true,
+  },
   holiday_date: {
     type: Date,
     required: [true, 'Please add a holiday date'],
@@ -30,6 +36,6 @@ const HolidaySchema = new mongoose.Schema({
   timestamps: true,
 });
 
-HolidaySchema.index({ companyId: 1, holiday_date: 1, holiday_name: 1 }, { unique: true });
+HolidaySchema.index({ companyId: 1, holidayPolicyId: 1, holiday_date: 1, holiday_name: 1 }, { unique: true });
 
 module.exports = mongoose.model('Holiday', HolidaySchema);

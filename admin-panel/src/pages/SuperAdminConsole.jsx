@@ -2302,7 +2302,7 @@ const SuperAdminConsole = () => {
 
             <div className="p-3 bg-indigo-50/70 border border-indigo-100 rounded-2xl flex items-center justify-between">
               <div className="min-w-0">
-                <div className="text-[10px] font-extrabold text-indigo-600 uppercase tracking-wider">Target Company</div>
+                <div className="text-[10px] font-extrabold text-indigo-600 tracking-wider">Target Company</div>
                 <div className="text-sm font-extrabold text-slate-900 truncate">{targetCompanyForAdmin.name}</div>
               </div>
               <span className="px-2.5 py-1 bg-indigo-600 text-white text-[11px] font-extrabold rounded-lg tracking-wider shrink-0 ml-2">

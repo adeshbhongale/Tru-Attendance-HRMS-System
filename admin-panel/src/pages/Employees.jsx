@@ -70,6 +70,7 @@ const Employees = () => {
   const [employees, setEmployees] = useState([]);
   const [shifts, setShifts] = useState([]);
   const [locations, setLocations] = useState([]);
+  const [holidayPolicies, setHolidayPolicies] = useState([]);
   const [departments, setDepartments] = useState([]);
   const [designations, setDesignations] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -193,6 +194,7 @@ const Employees = () => {
     designation: '',
     shift: '',
     workingPlace: '',
+    holidayPolicyId: '',
     gender: '',
     role: '',
     status: '',
@@ -356,7 +358,7 @@ const Employees = () => {
   const fetchData = async () => {
     try {
       setLoading(true);
-      const [empRes, shiftRes, locRes, deptRes, desigRes, leaveTypeRes, officeRes, roleConfigRes] = await Promise.all([
+      const [empRes, shiftRes, locRes, deptRes, desigRes, leaveTypeRes, officeRes, roleConfigRes, holidayPolRes] = await Promise.all([
         api.get('/employees'),
         api.get('/shifts'),
         api.get('/settings/locations'),
@@ -365,10 +367,12 @@ const Employees = () => {
         api.get('/leave-types'),
         api.get('/settings/office').catch(() => null),
         api.get('/settings/role-config').catch(() => null),
+        api.get('/holidays/policies').catch(() => null),
       ]);
       setEmployees(empRes.data.data);
       setShifts(shiftRes.data.data.filter(s => s.status !== 'inactive'));
       setLocations(locRes.data.data);
+      setHolidayPolicies(holidayPolRes?.data?.data || []);
       setDepartments(deptRes.data.data);
       setDesignations(desigRes.data.data);
 
@@ -450,6 +454,7 @@ const Employees = () => {
         designation: emp.designation || '',
         shift: emp.shift?._id || emp.shift || '',
         workingPlace: emp.workingPlace?._id || emp.workingPlace || '',
+        holidayPolicyId: emp.holidayPolicyId?._id || emp.holidayPolicyId || '',
         gender: emp.gender || 'Male',
         role: emp.role || 'employee',
         status: emp.status || 'active',
@@ -484,6 +489,7 @@ const Employees = () => {
         designation: '',
         shift: shifts[0]?._id || '',
         workingPlace: locations[0]?._id || '',
+        holidayPolicyId: '',
         gender: 'Male',
         role: 'employee',
         status: 'active',
@@ -1559,6 +1565,25 @@ const Employees = () => {
                             )}
                           </AnimatePresence>
                         </div>
+                      </div>
+                      <div className="space-y-3">
+                        <label className="text-[11px] font-bold text-slate-400 tracking-widest ml-1">
+                          Holiday Policy
+                        </label>
+                        <select
+                          value={formData.holidayPolicyId || ''}
+                          onChange={(e) => setFormData({ ...formData, holidayPolicyId: e.target.value })}
+                          className="w-full bg-slate-50 border-2 border-transparent hover:border-indigo-100 focus:border-indigo-400 px-5 py-4 rounded-2xl text-sm font-bold text-slate-800 outline-none transition-all cursor-pointer"
+                        >
+                          <option value="">Office Default</option>
+                          {holidayPolicies
+                            .filter((p) => !p.isDefault)
+                            .map((p) => (
+                              <option key={p._id} value={p._id}>
+                                {p.name}
+                              </option>
+                            ))}
+                        </select>
                       </div>
                       {/* Custom Dropdowns Section */}
                       <div className="space-y-3">

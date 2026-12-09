@@ -54,9 +54,16 @@ router.put('/claim-control', master.updateClaimControl);
 // Travel modes + subtypes with the employee's Level Entitlement for each (all modes visible to all)
 router.get('/travel-config', claim.getTravelConfig);
 
-// Proof document uploads
+// Proof document uploads, metadata, signed preview URLs, download & deletion
 router.post('/uploads', upload.uploadMiddleware, upload.uploadProofFile);
 router.post('/uploads/base64', upload.uploadProofBase64);
+router.get('/uploads/view', upload.viewProofDocument);
+router.get('/uploads/documents/:id', upload.getDocument);
+router.get('/uploads/documents/:id/preview-url', upload.generatePreviewUrl);
+router.post('/uploads/documents/:id/preview-url', upload.generatePreviewUrl);
+router.get('/uploads/documents/:id/stream', upload.streamSignedDocument);
+router.get('/uploads/documents/:id/download', upload.downloadDocument);
+router.delete('/uploads/documents/:id', upload.deleteDocument);
 
 // Claims
 router.get('/claims', claim.listClaims);

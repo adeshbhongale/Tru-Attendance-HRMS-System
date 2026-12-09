@@ -105,7 +105,26 @@ const LeaveApprovalsScreen = ({ navigation, route }) => {
 
   const filteredRequests = filter === 'All' ? requests : requests.filter((r) => r.status === filter);
 
-  const doAction = async (item, action, reasonText = '') => {
+const toISTKey = (val) => {
+  if (!val) return '';
+  if (typeof val === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(val.trim())) return val.trim();
+  const d = new Date(val);
+  if (isNaN(d.getTime())) return '';
+  const ist = new Date(d.getTime() + 5.5 * 60 * 60 * 1000);
+  return `${ist.getUTCFullYear()}-${String(ist.getUTCMonth() + 1).padStart(2, '0')}-${String(ist.getUTCDate()).padStart(2, '0')}`;
+};
+
+const isSameDayAppliedLeave = (item) => {
+  if (!item) return false;
+  if (item.isSameDayApplied === true) return true;
+  const startKey = toISTKey(item.startDate);
+  const appliedKey = toISTKey(item.appliedOn || item.createdAt);
+  return Boolean(startKey && appliedKey && startKey === appliedKey);
+};
+
+  const [sameDayModal, setSameDayModal] = useState({ visible: false, item: null, multiplier: 1 });
+
+  const doAction = async (item, action, reasonText = '', payrollDeductionMultiplier = null) => {
     const trimmed = String(reasonText || '').trim();
     if (action === 'reject' && !trimmed) {
       Alert.alert('Reason Required', 'Please enter a reason for rejecting this leave request.');
@@ -113,7 +132,14 @@ const LeaveApprovalsScreen = ({ navigation, route }) => {
     }
     setActionLoading(true);
     try {
-      const payload = { reason: trimmed, adminNote: trimmed, ...(action === 'reject' ? { rejectionReason: trimmed } : {}) };
+      const payload = {
+        reason: trimmed,
+        adminNote: trimmed,
+        ...(action === 'reject' ? { rejectionReason: trimmed } : {}),
+        ...(action === 'approve' && (payrollDeductionMultiplier === 1 || payrollDeductionMultiplier === 1.25)
+          ? { payrollDeductionMultiplier }
+          : {}),
+      };
       if (action === 'approve') {
         try {
           await api.patch(`/leaves/approvals/${item._id}/approve`, payload);
@@ -130,6 +156,7 @@ const LeaveApprovalsScreen = ({ navigation, route }) => {
         Alert.alert('Rejected', `Leave rejected for ${item.user?.name || 'the employee'}.`);
       }
       setActionPrompt({ visible: false, item: null, action: 'approve', reason: '' });
+      setSameDayModal({ visible: false, item: null, multiplier: 1 });
       setDetail(null);
       fetchRequests();
     } catch (err) {
@@ -142,6 +169,10 @@ const LeaveApprovalsScreen = ({ navigation, route }) => {
   const confirmAction = (item, action) => {
     if (action === 'reject') {
       setActionPrompt({ visible: true, item, action: 'reject', reason: '' });
+      return;
+    }
+    if (isSameDayAppliedLeave(item)) {
+      setSameDayModal({ visible: true, item, multiplier: 1 });
       return;
     }
     Alert.alert(
@@ -490,6 +521,91 @@ const LeaveApprovalsScreen = ({ navigation, route }) => {
                 ) : (
                   <Text style={{ color: '#fff', fontWeight: 'bold', fontSize: 14 }}>
                     Confirm Rejection
+                  </Text>
+                )}
+              </TouchableOpacity>
+            </View>
+          </View>
+        </View>
+      </Modal>
+
+      {/* Same-Day Leave Payroll Multiplier Modal (Shown ONLY for Same-Day Applied Leave) */}
+      <Modal
+        visible={sameDayModal.visible}
+        animationType="fade"
+        transparent
+        onRequestClose={() => !actionLoading && setSameDayModal({ visible: false, item: null, multiplier: 1 })}
+      >
+        <View style={{ flex: 1, backgroundColor: 'rgba(15,23,42,0.55)', justifyContent: 'center', padding: 20 }}>
+          <View style={{ backgroundColor: '#fff', borderRadius: 24, padding: 22 }}>
+            <Text style={{ fontSize: 18, fontWeight: 'bold', color: '#0f172a' }}>
+              Same-Day Leave Approval
+            </Text>
+            <Text style={{ fontSize: 12, fontWeight: '600', color: '#64748b', marginTop: 6, marginBottom: 14 }}>
+              {sameDayModal.item?.user?.name || 'Employee'} • {sameDayModal.item?.leaveType || 'Leave'} (Applied for today)
+            </Text>
+            <Text style={{ fontSize: 11, fontWeight: 'bold', color: '#475569', marginBottom: 10 }}>
+              Choose payroll deduction rule for this same-day leave:
+            </Text>
+
+            <TouchableOpacity
+              activeOpacity={0.85}
+              onPress={() => setSameDayModal((prev) => ({ ...prev, multiplier: 1 }))}
+              style={{
+                padding: 14,
+                borderRadius: 16,
+                borderWidth: 2,
+                borderColor: sameDayModal.multiplier === 1 ? '#059669' : '#e2e8f0',
+                backgroundColor: sameDayModal.multiplier === 1 ? '#ecfdf5' : '#f8fafc',
+                marginBottom: 10,
+              }}
+            >
+              <Text style={{ fontSize: 14, fontWeight: 'bold', color: sameDayModal.multiplier === 1 ? '#065f46' : '#1e293b' }}>
+                1× Standard Deduction
+              </Text>
+              <Text style={{ fontSize: 11, color: '#64748b', marginTop: 2 }}>
+                Apply standard 1 day payroll deduction (Reporting Manager approved)
+              </Text>
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              activeOpacity={0.85}
+              onPress={() => setSameDayModal((prev) => ({ ...prev, multiplier: 1.25 }))}
+              style={{
+                padding: 14,
+                borderRadius: 16,
+                borderWidth: 2,
+                borderColor: sameDayModal.multiplier === 1.25 ? '#d97706' : '#e2e8f0',
+                backgroundColor: sameDayModal.multiplier === 1.25 ? '#fffbeb' : '#f8fafc',
+                marginBottom: 18,
+              }}
+            >
+              <Text style={{ fontSize: 14, fontWeight: 'bold', color: sameDayModal.multiplier === 1.25 ? '#92400e' : '#1e293b' }}>
+                1.25× Same-Day Deduction
+              </Text>
+              <Text style={{ fontSize: 11, color: '#64748b', marginTop: 2 }}>
+                Apply 1.25× payroll deduction for same-day leave application
+              </Text>
+            </TouchableOpacity>
+
+            <View style={{ flexDirection: 'row', gap: 12 }}>
+              <TouchableOpacity
+                onPress={() => setSameDayModal({ visible: false, item: null, multiplier: 1 })}
+                disabled={actionLoading}
+                style={{ flex: 1, height: 48, borderRadius: 14, backgroundColor: '#f1f5f9', justifyContent: 'center', alignItems: 'center' }}
+              >
+                <Text style={{ color: '#475569', fontWeight: 'bold', fontSize: 13 }}>Cancel</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                onPress={() => doAction(sameDayModal.item, 'approve', '', sameDayModal.multiplier)}
+                disabled={actionLoading}
+                style={{ flex: 2, height: 48, borderRadius: 14, backgroundColor: '#059669', justifyContent: 'center', alignItems: 'center' }}
+              >
+                {actionLoading ? (
+                  <ActivityIndicator color="#fff" />
+                ) : (
+                  <Text style={{ color: '#fff', fontWeight: 'bold', fontSize: 14 }}>
+                    Approve ({sameDayModal.multiplier}×)
                   </Text>
                 )}
               </TouchableOpacity>

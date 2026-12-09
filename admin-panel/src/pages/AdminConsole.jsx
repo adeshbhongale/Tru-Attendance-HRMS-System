@@ -142,6 +142,7 @@ const AdminConsole = () => {
     cfoId: '',
     defaultVpId: '',
     departmentalVps: {},
+    crossVpApprovals: {},
   });
   const [leadershipMeta, setLeadershipMeta] = useState({ updatedAt: null, updatedByName: '' });
   const [savingLeadership, setSavingLeadership] = useState(false);
@@ -244,11 +245,22 @@ const AdminConsole = () => {
           const vId = row.vp?._id || row.vp || '';
           if (dName && vId) deptVpMap[dName] = String(vId);
         });
+        const crossVpMap = {};
+        (ld.crossVpApprovals || []).forEach((row) => {
+          const primaryId = row.vp?._id || row.vp || '';
+          const approversList = (Array.isArray(row.approverVps) ? row.approverVps : [])
+            .map((u) => String(u?._id || u || ''))
+            .filter((id) => id && id !== String(primaryId));
+          if (primaryId && approversList.length > 0) {
+            crossVpMap[String(primaryId)] = Array.from(new Set(approversList));
+          }
+        });
         setLeadershipForm({
           ceoId: ld.ceo?._id ? String(ld.ceo._id) : '',
           cfoId: ld.cfo?._id ? String(ld.cfo._id) : '',
           defaultVpId: ld.defaultVp?._id ? String(ld.defaultVp._id) : '',
           departmentalVps: deptVpMap,
+          crossVpApprovals: crossVpMap,
         });
         setLeadershipMeta({
           updatedAt: ld.updatedAt || null,
@@ -1002,6 +1014,25 @@ const AdminConsole = () => {
                 };
               });
 
+            const validDeptVpIds = new Set(
+              Object.values(leadershipForm.departmentalVps || {})
+                .filter(Boolean)
+                .map(String)
+            );
+            const crossVpRows = Object.entries(leadershipForm.crossVpApprovals || {})
+              .filter(([vpId]) => validDeptVpIds.has(String(vpId)))
+              .map(([vpId, ids]) => ({
+                vpId,
+                approverVpIds: Array.from(
+                  new Set(
+                    (Array.isArray(ids) ? ids : []).filter(
+                      (id) => id && String(id) !== String(vpId) && validDeptVpIds.has(String(id))
+                    )
+                  )
+                ),
+              }))
+              .filter((r) => r.vpId && r.approverVpIds.length > 0);
+
             const res = await api.put(
               '/admin/console/leadership',
               {
@@ -1009,6 +1040,7 @@ const AdminConsole = () => {
                 cfoId: leadershipForm.cfoId || null,
                 defaultVpId: leadershipForm.defaultVpId || null,
                 departmentalVps: deptRows,
+                crossVpApprovals: crossVpRows,
               },
               config
             );
@@ -1186,6 +1218,18 @@ const AdminConsole = () => {
                                     <p className="text-[10px] font-medium text-slate-500">
                                       {[vpEmp.designation, vpEmp.department].filter(Boolean).join(' · ')}
                                     </p>
+                                    {(() => {
+                                      const xIds = Array.isArray(leadershipForm.crossVpApprovals?.[String(vpId)])
+                                        ? leadershipForm.crossVpApprovals[String(vpId)]
+                                        : [];
+                                      const xNames = xIds.map((id) => findEmp(id)?.name).filter(Boolean);
+                                      if (!xNames.length) return null;
+                                      return (
+                                        <p className="text-[10px] font-bold text-indigo-600 mt-0.5">
+                                          Cross-VP Approvers: {xNames.join(' + ')}
+                                        </p>
+                                      );
+                                    })()}
                                   </div>
                                 </div>
                               ) : (
@@ -1228,6 +1272,207 @@ const AdminConsole = () => {
                 </table>
               </div>
             </div>
+
+            {/* Cross-VP Approval Matrix (All selected VPs from Departmental VPs box above) */}
+            {(() => {
+              // Pull ALL unique selected Departmental VPs (plus Default VP if assigned) from above
+              const vpDeptsMap = new Map();
+              deptNames.forEach((dName) => {
+                const vId = leadershipForm.departmentalVps?.[dName];
+                if (!vId) return;
+                const key = String(vId);
+                if (!vpDeptsMap.has(key)) vpDeptsMap.set(key, []);
+                vpDeptsMap.get(key).push(dName);
+              });
+              if (leadershipForm.defaultVpId) {
+                const defKey = String(leadershipForm.defaultVpId);
+                if (!vpDeptsMap.has(defKey)) vpDeptsMap.set(defKey, ['Default VP']);
+              }
+
+              const configuredVps = Array.from(vpDeptsMap.entries())
+                .map(([vpId, depts]) => ({ vpId, emp: findEmp(vpId), depts }))
+                .filter((row) => row.emp);
+
+              const addCrossVp = (primaryVpId, otherVpId) => {
+                if (!canManageConsole || !otherVpId || String(otherVpId) === String(primaryVpId)) return;
+                setLeadershipForm((f) => {
+                  const current = Array.isArray(f.crossVpApprovals?.[primaryVpId]) ? f.crossVpApprovals[primaryVpId] : [];
+                  if (current.includes(otherVpId)) return f;
+                  const nextMap = { ...(f.crossVpApprovals || {}), [primaryVpId]: [...current, otherVpId] };
+                  return { ...f, crossVpApprovals: nextMap };
+                });
+              };
+
+              const removeCrossVp = (primaryVpId, otherVpId) => {
+                if (!canManageConsole) return;
+                setLeadershipForm((f) => {
+                  const current = Array.isArray(f.crossVpApprovals?.[primaryVpId]) ? f.crossVpApprovals[primaryVpId] : [];
+                  const nextList = current.filter((id) => id !== otherVpId);
+                  const nextMap = { ...(f.crossVpApprovals || {}) };
+                  if (nextList.length > 0) nextMap[primaryVpId] = nextList;
+                  else delete nextMap[primaryVpId];
+                  return { ...f, crossVpApprovals: nextMap };
+                });
+              };
+
+              return (
+                <div className="space-y-3 pt-2 border-t border-slate-100">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-sm font-extrabold text-slate-900">
+                        Cross-VP Approvals (Multi-VP Co-Approval)
+                      </h3>
+                      <p className="text-xs font-medium text-slate-500">
+                        Select from the dropdown which other VP(s) (from Departmental VPs above) must approve requests for each VP. A VP cannot approve their own claim.
+                      </p>
+                    </div>
+                  </div>
+
+                  {configuredVps.length < 2 ? (
+                    <div className="p-4 rounded-2xl border border-dashed border-slate-200 bg-slate-50/70 text-xs font-bold text-slate-400 text-center">
+                      Assign at least 2 different VP users in Departmental VPs above to configure Cross-VP approvals.
+                    </div>
+                  ) : (
+                    <div className="overflow-x-auto rounded-2xl border border-slate-200">
+                      <table className="w-full text-left border-collapse">
+                        <thead>
+                          <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-bold text-slate-500 tracking-wider">
+                            <th className="p-3.5">Departmental VP</th>
+                            <th className="p-3.5">Approver VP(s)</th>
+                            <th className="p-3.5">Approval Flow</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100 text-xs font-bold text-slate-700">
+                          {configuredVps.map(({ vpId, emp, depts }) => {
+                            const otherVps = configuredVps.filter((o) => o.vpId !== vpId);
+                            const validOtherIds = new Set(otherVps.map((o) => o.vpId));
+                            const selectedIds = (Array.isArray(leadershipForm.crossVpApprovals?.[vpId])
+                              ? leadershipForm.crossVpApprovals[vpId]
+                              : []
+                            ).filter((id) => validOtherIds.has(String(id)));
+                            const selectedVps = otherVps.filter((o) => selectedIds.includes(o.vpId));
+                            const availableVps = otherVps.filter((o) => !selectedIds.includes(o.vpId));
+                            const selectedNames = selectedVps.map((o) => o.emp.name);
+                            return (
+                              <tr key={vpId} className="hover:bg-slate-50/70 align-top">
+                                <td className="p-3.5 min-w-[200px]">
+                                  <div className="flex items-center gap-2.5">
+                                    <div className="w-7 h-7 rounded-lg bg-purple-50 text-purple-700 border border-purple-200 font-extrabold text-[11px] flex items-center justify-center shrink-0">
+                                      {String(emp.name || 'V').charAt(0).toUpperCase()}
+                                    </div>
+                                    <div>
+                                      <p className="text-xs font-extrabold text-slate-900 leading-tight">
+                                        {emp.name}
+                                        {emp.employeeIdCode && <span className="ml-1 font-mono text-[10px] text-indigo-600">({emp.employeeIdCode})</span>}
+                                      </p>
+                                      {depts.length > 0 && (
+                                        <p className="text-[10px] font-semibold text-slate-500 mt-0.5">
+                                          {depts.join(', ')}
+                                        </p>
+                                      )}
+                                    </div>
+                                  </div>
+                                </td>
+                                <td className="p-3.5 min-w-[240px]">
+                                  <div className="space-y-2">
+                                    {canManageConsole && (
+                                      <div className="flex items-center gap-2">
+                                        <select
+                                          value=""
+                                          disabled={availableVps.length === 0}
+                                          onChange={(e) => {
+                                            if (e.target.value) addCrossVp(vpId, e.target.value);
+                                          }}
+                                          className="w-full max-w-[260px] px-3 py-1.5 bg-white border border-slate-200 rounded-xl text-xs font-bold text-slate-700 focus:outline-none focus:border-indigo-500 disabled:bg-slate-50 disabled:text-slate-400 cursor-pointer"
+                                        >
+                                          <option value="">
+                                            {availableVps.length === 0
+                                              ? 'All available VPs selected'
+                                              : 'Select approver VP...'}
+                                          </option>
+                                          {availableVps.map((other) => (
+                                            <option key={other.vpId} value={other.vpId}>
+                                              {other.emp.name}
+                                            </option>
+                                          ))}
+                                        </select>
+                                        {selectedIds.length > 0 && (
+                                          <button
+                                            type="button"
+                                            onClick={() => setLeadershipForm((f) => {
+                                              const nextMap = { ...(f.crossVpApprovals || {}) };
+                                              delete nextMap[vpId];
+                                              return { ...f, crossVpApprovals: nextMap };
+                                            })}
+                                            className="px-2 py-1 text-[10.5px] font-bold text-rose-500 hover:text-rose-700 cursor-pointer shrink-0"
+                                          >
+                                            Clear
+                                          </button>
+                                        )}
+                                      </div>
+                                    )}
+                                    {selectedVps.length > 0 && (
+                                      <div className="flex flex-wrap items-center gap-1.5">
+                                        {selectedVps.map((other) => (
+                                          <span
+                                            key={other.vpId}
+                                            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-extrabold bg-indigo-600 text-white"
+                                          >
+                                            <span>{other.emp.name}</span>
+                                            {canManageConsole && (
+                                              <button
+                                                type="button"
+                                                onClick={() => removeCrossVp(vpId, other.vpId)}
+                                                className="text-indigo-200 hover:text-white leading-none cursor-pointer"
+                                                title={`Remove ${other.emp.name}`}
+                                              >
+                                                ×
+                                              </button>
+                                            )}
+                                          </span>
+                                        ))}
+                                      </div>
+                                    )}
+                                  </div>
+                                </td>
+                                <td className="p-3.5 min-w-[220px]">
+                                  <div className="space-y-1.5">
+                                    {selectedNames.length > 1 ? (
+                                      <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-50 text-amber-800 border border-amber-200 text-[10.5px] font-extrabold">
+                                        All {selectedNames.length} must approve: {selectedNames.join(' + ')}
+                                      </span>
+                                    ) : selectedNames.length === 1 ? (
+                                      <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-50 text-emerald-800 border border-emerald-200 text-[10.5px] font-extrabold">
+                                        Approved by: {selectedNames[0]}
+                                      </span>
+                                    ) : (
+                                      <span className="inline-flex items-center px-2.5 py-1 rounded-lg bg-slate-100 text-slate-500 border border-slate-200 text-[10.5px] font-bold">
+                                        Not assigned
+                                      </span>
+                                    )}
+                                    {(() => {
+                                      const approvesFor = configuredVps
+                                        .filter((o) => o.vpId !== vpId && Array.isArray(leadershipForm.crossVpApprovals?.[o.vpId]) && leadershipForm.crossVpApprovals[o.vpId].map(String).includes(String(vpId)))
+                                        .map((o) => o.emp.name);
+                                      if (!approvesFor.length) return null;
+                                      return (
+                                        <div className="text-[10px] font-semibold text-indigo-700 bg-indigo-50/70 border border-indigo-100 rounded-lg px-2 py-1">
+                                          Approves requests for: <span className="font-extrabold">{approvesFor.join(', ')}</span>
+                                        </div>
+                                      );
+                                    })()}
+                                  </div>
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
 
             {leadershipPicker.open && (
               <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm animate-fade-in">

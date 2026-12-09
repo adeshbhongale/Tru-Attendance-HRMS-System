@@ -247,6 +247,7 @@ async function buildRowsForEmployees({ companyId, employees, month, year }) {
     lateStartTime: resolvedSettings.lateStartTime,
     halfDayTime: resolvedSettings.halfDayTime,
     lateFlatAmount: resolvedSettings.lateFlatAmount,
+    allowedLateMarks: resolvedSettings.allowedLateMarks,
     approvedLeaveMultiplier: resolvedSettings.approvedLeaveMultiplier,
     uninformedAbsentMultiplier: resolvedSettings.uninformedAbsentMultiplier,
     rejectedLeaveAbsentMultiplier: resolvedSettings.rejectedLeaveAbsentMultiplier,
@@ -308,12 +309,14 @@ async function buildRowsForEmployees({ companyId, employees, month, year }) {
     );
   }
 
-  // Fetch Approved Leaves + Absent (with/without Rejected Leave) rules
+  // Fetch Approved Leaves + Absent (with/without Rejected Leave) + Sunday Working + Monthly Breaks
   const {
     leavesMap,
     halfDaySessionsByUser,
     halfDayLeaveCounts,
     leaveBreakdowns,
+    sundayWorkMap,
+    breakSummaryMap,
   } = await computeLeavesForEmployees({
     companyId,
     employees,
@@ -375,6 +378,8 @@ async function buildRowsForEmployees({ companyId, employees, month, year }) {
     const halfDayDeductionOverride = entry?.halfDayDeductionOverride ?? null;
     const empLateCounts = lateMarksMap.get(empKey) || { flatDays: 0, halfDays: 0 };
     const halfDayLeaves = halfDayLeaveCounts.get(empKey) || { session1: 0, session2: 0, total: 0 };
+    const sundayWork = sundayWorkMap?.get(empKey) || { halfDays: 0, fullDays: 0, totalPayDays: 0 };
+    const breakSummary = breakSummaryMap?.get(empKey) || { totalMinutes: 0, excessMinutes: 0 };
     const userDoc = resolvedUsers.get(empKey)?.userDoc || null;
     const employmentStatus = userDoc?.employmentStatus || emp.employmentStatus || 'Training';
     const gender = userDoc?.gender || emp.gender || 'Male';
@@ -384,6 +389,8 @@ async function buildRowsForEmployees({ companyId, employees, month, year }) {
       daysOfMonth,
       countedDays: period.countedDays,
       sunday,
+      sundayPayDays: sundayWork.totalPayDays,
+      breakExcessMinutes: breakSummary.excessMinutes,
       leaves: effectiveLeaves,
       leaveUnitsExact,
       flatDays: empLateCounts.flatDays,
@@ -449,8 +456,11 @@ async function buildRowsForEmployees({ companyId, employees, month, year }) {
       halfDayLeaves,
       extraLeaveHalfDays,
       totalHalfDays,
+      sundayWork,
+      breakSummary,
       leaveBreakdown: leaveBreakdowns.get(empKey) || {
         approvedLeaveDays: 0,
+        sameDay125LeaveDays: 0,
         paidLeaveDays: 0,
         paidHalfDays: 0,
         uninformedAbsentDays: 0,

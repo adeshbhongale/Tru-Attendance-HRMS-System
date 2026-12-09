@@ -10,8 +10,79 @@ const daysService = require('./leave/daysService');
 // Re-export the day/context helpers (used by controllers and other services).
 exports.getCompanyLeaveContext = daysService.getCompanyLeaveContext;
 exports.calculateLeaveDays = daysService.calculateLeaveDays;
+exports.calculateSandwichLeaveDays = daysService.calculateSandwichLeaveDays;
+exports.isOffDayIST = daysService.isOffDayIST;
+exports.toISTDateKey = daysService.toISTDateKey;
 exports.getPeriodWindow = periodService.getPeriodWindow;
+exports.getHalfYearWindow = periodService.getHalfYearWindow;
 exports.resolveLeaveType = validationService.resolveLeaveType;
+
+// Check if user has completed at least `minMonths` continuous service by `refDate`
+const hasCompletedServiceMonths = (joiningDate, minMonths, refDate = new Date()) => {
+  const reqMonths = Number(minMonths) || 0;
+  if (reqMonths <= 0) return true;
+  if (!joiningDate) return true;
+  const join = new Date(joiningDate);
+  const ref = new Date(refDate);
+  if (isNaN(join.getTime()) || isNaN(ref.getTime())) return true;
+  const eligibleDate = new Date(join.getTime());
+  eligibleDate.setMonth(eligibleDate.getMonth() + reqMonths);
+  return ref.getTime() >= eligibleDate.getTime();
+};
+exports.hasCompletedServiceMonths = hasCompletedServiceMonths;
+
+// Compute carry-forward balance accumulated from completed prior periods (up to 5 periods back)
+const computeCarryForwardDays = async ({
+  user,
+  companyId,
+  lt,
+  policy,
+  rules,
+  currentPeriod,
+  approvedLeaves,
+  context,
+  overrides,
+  userKey,
+}) => {
+  if (!policy || !policy.carryForward) return 0;
+  if (!['YEARLY', 'FISCAL_YEAR'].includes(policy.periodType)) return 0;
+
+  const joinTime = user?.joiningDate ? new Date(user.joiningDate).getTime() : 0;
+  // Walk backwards up to 5 completed periods, then accumulate chronologically forward
+  const priorPeriods = [];
+  const yearCycle = context?.leaveYearCycle || 'APRIL_MARCH';
+  let cursor = periodService.getPreviousPeriodWindow(policy.periodType, currentPeriod, yearCycle);
+  for (let i = 0; i < 5 && cursor; i++) {
+    if (joinTime && cursor.end.getTime() < joinTime) break;
+    priorPeriods.unshift(cursor);
+    cursor = periodService.getPreviousPeriodWindow(policy.periodType, cursor, yearCycle);
+  }
+  if (priorPeriods.length === 0) return 0;
+
+  let carried = 0;
+  const maxCF = Number(policy.maxCarryForward) || 0; // 0 = unlimited carry forward
+
+  for (const p of priorPeriods) {
+    const resolvedPrev = user
+      ? await policyService.effectiveEntitlement(user, companyId, lt._id, policy, rules, p.end)
+      : null;
+    const prevBase = Math.max(0, resolvedPrev ? resolvedPrev.days : effectiveLimit(lt, overrides, userKey));
+    const prevUsed = sumDays(approvedLeaves, context, lt, p);
+    let prevEncashed = 0;
+    try {
+      const ledgerSum = await ledgerService.summarize(companyId, user._id || user.id, lt._id, p.periodKey);
+      prevEncashed = ledgerSum?.encashed || 0;
+    } catch (_) {}
+
+    let unused = Math.max(0, prevBase + carried - prevUsed - prevEncashed);
+    if (maxCF > 0) {
+      unused = Math.min(unused, maxCF);
+    }
+    carried = Math.round(unused * 2) / 2;
+  }
+
+  return carried;
+};
 
 const restructureDate = (date) => daysService.getStartOfDayIST(new Date(date));
 
@@ -96,7 +167,7 @@ exports.getEmployeeQuotas = async (userId, companyId, refDate = new Date()) => {
   const targetCompanyId = companyId || user?.companyId || null;
 
   let [context, activeTypes, approvedLeaves, pendingLeaves, overrides] = await Promise.all([
-    exports.getCompanyLeaveContext(targetCompanyId),
+    exports.getCompanyLeaveContext(targetCompanyId, user),
     LeaveType.find({
       status: 'active',
       ...(targetCompanyId ? { $or: [{ companyId: targetCompanyId }, { companyId: null }, { companyId: { $exists: false } }] } : {})
@@ -143,22 +214,45 @@ exports.getEmployeeQuotas = async (userId, companyId, refDate = new Date()) => {
 
     let isIneligible = false;
     let resolved = null;
+    let carryForwardDays = 0;
+    const yearCycle = context?.leaveYearCycle || 'APRIL_MARCH';
     if (policy) {
       const rules = await policyService.rulesForPolicies([policy._id]);
       const hasTargetRules = rules && rules.some(r => r.scopeType !== 'company');
       resolved = await policyService.effectiveEntitlement(user, targetCompanyId, lt._id, policy, rules, refDate);
-      period = periodService.getPeriodWindow(policy.periodType, refDate);
+      period = periodService.getPeriodWindow(policy.periodType, refDate, yearCycle);
       if (hasTargetRules && !resolved) {
         limit = 0;
         isIneligible = true;
       } else {
-        limit = Math.max(0, resolved ? resolved.days : effectiveLimit(lt, overrides, userKey));
+        let baseLimit = Math.max(0, resolved ? resolved.days : effectiveLimit(lt, overrides, userKey));
+        if (policy.periodType === 'HALF_YEARLY' && policy.halfYearCaps?.enabled) {
+          const halfCap = period.half === 'H1' ? Number(policy.halfYearCaps.h1Max || 0) : Number(policy.halfYearCaps.h2Max || 0);
+          if (halfCap > 0) baseLimit = halfCap;
+        }
+        carryForwardDays = await computeCarryForwardDays({
+          user,
+          companyId: targetCompanyId,
+          lt,
+          policy,
+          rules,
+          currentPeriod: period,
+          approvedLeaves,
+          context,
+          overrides,
+          userKey,
+        });
+        limit = baseLimit + carryForwardDays;
+      }
+      if (!isIneligible && policy.minServiceMonths > 0 && !hasCompletedServiceMonths(user?.joiningDate, policy.minServiceMonths, refDate)) {
+        isIneligible = true;
       }
     } else {
       const isMonthlyType = (lt.limitType || '').toLowerCase() === 'monthly' || (lt.code || '').toUpperCase() === 'CL';
       period = periodService.getPeriodWindow(
         isMonthlyType ? 'MONTHLY' : 'YEARLY',
-        refDate
+        refDate,
+        yearCycle
       );
       limit = Math.max(0, effectiveLimit(lt, overrides, userKey));
     }
@@ -172,14 +266,30 @@ exports.getEmployeeQuotas = async (userId, companyId, refDate = new Date()) => {
     const cleanUsed = Math.round((Number(sumDays(approvedLeaves, context, lt, period)) || 0) * 2) / 2;
     const cleanPending = Math.round((Number(sumDays(pendingLeaves, context, lt, period)) || 0) * 2) / 2;
     const cleanBalance = isUnlimited ? 'No Limit' : Math.max(0, Math.round((cleanLimit - cleanUsed) * 2) / 2);
+    const encashMinYears = Number(policy?.encashmentMinYears) || 0;
+    const encashmentEligible = encashMinYears > 0
+      ? hasCompletedServiceMonths(user?.joiningDate, encashMinYears * 12, refDate)
+      : false;
 
     rows.push({
       name: lt.name,
       code: lt.code,
       hasLimit: !isUnlimited,
       limit: cleanLimit,
-      limitType: policy ? (policy.periodType === 'MONTHLY' ? 'Monthly' : policy.periodType === 'QUARTERLY' ? 'Quarterly' : 'Yearly') : (((lt.limitType || '').toLowerCase() === 'monthly' || (lt.code || '').toUpperCase() === 'CL') ? 'Monthly' : (lt.limitType || 'Yearly')),
+      carryForwardDays,
+      maxAnnualUsage: policy?.maxAnnualUsage || null,
+      sandwichRule: Boolean(policy?.sandwichRule),
+      halfYearCaps: policy?.halfYearCaps || null,
+      minServiceMonths: Number(policy?.minServiceMonths) || 0,
+      cannotClubWith: Array.isArray(policy?.cannotClubWith) ? policy.cannotClubWith : [],
+      isBirthdayLeave: Boolean(policy?.isBirthdayLeave),
+      allowSameDay: policy ? policy.allowSameDay !== false : true,
+      encashmentMinYears: encashMinYears,
+      encashmentEligible,
+      limitType: policy ? (policy.periodType === 'MONTHLY' ? 'Monthly' : policy.periodType === 'QUARTERLY' ? 'Quarterly' : policy.periodType === 'HALF_YEARLY' ? 'Half-Quarter' : policy.periodType === 'FISCAL_YEAR' ? 'Fiscal Year' : 'Yearly') : (((lt.limitType || '').toLowerCase() === 'monthly' || (lt.code || '').toUpperCase() === 'CL') ? 'Monthly' : (lt.limitType || 'Yearly')),
       periodType: policy ? policy.periodType : (((lt.limitType || '').toLowerCase() === 'monthly' || (lt.code || '').toUpperCase() === 'CL') ? 'MONTHLY' : 'YEARLY'),
+      periodLabel: period?.label || '',
+      leaveYearCycle: yearCycle,
       genderRestriction: lt.genderRestriction,
       allowedDurations: lt.allowedDurations || ['Full Day', 'Half Day', 'Multiple Days'],
       allowFullDay: lt.allowFullDay !== false,
@@ -245,6 +355,8 @@ exports.getEmployeesQuotasMap = async (userIds, companyId, refDate = new Date())
 
       let isIneligible = false;
       let resolved = null;
+      let carryForwardDays = 0;
+      const yearCycle = context?.leaveYearCycle || 'APRIL_MARCH';
       if (policy) {
         if (!rulesCache[policy._id.toString()]) {
           rulesCache[policy._id.toString()] = await policyService.rulesForPolicies([policy._id]);
@@ -252,18 +364,40 @@ exports.getEmployeesQuotasMap = async (userIds, companyId, refDate = new Date())
         const rules = rulesCache[policy._id.toString()] || [];
         const hasTargetRules = rules && rules.some(r => r.scopeType !== 'company');
         resolved = user ? await policyService.effectiveEntitlement(user, companyId, lt._id, policy, rules, refDate) : null;
-        period = periodService.getPeriodWindow(policy.periodType, refDate);
+        period = periodService.getPeriodWindow(policy.periodType, refDate, yearCycle);
         if (hasTargetRules && !resolved) {
           limit = 0;
           isIneligible = true;
         } else {
-          limit = Math.max(0, resolved ? resolved.days : effectiveLimit(lt, overrides, key));
+          let baseLimit = Math.max(0, resolved ? resolved.days : effectiveLimit(lt, overrides, key));
+          if (policy.periodType === 'HALF_YEARLY' && policy.halfYearCaps?.enabled) {
+            const halfCap = period.half === 'H1' ? Number(policy.halfYearCaps.h1Max || 0) : Number(policy.halfYearCaps.h2Max || 0);
+            if (halfCap > 0) baseLimit = halfCap;
+          }
+          const userApprovedForCf = approvedLeaves.filter((l) => l.user && l.user.toString() === key);
+          carryForwardDays = user ? await computeCarryForwardDays({
+            user,
+            companyId,
+            lt,
+            policy,
+            rules,
+            currentPeriod: period,
+            approvedLeaves: userApprovedForCf,
+            context,
+            overrides,
+            userKey: key,
+          }) : 0;
+          limit = baseLimit + carryForwardDays;
+        }
+        if (!isIneligible && policy.minServiceMonths > 0 && !hasCompletedServiceMonths(user?.joiningDate, policy.minServiceMonths, refDate)) {
+          isIneligible = true;
         }
       } else {
         const isMonthlyType = (lt.limitType || '').toLowerCase() === 'monthly' || (lt.code || '').toUpperCase() === 'CL';
         period = periodService.getPeriodWindow(
           isMonthlyType ? 'MONTHLY' : 'YEARLY',
-          refDate
+          refDate,
+          yearCycle
         );
         limit = effectiveLimit(lt, overrides, key);
       }
@@ -294,6 +428,7 @@ exports.getEmployeesQuotasMap = async (userIds, companyId, refDate = new Date())
         allowMultipleDays: lt.allowMultipleDays !== false,
         allowedDays: resolveAllowedDays(lt, policy, resolved),
         maxAdvanceDays: policyService.resolveMaxAdvanceDays(lt, policy, resolved),
+        allowSameDay: policy ? policy.allowSameDay !== false : true,
         sequenceOrder: lt.sequenceOrder || policy?.sequenceOrder || (rows.length + 1),
         used: cleanUsed,
         pending: cleanPending,
@@ -311,13 +446,14 @@ exports.getEmployeesQuotasMap = async (userIds, companyId, refDate = new Date())
 // Check whether an employee can apply for `requestedDays` of a leave type.
 // Policy-aware: entitlement comes from policy rules when configured; otherwise
 // falls back to legacy LeaveType.limit / HR LeaveBalance override.
-exports.canApplyForLeave = async (userId, companyId, lt, requestedDays, refDate = new Date()) => {
+exports.canApplyForLeave = async (userId, companyId, lt, requestedDays, refDate = new Date(), excludeLeaveId = null) => {
   const user = await require('../models/User').findById(userId).lean();
-  const context = await exports.getCompanyLeaveContext(companyId);
+  const context = await exports.getCompanyLeaveContext(companyId, user);
 
+  const excludeFilter = excludeLeaveId ? { _id: { $ne: excludeLeaveId } } : {};
   const [approvedLeaves, pendingLeaves, overrides] = await Promise.all([
-    Leave.find({ user: userId, ...(companyId ? { companyId } : {}), status: 'Approved' }).lean(),
-    Leave.find({ user: userId, ...(companyId ? { companyId } : {}), status: 'Pending' }).lean(),
+    Leave.find({ user: userId, ...(companyId ? { companyId } : {}), status: 'Approved', ...excludeFilter }).lean(),
+    Leave.find({ user: userId, ...(companyId ? { companyId } : {}), status: 'Pending', ...excludeFilter }).lean(),
     exports.getBalanceOverrides(userId, companyId),
   ]);
 
@@ -326,11 +462,12 @@ exports.canApplyForLeave = async (userId, companyId, lt, requestedDays, refDate 
   let limit;
   let resolved = null;
 
+  const yearCycle = context?.leaveYearCycle || 'APRIL_MARCH';
   if (policy) {
     const rules = await policyService.rulesForPolicies([policy._id]);
     const hasTargetRules = rules && rules.some(r => r.scopeType !== 'company');
     resolved = await policyService.effectiveEntitlement(user, companyId, lt._id, policy, rules, refDate);
-    period = periodService.getPeriodWindow(policy.periodType, refDate);
+    period = periodService.getPeriodWindow(policy.periodType, refDate, yearCycle);
     if (hasTargetRules && !resolved) {
       return {
         allowed: false,
@@ -340,12 +477,39 @@ exports.canApplyForLeave = async (userId, companyId, lt, requestedDays, refDate 
         message: `${lt.name} is not applicable for your level/role.`,
       };
     }
-    limit = resolved ? resolved.days : effectiveLimit(lt, overrides, userId.toString());
+    if (policy.minServiceMonths > 0 && !hasCompletedServiceMonths(user?.joiningDate, policy.minServiceMonths, refDate)) {
+      return {
+        allowed: false,
+        reason: 'min_service',
+        limit: 0,
+        remaining: 0,
+        message: `${lt.name} requires a minimum of ${policy.minServiceMonths} month(s) of continuous service.`,
+      };
+    }
+    let baseLimit = resolved ? resolved.days : effectiveLimit(lt, overrides, userId.toString());
+    if (policy.periodType === 'HALF_YEARLY' && policy.halfYearCaps?.enabled) {
+      const halfCap = period.half === 'H1' ? Number(policy.halfYearCaps.h1Max || 0) : Number(policy.halfYearCaps.h2Max || 0);
+      if (halfCap > 0) baseLimit = halfCap;
+    }
+    const carryForwardDays = await computeCarryForwardDays({
+      user,
+      companyId,
+      lt,
+      policy,
+      rules,
+      currentPeriod: period,
+      approvedLeaves,
+      context,
+      overrides,
+      userKey: userId.toString(),
+    });
+    limit = baseLimit + carryForwardDays;
   } else {
     const isMonthlyType = (lt.limitType || '').toLowerCase() === 'monthly' || (lt.code || '').toUpperCase() === 'CL';
     period = periodService.getPeriodWindow(
       isMonthlyType ? 'MONTHLY' : 'YEARLY',
-      refDate
+      refDate,
+      yearCycle
     );
     limit = effectiveLimit(lt, overrides, userId.toString());
   }
@@ -363,6 +527,22 @@ exports.canApplyForLeave = async (userId, companyId, lt, requestedDays, refDate 
       pending,
       remaining: 'No Limit',
       period,
+    };
+  }
+
+  // Annual utilization cap (e.g. LTA: max 7 leaves availed in a single fiscal year even with carry-forward)
+  const annualCap = Number(policy?.maxAnnualUsage) || 0;
+  if (annualCap > 0 && used + pending + requestedDays > annualCap) {
+    return {
+      allowed: false,
+      reason: 'annual_cap',
+      hasLimit: true,
+      limit: annualCap,
+      used,
+      pending,
+      remaining: Math.max(0, annualCap - (used + pending)),
+      period,
+      message: `${lt.name} allows a maximum of ${annualCap} day(s) per period (used/pending: ${used + pending}).`,
     };
   }
 

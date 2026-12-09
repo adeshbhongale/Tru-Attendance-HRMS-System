@@ -1,5 +1,6 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import DateTimePicker from "@react-native-community/datetimepicker";
+import * as DocumentPicker from "expo-document-picker";
 import * as ImagePicker from "expo-image-picker";
 import {
   AlertCircle,
@@ -57,11 +58,12 @@ import {
   View,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
-import { resolveProofImageUrl } from "../../../../utils/imageUrl";
+import { openProofDocument, resolveProofImageUrl } from "../../../../utils/imageUrl";
 import expenseApi, { newRequestId } from "../api/expenseApi";
 import { getLivePhotoGeoTag } from "../api/geoTag";
 import ZoomableImage from "../components/ZoomableImage";
 import ExpenseHeader from "../components/ExpenseHeader";
+import PdfPreviewModal from "../components/PdfPreviewModal";
 
 const NORMAL_EXPENSE_TYPES = [
   { code: "FOOD", name: "Food", icon: Receipt },
@@ -330,11 +332,31 @@ const CONVEYANCE_PHOTO_FIELDS = [
   { field: "endKmPhotos", label: "End Kilometer Photo" },
 ];
 
+const formatAttachmentSize = (bytes) => {
+  const b = Number(bytes || 0);
+  if (!b || !Number.isFinite(b) || b <= 0) return "";
+  if (b >= 1048576) return `${(b / 1048576).toFixed(1)} MB`;
+  return `${Math.max(1, Math.round(b / 1024))} KB`;
+};
+
 /** Stored attachments -> form state items (edit mode). */
 const toUploadedPhotos = (list, prefix) =>
   (Array.isArray(list) ? list : []).map((r, i) => {
     const url = resolveProofImageUrl(r) || r.url || r.uri;
-    return { localId: `${prefix}_${r._id || i}`, uri: url, url, name: r.name || `Photo #${i + 1}`, type: r.type || "image/jpeg", size: r.size || 0, isUploading: false };
+    const isPdf = String(r.type || "").toLowerCase() === "application/pdf"
+      || String(r.name || url || "").toLowerCase().endsWith(".pdf");
+    return {
+      localId: `${prefix}_${r._id || i}`,
+      uri: url,
+      url,
+      publicId: r.publicId || "",
+      documentId: r.documentId || null,
+      name: r.name || (isPdf ? `Invoice #${i + 1}.pdf` : `Photo #${i + 1}`),
+      type: r.type || (isPdf ? "application/pdf" : "image/jpeg"),
+      size: r.size || 0,
+      isUploading: false,
+      uploadProgress: 100,
+    };
   });
 
 /** Form state items -> uploaded files only (payload). */
@@ -342,7 +364,14 @@ const toPayloadFiles = (list) =>
   (Array.isArray(list) ? list : [])
     .map((a) => {
       const finalUrl = a.url || (a.uri && !a.uri.startsWith("file://") && !a.uri.startsWith("content://") ? a.uri : "");
-      return { name: a.name, url: finalUrl, type: a.type, size: a.size };
+      return {
+        name: a.name,
+        url: finalUrl,
+        ...(a.publicId ? { publicId: a.publicId } : {}),
+        ...(a.documentId ? { documentId: a.documentId } : {}),
+        type: a.type,
+        size: a.size,
+      };
     })
     .filter((a) => a.url);
 
@@ -393,6 +422,7 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
 
   const [currentUser, setCurrentUser] = useState(cachedCurrentUser);
   const [serverBypassApproval, setServerBypassApproval] = useState(null);
+  const [selfCrossVpApprovers, setSelfCrossVpApprovers] = useState([]);
   const isCurrentUserManagement = serverBypassApproval !== null ? serverBypassApproval : isManagementFiler(currentUser);
   const [employeesList, setEmployeesList] = useState(cachedEmployeesList);
   const [loadingEmployees, setLoadingEmployees] = useState(cachedEmployeesList.length === 0);
@@ -403,8 +433,9 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
   const [originalClaimDate, setOriginalClaimDate] = useState("");
   const [fromDate, setFromDate] = useState("");
   const [toDate, setToDate] = useState("");
-  const [activeDatePicker, setActiveDatePicker] = useState(null); // 'claimDate' | 'fromDate' | 'toDate'
+  const [activeDatePicker, setActiveDatePicker] = useState(null); // 'claimDate' | 'dayDate' | 'fromDate' | 'toDate'
   const [claimCalendarViewDate, setClaimCalendarViewDate] = useState(() => new Date());
+  const [galleryPickerSheet, setGalleryPickerSheet] = useState(null); // null | { kind: 'attachment'|'serviceReport', targetEntryIndex, targetField }
   const [claimsEnabled, setClaimsEnabled] = useState(true);
   const [normalClaimMaxPastDays, setNormalClaimMaxPastDays] = useState(2);
 
@@ -1094,6 +1125,7 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
   const [reportingManagerOptions, setReportingManagerOptions] = useState([]);
   const [loadingReportingManagers, setLoadingReportingManagers] = useState(false);
   const [departmentalVpApprover, setDepartmentalVpApprover] = useState(null);
+  const [departmentalVpApprovers, setDepartmentalVpApprovers] = useState([]);
   const [departmentalVpRoleLabel, setDepartmentalVpRoleLabel] = useState("Departmental VP");
   const [loadingDepartmentalVp, setLoadingDepartmentalVp] = useState(false);
   const [approvalLimitRules, setApprovalLimitRules] = useState([]);
@@ -1361,9 +1393,11 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
       return 99;
     };
 
-    const excludeSet = new Set(selectedEmployeeIds.map(String));
-    const selfEmp = employeesList.find(
-      (e) => String(e._id || e.id) === String(currentUser?._id || currentUser?.id || "")
+    const safeEmployees = Array.isArray(employeesList) ? employeesList.filter(Boolean) : [];
+    const safeRmOptions = Array.isArray(reportingManagerOptions) ? reportingManagerOptions.filter(Boolean) : [];
+    const excludeSet = new Set((Array.isArray(selectedEmployeeIds) ? selectedEmployeeIds : []).map(String));
+    const selfEmp = safeEmployees.find(
+      (e) => String(e._id || e.id || "") === String(currentUser?._id || currentUser?.id || "")
     );
     const mergedSelf = selfEmp
       ? {
@@ -1392,12 +1426,12 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
       ""
     );
 
-    const taggedUsers = taggedEmployeeIds
+    const taggedUsers = (Array.isArray(taggedEmployeeIds) ? taggedEmployeeIds : [])
       .map((tid) => {
         return (
-          employeesList.find((e) => String(e._id || e.id) === String(tid)) ||
-          reportingManagerOptions.find((o) => String(o._id || o.id) === String(tid)) ||
-          (baseReportingManager && String(baseReportingManager._id || baseReportingManager.id) === String(tid) ? baseReportingManager : null)
+          safeEmployees.find((e) => String(e._id || e.id || "") === String(tid)) ||
+          safeRmOptions.find((o) => String(o._id || o.id || "") === String(tid)) ||
+          (baseReportingManager && String(baseReportingManager._id || baseReportingManager.id || "") === String(tid) ? baseReportingManager : null)
         );
       })
       .filter(Boolean);
@@ -1447,7 +1481,7 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
       return false;
     };
 
-    const allCandidates = [...(baseReportingManager ? [baseReportingManager] : []), ...reportingManagerOptions];
+    const allCandidates = [...(baseReportingManager ? [baseReportingManager] : []), ...safeRmOptions];
     const seen = new Set();
     const uniqueCandidates = allCandidates.filter((u) => {
       const id = String(u?._id || u?.id || "");
@@ -1459,14 +1493,14 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
     // Direct assigned Reporting Manager (reportsTo / approver) when not tagged on the claim
     const directMgrDoc =
       !taggedManagerDoc && directMgrId && !excludeSet.has(directMgrId)
-        ? uniqueCandidates.find((u) => String(u._id || u.id) === directMgrId) ||
-          employeesList.find((e) => String(e._id || e.id) === directMgrId) ||
+        ? uniqueCandidates.find((u) => String(u._id || u.id || "") === directMgrId) ||
+          safeEmployees.find((e) => String(e._id || e.id || "") === directMgrId) ||
           null
         : null;
 
     // If the tagged user is the reporting manager / team lead and has a known reportsTo/approver, find that above manager
     const directAboveTaggedCandidates = taggedManagerAboveIds
-      .map((aid) => uniqueCandidates.find((u) => String(u._id || u.id) === aid) || employeesList.find((e) => String(e._id || e.id) === aid))
+      .map((aid) => uniqueCandidates.find((u) => String(u._id || u.id || "") === aid) || safeEmployees.find((e) => String(e._id || e.id || "") === aid))
       .filter((u) => u && !excludeSet.has(String(u._id || u.id || "")) && !isDisqualifiedByTag(u));
 
     const sameDeptCandidates = myDept
@@ -1502,9 +1536,6 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
     const validBaseMgr = baseReportingManager && !excludeSet.has(String(baseReportingManager._id || baseReportingManager.id || ""))
       ? (!isDisqualifiedByTag(baseReportingManager) ? baseReportingManager : null)
       : null;
-    const validCurrentApprover = reportingManagerApprover && !excludeSet.has(String(reportingManagerApprover._id || reportingManagerApprover.id || ""))
-      ? (!isDisqualifiedByTag(reportingManagerApprover) ? reportingManagerApprover : null)
-      : null;
 
     const chosenApprover = taggedManagerDoc
       ? (directAboveTaggedCandidates[0] ||
@@ -1516,7 +1547,6 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
       : (directMgrDoc ||
           sameDeptCandidates[0] ||
           validBaseMgr ||
-          validCurrentApprover ||
           uniqueCandidates[0] ||
           null);
 
@@ -1535,7 +1565,6 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
   }, [
     approvalLimitRules,
     baseReportingManager,
-    reportingManagerApprover,
     reportingManagerOptions,
     employeesList,
     currentUser,
@@ -1603,20 +1632,32 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
     : (fullPaymentRequested
       ? "FULL_PAYMENT"
       : (hasOtherEntryAboveLimit ? "OTHER_EXPENSE" : null));
+  const fullPaymentHierarchyRes = useMemo(
+    () => (usesDepartmentalVpAuthority && !isCurrentUserManagement ? resolveHierarchyManagerForAmount(totalClaimRequestedAmount) : { approver: null }),
+    [usesDepartmentalVpAuthority, isCurrentUserManagement, resolveHierarchyManagerForAmount, totalClaimRequestedAmount]
+  );
+
+  const otherEntryHierarchyRes = useMemo(
+    () => (hasOtherEntryAboveLimit && !usesDepartmentalVpAuthority && !isCurrentUserManagement ? resolveHierarchyManagerForAmount(maxOtherEntryAmount) : { approver: null }),
+    [hasOtherEntryAboveLimit, usesDepartmentalVpAuthority, isCurrentUserManagement, resolveHierarchyManagerForAmount, maxOtherEntryAmount]
+  );
+
   const approver = isCurrentUserManagement
     ? null
     : (usesDepartmentalVpAuthority
-      ? (departmentalVpApprover || resolveHierarchyManagerForAmount(totalClaimRequestedAmount).approver || reportingManagerApprover)
+      ? (departmentalVpApprover || fullPaymentHierarchyRes.approver || reportingManagerApprover)
       : (hasOtherEntryAboveLimit
-        ? (resolveHierarchyManagerForAmount(maxOtherEntryAmount).approver || reportingManagerApprover)
+        ? (otherEntryHierarchyRes.approver || reportingManagerApprover)
         : null));
   const approverLabel = usesDepartmentalVpAuthority ? (departmentalVpRoleLabel || "Departmental VP") : "Reporting Manager";
 
-  // Fetch Departmental VP (fallback Default VP -> CEO; escalated to CEO if VP is submitter/tagged)
+  // Fetch Departmental VP (fallback Default VP -> CEO -> Reporting Manager; Cross-VPs if VP self-claim)
   useEffect(() => {
     if (!usesDepartmentalVpAuthority || isCurrentUserManagement) {
       setDepartmentalVpApprover(null);
+      setDepartmentalVpApprovers([]);
       setDepartmentalVpRoleLabel("Departmental VP");
+      setLoadingDepartmentalVp(false);
       return;
     }
     let alive = true;
@@ -1627,9 +1668,15 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
       .getApprovers(kindParam, "", relevantAmt > 0 ? relevantAmt : undefined, selectedEmployeeIds, "DEPARTMENTAL_VP")
       .then((list) => {
         if (!alive) return;
-        const vpApprover = list?.defaultApprover || null;
-        const vpRoleLbl = list?.defaultApproverRoleLabel || (list?.defaultApproverRole === "CEO" ? "CEO" : "Departmental VP");
+        const vpApprover = list?.defaultApprover && typeof list.defaultApprover === "object" ? list.defaultApprover : null;
+        const vpList = Array.isArray(list?.defaultApprovers)
+          ? list.defaultApprovers.filter((u) => u && typeof u === "object")
+          : (vpApprover ? [vpApprover] : []);
+        const vpRoleLbl = String(
+          list?.defaultApproverRoleLabel || (list?.defaultApproverRole === "CEO" ? "CEO" : "Departmental VP")
+        );
         setDepartmentalVpApprover(vpApprover);
+        setDepartmentalVpApprovers(vpList);
         setDepartmentalVpRoleLabel(vpRoleLbl);
         setLoadingDepartmentalVp(false);
       })
@@ -1641,22 +1688,24 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
     };
   }, [usesDepartmentalVpAuthority, fullPaymentRequested, isCurrentUserManagement, selectedEmployeeIdsKey]);
 
-  // Fetch Reporting Managers when hasOtherEntry or fullPaymentRequested is active, or when tagged employees change
+  // Fetch Reporting Managers when hasOtherEntry is active, or when tagged employees change
+  // (Full Payment uses Departmental VP via the effect above, avoiding double fetches & state churn on toggle)
   useEffect(() => {
-    if ((!hasOtherEntry && !fullPaymentRequested) || isCurrentUserManagement) {
+    if (!hasOtherEntry || isCurrentUserManagement) {
       setReportingManagerOptions([]);
       setReportingManagerApprover(null);
       setBaseReportingManager(null);
+      setLoadingReportingManagers(false);
       return;
     }
     let alive = true;
     setLoadingReportingManagers(true);
-    const relevantAmt = fullPaymentRequested ? totalClaimRequestedAmount : maxOtherEntryAmount;
+    const relevantAmt = maxOtherEntryAmount;
     expenseApi
       .getApprovers("OTHER_EXPENSE", "", relevantAmt > 0 ? relevantAmt : undefined, selectedEmployeeIds, "REPORTING_MANAGER")
       .then((list) => {
         if (!alive) return;
-        const opts = Array.isArray(list) ? list : [];
+        const opts = Array.isArray(list) ? list.filter((o) => o && typeof o === "object") : [];
         setReportingManagerOptions(opts);
         if (Array.isArray(list?.approvalLimitRules) && list.approvalLimitRules.length > 0) {
           setApprovalLimitRules(list.approvalLimitRules);
@@ -1664,10 +1713,11 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
         if (list?.directLimit !== undefined && list?.directLimit !== null && Number(list.directLimit) > 0) {
           setServerDirectLimit(Number(list.directLimit));
         }
-        const excludeSet = new Set(selectedEmployeeIds.map(String));
+        const safeEmps = Array.isArray(employeesList) ? employeesList.filter(Boolean) : [];
+        const excludeSet = new Set((Array.isArray(selectedEmployeeIds) ? selectedEmployeeIds : []).map(String));
         const resolveDefault = () => {
-          const selfEmp = employeesList.find(
-            (e) => String(e._id || e.id) === String(currentUser?._id || currentUser?.id || "")
+          const selfEmp = safeEmps.find(
+            (e) => String(e._id || e.id || "") === String(currentUser?._id || currentUser?.id || "")
           );
           const myMgrId = String(
             currentUser?.reportsTo?._id ||
@@ -1679,7 +1729,7 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
             ""
           );
           if (!taggedEmployeeIds.length && myMgrId && !excludeSet.has(myMgrId)) {
-            const directMatch = opts.find((o) => String(o._id) === myMgrId);
+            const directMatch = opts.find((o) => String(o._id || o.id || "") === myMgrId);
             if (directMatch) return directMatch;
           }
           if (list?.defaultApprover && list.defaultApprover._id && !excludeSet.has(String(list.defaultApprover._id))) {
@@ -1688,7 +1738,7 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
           const myDept = String(currentUser?.department || selfEmp?.department || "").trim().toLowerCase();
           if (myDept) {
             const deptMatches = opts.filter(
-              (o) => String(o.department || "").trim().toLowerCase() === myDept && !excludeSet.has(String(o._id))
+              (o) => String(o.department || "").trim().toLowerCase() === myDept && !excludeSet.has(String(o._id || o.id || ""))
             );
             if (deptMatches.length > 0) {
               const tlMatch = deptMatches.find((o) =>
@@ -1697,7 +1747,7 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
               return tlMatch || deptMatches[0];
             }
           }
-          return opts.find((o) => !excludeSet.has(String(o._id))) || opts[0] || null;
+          return opts.find((o) => !excludeSet.has(String(o._id || o.id || ""))) || opts[0] || null;
         };
         const defMgr = resolveDefault();
         setBaseReportingManager(defMgr);
@@ -1710,22 +1760,21 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
     return () => {
       alive = false;
     };
-  }, [hasOtherEntry, fullPaymentRequested, currentUser, isCurrentUserManagement, selectedEmployeeIdsKey]);
+  }, [hasOtherEntry, currentUser, isCurrentUserManagement, selectedEmployeeIdsKey]);
 
   // Dynamically update reportingManagerApprover whenever amount or tagged employees change
   useEffect(() => {
-    if ((!hasOtherEntry && !fullPaymentRequested) || isCurrentUserManagement) return;
-    const relevantAmt = fullPaymentRequested ? totalClaimRequestedAmount : maxOtherEntryAmount;
-    const res = resolveHierarchyManagerForAmount(relevantAmt);
-    if (res.approver && String(res.approver._id || "") !== String(reportingManagerApprover?._id || "")) {
+    if (!hasOtherEntry || isCurrentUserManagement) return;
+    const res = resolveHierarchyManagerForAmount(maxOtherEntryAmount);
+    const nextId = String(res?.approver?._id || res?.approver?.id || "");
+    const curId = String(reportingManagerApprover?._id || reportingManagerApprover?.id || "");
+    if (res?.approver && nextId && nextId !== curId) {
       setReportingManagerApprover(res.approver);
     }
   }, [
     hasOtherEntry,
-    fullPaymentRequested,
     isCurrentUserManagement,
     maxOtherEntryAmount,
-    totalClaimRequestedAmount,
     approvalLimitRules,
     reportingManagerOptions,
     baseReportingManager,
@@ -1737,6 +1786,30 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
   const [activeModal, setActiveModal] = useState(null); // { kind: 'employee' | 'city' | 'customer', targetSlot?: number }
   const [searchModalQuery, setSearchModalQuery] = useState("");
   const [photoPreviewModal, setPhotoPreviewModal] = useState({ visible: false, uri: "", title: "" });
+  const [pdfPreviewModal, setPdfPreviewModal] = useState({
+    visible: false,
+    documentId: null,
+    url: "",
+    name: "",
+    size: 0,
+  });
+
+  const openPdfInModal = useCallback((doc, fallbackName = "Document.pdf") => {
+    if (!doc) return;
+    if (doc.isUploading) {
+      Alert.alert("Uploading", "Please wait until the PDF finishes uploading.");
+      return;
+    }
+    const resolved = resolveProofImageUrl(doc) || doc.url || doc.uri || "";
+    if (!doc.documentId && !resolved) return;
+    setPdfPreviewModal({
+      visible: true,
+      documentId: doc.documentId || null,
+      url: resolved,
+      name: doc.name || fallbackName,
+      size: doc.size || 0,
+    });
+  }, []);
 
   const submissionRequestId = useRef(newRequestId());
   const inFlightSubmitRef = useRef(false);
@@ -2027,14 +2100,18 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
           if (cfgRes?.success && cfgRes?.data && typeof cfgRes.data.shouldBypassApproval === "boolean") {
             setServerBypassApproval(cfgRes.data.shouldBypassApproval);
           }
+          if (cfgRes?.success && Array.isArray(cfgRes?.data?.leadership?.crossVpApprovers)) {
+            setSelfCrossVpApprovers(cfgRes.data.leadership.crossVpApprovers.filter((u) => u && typeof u === "object"));
+          }
           setCitiesList(cities || []);
           if (Array.isArray(fetchedTypes) && fetchedTypes.length > 0) {
             setDynamicExpenseTypes(fetchedTypes);
           }
           // Do not auto-set default destinationCity - employee must choose
-          const effectiveClaimRules = (pol?.claimRules || cfgRes?.data?.claimRules)
-            ? { ...(pol?.claimRules || {}), ...(cfgRes?.data?.claimRules || {}) }
-            : null;
+          // Prefer getClaimConfig's per-user claimRules (includes Exempt Levels evaluation for Normal & Day Allowance)
+          const effectiveClaimRules = cfgRes?.data?.claimRules
+            ? { ...(pol?.claimRules || {}), ...cfgRes.data.claimRules }
+            : (pol?.claimRules || null);
           if (effectiveClaimRules) {
             setClaimsEnabled(effectiveClaimRules.claimsEnabled !== false);
             const rawMaxPast = effectiveClaimRules.normalClaimMaxPastDays;
@@ -2145,7 +2222,13 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
               setClaimDate(origDateStr);
               setOriginalClaimDate(origDateStr);
             }
-            if (c.fromDate) setFromDate(String(c.fromDate).slice(0, 10));
+            if (c.fromDate) {
+              const origFromStr = String(c.fromDate).slice(0, 10);
+              setFromDate(origFromStr);
+              if (mode === "LODGING" && c.lodgingType === "DAY_ALLOWANCE") {
+                setOriginalClaimDate(origFromStr);
+              }
+            }
             if (c.toDate) setToDate(String(c.toDate).slice(0, 10));
             setLodgingType(mode === "LODGING" ? (c.lodgingType === "DAY_ALLOWANCE" ? "DAY_ALLOWANCE" : "LODGING") : "");
             setStayType(mode === "LODGING" && c.lodgingType !== "DAY_ALLOWANCE" && ["IN_HOTEL", "WITH_RELATIVE"].includes(c.stayType) ? c.stayType : "");
@@ -2645,8 +2728,17 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
     return 0;
   };
 
-  const handlePickAttachment = async (useCamera = false, _legacyFullPayment = false, targetEntryIndex = null, targetField = "attachments") => {
+  const handlePickAttachment = async (source = false, _legacyFullPayment = false, targetEntryIndex = null, targetField = "attachments") => {
     try {
+      // Tapping the Gallery button opens a quick chooser: Photo Gallery OR PDF Invoice/Document
+      if (source === false) {
+        setGalleryPickerSheet({ kind: "attachment", targetEntryIndex, targetField });
+        return;
+      }
+
+      const useCamera = source === true || source === "camera";
+      const usePdfPicker = source === "pdf";
+
       let currentEntryCount = 0;
       if (targetField === "food_attachments" && typeof targetEntryIndex === "number") {
         currentEntryCount = (foodEntries[targetEntryIndex]?.attachments || []).length;
@@ -2662,11 +2754,11 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
       }
       const remainingSlots = Math.max(0, MAX_IMAGES_PER_ENTRY - currentEntryCount);
       if (remainingSlots <= 0) {
-        Alert.alert("Image Limit Reached", `You can upload a maximum of ${MAX_IMAGES_PER_ENTRY} images per entry.`);
+        Alert.alert("File Limit Reached", `You can upload a maximum of ${MAX_IMAGES_PER_ENTRY} files per entry.`);
         return;
       }
 
-      let result;
+      let rawAssets = [];
       let geoTag = null;
       if (useCamera) {
         const { status } = await ImagePicker.requestCameraPermissionsAsync();
@@ -2681,18 +2773,41 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
           );
           return;
         }
-        result = await ImagePicker.launchCameraAsync({
+        const result = await ImagePicker.launchCameraAsync({
           mediaTypes: ["images"],
           quality: 0.6,
           base64: true,
         });
         if (result.canceled || !result.assets || !result.assets.length) return;
+        rawAssets = result.assets;
         // Geo-tag the live photo (stamped on the image by the server on upload)
         geoTag = await getLivePhotoGeoTag();
         if (!geoTag) return;
+      } else if (usePdfPicker) {
+        const result = await DocumentPicker.getDocumentAsync({
+          type: ["application/pdf", "image/*"],
+          multiple: true,
+          copyToCacheDirectory: true,
+        });
+        if (result.canceled || !result.assets || !result.assets.length) return;
+        rawAssets = result.assets.map((a) => {
+          const name = a.name || a.fileName || `Invoice_${Date.now()}.pdf`;
+          const isPdf = String(a.mimeType || "").toLowerCase() === "application/pdf" || name.toLowerCase().endsWith(".pdf");
+          return {
+            ...a,
+            fileName: name,
+            mimeType: isPdf ? "application/pdf" : (a.mimeType || "image/jpeg"),
+            fileSize: a.size || a.fileSize || 0,
+          };
+        });
+        const hasAnyImage = rawAssets.some((a) => !String(a.mimeType || "").toLowerCase().includes("pdf") && !String(a.fileName || "").toLowerCase().endsWith(".pdf"));
+        if (hasAnyImage) {
+          geoTag = await getLivePhotoGeoTag();
+          if (!geoTag) return;
+        }
       } else {
         // Android system Photo Picker requires no runtime media library permissions
-        result = await ImagePicker.launchImageLibraryAsync({
+        const result = await ImagePicker.launchImageLibraryAsync({
           mediaTypes: ["images"],
           quality: 0.6,
           allowsMultipleSelection: true,
@@ -2700,19 +2815,20 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
           base64: true,
         });
         if (result.canceled || !result.assets || !result.assets.length) return;
+        rawAssets = result.assets;
         // Geo-tag gallery photos as well (stamped on the image by the server on upload)
         geoTag = await getLivePhotoGeoTag();
         if (!geoTag) return;
       }
 
-      if (result.canceled || !result.assets || !result.assets.length) return;
+      if (!rawAssets || !rawAssets.length) return;
 
       const oversizedNames = [];
       const sizedAssets = [];
-      for (const a of result.assets) {
+      for (const a of rawAssets) {
         const sz = getAssetSizeBytes(a);
         if (sz > MAX_IMAGE_SIZE_BYTES) {
-          oversizedNames.push(a.fileName || "Image");
+          oversizedNames.push(a.fileName || a.name || "File");
         } else {
           sizedAssets.push(a);
         }
@@ -2723,43 +2839,29 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
       if (oversizedNames.length > 0 || trimmedCount > 0) {
         const msgs = [];
         if (oversizedNames.length > 0) {
-          msgs.push(`Maximum allowed image size is ${MAX_IMAGE_SIZE_MB} MB (${oversizedNames.join(", ")} skipped).`);
+          msgs.push(`Maximum allowed file size is ${MAX_IMAGE_SIZE_MB} MB (${oversizedNames.join(", ")} skipped).`);
         }
         if (trimmedCount > 0) {
-          msgs.push(`Maximum ${MAX_IMAGES_PER_ENTRY} images allowed per entry (${trimmedCount} extra skipped).`);
+          msgs.push(`Maximum ${MAX_IMAGES_PER_ENTRY} files allowed per entry (${trimmedCount} extra skipped).`);
         }
-        Alert.alert("Some Images Not Added", msgs.join("\n"));
+        Alert.alert("Some Files Not Added", msgs.join("\n"));
       }
       if (!validAssets.length) return;
 
-      setPreviewData(null);
-      setUploadingProof(true);
+      const existingListForDup =
+        targetField === "food_attachments" && typeof targetEntryIndex === "number"
+          ? (foodEntries[targetEntryIndex]?.attachments || [])
+          : typeof targetEntryIndex === "number"
+            ? (entries[targetEntryIndex]?.[targetField] || [])
+            : attachments;
 
-      for (const asset of validAssets) {
-        const tempId = `proof_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-        const fileName = asset.fileName || `Bill_${Date.now()}.jpg`;
-
-        const newFile = {
-          localId: tempId,
-          uri: asset.uri,
-          url: "", // Not yet uploaded to server; will be set when upload succeeds
-          name: fileName,
-          type: asset.mimeType || "image/jpeg",
-          size: asset.fileSize || 0,
-          isUploading: true,
-          uploadFailed: false,
-          ...(geoTag ? { geoTag } : {}),
-        };
-
+      const patchTargetList = (updater) => {
         if (targetField === "food_attachments" && typeof targetEntryIndex === "number") {
           setFoodEntries((prev) => {
             const copy = [...prev];
             if (copy[targetEntryIndex]) {
-              const currentList = copy[targetEntryIndex].attachments || [];
-              copy[targetEntryIndex] = {
-                ...copy[targetEntryIndex],
-                attachments: [...currentList, newFile],
-              };
+              const list = copy[targetEntryIndex].attachments || [];
+              copy[targetEntryIndex] = { ...copy[targetEntryIndex], attachments: updater(list) };
             }
             return copy;
           });
@@ -2767,19 +2869,67 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
           setEntries((prev) => {
             const copy = [...prev];
             if (copy[targetEntryIndex]) {
-              const currentList = copy[targetEntryIndex][targetField] || [];
-              copy[targetEntryIndex] = {
-                ...copy[targetEntryIndex],
-                [targetField]: [...currentList, newFile],
-              };
+              const list = copy[targetEntryIndex][targetField] || [];
+              copy[targetEntryIndex] = { ...copy[targetEntryIndex], [targetField]: updater(list) };
             }
             return copy;
           });
         } else {
-          setAttachments((prev) => [...prev, newFile]);
+          setAttachments((prev) => updater(prev));
         }
+      };
 
-        // Upload in background to Cloudinary / storage
+      const duplicateNames = [];
+      const dedupedAssets = [];
+      for (const a of validAssets) {
+        const aName = a.fileName || a.name || "";
+        const aSize = a.fileSize || a.size || 0;
+        const alreadyPresent = [...existingListForDup, ...dedupedAssets].some(
+          (ex) => aName && aSize > 0 && ex.name === aName && Number(ex.size || ex.fileSize || 0) === aSize && !ex.uploadFailed
+        );
+        if (alreadyPresent) duplicateNames.push(aName);
+        else dedupedAssets.push(a);
+      }
+      if (duplicateNames.length > 0) {
+        Alert.alert("Duplicate File Skipped", `${duplicateNames.join(", ")} is already attached or uploading.`);
+      }
+      if (!dedupedAssets.length) return;
+
+      setPreviewData(null);
+      setUploadingProof(true);
+
+      for (const asset of dedupedAssets) {
+        const tempId = `proof_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+        const clientUploadId = newRequestId();
+        const rawAssetName = asset.fileName || asset.name || "";
+        const isPdfAsset =
+          String(asset.mimeType || "").toLowerCase() === "application/pdf" ||
+          rawAssetName.toLowerCase().endsWith(".pdf");
+        const fileName = rawAssetName || (isPdfAsset ? `Invoice_${Date.now()}.pdf` : `Bill_${Date.now()}.jpg`);
+        const fileMime = isPdfAsset ? "application/pdf" : (asset.mimeType || "image/jpeg");
+        const assetGeoTag = isPdfAsset ? null : geoTag;
+
+        const newFile = {
+          localId: tempId,
+          clientUploadId,
+          uri: asset.uri,
+          localUri: asset.uri,
+          fileObj: asset.file || null,
+          url: "", // Not yet uploaded to server; will be set when upload succeeds
+          publicId: "",
+          documentId: null,
+          name: fileName,
+          type: fileMime,
+          size: asset.fileSize || asset.size || 0,
+          isUploading: true,
+          uploadProgress: 0,
+          uploadFailed: false,
+          ...(assetGeoTag ? { geoTag: assetGeoTag } : {}),
+        };
+
+        patchTargetList((list) => [...list, newFile]);
+
+        // Upload in background to Cloudinary / storage with progress & idempotency key
         (async () => {
           try {
             const uploadPurpose = "receipt";
@@ -2787,123 +2937,63 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
               {
                 uri: asset.uri,
                 name: fileName,
-                type: asset.mimeType || "image/jpeg",
+                type: fileMime,
                 file: asset.file,
-                base64: asset.base64,
-                geoTag,
+                base64: isPdfAsset ? null : asset.base64,
+                geoTag: assetGeoTag,
+                clientUploadId,
+                relatedModule: "EXPENSE_CLAIM",
+                relatedClaimId: editClaimId || createdClaimIdRef.current || undefined,
               },
-              null,
+              (pct) => {
+                patchTargetList((list) =>
+                  list.map((item) => (item.localId === tempId ? { ...item, uploadProgress: pct } : item))
+                );
+              },
               uploadPurpose
             );
             if (upRes.success && upRes.data?.url) {
               const finalUrl = resolveProofImageUrl(upRes.data.url) || upRes.data.url;
-              if (targetField === "food_attachments" && typeof targetEntryIndex === "number") {
-                setFoodEntries((prev) => {
-                  const copy = [...prev];
-                  if (copy[targetEntryIndex]) {
-                    const list = copy[targetEntryIndex].attachments || [];
-                    copy[targetEntryIndex] = {
-                      ...copy[targetEntryIndex],
-                      attachments: list.map((item) =>
-                        item.localId === tempId
-                          ? { ...item, url: finalUrl, uri: finalUrl, isUploading: false, uploadFailed: false }
-                          : item
-                      ),
-                    };
-                  }
-                  return copy;
-                });
-              } else if (typeof targetEntryIndex === "number") {
-                setEntries((prev) => {
-                  const copy = [...prev];
-                  if (copy[targetEntryIndex]) {
-                    const list = copy[targetEntryIndex][targetField] || [];
-                    copy[targetEntryIndex] = {
-                      ...copy[targetEntryIndex],
-                      [targetField]: list.map((item) =>
-                        item.localId === tempId
-                          ? { ...item, url: finalUrl, uri: finalUrl, isUploading: false, uploadFailed: false }
-                          : item
-                      ),
-                    };
-                  }
-                  return copy;
-                });
-              } else {
-                setAttachments((prev) =>
-                  prev.map((item) =>
-                    item.localId === tempId
-                      ? { ...item, url: finalUrl, uri: finalUrl, isUploading: false, uploadFailed: false }
-                      : item
-                  )
-                );
-              }
+              const finalName = upRes.data.name || fileName;
+              const finalType = upRes.data.type || fileMime;
+              const finalSize = upRes.data.size || newFile.size;
+              patchTargetList((list) =>
+                list.map((item) =>
+                  item.localId === tempId
+                    ? {
+                        ...item,
+                        url: finalUrl,
+                        uri: finalUrl,
+                        publicId: upRes.data.publicId || "",
+                        documentId: upRes.data.documentId || null,
+                        name: finalName,
+                        type: finalType,
+                        size: finalSize,
+                        isUploading: false,
+                        uploadProgress: 100,
+                        uploadFailed: false,
+                      }
+                    : item
+                )
+              );
             } else {
               console.warn("Upload response failed:", upRes);
-              const failUpdate = (item) =>
-                item.localId === tempId ? { ...item, isUploading: false, uploadFailed: true, url: "" } : item;
-              if (targetField === "food_attachments" && typeof targetEntryIndex === "number") {
-                setFoodEntries((prev) => {
-                  const copy = [...prev];
-                  if (copy[targetEntryIndex]) {
-                    const list = copy[targetEntryIndex].attachments || [];
-                    copy[targetEntryIndex] = {
-                      ...copy[targetEntryIndex],
-                      attachments: list.map(failUpdate),
-                    };
-                  }
-                  return copy;
-                });
-              } else if (typeof targetEntryIndex === "number") {
-                setEntries((prev) => {
-                  const copy = [...prev];
-                  if (copy[targetEntryIndex]) {
-                    const list = copy[targetEntryIndex][targetField] || [];
-                    copy[targetEntryIndex] = {
-                      ...copy[targetEntryIndex],
-                      [targetField]: list.map(failUpdate),
-                    };
-                  }
-                  return copy;
-                });
-              } else {
-                setAttachments((prev) => prev.map(failUpdate));
-              }
-              const errMsg = upRes?.message || "Please check your internet connection and re-upload.";
+              patchTargetList((list) =>
+                list.map((item) =>
+                  item.localId === tempId ? { ...item, isUploading: false, uploadProgress: 0, uploadFailed: true, url: "" } : item
+                )
+              );
+              const errMsg = upRes?.message || "Please check your internet connection and tap Retry.";
               Alert.alert("Upload Failed", `Could not upload "${fileName}" to storage.\n\n${errMsg}`);
             }
           } catch (e) {
             console.warn("Upload error:", e);
-            const failUpdate = (item) =>
-              item.localId === tempId ? { ...item, isUploading: false, uploadFailed: true, url: "" } : item;
-            if (targetField === "food_attachments" && typeof targetEntryIndex === "number") {
-              setFoodEntries((prev) => {
-                const copy = [...prev];
-                if (copy[targetEntryIndex]) {
-                  const list = copy[targetEntryIndex].attachments || [];
-                  copy[targetEntryIndex] = {
-                    ...copy[targetEntryIndex],
-                    attachments: list.map(failUpdate),
-                  };
-                }
-                return copy;
-              });
-            } else if (typeof targetEntryIndex === "number") {
-              setEntries((prev) => {
-                const copy = [...prev];
-                if (copy[targetEntryIndex]) {
-                  const list = copy[targetEntryIndex][targetField] || [];
-                  copy[targetEntryIndex] = {
-                    ...copy[targetEntryIndex],
-                    [targetField]: list.map(failUpdate),
-                  };
-                }
-                return copy;
-              });
-            } else {
-              setAttachments((prev) => prev.map(failUpdate));
-            }
-            Alert.alert("Internet Connection Error", `Could not upload "${fileName}". Please check your internet connection and try again.`);
+            patchTargetList((list) =>
+              list.map((item) =>
+                item.localId === tempId ? { ...item, isUploading: false, uploadProgress: 0, uploadFailed: true, url: "" } : item
+              )
+            );
+            Alert.alert("Internet Connection Error", `Could not upload "${fileName}". Please check your internet connection and tap Retry.`);
           }
         })();
       }
@@ -2914,13 +3004,95 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
     }
   };
 
+  const retryAttachmentUpload = async (item, targetEntryIndex = null, targetField = "attachments") => {
+    if (!item || item.isUploading || !item.localUri) return;
+    const tempId = item.localId;
+    const clientUploadId = item.clientUploadId || newRequestId();
+    const patchTarget = (updater) => {
+      if (targetField === "food_attachments" && typeof targetEntryIndex === "number") {
+        setFoodEntries((prev) => {
+          const copy = [...prev];
+          if (copy[targetEntryIndex]) {
+            copy[targetEntryIndex] = { ...copy[targetEntryIndex], attachments: updater(copy[targetEntryIndex].attachments || []) };
+          }
+          return copy;
+        });
+      } else if (typeof targetEntryIndex === "number") {
+        setEntries((prev) => {
+          const copy = [...prev];
+          if (copy[targetEntryIndex]) {
+            copy[targetEntryIndex] = { ...copy[targetEntryIndex], [targetField]: updater(copy[targetEntryIndex][targetField] || []) };
+          }
+          return copy;
+        });
+      } else {
+        setAttachments((prev) => updater(prev));
+      }
+    };
+    patchTarget((list) =>
+      list.map((x) => (x.localId === tempId ? { ...x, isUploading: true, uploadFailed: false, uploadProgress: 0, clientUploadId } : x))
+    );
+    try {
+      const upRes = await expenseApi.uploadFile(
+        {
+          uri: item.localUri,
+          name: item.name,
+          type: item.type,
+          file: item.fileObj || undefined,
+          geoTag: item.geoTag || null,
+          clientUploadId,
+          relatedModule: "EXPENSE_CLAIM",
+          relatedClaimId: editClaimId || createdClaimIdRef.current || undefined,
+        },
+        (pct) => {
+          patchTarget((list) => list.map((x) => (x.localId === tempId ? { ...x, uploadProgress: pct } : x)));
+        },
+        "receipt"
+      );
+      if (upRes.success && upRes.data?.url) {
+        const finalUrl = resolveProofImageUrl(upRes.data.url) || upRes.data.url;
+        patchTarget((list) =>
+          list.map((x) =>
+            x.localId === tempId
+              ? {
+                  ...x,
+                  url: finalUrl,
+                  uri: finalUrl,
+                  publicId: upRes.data.publicId || "",
+                  documentId: upRes.data.documentId || null,
+                  name: upRes.data.name || x.name,
+                  type: upRes.data.type || x.type,
+                  size: upRes.data.size || x.size,
+                  isUploading: false,
+                  uploadProgress: 100,
+                  uploadFailed: false,
+                }
+              : x
+          )
+        );
+      } else {
+        patchTarget((list) => list.map((x) => (x.localId === tempId ? { ...x, isUploading: false, uploadFailed: true, uploadProgress: 0 } : x)));
+        Alert.alert("Retry Failed", upRes?.message || "Please check your connection and try again.");
+      }
+    } catch {
+      patchTarget((list) => list.map((x) => (x.localId === tempId ? { ...x, isUploading: false, uploadFailed: true, uploadProgress: 0 } : x)));
+      Alert.alert("Retry Failed", "Could not upload file. Please check your internet connection.");
+    }
+  };
+
   const removeAttachment = (attIdx, _legacyFullPayment = false, targetEntryIndex = null, targetField = "attachments") => {
     setPreviewData(null);
+    const cleanupDoc = (removed) => {
+      if (!editClaimId && removed?.documentId) {
+        expenseApi.deleteDocument(removed.documentId).catch(() => {});
+      }
+    };
     if (targetField === "food_attachments" && typeof targetEntryIndex === "number") {
       setFoodEntries((prev) => {
         const copy = [...prev];
         if (copy[targetEntryIndex]) {
           const list = copy[targetEntryIndex].attachments || [];
+          cleanupDoc(list[attIdx]);
           copy[targetEntryIndex] = {
             ...copy[targetEntryIndex],
             attachments: list.filter((_, i) => i !== attIdx),
@@ -2933,6 +3105,7 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
         const copy = [...prev];
         if (copy[targetEntryIndex]) {
           const list = copy[targetEntryIndex][targetField] || [];
+          cleanupDoc(list[attIdx]);
           copy[targetEntryIndex] = {
             ...copy[targetEntryIndex],
             [targetField]: list.filter((_, i) => i !== attIdx),
@@ -2941,13 +3114,21 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
         return copy;
       });
     } else {
-      setAttachments((prev) => prev.filter((_, i) => i !== attIdx));
+      setAttachments((prev) => {
+        cleanupDoc(prev[attIdx]);
+        return prev.filter((_, i) => i !== attIdx);
+      });
     }
   };
 
   // Service Report Document & Live Photo Pickers (Compulsory for Lodging claims & Local Conveyance visits)
   const handlePickServiceReport = async (sourceType = "camera", targetEntryIndex = null) => {
     try {
+      if (sourceType === "gallery") {
+        setGalleryPickerSheet({ kind: "serviceReport", targetEntryIndex, targetField: "serviceReports" });
+        return;
+      }
+
       let assets = [];
       if (sourceType === "camera") {
         const { status } = await ImagePicker.requestCameraPermissionsAsync();
@@ -2979,7 +3160,7 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
           base64: a.base64,
           geoTag,
         }));
-      } else if (sourceType === "gallery") {
+      } else if (sourceType === "gallery_direct") {
         // Android system Photo Picker requires no runtime media library permissions
         const result = await ImagePicker.launchImageLibraryAsync({
           mediaTypes: ["images"],
@@ -2999,6 +3180,34 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
           base64: a.base64,
           geoTag,
         }));
+      } else if (sourceType === "pdf") {
+        const result = await DocumentPicker.getDocumentAsync({
+          type: ["application/pdf", "image/*"],
+          multiple: true,
+          copyToCacheDirectory: true,
+        });
+        if (result.canceled || !result.assets || !result.assets.length) return;
+        const hasAnyImage = result.assets.some(
+          (a) => !String(a.mimeType || "").toLowerCase().includes("pdf") && !String(a.name || "").toLowerCase().endsWith(".pdf")
+        );
+        let geoTag = null;
+        if (hasAnyImage) {
+          geoTag = await getLivePhotoGeoTag();
+          if (!geoTag) return;
+        }
+        assets = result.assets.map((a) => {
+          const name = a.name || `Service_Report_${Date.now()}.pdf`;
+          const isPdf = String(a.mimeType || "").toLowerCase() === "application/pdf" || name.toLowerCase().endsWith(".pdf");
+          return {
+            uri: a.uri,
+            name,
+            type: isPdf ? "application/pdf" : (a.mimeType || "image/jpeg"),
+            size: a.size || 0,
+            file: a.file,
+            base64: null,
+            geoTag: isPdf ? null : geoTag,
+          };
+        });
       }
 
       if (!assets || assets.length === 0) return;
@@ -3022,34 +3231,45 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
 
       for (const asset of validSrAssets) {
         const tempId = `sr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+        const clientUploadId = newRequestId();
         const newFile = {
           localId: tempId,
+          clientUploadId,
           uri: asset.uri,
+          localUri: asset.uri,
+          fileObj: asset.file || null,
           url: "",
+          publicId: "",
+          documentId: null,
           name: asset.name,
           type: asset.type,
           size: asset.size,
           isUploading: true,
+          uploadProgress: 0,
           uploadFailed: false,
           ...(asset.geoTag ? { geoTag: asset.geoTag } : {}),
         };
 
-        if (typeof targetEntryIndex === "number") {
-          setEntries((prev) => {
-            const copy = [...prev];
-            if (copy[targetEntryIndex]) {
-              const cur = copy[targetEntryIndex].serviceReports || [];
-              copy[targetEntryIndex] = {
-                ...copy[targetEntryIndex],
-                serviceReports: [...cur, newFile],
-              };
-            }
-            return copy;
-          });
-        }
-        setServiceReports((prev) => [...prev, newFile]);
+        const patchSr = (updater) => {
+          setServiceReports((prev) => updater(prev));
+          if (typeof targetEntryIndex === "number") {
+            setEntries((prev) => {
+              const copy = [...prev];
+              if (copy[targetEntryIndex]) {
+                const cur = copy[targetEntryIndex].serviceReports || [];
+                copy[targetEntryIndex] = {
+                  ...copy[targetEntryIndex],
+                  serviceReports: updater(cur),
+                };
+              }
+              return copy;
+            });
+          }
+        };
 
-        // Upload in background to storage
+        patchSr((cur) => [...cur, newFile]);
+
+        // Upload in background to storage with progress & idempotency
         (async () => {
           try {
             const upRes = await expenseApi.uploadFile(
@@ -3060,71 +3280,54 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                 file: asset.file,
                 base64: asset.base64,
                 geoTag: asset.geoTag || null,
+                clientUploadId,
+                relatedModule: "SERVICE_REPORT",
+                relatedClaimId: editClaimId || createdClaimIdRef.current || undefined,
               },
-              null,
+              (pct) => {
+                patchSr((cur) => cur.map((item) => (item.localId === tempId ? { ...item, uploadProgress: pct } : item)));
+              },
               "serviceReport"
             );
             if (upRes.success && upRes.data?.url) {
               const finalUrl = resolveProofImageUrl(upRes.data.url) || upRes.data.url;
-              const succUpdate = (item) =>
-                item.localId === tempId
-                  ? { ...item, url: finalUrl, uri: finalUrl, isUploading: false, uploadFailed: false }
-                  : item;
-
-              setServiceReports((prev) => prev.map(succUpdate));
-              if (typeof targetEntryIndex === "number") {
-                setEntries((prev) => {
-                  const copy = [...prev];
-                  if (copy[targetEntryIndex]) {
-                    const cur = copy[targetEntryIndex].serviceReports || [];
-                    copy[targetEntryIndex] = {
-                      ...copy[targetEntryIndex],
-                      serviceReports: cur.map(succUpdate),
-                    };
-                  }
-                  return copy;
-                });
-              }
+              const finalName = upRes.data.name || asset.name;
+              const finalType = upRes.data.type || asset.type;
+              patchSr((cur) =>
+                cur.map((item) =>
+                  item.localId === tempId
+                    ? {
+                        ...item,
+                        url: finalUrl,
+                        uri: finalUrl,
+                        publicId: upRes.data.publicId || "",
+                        documentId: upRes.data.documentId || null,
+                        name: finalName,
+                        type: finalType,
+                        size: upRes.data.size || item.size,
+                        isUploading: false,
+                        uploadProgress: 100,
+                        uploadFailed: false,
+                      }
+                    : item
+                )
+              );
             } else {
-              const failUpdate = (item) =>
-                item.localId === tempId ? { ...item, isUploading: false, uploadFailed: true, url: "" } : item;
-
-              setServiceReports((prev) => prev.map(failUpdate));
-              if (typeof targetEntryIndex === "number") {
-                setEntries((prev) => {
-                  const copy = [...prev];
-                  if (copy[targetEntryIndex]) {
-                    const cur = copy[targetEntryIndex].serviceReports || [];
-                    copy[targetEntryIndex] = {
-                      ...copy[targetEntryIndex],
-                      serviceReports: cur.map(failUpdate),
-                    };
-                  }
-                  return copy;
-                });
-              }
-              const errMsg = upRes?.message || "Please check your internet connection and re-upload.";
+              patchSr((cur) =>
+                cur.map((item) =>
+                  item.localId === tempId ? { ...item, isUploading: false, uploadProgress: 0, uploadFailed: true, url: "" } : item
+                )
+              );
+              const errMsg = upRes?.message || "Please check your internet connection and tap Retry.";
               Alert.alert("Upload Failed", `Could not upload "${asset.name}".\n\n${errMsg}`);
             }
           } catch {
-            const errUpdate = (item) =>
-              item.localId === tempId ? { ...item, isUploading: false, uploadFailed: true, url: "" } : item;
-
-            setServiceReports((prev) => prev.map(errUpdate));
-            if (typeof targetEntryIndex === "number") {
-              setEntries((prev) => {
-                const copy = [...prev];
-                if (copy[targetEntryIndex]) {
-                  const cur = copy[targetEntryIndex].serviceReports || [];
-                  copy[targetEntryIndex] = {
-                    ...copy[targetEntryIndex],
-                    serviceReports: cur.map(errUpdate),
-                  };
-                }
-                return copy;
-              });
-            }
-            Alert.alert("Internet Connection Error", `Could not upload "${asset.name}". Please check your internet connection and try again.`);
+            patchSr((cur) =>
+              cur.map((item) =>
+                item.localId === tempId ? { ...item, isUploading: false, uploadProgress: 0, uploadFailed: true, url: "" } : item
+              )
+            );
+            Alert.alert("Internet Connection Error", `Could not upload "${asset.name}". Please check your internet connection and tap Retry.`);
           }
         })();
       }
@@ -3135,13 +3338,80 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
     }
   };
 
+  const retryServiceReportUpload = async (item) => {
+    if (!item || item.isUploading || !item.localUri) return;
+    const tempId = item.localId;
+    const clientUploadId = item.clientUploadId || newRequestId();
+    const patchAll = (updater) => {
+      setServiceReports((prev) => updater(prev));
+      setEntries((prev) =>
+        prev.map((ent) =>
+          Array.isArray(ent.serviceReports) && ent.serviceReports.some((x) => x.localId === tempId)
+            ? { ...ent, serviceReports: updater(ent.serviceReports) }
+            : ent
+        )
+      );
+    };
+    patchAll((cur) => cur.map((x) => (x.localId === tempId ? { ...x, isUploading: true, uploadFailed: false, uploadProgress: 0, clientUploadId } : x)));
+    try {
+      const upRes = await expenseApi.uploadFile(
+        {
+          uri: item.localUri,
+          name: item.name,
+          type: item.type,
+          file: item.fileObj || undefined,
+          geoTag: item.geoTag || null,
+          clientUploadId,
+          relatedModule: "SERVICE_REPORT",
+          relatedClaimId: editClaimId || createdClaimIdRef.current || undefined,
+        },
+        (pct) => patchAll((cur) => cur.map((x) => (x.localId === tempId ? { ...x, uploadProgress: pct } : x))),
+        "serviceReport"
+      );
+      if (upRes.success && upRes.data?.url) {
+        const finalUrl = resolveProofImageUrl(upRes.data.url) || upRes.data.url;
+        patchAll((cur) =>
+          cur.map((x) =>
+            x.localId === tempId
+              ? {
+                  ...x,
+                  url: finalUrl,
+                  uri: finalUrl,
+                  publicId: upRes.data.publicId || "",
+                  documentId: upRes.data.documentId || null,
+                  name: upRes.data.name || x.name,
+                  type: upRes.data.type || x.type,
+                  size: upRes.data.size || x.size,
+                  isUploading: false,
+                  uploadProgress: 100,
+                  uploadFailed: false,
+                }
+              : x
+          )
+        );
+      } else {
+        patchAll((cur) => cur.map((x) => (x.localId === tempId ? { ...x, isUploading: false, uploadFailed: true, uploadProgress: 0 } : x)));
+        Alert.alert("Retry Failed", upRes?.message || "Please check your connection and try again.");
+      }
+    } catch {
+      patchAll((cur) => cur.map((x) => (x.localId === tempId ? { ...x, isUploading: false, uploadFailed: true, uploadProgress: 0 } : x)));
+      Alert.alert("Retry Failed", "Could not upload service report. Please check your internet connection.");
+    }
+  };
+
   const removeServiceReport = (reportIdx, targetEntryIndex = null) => {
     setPreviewData(null);
+    const cleanupDoc = (removed) => {
+      if (!editClaimId && removed?.documentId) {
+        expenseApi.deleteDocument(removed.documentId).catch(() => {});
+      }
+    };
     if (typeof targetEntryIndex === "number") {
       setEntries((prev) => {
         const copy = [...prev];
         if (copy[targetEntryIndex]) {
           const removed = (copy[targetEntryIndex].serviceReports || [])[reportIdx];
+          cleanupDoc(removed);
           copy[targetEntryIndex] = {
             ...copy[targetEntryIndex],
             serviceReports: (copy[targetEntryIndex].serviceReports || []).filter((_, i) => i !== reportIdx),
@@ -3153,14 +3423,24 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
         return copy;
       });
     } else {
-      setServiceReports((prev) => prev.filter((_, i) => i !== reportIdx));
+      setServiceReports((prev) => {
+        cleanupDoc(prev[reportIdx]);
+        return prev.filter((_, i) => i !== reportIdx);
+      });
     }
   };
 
   const handleSelectLodgingType = (value) => {
     setLodgingType(value);
     if (value === "DAY_ALLOWANCE") {
-      if (fromDate) setToDate(fromDate);
+      const minNormalStr = getMinNormalClaimDateStr();
+      const allowExistingOrig = Boolean(editClaimId && (isEditingSubmittedClaim || isEditingRejectedClaim) && fromDate && fromDate === originalClaimDate);
+      if (fromDate && minNormalStr && fromDate < minNormalStr && !allowExistingOrig) {
+        setFromDate("");
+        setToDate("");
+      } else if (fromDate) {
+        setToDate(fromDate);
+      }
     } else if (value === "LODGING") {
       if (fromDate && toDate && toDate === fromDate) {
         setToDate("");
@@ -3181,22 +3461,12 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
       let totalAmt = (isRelativeStay || (isLodging && !isDayAllowance && lodgingNights === 0)) ? 0 : (parseFloat(requestedAmount) || 0);
       let cleanEntries = [];
 
-      const lodgingOrGlobalReports = (needsServiceReport ? serviceReports : [])
-        .map((s) => {
-          const finalUrl = s.url || (s.uri && !s.uri.startsWith("file://") && !s.uri.startsWith("content://") ? s.uri : "");
-          return { name: s.name, url: finalUrl, type: s.type, size: s.size };
-        })
-        .filter((s) => s.url);
+      const lodgingOrGlobalReports = toPayloadFiles(needsServiceReport ? serviceReports : []);
       const cleanServiceReports = needsServiceReport ? lodgingOrGlobalReports : [];
 
       if (!isLodging) {
         cleanEntries = entries.map((e) => {
-          const entryAtts = (e.attachments || [])
-            .map((a) => {
-              const finalUrl = a.url || (a.uri && !a.uri.startsWith("file://") && !a.uri.startsWith("content://") ? a.uri : "");
-              return { name: a.name, url: finalUrl, type: a.type, size: a.size };
-            })
-            .filter((a) => a.url);
+          const entryAtts = toPayloadFiles(e.attachments || []);
           const isOther = e.expenseType === "OTHER";
           const isStockPurchase = e.expenseType === "STOCK_PURCHASE";
           const isConv = e.expenseType === "CONVEYANCE";
@@ -3260,12 +3530,7 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
         : [];
 
       const allEntryReceipts = cleanEntries.flatMap((e) => e.receipts || []);
-      const lodgingReceipts = attachments
-        .map((a) => {
-          const finalUrl = a.url || (a.uri && !a.uri.startsWith("file://") && !a.uri.startsWith("content://") ? a.uri : "");
-          return { name: a.name, url: finalUrl, type: a.type, size: a.size };
-        })
-        .filter((a) => a.url);
+      const lodgingReceipts = toPayloadFiles(attachments);
 
       const isAllKm = cleanEntries.length > 0 && cleanEntries.every(
         (e) => e.expenseType === "CONVEYANCE" || (e.expenseType === "TRAVEL" && e.travelWorkflow === "KM_RATE")
@@ -3319,20 +3584,20 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
         approverId: isCurrentUserManagement
           ? undefined
           : (fullPaymentRequested
-            ? ((approver && approver._id)
-              ? String(approver._id)
-              : (reportingManagerApprover ? String(reportingManagerApprover._id) : undefined))
+            ? ((approver && (approver._id || approver.id))
+              ? String(approver._id || approver.id)
+              : (reportingManagerApprover && (reportingManagerApprover._id || reportingManagerApprover.id) ? String(reportingManagerApprover._id || reportingManagerApprover.id) : undefined))
             : (hasOtherEntryAboveLimit
-              ? ((approver && approver._id)
-                ? String(approver._id)
-                : (reportingManagerApprover ? String(reportingManagerApprover._id) : undefined))
+              ? ((approver && (approver._id || approver.id))
+                ? String(approver._id || approver.id)
+                : (reportingManagerApprover && (reportingManagerApprover._id || reportingManagerApprover.id) ? String(reportingManagerApprover._id || reportingManagerApprover.id) : undefined))
               : undefined)),
         reportingManagerId: isCurrentUserManagement
           ? undefined
           : ((fullPaymentRequested || hasOtherEntryAboveLimit)
-            ? ((approver && approver._id)
-              ? String(approver._id)
-              : (reportingManagerApprover ? String(reportingManagerApprover._id) : undefined))
+            ? ((approver && (approver._id || approver.id))
+              ? String(approver._id || approver.id)
+              : (reportingManagerApprover && (reportingManagerApprover._id || reportingManagerApprover.id) ? String(reportingManagerApprover._id || reportingManagerApprover.id) : undefined))
             : undefined),
         submit: isFinalSubmit,
       };
@@ -3571,7 +3836,7 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
   }, [excessCheckKey]);
 
   // Helper to verify if all required (*) fields are currently filled
-  const isAllRequiredFilled = useCallback(() => {
+  const isAllRequiredFilled = useCallback(({ skipFullPaymentReason = false } = {}) => {
     const now = new Date();
     const todayY = now.getFullYear();
     const todayM = String(now.getMonth() + 1).padStart(2, "0");
@@ -3581,7 +3846,9 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
     if (isLodging) {
       if (!lodgingType) return false;
       if (isDayAllowance) {
-        if (!fromDate || fromDate > todayStr) return false;
+        const minNormalStr = getMinNormalClaimDateStr();
+        const allowExistingOriginalDate = Boolean(editClaimId && (isEditingSubmittedClaim || isEditingRejectedClaim) && fromDate === originalClaimDate);
+        if (!fromDate || fromDate > todayStr || (minNormalStr && fromDate < minNormalStr && !allowExistingOriginalDate)) return false;
       } else {
         if (!fromDate || !toDate || fromDate > todayStr || toDate > todayStr || toDate <= fromDate) return false;
         if (lodgingNights < 1) return false;
@@ -3694,7 +3961,7 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
     });
     if (missingSlot) return false;
 
-    if (fullPaymentRequested) {
+    if (fullPaymentRequested && !skipFullPaymentReason) {
       if (!fullPaymentReason || !fullPaymentReason.trim() || fullPaymentReason.trim().length < 5) return false;
     }
 
@@ -3762,6 +4029,15 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
         }
         if (fromDate > todayStr) {
           Alert.alert("Invalid Date", "Date cannot be a future date.");
+          return false;
+        }
+        const minNormalStr = getMinNormalClaimDateStr();
+        const allowExistingOriginalDate = Boolean(editClaimId && (isEditingSubmittedClaim || isEditingRejectedClaim) && fromDate === originalClaimDate);
+        if (minNormalStr && fromDate < minNormalStr && !allowExistingOriginalDate) {
+          const dayMsg = normalClaimMaxPastDays === 0
+            ? "For a Day Allowance claim, you can only select today's date."
+            : `For a Day Allowance claim, you can only select a date within the previous ${normalClaimMaxPastDays} day${normalClaimMaxPastDays === 1 ? "" : "s"}.`;
+          Alert.alert("Invalid Date", dayMsg);
           return false;
         }
       } else {
@@ -4467,7 +4743,16 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                 </Text>
                 <TouchableOpacity
                   style={styles.datePickerBtn}
-                  onPress={() => setActiveDatePicker("dayDate")}
+                  onPress={() => {
+                    if (fromDate) {
+                      const [ry, rm, rd] = String(fromDate).split("-").map(Number);
+                      const parsed = ry && rm && rd ? new Date(ry, rm - 1, rd) : new Date();
+                      setClaimCalendarViewDate(!isNaN(parsed.getTime()) ? parsed : new Date());
+                    } else {
+                      setClaimCalendarViewDate(new Date());
+                    }
+                    setActiveDatePicker("dayDate");
+                  }}
                 >
                   <Calendar size={16} color="#4f46e5" />
                   <Text style={[styles.datePickerBtnText, !fromDate && { color: "#94a3b8" }]}>
@@ -4617,9 +4902,9 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
             </View>
           )}
 
-          {/* Leaves-Style Custom Calendar Modal for Normal Claim Date (only today + previous 2 days enabled) */}
+          {/* Leaves-Style Custom Calendar Modal for Normal Claim Date & Day Allowance Date (only today + previous 2 days enabled) */}
           <Modal
-            visible={activeDatePicker === "claimDate"}
+            visible={activeDatePicker === "claimDate" || activeDatePicker === "dayDate"}
             transparent
             animationType="fade"
             onRequestClose={() => setActiveDatePicker(null)}
@@ -4654,9 +4939,10 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
               const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
               const minNormalDate = getMinNormalClaimDate();
 
+              const activeDateValue = activeDatePicker === "dayDate" ? fromDate : claimDate;
               let selectedDateObj = null;
-              if (claimDate) {
-                const [sy, sm, sd] = String(claimDate).split("-").map(Number);
+              if (activeDateValue) {
+                const [sy, sm, sd] = String(activeDateValue).split("-").map(Number);
                 if (sy && sm && sd) {
                   const p = new Date(sy, sm - 1, sd);
                   if (!isNaN(p.getTime())) selectedDateObj = p;
@@ -4698,7 +4984,7 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                     <View style={{ backgroundColor: "#4f46e5", paddingHorizontal: 20, paddingTop: 18, paddingBottom: 16 }}>
                       <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
                         <Text style={{ fontSize: 10, fontWeight: "bold", color: "rgba(255,255,255,0.75)", letterSpacing: 1.5 }}>
-                          SELECT CLAIM DATE
+                          {activeDatePicker === "dayDate" ? "SELECT DAY ALLOWANCE DATE" : "SELECT CLAIM DATE"}
                         </Text>
                         <TouchableOpacity
                           onPress={() => setActiveDatePicker(null)}
@@ -4846,7 +5132,13 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                                   const y = cellDate.getFullYear();
                                   const m = String(cellDate.getMonth() + 1).padStart(2, "0");
                                   const d = String(cellDate.getDate()).padStart(2, "0");
-                                  setClaimDate(`${y}-${m}-${d}`);
+                                  const pickedIso = `${y}-${m}-${d}`;
+                                  if (activeDatePicker === "dayDate") {
+                                    setFromDate(pickedIso);
+                                    setToDate(pickedIso);
+                                  } else {
+                                    setClaimDate(pickedIso);
+                                  }
                                   setPreviewData(null);
                                   setActiveDatePicker(null);
                                 }}
@@ -4943,7 +5235,7 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
           </Modal>
 
           {/* Native DateTimePicker (Lodging From / To Date) */}
-          {activeDatePicker && activeDatePicker !== "claimDate" ? (
+          {activeDatePicker && activeDatePicker !== "claimDate" && activeDatePicker !== "dayDate" ? (
             <DateTimePicker
               value={
                 (() => {
@@ -4973,7 +5265,7 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
               display={Platform.OS === "ios" ? "spinner" : "default"}
               minimumDate={
                 (() => {
-                  if (activeDatePicker === "claimDate") {
+                  if (activeDatePicker === "claimDate" || activeDatePicker === "dayDate") {
                     return getMinNormalClaimDate() || undefined;
                   }
                   if (activeDatePicker === "toDate" && fromDate) {
@@ -5019,6 +5311,14 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                     }
                     setClaimDate(iso);
                   } else if (picker === "dayDate") {
+                    const minNormalStr = getMinNormalClaimDateStr();
+                    if (minNormalStr && iso < minNormalStr) {
+                      const dayMsg = normalClaimMaxPastDays === 0
+                        ? "For a Day Allowance claim, you can only select today's date."
+                        : `For a Day Allowance claim, you can only select a date within the previous ${normalClaimMaxPastDays} day${normalClaimMaxPastDays === 1 ? "" : "s"}.`;
+                      Alert.alert("Invalid Date", dayMsg);
+                      return;
+                    }
                     setFromDate(iso);
                     setToDate(iso);
                   } else if (picker === "fromDate") {
@@ -5570,7 +5870,7 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                       disabled={uploadingProof}
                     >
                       <ImageIcon size={14} color="#4f46e5" />
-                      <Text style={styles.attachBtnText}>Gallery</Text>
+                      <Text style={styles.attachBtnText}>Gallery / PDF</Text>
                     </TouchableOpacity>
                   </View>
 
@@ -5584,10 +5884,10 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                           style={styles.attachCardBody}
                           activeOpacity={0.7}
                           onPress={() => {
-                            if (isPdf && resolvedPreview) {
-                              Linking.openURL(resolvedPreview).catch(() => {
-                                Alert.alert("Document", "Unable to open document.");
-                              });
+                            if (att.uploadFailed) {
+                              retryAttachmentUpload(att, null, "attachments");
+                            } else if (isPdf && (att.documentId || resolvedPreview)) {
+                              openPdfInModal(att, `Proof_${attIdx + 1}.pdf`);
                             } else if (resolvedPreview) {
                               setPhotoPreviewModal({
                                 visible: true,
@@ -5613,7 +5913,11 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                               {att.name || `Proof #${attIdx + 1}`}
                             </Text>
                             <Text style={styles.attachCardSub}>
-                              {att.isUploading ? "Uploading..." : att.uploadFailed ? "Upload failed • Retry" : isPdf ? "PDF Document • Tap to open" : "Tap to preview"}
+                              {att.isUploading
+                                ? `Uploading${att.uploadProgress ? ` ${att.uploadProgress}%` : "..."}`
+                                : att.uploadFailed
+                                  ? "Upload failed • Tap to Retry"
+                                  : `${isPdf ? "PDF" : "Image"}${att.size ? ` • ${formatAttachmentSize(att.size)}` : ""} • Tap to preview`}
                             </Text>
                           </View>
                           <View style={styles.previewEyePill}>
@@ -5822,7 +6126,7 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                             disabled={uploadingProof}
                           >
                             <ImageIcon size={14} color="#4f46e5" />
-                            <Text style={styles.attachBtnText}>Gallery</Text>
+                            <Text style={styles.attachBtnText}>Gallery / PDF</Text>
                           </TouchableOpacity>
                         </View>
 
@@ -5835,10 +6139,10 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                                 style={styles.attachCardBody}
                                 activeOpacity={0.7}
                                 onPress={() => {
-                                  if (isPdf && resolvedPreview) {
-                                    Linking.openURL(resolvedPreview).catch(() => {
-                                      Alert.alert("Document", "Unable to open document.");
-                                    });
+                                  if (att.uploadFailed) {
+                                    retryAttachmentUpload(att, fIdx, "food_attachments");
+                                  } else if (isPdf && (att.documentId || resolvedPreview)) {
+                                    openPdfInModal(att, `Food_Proof_${attIdx + 1}.pdf`);
                                   } else if (resolvedPreview) {
                                     setPhotoPreviewModal({
                                       visible: true,
@@ -5864,7 +6168,11 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                                     {att.name || `Food Proof #${attIdx + 1}`}
                                   </Text>
                                   <Text style={styles.attachCardSub}>
-                                    {att.isUploading ? "Uploading..." : att.uploadFailed ? "Upload failed • Retry" : "Tap to preview"}
+                                    {att.isUploading
+                                      ? `Uploading${att.uploadProgress ? ` ${att.uploadProgress}%` : "..."}`
+                                      : att.uploadFailed
+                                        ? "Upload failed • Tap to Retry"
+                                        : `${isPdf ? "PDF" : "Image"}${att.size ? ` • ${formatAttachmentSize(att.size)}` : ""} • Tap to preview`}
                                   </Text>
                                 </View>
                               </TouchableOpacity>
@@ -6111,22 +6419,33 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                                   disabled={uploadingProof}
                                 >
                                   <ImageIcon size={14} color="#4f46e5" />
-                                  <Text style={styles.attachBtnText}>Gallery</Text>
+                                  <Text style={styles.attachBtnText}>Gallery / PDF</Text>
                                 </TouchableOpacity>
                               </View>
 
                               {photos.map((ph, phIdx) => {
                                 const preview = resolveProofImageUrl(ph) || resolveProofImageUrl(ph.uri) || ph.uri;
+                                const isPdf = ph.type === "application/pdf" || (ph.name && ph.name.toLowerCase().endsWith(".pdf"));
                                 return (
                                   <View key={ph.localId || phIdx} style={styles.attachCard}>
                                     <TouchableOpacity
                                       style={styles.attachCardBody}
                                       activeOpacity={0.7}
                                       onPress={() => {
-                                        if (preview) setPhotoPreviewModal({ visible: true, uri: preview, title: ph.name || label });
+                                        if (ph.uploadFailed) {
+                                          retryAttachmentUpload(ph, idx, field);
+                                        } else if (isPdf && (ph.documentId || preview)) {
+                                          openPdfInModal(ph, `${label}.pdf`);
+                                        } else if (preview) {
+                                          setPhotoPreviewModal({ visible: true, uri: preview, title: ph.name || label });
+                                        }
                                       }}
                                     >
-                                      {preview ? (
+                                      {isPdf ? (
+                                        <View style={[styles.attachIconPlaceholder, { backgroundColor: "#fee2e2" }]}>
+                                          <FileText size={20} color="#dc2626" />
+                                        </View>
+                                      ) : preview ? (
                                         <Image source={{ uri: preview }} style={styles.attachThumb} resizeMode="cover" />
                                       ) : (
                                         <View style={styles.attachIconPlaceholder}>
@@ -6138,7 +6457,11 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                                           {ph.name || label}
                                         </Text>
                                         <Text style={styles.attachCardSub}>
-                                          {ph.isUploading ? "Uploading..." : ph.uploadFailed ? "Upload failed • Retry" : "Tap to preview"}
+                                          {ph.isUploading
+                                            ? `Uploading${ph.uploadProgress ? ` ${ph.uploadProgress}%` : "..."}`
+                                            : ph.uploadFailed
+                                              ? "Upload failed • Tap to Retry"
+                                              : `${isPdf ? "PDF" : "Image"}${ph.size ? ` • ${formatAttachmentSize(ph.size)}` : ""} • Tap to preview`}
                                         </Text>
                                       </View>
                                       <View style={styles.previewEyePill}>
@@ -6389,22 +6712,33 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                                           disabled={uploadingProof}
                                         >
                                           <ImageIcon size={14} color="#4f46e5" />
-                                          <Text style={styles.attachBtnText}>Gallery</Text>
+                                          <Text style={styles.attachBtnText}>Gallery / PDF</Text>
                                         </TouchableOpacity>
                                       </View>
 
                                       {photos.map((ph, phIdx) => {
                                         const preview = resolveProofImageUrl(ph) || resolveProofImageUrl(ph.uri) || ph.uri;
+                                        const isPdf = ph.type === "application/pdf" || (ph.name && ph.name.toLowerCase().endsWith(".pdf"));
                                         return (
                                           <View key={ph.localId || phIdx} style={styles.attachCard}>
                                             <TouchableOpacity
                                               style={styles.attachCardBody}
                                               activeOpacity={0.7}
                                               onPress={() => {
-                                                if (preview) setPhotoPreviewModal({ visible: true, uri: preview, title: ph.name || label });
+                                                if (ph.uploadFailed) {
+                                                  retryAttachmentUpload(ph, idx, field);
+                                                } else if (isPdf && (ph.documentId || preview)) {
+                                                  openPdfInModal(ph, `${label}.pdf`);
+                                                } else if (preview) {
+                                                  setPhotoPreviewModal({ visible: true, uri: preview, title: ph.name || label });
+                                                }
                                               }}
                                             >
-                                              {preview ? (
+                                              {isPdf ? (
+                                                <View style={[styles.attachIconPlaceholder, { backgroundColor: "#fee2e2" }]}>
+                                                  <FileText size={20} color="#dc2626" />
+                                                </View>
+                                              ) : preview ? (
                                                 <Image source={{ uri: preview }} style={styles.attachThumb} resizeMode="cover" />
                                               ) : (
                                                 <View style={styles.attachIconPlaceholder}>
@@ -6416,7 +6750,11 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                                                   {ph.name || label}
                                                 </Text>
                                                 <Text style={styles.attachCardSub}>
-                                                  {ph.isUploading ? "Uploading..." : ph.uploadFailed ? "Upload failed • Retry" : "Tap to preview"}
+                                                  {ph.isUploading
+                                                    ? `Uploading${ph.uploadProgress ? ` ${ph.uploadProgress}%` : "..."}`
+                                                    : ph.uploadFailed
+                                                      ? "Upload failed • Tap to Retry"
+                                                      : `${isPdf ? "PDF" : "Image"}${ph.size ? ` • ${formatAttachmentSize(ph.size)}` : ""} • Tap to preview`}
                                                 </Text>
                                               </View>
                                             </TouchableOpacity>
@@ -6599,7 +6937,7 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                             disabled={uploadingProof}
                           >
                             <ImageIcon size={14} color="#4f46e5" />
-                            <Text style={styles.attachBtnText}>Gallery</Text>
+                            <Text style={styles.attachBtnText}>Gallery / PDF</Text>
                           </TouchableOpacity>
                         </View>
 
@@ -6613,10 +6951,10 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                                 style={styles.attachCardBody}
                                 activeOpacity={0.7}
                                 onPress={() => {
-                                  if (isPdf && resolvedPreview) {
-                                    Linking.openURL(resolvedPreview).catch(() => {
-                                      Alert.alert("Document", "Unable to open document.");
-                                    });
+                                  if (att.uploadFailed) {
+                                    retryAttachmentUpload(att, idx, "attachments");
+                                  } else if (isPdf && (att.documentId || resolvedPreview)) {
+                                    openPdfInModal(att, `Entry_${entryNum}_Proof_${attIdx + 1}.pdf`);
                                   } else if (resolvedPreview) {
                                     setPhotoPreviewModal({
                                       visible: true,
@@ -6642,7 +6980,11 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                                     {att.name || `Proof #${attIdx + 1}`}
                                   </Text>
                                   <Text style={styles.attachCardSub}>
-                                    {att.isUploading ? "Uploading..." : att.uploadFailed ? "Upload failed • Retry" : isPdf ? "PDF Document • Tap to open" : "Tap to preview"}
+                                    {att.isUploading
+                                      ? `Uploading${att.uploadProgress ? ` ${att.uploadProgress}%` : "..."}`
+                                      : att.uploadFailed
+                                        ? "Upload failed • Tap to Retry"
+                                        : `${isPdf ? "PDF" : "Image"}${att.size ? ` • ${formatAttachmentSize(att.size)}` : ""} • Tap to preview`}
                                   </Text>
                                 </View>
                                 <View style={styles.previewEyePill}>
@@ -6842,7 +7184,7 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                       disabled={uploadingServiceReport}
                     >
                       <ImageIcon size={14} color="#4f46e5" />
-                      <Text style={styles.attachBtnText} numberOfLines={1}>Gallery</Text>
+                      <Text style={styles.attachBtnText} numberOfLines={1}>Gallery / PDF</Text>
                     </TouchableOpacity>
                   </View>
 
@@ -6858,10 +7200,12 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                           style={styles.attachCardBody}
                           activeOpacity={0.7}
                           onPress={() => {
-                            if (!isImg && resolvedPreview) {
-                              Linking.openURL(resolvedPreview).catch(() => {
-                                Alert.alert("Document", "Unable to open document.");
-                              });
+                            if (sr.uploadFailed) {
+                              retryServiceReportUpload(sr);
+                            } else if (isPdf && (sr.documentId || resolvedPreview)) {
+                              openPdfInModal(sr, `Service_Report_${srIdx + 1}.pdf`);
+                            } else if (!isImg && resolvedPreview) {
+                              openProofDocument(resolvedPreview, sr.name || `Service_Report_${srIdx + 1}.pdf`);
                             } else if (resolvedPreview) {
                               setPhotoPreviewModal({
                                 visible: true,
@@ -6884,15 +7228,15 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                             </Text>
                             <Text style={styles.attachCardSub}>
                               {sr.isUploading
-                                ? "Uploading..."
+                                ? `Uploading${sr.uploadProgress ? ` ${sr.uploadProgress}%` : "..."}`
                                 : sr.uploadFailed
-                                  ? "Upload failed • Retry"
+                                  ? "Upload failed • Tap to Retry"
                                   : isImg
-                                    ? "Image • Tap to preview"
+                                    ? `Image${sr.size ? ` • ${formatAttachmentSize(sr.size)}` : ""} • Tap to preview`
                                     : isOdf
-                                      ? "ODF Document • Tap to open"
+                                      ? `ODF Document${sr.size ? ` • ${formatAttachmentSize(sr.size)}` : ""} • Tap to open`
                                       : isPdf
-                                        ? "PDF Document • Tap to open"
+                                        ? `PDF${sr.size ? ` • ${formatAttachmentSize(sr.size)}` : ""} • Tap to preview`
                                         : "Document • Tap to open"}
                             </Text>
                           </View>
@@ -6918,7 +7262,7 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
           {/* ======================================================== */}
           {/* STEP 6: LIVE CALCULATION & PREVIEW BREAKDOWN             */}
           {/* ======================================================== */}
-          {previewData && isAllRequiredFilled() ? (
+          {previewData && isAllRequiredFilled({ skipFullPaymentReason: true }) ? (
             <View style={styles.previewContainer}>
               <View style={styles.previewHeaderCard}>
                 <View style={styles.previewHeaderRow}>
@@ -7204,17 +7548,32 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                   </View>
                 ) : (
                   (() => {
-                    const fpRes = resolveHierarchyManagerForAmount(totalClaimRequestedAmount);
-                    const resolvedMgr = departmentalVpApprover || fpRes.approver || reportingManagerApprover;
+                    const resolvedMgr = departmentalVpApprover || fullPaymentHierarchyRes?.approver || reportingManagerApprover;
                     const fpRoleLabel = departmentalVpRoleLabel || "Departmental VP";
                     const isEscalated = fpRoleLabel === "CEO";
+                    const hasMultipleVps = Array.isArray(departmentalVpApprovers) && departmentalVpApprovers.length > 1;
                     const badgeText = fullPaymentNeedsCfo
                       ? `${fpRoleLabel} + CFO`
                       : `${fpRoleLabel} Only`;
+                    const mgrName = resolvedMgr?.name ? String(resolvedMgr.name) : "";
+                    const mgrCode = resolvedMgr?.employeeIdCode ? String(resolvedMgr.employeeIdCode) : "";
+                    const mgrDesig = typeof resolvedMgr?.designation === "object"
+                      ? String(resolvedMgr?.designation?.name || "")
+                      : String(resolvedMgr?.designation || "");
+                    const mgrDept = typeof resolvedMgr?.department === "object"
+                      ? String(resolvedMgr?.department?.name || "")
+                      : String(resolvedMgr?.department || "");
+                    const mgrSubline = [mgrDesig, mgrDept].filter(Boolean).join(" · ");
+                    const multiVpText = hasMultipleVps
+                      ? departmentalVpApprovers
+                          .map((v) => `${String(v?.name || "")}${v?.employeeIdCode ? ` (${String(v.employeeIdCode)})` : ""}`)
+                          .filter(Boolean)
+                          .join(" + ")
+                      : "";
                     return (
                       <View style={[styles.fieldBlock, { marginTop: 14 }]}>
                         <View style={styles.inputLabelRow}>
-                          <Text style={styles.inputLabel}>{fpRoleLabel}</Text>
+                          <Text style={styles.inputLabel}>{hasMultipleVps ? "Approver VP(s)" : fpRoleLabel}</Text>
                           <View style={[styles.badgeSuccess, isEscalated && { backgroundColor: "#fef3c7", borderColor: "#fde68a" }]}>
                             <CheckCircle2 size={12} color={isEscalated ? "#d97706" : "#059669"} />
                             <Text style={[styles.badgeSuccessText, isEscalated && { color: "#b45309" }]}>{badgeText}</Text>
@@ -7223,16 +7582,18 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                         <View style={[styles.selectorBox, { backgroundColor: "#f8fafc", borderColor: isEscalated ? "#fcd34d" : "#cbd5e1" }]}>
                           <ShieldCheck size={16} color={isEscalated ? "#d97706" : "#4f46e5"} />
                           <View style={{ flex: 1, marginLeft: 8 }}>
-                            <Text style={[styles.selectorText, { color: "#0f172a", fontWeight: "700" }]} numberOfLines={1}>
+                            <Text style={[styles.selectorText, { color: "#0f172a", fontWeight: "700" }]} numberOfLines={hasMultipleVps ? 2 : 1}>
                               {loadingDepartmentalVp
                                 ? `Loading ${fpRoleLabel}...`
-                                : resolvedMgr
-                                  ? `${resolvedMgr.name}${resolvedMgr.employeeIdCode ? ` (${resolvedMgr.employeeIdCode})` : ""}`
-                                  : `Assigned ${fpRoleLabel}`}
+                                : hasMultipleVps
+                                  ? `All ${departmentalVpApprovers.length} must approve: ${multiVpText}`
+                                  : mgrName
+                                    ? `${mgrName}${mgrCode ? ` (${mgrCode})` : ""}`
+                                    : `Assigned ${fpRoleLabel}`}
                             </Text>
-                            {resolvedMgr && (resolvedMgr.designation || resolvedMgr.department) ? (
+                            {!loadingDepartmentalVp && !hasMultipleVps && mgrSubline ? (
                               <Text style={{ fontSize: 11, color: "#64748b", marginTop: 2 }} numberOfLines={1}>
-                                {[resolvedMgr.designation, resolvedMgr.department].filter(Boolean).join(" · ")}
+                                {mgrSubline}
                               </Text>
                             ) : null}
                           </View>
@@ -7251,6 +7612,61 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
           </View>
           </>
           )}
+          {/* Cross-VP Approval Visibility Card (for Dept. VPs with configured Cross-VP approvers) */}
+          {Array.isArray(selfCrossVpApprovers) && selfCrossVpApprovers.length > 0 && (
+            <View style={[styles.itemCard, { marginTop: 12, backgroundColor: "#f8faff", borderColor: "#c7d2fe" }]}>
+              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginBottom: 6 }}>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                  <ShieldCheck size={15} color="#4338ca" />
+                  <Text style={{ fontSize: 12, fontWeight: "800", color: "#312e81" }}>
+                    Cross-VP Approval Required ({selfCrossVpApprovers.length})
+                  </Text>
+                </View>
+                <View style={{ backgroundColor: "#eef2ff", paddingHorizontal: 7, paddingVertical: 2, borderRadius: 999 }}>
+                  <Text style={{ fontSize: 9.5, fontWeight: "800", color: "#4338ca" }}>
+                    {selfCrossVpApprovers.length > 1 ? `All ${selfCrossVpApprovers.length} must approve` : "1 VP Approval"}
+                  </Text>
+                </View>
+              </View>
+              <Text style={{ fontSize: 11, color: "#475569", marginBottom: 8 }}>
+                Your claim will be sent to the following VP(s) for approval before moving to Accounts:
+              </Text>
+              <View style={{ gap: 6 }}>
+                {selfCrossVpApprovers.map((vp, vIdx) => (
+                  <View
+                    key={`self_xvp_${vp._id || vIdx}`}
+                    style={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      backgroundColor: "#ffffff",
+                      borderWidth: 1,
+                      borderColor: "#e0e7ff",
+                      borderRadius: 10,
+                      paddingHorizontal: 10,
+                      paddingVertical: 7,
+                    }}
+                  >
+                    <View style={{ flex: 1 }}>
+                      <Text style={{ fontSize: 12, fontWeight: "800", color: "#0f172a" }} numberOfLines={1}>
+                        {vIdx + 1}. {String(vp.name || "Dept. VP")}
+                        {vp.employeeIdCode ? ` (${String(vp.employeeIdCode)})` : ""}
+                      </Text>
+                      {(vp.designation || vp.department) ? (
+                        <Text style={{ fontSize: 10.5, color: "#64748b", marginTop: 1 }} numberOfLines={1}>
+                          {[vp.designation, vp.department].filter(Boolean).join(" · ")}
+                        </Text>
+                      ) : null}
+                    </View>
+                    <View style={{ backgroundColor: "#fef3c7", paddingHorizontal: 7, paddingVertical: 2.5, borderRadius: 6 }}>
+                      <Text style={{ fontSize: 9.5, fontWeight: "800", color: "#b45309" }}>Approver VP</Text>
+                    </View>
+                  </View>
+                ))}
+              </View>
+            </View>
+          )}
+
           {/* ======================================================== */}
           {/* BOTTOM ACTIONS: CALCULATE, SAVE DRAFT & SUBMIT CLAIM     */}
           {/* ======================================================== */}
@@ -7914,6 +8330,135 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
           </View>
         </View>
       </Modal>
+
+      {/* In-App PDF Document Preview Modal */}
+      <PdfPreviewModal
+        visible={pdfPreviewModal.visible}
+        documentId={pdfPreviewModal.documentId}
+        url={pdfPreviewModal.url}
+        name={pdfPreviewModal.name}
+        size={pdfPreviewModal.size}
+        onClose={() => setPdfPreviewModal({ visible: false, documentId: null, url: "", name: "", size: 0 })}
+      />
+
+      {/* Gallery / PDF Picker Sheet Modal */}
+      <Modal
+        visible={Boolean(galleryPickerSheet)}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setGalleryPickerSheet(null)}
+      >
+        <TouchableOpacity
+          style={{ flex: 1, backgroundColor: "rgba(15,23,42,0.5)", justifyContent: "flex-end" }}
+          activeOpacity={1}
+          onPress={() => setGalleryPickerSheet(null)}
+        >
+          <TouchableOpacity
+            activeOpacity={1}
+            style={{
+              backgroundColor: "#ffffff",
+              borderTopLeftRadius: 22,
+              borderTopRightRadius: 22,
+              paddingHorizontal: 18,
+              paddingTop: 12,
+              paddingBottom: 28,
+            }}
+          >
+            <View style={{ width: 42, height: 4, borderRadius: 99, backgroundColor: "#cbd5e1", alignSelf: "center", marginBottom: 14 }} />
+            <Text style={{ fontSize: 16, fontWeight: "800", color: "#0f172a", marginBottom: 4 }}>
+              Upload Bill / Invoice
+            </Text>
+            <Text style={{ fontSize: 12, color: "#64748b", marginBottom: 14 }}>
+              Choose photos from Gallery or upload a PDF invoice directly (original PDF preserved).
+            </Text>
+
+            <TouchableOpacity
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 12,
+                paddingVertical: 13,
+                paddingHorizontal: 14,
+                borderRadius: 14,
+                backgroundColor: "#f8fafc",
+                borderWidth: 1,
+                borderColor: "#e2e8f0",
+                marginBottom: 10,
+              }}
+              activeOpacity={0.75}
+              onPress={() => {
+                const sheet = galleryPickerSheet;
+                setGalleryPickerSheet(null);
+                if (!sheet) return;
+                setTimeout(() => {
+                  if (sheet.kind === "serviceReport") {
+                    handlePickServiceReport("gallery_direct", sheet.targetEntryIndex);
+                  } else {
+                    handlePickAttachment("gallery", false, sheet.targetEntryIndex, sheet.targetField);
+                  }
+                }, 150);
+              }}
+            >
+              <View style={{ width: 40, height: 40, borderRadius: 12, backgroundColor: "#eef2ff", alignItems: "center", justifyContent: "center" }}>
+                <ImageIcon size={20} color="#4f46e5" />
+              </View>
+              <View style={{ flex: 1 }}>
+                <Text style={{ fontSize: 14, fontWeight: "800", color: "#0f172a" }}>Photo Gallery</Text>
+                <Text style={{ fontSize: 11.5, color: "#64748b", marginTop: 1 }}>Select one or more bill photos</Text>
+              </View>
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 12,
+                paddingVertical: 13,
+                paddingHorizontal: 14,
+                borderRadius: 14,
+                backgroundColor: "#fff5f5",
+                borderWidth: 1,
+                borderColor: "#fecaca",
+                marginBottom: 14,
+              }}
+              activeOpacity={0.75}
+              onPress={() => {
+                const sheet = galleryPickerSheet;
+                setGalleryPickerSheet(null);
+                if (!sheet) return;
+                setTimeout(() => {
+                  if (sheet.kind === "serviceReport") {
+                    handlePickServiceReport("pdf", sheet.targetEntryIndex);
+                  } else {
+                    handlePickAttachment("pdf", false, sheet.targetEntryIndex, sheet.targetField);
+                  }
+                }, 150);
+              }}
+            >
+              <View style={{ width: 40, height: 40, borderRadius: 12, backgroundColor: "#fee2e2", alignItems: "center", justifyContent: "center" }}>
+                <FileText size={20} color="#dc2626" />
+              </View>
+              <View style={{ flex: 1 }}>
+                <Text style={{ fontSize: 14, fontWeight: "800", color: "#0f172a" }}>Upload PDF Document</Text>
+                <Text style={{ fontSize: 11.5, color: "#64748b", marginTop: 1 }}>Select PDF invoice or receipt (keeps original .pdf)</Text>
+              </View>
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              style={{
+                height: 46,
+                borderRadius: 12,
+                backgroundColor: "#f1f5f9",
+                alignItems: "center",
+                justifyContent: "center",
+              }}
+              onPress={() => setGalleryPickerSheet(null)}
+            >
+              <Text style={{ fontSize: 14, fontWeight: "800", color: "#475569" }}>Cancel</Text>
+            </TouchableOpacity>
+          </TouchableOpacity>
+        </TouchableOpacity>
+      </Modal>
     </SafeAreaView>
   );
 };
@@ -8557,7 +9102,7 @@ const styles = StyleSheet.create({
   },
   fullPaymentRadioCircleActive: { backgroundColor: "#4f46e5" },
   radioDot: { width: 6, height: 6, borderRadius: 3, backgroundColor: "#ffffff" },
-  fullPaymentRadioTitle: { fontSize: 15, fontWeight: "800", color: "#f30909ff" },
+  fullPaymentRadioTitle: { fontSize: 15, fontWeight: "800", color: "#dc2626" },
   fullPaymentRadioSub: { fontSize: 11, color: "#64748b", marginTop: 1 },
 
   // Preview Breakdown

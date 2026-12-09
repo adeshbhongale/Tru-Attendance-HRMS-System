@@ -136,10 +136,14 @@ export function recalculateRowPreview(row, patch = {}, settings = {}) {
   const flatDays = Number(row.lateCounts?.flatDays) || 0;
   const halfDays = Number(row.lateCounts?.halfDays) || 0;
 
-  // 3.2 Pay (Pay Per Day = Basic Pay / static 26 working days; Total uses exact decimal payPerDayExact * workingDays)
+  // 3.2 Pay (Pay Per Day = Basic Pay / static 26 working days; Total includes Sunday working pay)
+  const sundayPayDays = Number(row.sundayPayDays) > 0 ? Number(row.sundayPayDays) : 0;
   const payPerDayExact = basicPay / PAY_PER_DAY_DIVISOR;
   const payPerDay = roundUpRupee(payPerDayExact);
-  const total = workingDays > 0 ? roundUpRupee(payPerDayExact * workingDays) : 0;
+  const sundayWorkPay = sundayPayDays > 0 ? roundUpRupee(sundayPayDays * payPerDayExact) : 0;
+  const total = workingDays > 0 || sundayPayDays > 0
+    ? roundUpRupee((workingDays + sundayPayDays) * payPerDayExact)
+    : 0;
 
   // 3.3 Leave deduction
   const leaveDeduction = roundUpRupee(effectiveLeaveUnits * payPerDayExact);
@@ -166,7 +170,11 @@ export function recalculateRowPreview(row, patch = {}, settings = {}) {
   const flatAmount = Number.isFinite(Number(settings?.lateFlatAmount)) && Number(settings?.lateFlatAmount) >= 0
     ? Number(settings.lateFlatAmount)
     : LATE_FLAT_AMOUNT;
-  const lateDeductionComputed = roundUpRupee(flatDays * flatAmount);
+  const allowedLateMarks = Number.isFinite(Number(settings?.allowedLateMarks)) && Number(settings?.allowedLateMarks) >= 0
+    ? Math.floor(Number(settings.allowedLateMarks))
+    : 2;
+  const chargeableFlatDays = Math.max(0, flatDays - allowedLateMarks);
+  const lateDeductionComputed = roundUpRupee(chargeableFlatDays * flatAmount);
 
   let lateDeductionOverridden = Boolean(row.lateDeductionOverridden);
   let lateDeduction = lateDeductionOverridden ? roundUpRupee(Number(row.lateDeduction) || 0) : lateDeductionComputed;
@@ -182,11 +190,15 @@ export function recalculateRowPreview(row, patch = {}, settings = {}) {
     }
   }
 
-  // 3.5 Other deduction & Net pay (uses rounded displayed values; never clamped to 0)
+  // 3.5 Other deduction, Excess Break deduction & Net pay (uses rounded displayed values; never clamped to 0)
   const rawOther = 'otherDeduction' in patch ? Number(patch.otherDeduction) : Number(row.otherDeduction);
   const otherDeduction = Number.isFinite(rawOther) && rawOther > 0 ? roundUpRupee(rawOther) : 0;
+  const breakExcessMinutes = Number(row.breakExcessMinutes) > 0 ? Number(row.breakExcessMinutes) : 0;
+  const breakDeduction = breakExcessMinutes > 0 && payPerDayExact > 0
+    ? roundUpRupee((breakExcessMinutes / 60) * (payPerDayExact / 8.5))
+    : 0;
 
-  const netPay = total - leaveDeduction - halfDayDeduction - lateDeduction - otherDeduction;
+  const netPay = total - leaveDeduction - halfDayDeduction - lateDeduction - otherDeduction - breakDeduction;
 
   // 3.6 Employment Status Rule:
   // - Training / Probation -> Retention applies (5% of Basic Pay, editable); NO PF / ESIC / PT
@@ -287,6 +299,7 @@ export function recalculateRowPreview(row, patch = {}, settings = {}) {
     extraLeaveHalfDays,
     totalHalfDays,
     total,
+    sundayWorkPay,
     leaveDeduction,
     halfDayDeduction,
     halfDayDeductionComputed,
@@ -295,6 +308,7 @@ export function recalculateRowPreview(row, patch = {}, settings = {}) {
     lateDeductionComputed,
     lateDeductionOverridden,
     otherDeduction,
+    breakDeduction,
     netPay,
     pf,
     esic,
@@ -394,6 +408,10 @@ export function buildLateTooltip(row, settings = {}) {
   const flatAmount = Number.isFinite(Number(settings?.lateFlatAmount)) && Number(settings?.lateFlatAmount) >= 0
     ? Number(settings.lateFlatAmount)
     : LATE_FLAT_AMOUNT;
+  const allowedLateMarks = Number.isFinite(Number(settings?.allowedLateMarks)) && Number(settings?.allowedLateMarks) >= 0
+    ? Math.floor(Number(settings.allowedLateMarks))
+    : 2;
+  const chargeable = Math.max(0, flatDays - allowedLateMarks);
   const computed = formatRupees(row.lateDeductionComputed || 0);
 
   if (flatDays === 0) {
@@ -402,7 +420,9 @@ export function buildLateTooltip(row, settings = {}) {
       : '0 Late days (from Attendance status)';
   }
 
-  const base = `${flatDays} Late day${flatDays === 1 ? '' : 's'} × ₹${formatRupees(flatAmount)} = ₹${computed}`;
+  const base = allowedLateMarks > 0
+    ? `(${flatDays} Late − ${allowedLateMarks} Free = ${chargeable}) × ₹${formatRupees(flatAmount)} = ₹${computed}`
+    : `${flatDays} Late day${flatDays === 1 ? '' : 's'} × ₹${formatRupees(flatAmount)} = ₹${computed}`;
   return row.lateDeductionOverridden
     ? `${base} (Overridden to ₹${formatRupees(row.lateDeduction)})`
     : base;

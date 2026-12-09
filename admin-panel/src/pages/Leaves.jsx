@@ -62,7 +62,24 @@ const Leaves = () => {
     const [showDurationDropdown, setShowDurationDropdown] = useState(false);
     const [showExportOptions, setShowExportOptions] = useState(false);
 
-    const [actionModal, setActionModal] = useState({ open: false, item: null, status: 'Approved', reason: '' });
+const toISTDateKey = (val) => {
+    if (!val) return '';
+    if (typeof val === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(val.trim())) return val.trim();
+    const d = new Date(val);
+    if (isNaN(d.getTime())) return '';
+    const ist = new Date(d.getTime() + 5.5 * 60 * 60 * 1000);
+    return `${ist.getUTCFullYear()}-${String(ist.getUTCMonth() + 1).padStart(2, '0')}-${String(ist.getUTCDate()).padStart(2, '0')}`;
+};
+
+const isSameDayAppliedLeave = (item) => {
+    if (!item) return false;
+    if (item.isSameDayApplied === true) return true;
+    const startKey = toISTDateKey(item.startDate);
+    const appliedKey = toISTDateKey(item.appliedOn || item.createdAt);
+    return Boolean(startKey && appliedKey && startKey === appliedKey);
+};
+
+    const [actionModal, setActionModal] = useState({ open: false, item: null, status: 'Approved', reason: '', payrollDeductionMultiplier: 1 });
     const [submittingAction, setSubmittingAction] = useState(false);
 
     const statusDropdownRef = useRef(null);
@@ -127,14 +144,16 @@ const Leaves = () => {
         }
         try {
             setSubmittingAction(true);
+            const isSameDayApprove = actionModal.status === 'Approved' && isSameDayAppliedLeave(actionModal.item);
             await api.patch(`/leaves/${actionModal.item._id}`, {
                 status: actionModal.status,
                 reason: trimmed,
                 adminNote: trimmed,
                 ...(actionModal.status === 'Rejected' ? { rejectionReason: trimmed } : {}),
+                ...(isSameDayApprove ? { payrollDeductionMultiplier: actionModal.payrollDeductionMultiplier } : {}),
             });
             toast.success(`Leave ${actionModal.status.toLowerCase()} successfully`);
-            setActionModal({ open: false, item: null, status: 'Approved', reason: '' });
+            setActionModal({ open: false, item: null, status: 'Approved', reason: '', payrollDeductionMultiplier: 1 });
             await fetchRequests();
         } catch (err) {
             toast.error(err.response?.data?.message || 'Failed to update leave status');
@@ -695,14 +714,14 @@ const Leaves = () => {
                                                     {req.status === 'Pending' ? (
                                                         <div className="flex items-center justify-center gap-2">
                                                             <button
-                                                                onClick={() => setActionModal({ open: true, item: req, status: 'Approved', reason: '' })}
+                                                                onClick={() => setActionModal({ open: true, item: req, status: 'Approved', reason: '', payrollDeductionMultiplier: 1 })}
                                                                 className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold transition-all shadow-sm flex items-center gap-1"
                                                             >
                                                                 <Check size={13} />
                                                                 Approve
                                                             </button>
                                                             <button
-                                                                onClick={() => setActionModal({ open: true, item: req, status: 'Rejected', reason: '' })}
+                                                                onClick={() => setActionModal({ open: true, item: req, status: 'Rejected', reason: '', payrollDeductionMultiplier: 1 })}
                                                                 className="px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-bold transition-all shadow-sm flex items-center gap-1"
                                                             >
                                                                 <X size={13} />
@@ -797,6 +816,31 @@ const Leaves = () => {
                             </div>
 
                             <form onSubmit={handleSubmitAction} className="space-y-4">
+                                {actionModal.status === 'Approved' && isSameDayAppliedLeave(actionModal.item) && (
+                                    <div className="space-y-2">
+                                        <label className="text-[11px] font-bold text-slate-600 block">
+                                            Same-Day Leave Payroll Rule *
+                                        </label>
+                                        <div className="grid grid-cols-2 gap-2.5">
+                                            <button
+                                                type="button"
+                                                onClick={() => setActionModal(prev => ({ ...prev, payrollDeductionMultiplier: 1 }))}
+                                                className={`p-3 rounded-2xl border-2 text-left transition-all ${actionModal.payrollDeductionMultiplier === 1 ? 'border-emerald-500 bg-emerald-50 text-emerald-900' : 'border-slate-200 bg-slate-50 text-slate-700 hover:border-slate-300'}`}
+                                            >
+                                                <p className="text-xs font-extrabold m-0">1× Deduction</p>
+                                                <p className="text-[10px] font-semibold text-slate-500 mt-0.5 m-0">Standard 1 day pay</p>
+                                            </button>
+                                            <button
+                                                type="button"
+                                                onClick={() => setActionModal(prev => ({ ...prev, payrollDeductionMultiplier: 1.25 }))}
+                                                className={`p-3 rounded-2xl border-2 text-left transition-all ${actionModal.payrollDeductionMultiplier === 1.25 ? 'border-amber-500 bg-amber-50 text-amber-900' : 'border-slate-200 bg-slate-50 text-slate-700 hover:border-slate-300'}`}
+                                            >
+                                                <p className="text-xs font-extrabold m-0">1.25× Deduction</p>
+                                                <p className="text-[10px] font-semibold text-slate-500 mt-0.5 m-0">Same-day penalty</p>
+                                            </button>
+                                        </div>
+                                    </div>
+                                )}
                                 {actionModal.status === 'Rejected' && (
                                     <div>
                                         <label className="text-[11px] font-bold text-slate-500 tracking-wider block mb-1.5">

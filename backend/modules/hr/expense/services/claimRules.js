@@ -613,13 +613,16 @@ const toStr = (v, max = 1000) => String(v === undefined || v === null ? '' : v).
 
 function sanitizeAttachment(a) {
   if (!a || typeof a !== 'object') return null;
-  return {
+  const rawDocId = a.documentId ? String(a.documentId).trim() : '';
+  const out = {
     name: toStr(a.name, 200) || 'attachment',
     url: toStr(a.url, 2000),
     publicId: toStr(a.publicId, 300),
     type: toStr(a.type || a.mimeType, 100).toLowerCase(),
     size: Number(a.size) > 0 ? Number(a.size) : 0,
   };
+  if (/^[a-fA-F0-9]{24}$/.test(rawDocId)) out.documentId = rawDocId;
+  return out;
 }
 
 /** Local Conveyance: typed distance + visit option (NO_VISIT vs VISIT) + photo proofs + optional visit service reports. */
@@ -978,6 +981,11 @@ function validateClaimInput(input, { policyConfig, typeConfig, foodTypeConfig = 
         else add('fromDate', 'FROM_DATE_REQUIRED', 'Please select the Date for Day Allowance.', true);
       } else if (!claimRules.allowFutureDates && input.fromDate > today) {
         add('fromDate', 'FUTURE_DATE', 'Date cannot be in the future.');
+      } else if (Number.isInteger(maxPastDaysNormal) && maxPastDaysNormal >= 0 && input.fromDate < addDays(today, -maxPastDaysNormal)) {
+        const msg = maxPastDaysNormal === 0
+          ? "For a Day Allowance claim, you can only select today's date."
+          : `For a Day Allowance claim, you can only select a date within the previous ${maxPastDaysNormal} day${maxPastDaysNormal === 1 ? '' : 's'}.`;
+        add('fromDate', 'PAST_DATE_LIMIT_EXCEEDED', msg);
       }
     } else {
       if (!input.fromDate) {
@@ -1305,8 +1313,12 @@ function routeSubmission(claim, { now = new Date(), isManagement = false, user =
     return claim;
   }
 
-  const kind = approvalKindFor(claim, { user });
   const prev = claim.managerApproval || {};
+  const computedKind = approvalKindFor(claim, { user });
+  const hasExplicitCrossVp = Boolean(prev.approverRole === 'DEPARTMENTAL_VP' && prev.approver);
+  const kind = computedKind !== 'NONE'
+    ? computedKind
+    : (hasExplicitCrossVp ? (prev.kind && prev.kind !== 'NONE' ? prev.kind : 'OTHER_EXPENSE') : 'NONE');
   if (fp.requested) {
     fp.requestedAt = fp.requestedAt || now;
     fp.status = 'PENDING';
@@ -1322,11 +1334,25 @@ function routeSubmission(claim, { now = new Date(), isManagement = false, user =
   claim.fullPayment = fp;
 
   if (kind !== 'NONE') {
+    const prevSlots = Array.isArray(prev.approvers) && prev.approvers.length > 0
+      ? prev.approvers.map((s, idx) => ({
+          approver: s.approver?._id || s.approver,
+          approverName: s.approverName || '',
+          approverRole: s.approverRole || prev.approverRole || 'DEPARTMENTAL_VP',
+          isPrimary: s.isPrimary !== undefined ? !!s.isPrimary : idx === 0,
+          status: 'PENDING',
+          decidedBy: null,
+          decidedByName: '',
+          decidedAt: null,
+          remarks: '',
+        }))
+      : [];
     claim.managerApproval = {
       kind,
       approver: prev.approver || null,
       approverName: prev.approverName || '',
       approverRole: prev.approverRole || (kind === 'FULL_PAYMENT' ? 'MANAGEMENT' : 'REPORTING_MANAGER'),
+      approvers: prevSlots,
       status: 'PENDING',
       requestedAt: now,
       decidedAt: null,
@@ -1336,7 +1362,7 @@ function routeSubmission(claim, { now = new Date(), isManagement = false, user =
     claim.approvalRequired = true;
   } else {
     claim.managerApproval = {
-      kind: 'NONE', approver: null, approverName: '', approverRole: '', status: 'NOT_REQUIRED', requestedAt: null, decidedAt: null, remarks: '',
+      kind: 'NONE', approver: null, approverName: '', approverRole: '', approvers: [], status: 'NOT_REQUIRED', requestedAt: null, decidedAt: null, remarks: '',
     };
     claim.status = 'SUBMITTED';
     claim.approvalRequired = false;

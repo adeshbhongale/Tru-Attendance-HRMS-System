@@ -43,6 +43,7 @@ import toast from 'react-hot-toast';
 import { useSelector } from 'react-redux';
 import { useLocation, useSearchParams } from 'react-router-dom';
 import api from '../api/axios';
+import { getViewableProofUrl, isPdfProof, openProofDocument } from '../utils/proofUrl';
 import ExpenseClaimDetailContent from '../components/ExpenseClaimDetailContent';
 import SearchableDropdown from '../components/SearchableDropdown';
 const normStr = (v) => String(v || '').trim().toLowerCase();
@@ -3266,15 +3267,47 @@ const PendingApprovals = () => {
                   By: <span className="text-slate-800">{item.applicant}</span> ({item.empCode})
                 </p>
 
-                {item.type === 'rm_pending_expense' && (
-                  <div className="mt-2.5 px-3 py-2 rounded-xl bg-amber-50/90 border border-amber-200/80 flex items-center justify-between gap-2 text-[11px]">
-                    <span className="font-bold text-amber-800">Reporting Manager:</span>
-                    <span className="font-extrabold text-amber-950 truncate">
-                      {item.reportingManagerName}
-                      {item.reportingManagerCode ? ` (${item.reportingManagerCode})` : ''}
-                    </span>
-                  </div>
-                )}
+                {item.type === 'rm_pending_expense' && (() => {
+                  const vpSlots = Array.isArray(item.raw?.managerApproval?.approvers) ? item.raw.managerApproval.approvers : [];
+                  if (vpSlots.length > 0) {
+                    const approvedCnt = vpSlots.filter((s) => String(s?.status || '').toUpperCase() === 'APPROVED').length;
+                    return (
+                      <div className="mt-2.5 px-3 py-2 rounded-xl bg-indigo-50/80 border border-indigo-200/80 space-y-1.5 text-[11px]">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-extrabold text-indigo-800">
+                            {vpSlots.length > 1 ? `Cross-VP Approvals (${approvedCnt}/${vpSlots.length})` : 'Dept. VP Approval'}
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap gap-1">
+                          {vpSlots.map((slot, sIdx) => {
+                            const st = String(slot?.status || 'PENDING').toUpperCase();
+                            const sName = (slot?.approver && typeof slot.approver === 'object' ? slot.approver.name : '') || slot?.approverName || 'Dept. VP';
+                            const cls = st === 'APPROVED'
+                              ? 'bg-emerald-100 text-emerald-800 border-emerald-200'
+                              : st === 'REJECTED'
+                                ? 'bg-rose-100 text-rose-800 border-rose-200'
+                                : 'bg-amber-100 text-amber-800 border-amber-200';
+                            const icon = st === 'APPROVED' ? '✓' : st === 'REJECTED' ? '✕' : '⏳';
+                            return (
+                              <span key={`rm_vp_${item._id}_${sIdx}`} className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[10px] font-extrabold ${cls}`}>
+                                {icon} {sName} ({st})
+                              </span>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    );
+                  }
+                  return (
+                    <div className="mt-2.5 px-3 py-2 rounded-xl bg-amber-50/90 border border-amber-200/80 flex items-center justify-between gap-2 text-[11px]">
+                      <span className="font-bold text-amber-800">Reporting Manager:</span>
+                      <span className="font-extrabold text-amber-950 truncate">
+                        {item.reportingManagerName}
+                        {item.reportingManagerCode ? ` (${item.reportingManagerCode})` : ''}
+                      </span>
+                    </div>
+                  );
+                })()}
 
                 {/* Details & Reason Box */}
                 <div className="mt-4 p-3.5 bg-slate-50 group-hover:bg-indigo-50/40 rounded-2xl border border-slate-100 group-hover:border-indigo-100/60 transition-colors space-y-1">
@@ -3790,9 +3823,10 @@ const PendingApprovals = () => {
                             {detailItem.raw.documents.map((d, dIdx) => (
                               <a
                                 key={dIdx}
-                                href={d.url}
+                                href={getViewableProofUrl(d, d.name || `Document_${dIdx + 1}.pdf`)}
                                 target="_blank"
                                 rel="noopener noreferrer"
+                                onClick={(e) => openProofDocument(d, d.name || `Document_${dIdx + 1}.pdf`, e)}
                                 className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-white hover:bg-slate-100 border border-slate-200 rounded-xl text-[11px] font-extrabold text-slate-700 transition-all shadow-sm"
                               >
                                 <FileText size={13} className="text-indigo-600" />
@@ -4132,9 +4166,10 @@ const PendingApprovals = () => {
                           {detailItem.raw?.invoiceUrl && (
                             <div className="pt-1">
                               <a
-                                href={detailItem.raw.invoiceUrl}
+                                href={getViewableProofUrl(detailItem.raw.invoiceUrl, 'Tax_Invoice.pdf')}
                                 target="_blank"
                                 rel="noopener noreferrer"
+                                onClick={(e) => openProofDocument(detailItem.raw.invoiceUrl, 'Tax_Invoice.pdf', e)}
                                 className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-white hover:bg-emerald-100/50 border border-emerald-300 rounded-xl text-[11px] font-extrabold text-emerald-700 transition-all shadow-sm"
                               >
                                 <FileText size={13} />
@@ -4610,13 +4645,14 @@ const PendingApprovals = () => {
                               >
                                 <div className="flex items-center gap-2 min-w-0">
                                   <CheckCircle2 size={15} className="text-emerald-600 shrink-0" />
-                                  <span className={`text-[9px] font-extrabold px-1.5 py-0.5 rounded uppercase shrink-0 ${isPdf ? 'bg-rose-50 text-rose-700 border border-rose-200' : 'bg-indigo-50 text-indigo-700 border border-indigo-200'}`}>
+                                  <span className={`text-[9px] font-extrabold px-1.5 py-0.5 rounded shrink-0 ${isPdf ? 'bg-rose-50 text-rose-700 border border-rose-200' : 'bg-indigo-50 text-indigo-700 border border-indigo-200'}`}>
                                     {isPdf ? 'PDF' : 'IMG'}
                                   </span>
                                   <a
-                                    href={proof.url}
+                                    href={getViewableProofUrl(proof, proof.name || `Payment_Proof_${idx + 1}.pdf`)}
                                     target="_blank"
                                     rel="noopener noreferrer"
+                                    onClick={(e) => openProofDocument(proof, proof.name || `Payment_Proof_${idx + 1}.pdf`, e)}
                                     className="text-xs font-bold text-indigo-600 hover:underline truncate"
                                   >
                                     {proof.name || `Payment Proof #${idx + 1}`}

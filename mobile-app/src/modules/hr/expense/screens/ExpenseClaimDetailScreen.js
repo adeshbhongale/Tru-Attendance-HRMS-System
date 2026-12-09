@@ -43,9 +43,10 @@ import {
 import { SafeAreaView } from "react-native-safe-area-context";
 import api from "../../../../api/axios";
 import HRModuleFooter from "../../../../components/HRModuleFooter";
-import { resolveProofImageUrl } from "../../../../utils/imageUrl";
+import { openProofDocument, resolveProofImageUrl } from "../../../../utils/imageUrl";
 import expenseApi from "../api/expenseApi";
 import ExpenseHeader from "../components/ExpenseHeader";
+import PdfPreviewModal from "../components/PdfPreviewModal";
 import ZoomableImage from "../components/ZoomableImage";
 
 const formatINR = (n) => {
@@ -236,6 +237,25 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
     uri: "",
     title: "",
   });
+  const [pdfPreviewModal, setPdfPreviewModal] = useState({
+    visible: false,
+    documentId: null,
+    url: "",
+    name: "",
+    size: 0,
+  });
+
+  const openPdfInModal = (doc, fallbackName = "Document.pdf") => {
+    const resolved = resolveProofImageUrl(doc) || (typeof doc === "string" ? doc : doc?.url) || "";
+    if (!doc?.documentId && !resolved) return;
+    setPdfPreviewModal({
+      visible: true,
+      documentId: doc?.documentId || null,
+      url: resolved,
+      name: (typeof doc === "object" && doc?.name) || fallbackName,
+      size: (typeof doc === "object" && doc?.size) || 0,
+    });
+  };
   // Approver decision (Full Payment / Other expense): 'approve' | 'reject' | null
   const [decisionMode, setDecisionMode] = useState(null);
   const [decisionRemark, setDecisionRemark] = useState("");
@@ -2093,10 +2113,8 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
                         style={styles.detailAttCard}
                         activeOpacity={0.7}
                         onPress={() => {
-                          if (isPdf && previewUri) {
-                            Linking.openURL(previewUri).catch(() => {
-                              Alert.alert("Document", "Unable to open PDF preview.");
-                            });
+                          if (isPdf && (att.documentId || previewUri)) {
+                            openPdfInModal(att, proofTitle);
                           } else if (previewUri) {
                             setPhotoPreviewModal({
                               visible: true,
@@ -2143,6 +2161,7 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
                   {/* Vehicle / Number Plate Photos */}
                   {entry.numberPlatePhotos && entry.numberPlatePhotos.length > 0 && entry.numberPlatePhotos.map((p, pIdx) => {
                     const previewUri = resolveProofImageUrl(p);
+                    const isPdf = p.type === "application/pdf" || (p.name && p.name.toLowerCase().endsWith(".pdf"));
                     const title = p.name || `Entry #${entryNum} Vehicle Photo`;
                     return (
                       <TouchableOpacity
@@ -2150,12 +2169,18 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
                         style={[styles.detailAttCard, { backgroundColor: "#eff6ff", borderColor: "#bfdbfe" }]}
                         activeOpacity={0.7}
                         onPress={() => {
-                          if (previewUri) {
+                          if (isPdf && (p.documentId || previewUri)) {
+                            openPdfInModal(p, title);
+                          } else if (previewUri) {
                             setPhotoPreviewModal({ visible: true, uri: previewUri, title });
                           }
                         }}
                       >
-                        {previewUri ? (
+                        {isPdf ? (
+                          <View style={[styles.detailAttIconPlaceholder, { backgroundColor: "#fee2e2" }]}>
+                            <FileText size={16} color="#dc2626" />
+                          </View>
+                        ) : previewUri ? (
                           <Image source={{ uri: previewUri }} style={styles.detailAttThumb} resizeMode="cover" />
                         ) : (
                           <View style={[styles.detailAttIconPlaceholder, { backgroundColor: "#dbeafe" }]}>
@@ -2169,7 +2194,7 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
                               <Text style={{ fontSize: 8, fontWeight: "800", color: "#1d4ed8" }}>VEHICLE</Text>
                             </View>
                           </View>
-                          <Text style={styles.detailAttSub}>Vehicle / Number Plate Photo • Tap to view</Text>
+                          <Text style={styles.detailAttSub}>{isPdf ? "PDF Document • Tap to preview" : "Vehicle / Number Plate Photo • Tap to view"}</Text>
                         </View>
                         <View style={[styles.detailAttEyePill, { backgroundColor: "#dbeafe" }]}>
                           <Eye size={12} color="#1d4ed8" />
@@ -2182,6 +2207,7 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
                   {/* Start KM Photos */}
                   {entry.startKmPhotos && entry.startKmPhotos.length > 0 && entry.startKmPhotos.map((p, pIdx) => {
                     const previewUri = resolveProofImageUrl(p);
+                    const isPdf = p.type === "application/pdf" || (p.name && p.name.toLowerCase().endsWith(".pdf"));
                     const title = p.name || `Entry #${entryNum} Start KM Photo`;
                     return (
                       <TouchableOpacity
@@ -2189,12 +2215,18 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
                         style={[styles.detailAttCard, { backgroundColor: "#f0fdf4", borderColor: "#bbf7d0" }]}
                         activeOpacity={0.7}
                         onPress={() => {
-                          if (previewUri) {
+                          if (isPdf && (p.documentId || previewUri)) {
+                            openPdfInModal(p, title);
+                          } else if (previewUri) {
                             setPhotoPreviewModal({ visible: true, uri: previewUri, title });
                           }
                         }}
                       >
-                        {previewUri ? (
+                        {isPdf ? (
+                          <View style={[styles.detailAttIconPlaceholder, { backgroundColor: "#fee2e2" }]}>
+                            <FileText size={16} color="#dc2626" />
+                          </View>
+                        ) : previewUri ? (
                           <Image source={{ uri: previewUri }} style={styles.detailAttThumb} resizeMode="cover" />
                         ) : (
                           <View style={[styles.detailAttIconPlaceholder, { backgroundColor: "#dcfce7" }]}>
@@ -2208,7 +2240,7 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
                               <Text style={{ fontSize: 8, fontWeight: "800", color: "#15803d" }}>START KM</Text>
                             </View>
                           </View>
-                          <Text style={styles.detailAttSub}>Odometer Start Photo • Tap to view</Text>
+                          <Text style={styles.detailAttSub}>{isPdf ? "PDF Document • Tap to preview" : "Odometer Start Photo • Tap to view"}</Text>
                         </View>
                         <View style={[styles.detailAttEyePill, { backgroundColor: "#dcfce7" }]}>
                           <Eye size={12} color="#15803d" />
@@ -2221,6 +2253,7 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
                   {/* End KM Photos */}
                   {entry.endKmPhotos && entry.endKmPhotos.length > 0 && entry.endKmPhotos.map((p, pIdx) => {
                     const previewUri = resolveProofImageUrl(p);
+                    const isPdf = p.type === "application/pdf" || (p.name && p.name.toLowerCase().endsWith(".pdf"));
                     const title = p.name || `Entry #${entryNum} End KM Photo`;
                     return (
                       <TouchableOpacity
@@ -2228,12 +2261,18 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
                         style={[styles.detailAttCard, { backgroundColor: "#faf5ff", borderColor: "#e9d5ff" }]}
                         activeOpacity={0.7}
                         onPress={() => {
-                          if (previewUri) {
+                          if (isPdf && (p.documentId || previewUri)) {
+                            openPdfInModal(p, title);
+                          } else if (previewUri) {
                             setPhotoPreviewModal({ visible: true, uri: previewUri, title });
                           }
                         }}
                       >
-                        {previewUri ? (
+                        {isPdf ? (
+                          <View style={[styles.detailAttIconPlaceholder, { backgroundColor: "#fee2e2" }]}>
+                            <FileText size={16} color="#dc2626" />
+                          </View>
+                        ) : previewUri ? (
                           <Image source={{ uri: previewUri }} style={styles.detailAttThumb} resizeMode="cover" />
                         ) : (
                           <View style={[styles.detailAttIconPlaceholder, { backgroundColor: "#f3e8ff" }]}>
@@ -2247,7 +2286,7 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
                               <Text style={{ fontSize: 8, fontWeight: "800", color: "#7e22ce" }}>END KM</Text>
                             </View>
                           </View>
-                          <Text style={styles.detailAttSub}>Odometer End Photo • Tap to view</Text>
+                          <Text style={styles.detailAttSub}>{isPdf ? "PDF Document • Tap to preview" : "Odometer End Photo • Tap to view"}</Text>
                         </View>
                         <View style={[styles.detailAttEyePill, { backgroundColor: "#f3e8ff" }]}>
                           <Eye size={12} color="#7e22ce" />
@@ -2275,10 +2314,10 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
                             style={[styles.detailAttCard, { backgroundColor: "#fdf4ff", borderColor: "#f5d0fe" }]}
                             activeOpacity={0.7}
                             onPress={() => {
-                              if (!isImg && previewUri) {
-                                Linking.openURL(previewUri).catch(() => {
-                                  Alert.alert("Document", "Unable to open document.");
-                                });
+                              if (isPdf && (sr.documentId || previewUri)) {
+                                openPdfInModal(sr, srTitle);
+                              } else if (!isImg && previewUri) {
+                                openProofDocument(previewUri, srTitle);
                               } else if (previewUri) {
                                 setPhotoPreviewModal({ visible: true, uri: previewUri, title: srTitle });
                               }
@@ -2439,10 +2478,8 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
                         key={pIdx}
                         style={[styles.detailAttCard, { backgroundColor: "#ffffff" }]}
                         onPress={() => {
-                          if (isPdf && pUri) {
-                            Linking.openURL(pUri).catch(() => {
-                              Alert.alert("Document", "Unable to open full payment proof.");
-                            });
+                          if (isPdf && (p.documentId || pUri)) {
+                            openPdfInModal(p, proofTitle);
                           } else if (pUri) {
                             setPhotoPreviewModal({
                               visible: true,
@@ -2558,6 +2595,52 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
                 <Text style={[styles.fieldValue, { flex: 1, color: "#334155" }]}>{managerApproval.remarks}</Text>
               </View>
             ) : null}
+
+            {Array.isArray(managerApproval.approvers) && managerApproval.approvers.length > 0 && (() => {
+              const slots = managerApproval.approvers;
+              const approvedCnt = slots.filter((s) => String(s?.status || "").toUpperCase() === "APPROVED").length;
+              return (
+                <View style={{ marginTop: 8, paddingTop: 8, borderTopWidth: 1, borderTopColor: "#e2e8f0", gap: 6 }}>
+                  <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+                    <Text style={{ fontSize: 11, fontWeight: "800", color: "#4338ca" }}>
+                      {slots.length > 1 ? `Cross-VP Co-Approvals (All ${slots.length} required)` : "Cross-VP Approval"}
+                    </Text>
+                    <View style={{ backgroundColor: "#eef2ff", paddingHorizontal: 7, paddingVertical: 2, borderRadius: 999 }}>
+                      <Text style={{ fontSize: 10, fontWeight: "800", color: "#4338ca" }}>
+                        {approvedCnt}/{slots.length} Approved
+                      </Text>
+                    </View>
+                  </View>
+                  {slots.map((slot, sIdx) => {
+                    const st = String(slot?.status || "PENDING").toUpperCase();
+                    const sObj = typeof slot?.approver === "object" && slot.approver ? slot.approver : null;
+                    const sName = sObj?.name || slot?.approverName || "Departmental VP";
+                    const bg = st === "APPROVED" ? "#ecfdf5" : st === "REJECTED" ? "#fef2f2" : "#fffbeb";
+                    const bd = st === "APPROVED" ? "#a7f3d0" : st === "REJECTED" ? "#fecaca" : "#fde68a";
+                    const fg = st === "APPROVED" ? "#047857" : st === "REJECTED" ? "#b91c1c" : "#b45309";
+                    return (
+                      <View
+                        key={`detail_vp_slot_${sIdx}`}
+                        style={{ backgroundColor: bg, borderColor: bd, borderWidth: 1, borderRadius: 8, padding: 8, gap: 2 }}
+                      >
+                        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                          <Text style={{ fontSize: 12, fontWeight: "800", color: "#0f172a", flex: 1 }}>
+                            {sName}{slot?.isPrimary ? " (Primary)" : ""}
+                          </Text>
+                          <Text style={{ fontSize: 10, fontWeight: "800", color: fg }}>{st}</Text>
+                        </View>
+                        {slot?.decidedAt ? (
+                          <Text style={{ fontSize: 10.5, color: "#64748b" }}>{formatDateTime(slot.decidedAt)}</Text>
+                        ) : null}
+                        {slot?.remarks ? (
+                          <Text style={{ fontSize: 11, color: "#334155" }}>Remark: {slot.remarks}</Text>
+                        ) : null}
+                      </View>
+                    );
+                  })}
+                </View>
+              );
+            })()}
 
             {canApprove && !effectiveClaimantManagement && !isFinanceStage ? (
               <View style={styles.approvalBtnRow}>
@@ -2848,11 +2931,9 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
                         style={[styles.detailAttCard, { backgroundColor: "#ffffff", borderColor: "#a7f3d0" }]}
                         activeOpacity={0.75}
                         onPress={() => {
-                          if (!pUri) return;
+                          if (!pf.documentId && !pUri) return;
                           if (isPdf) {
-                            Linking.openURL(pUri).catch(() => {
-                              Alert.alert("Document", "Unable to open PDF document.");
-                            });
+                            openPdfInModal(pf, pTitle);
                           } else {
                             setPhotoPreviewModal({
                               visible: true,
@@ -3048,10 +3129,10 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
                         style={styles.detailAttCard}
                         activeOpacity={0.7}
                         onPress={() => {
-                          if (!isImg && previewUri) {
-                            Linking.openURL(previewUri).catch(() => {
-                              Alert.alert("Document", "Unable to open document.");
-                            });
+                          if (isPdf && (doc.documentId || previewUri)) {
+                            openPdfInModal(doc, reportTitle);
+                          } else if (!isImg && previewUri) {
+                            openProofDocument(previewUri, reportTitle);
                           } else if (previewUri) {
                             setPhotoPreviewModal({
                               visible: true,
@@ -3512,6 +3593,16 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
           </View>
         </View>
       </Modal>
+
+      {/* In-App PDF Document Preview Modal */}
+      <PdfPreviewModal
+        visible={pdfPreviewModal.visible}
+        documentId={pdfPreviewModal.documentId}
+        url={pdfPreviewModal.url}
+        name={pdfPreviewModal.name}
+        size={pdfPreviewModal.size}
+        onClose={() => setPdfPreviewModal({ visible: false, documentId: null, url: "", name: "", size: 0 })}
+      />
 
       {/* Approver decision modal */}
       <Modal visible={!!decisionMode} transparent animationType="fade" onRequestClose={closeDecision}>

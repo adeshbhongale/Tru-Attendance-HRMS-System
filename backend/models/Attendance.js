@@ -44,7 +44,30 @@ const AttendanceSchema = new mongoose.Schema({
   breaks: [{
     startTime: Date,
     endTime: Date,
-    duration: Number // minutes
+    duration: Number, // minutes
+    reason: { type: String, default: '', maxlength: 500 },
+    status: {
+      type: String,
+      enum: ['PENDING', 'APPROVED', 'REJECTED', 'COMPLETED'],
+      default: 'COMPLETED',
+    },
+    approver: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+    approverName: { type: String, default: '' },
+    requestedAt: { type: Date, default: null },
+    decidedAt: { type: Date, default: null },
+    decidedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+    decidedByName: { type: String, default: '' },
+    remarks: { type: String, default: '', maxlength: 500 },
+    startLocation: {
+      latitude: Number,
+      longitude: Number,
+      address: String,
+    },
+    endLocation: {
+      latitude: Number,
+      longitude: Number,
+      address: String,
+    },
   }],
   status: {
     type: String,
@@ -194,5 +217,6 @@ const AttendanceSchema = new mongoose.Schema({
 AttendanceSchema.index({ companyId: 1, user: 1, date: 1 });
 AttendanceSchema.index({ companyId: 1, date: -1 });
 AttendanceSchema.index({ companyId: 1, 'earlyPunchOutRequest.approver': 1, 'earlyPunchOutRequest.status': 1, date: -1 });
+AttendanceSchema.index({ companyId: 1, 'breaks.approver': 1, 'breaks.status': 1, date: -1 });
 
 module.exports = mongoose.model('Attendance', AttendanceSchema);

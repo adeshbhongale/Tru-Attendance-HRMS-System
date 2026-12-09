@@ -77,6 +77,31 @@ const LeaveSchema = new mongoose.Schema({
     default: 0,
     min: 0,
   },
+  // Sandwich leave metadata (intervening weekly offs / holidays deducted by policy)
+  sandwichedDays: {
+    type: Number,
+    default: 0,
+    min: 0,
+  },
+  sandwichedDates: {
+    type: [String], // IST YYYY-MM-DD keys
+    default: [],
+  },
+  // Dates reverted when employee punched in on an approved leave day (IST YYYY-MM-DD)
+  revertedDateKeys: {
+    type: [String],
+    default: [],
+  },
+  // Same-day applied leave (leave startDate IST === appliedOn IST) & RM-selected payroll multiplier
+  isSameDayApplied: {
+    type: Boolean,
+    default: false,
+  },
+  payrollDeductionMultiplier: {
+    type: Number,
+    enum: [1, 1.25, null],
+    default: null,
+  },
   // Whether the APPROVE ledger entry was already posted for this leave.
   ledgerPosted: {
     type: Boolean,

@@ -318,7 +318,7 @@ const ClaimSubmissionControl = ({ reqConfig, companyId, onUpdated }) => {
             <CalendarClock size={17} className="text-indigo-600 shrink-0" />
             <div>
               <label htmlFor="normalClaimMaxPastDays" className="block text-[11px] font-extrabold text-slate-800 leading-tight">
-                Normal Claim Date Limit (Days)
+                Normal &amp; Day Allowance Date Limit (Days)
               </label>
               <span className="text-[10px] font-bold text-slate-400">
                 Active: {loading ? '...' : activeLimitLabel}
@@ -392,7 +392,7 @@ const ClaimSubmissionControl = ({ reqConfig, companyId, onUpdated }) => {
             {levelsDropdownOpen && (
               <div className="absolute left-0 top-full mt-2 z-50 w-72 bg-white border border-slate-200 rounded-2xl shadow-xl p-2.5 space-y-2">
                 <div className="flex items-center justify-between px-1 pb-1.5 border-b border-slate-100">
-                  <span className="text-[10px] font-extrabold text-slate-500 uppercase tracking-wider">
+                  <span className="text-[10px] font-extrabold text-slate-500 tracking-wider">
                     Choose Multiple Levels
                   </span>
                   <div className="flex items-center gap-2">

@@ -68,14 +68,28 @@ const fullPaymentSchema = new mongoose.Schema({
   decisionRemarks: { type: String, default: '' },
 }, { _id: false });
 
+// Individual approver slot for Cross-VP / Multi-VP co-approval (all mapped VPs must approve)
+const approvalSlotSchema = new mongoose.Schema({
+  approver: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
+  approverName: { type: String, default: '' },
+  approverRole: { type: String, default: 'DEPARTMENTAL_VP' },
+  isPrimary: { type: Boolean, default: false },
+  status: { type: String, enum: ['PENDING', 'APPROVED', 'REJECTED'], default: 'PENDING' },
+  decidedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+  decidedByName: { type: String, default: '' },
+  decidedAt: { type: Date, default: null },
+  remarks: { type: String, default: '' },
+}, { _id: false });
+
 // In-app approval before a claim reaches Accounts:
-// FULL_PAYMENT / STOCK_PURCHASE -> Departmental VP (fallback Default VP -> CEO; escalated to CEO if VP is on claim)
+// FULL_PAYMENT / STOCK_PURCHASE -> Departmental VP (+ any configured Cross-VP co-approvers; fallback Default VP -> CEO)
 // OTHER_EXPENSE (beyond limit)  -> Reporting Manager
 const managerApprovalSchema = new mongoose.Schema({
   kind: { type: String, enum: ['NONE', 'FULL_PAYMENT', 'OTHER_EXPENSE'], default: 'NONE' },
   approver: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
   approverName: { type: String, default: '' },
   approverRole: { type: String, enum: ['', 'MANAGEMENT', 'REPORTING_MANAGER', 'DEPARTMENTAL_VP', 'CEO'], default: '' },
+  approvers: { type: [approvalSlotSchema], default: [] },
   status: { type: String, enum: ['NOT_REQUIRED', 'PENDING', 'APPROVED', 'REJECTED'], default: 'NOT_REQUIRED' },
   requestedAt: { type: Date, default: null },
   decidedAt: { type: Date, default: null },
@@ -328,6 +342,7 @@ expenseClaimSchema.index({ companyId: 1, status: 1, submittedAt: -1, createdAt: 
 expenseClaimSchema.index({ companyId: 1, approvalStatus: 1, paymentStatus: 1 });
 expenseClaimSchema.index({ submittedBy: 1, createdAt: -1 });
 expenseClaimSchema.index({ 'managerApproval.approver': 1, status: 1 });
+expenseClaimSchema.index({ 'managerApproval.approvers.approver': 1, status: 1 });
 expenseClaimSchema.index({ 'financeApproval.approver': 1, status: 1 });
 expenseClaimSchema.index({ companyId: 1, submittedAt: -1 });
 expenseClaimSchema.index({ companyId: 1, disbursedAt: -1 });

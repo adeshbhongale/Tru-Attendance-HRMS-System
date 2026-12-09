@@ -87,6 +87,7 @@ exports.getEmployees = async (req, res, next) => {
             .populate('department', 'name code')
             .populate('shift')
             .populate('workingPlace')
+            .populate('holidayPolicyId', 'name isDefault')
             .populate('company')
             .populate('levelRef')
             .populate('gradeRef')
@@ -181,7 +182,7 @@ exports.addEmployee = async (req, res, next) => {
             return res.status(400).json({ success: false, message: `${field} already exists in this company's records.` });
         }
 
-        const { name, department, designation, shift, workingPlace, gender, status, employmentStatus, payrollEnabled, password, joiningDate, role, roleLevel, roleGrade, levelRef, gradeRef, reportsTo, approver, responsibilities, responsibilityCodes, dataScope, address, dob, bloodGroup, referenceName1, referenceNumber1, referenceName2, referenceNumber2, documents } = req.body;
+        const { name, department, designation, shift, workingPlace, holidayPolicyId, gender, status, employmentStatus, payrollEnabled, password, joiningDate, role, roleLevel, roleGrade, levelRef, gradeRef, reportsTo, approver, responsibilities, responsibilityCodes, dataScope, address, dob, bloodGroup, referenceName1, referenceNumber1, referenceName2, referenceNumber2, documents } = req.body;
         const normalizedEmploymentStatus = normalizeEmploymentStatus(employmentStatus, 'Training');
         const normalizedPayrollEnabled =
           payrollEnabled === undefined ? true : payrollEnabled === true || payrollEnabled === 'true';
@@ -249,6 +250,7 @@ roleCode = await generateRoleCode(orgCode, levelDoc, gradeCode, deptPrefix, targ
             designation,
             shift,
             workingPlace,
+            holidayPolicyId: holidayPolicyId && holidayPolicyId !== 'default' ? holidayPolicyId : null,
             gender,
             status: status || 'ACTIVE',
             employmentStatus: normalizedEmploymentStatus,
@@ -380,12 +382,12 @@ exports.updateEmployee = async (req, res, next) => {
         }
 
         const allowedFields = [
-          'name', 'email', 'mobile', 'department', 'designation', 'shift', 'workingPlace', 'gender', 'status', 'employmentStatus', 'payrollEnabled',
+          'name', 'email', 'mobile', 'department', 'designation', 'shift', 'workingPlace', 'holidayPolicyId', 'gender', 'status', 'employmentStatus', 'payrollEnabled',
           'joiningDate', 'roleLevel', 'roleGrade', 'roleCode', 'role', 'company', 'levelRef', 'gradeRef', 'reportsTo',
           'approver', 'responsibilities', 'responsibilityCodes', 'dataScope', 'address', 'dob', 'bloodGroup',
           'referenceName1', 'referenceNumber1', 'referenceName2', 'referenceNumber2', 'documents'
         ];
-        const objectIdFields = ['company', 'levelRef', 'gradeRef', 'reportsTo', 'approver'];
+        const objectIdFields = ['company', 'levelRef', 'gradeRef', 'reportsTo', 'approver', 'holidayPolicyId'];
 
         let updateData = {};
         allowedFields.forEach(field => {

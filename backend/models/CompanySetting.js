@@ -38,6 +38,11 @@ const CompanySettingSchema = new mongoose.Schema({
     type: mongoose.Schema.ObjectId,
     ref: 'LeaveType'
   }],
+  leaveYearCycle: {
+    type: String,
+    enum: ['APRIL_MARCH', 'JAN_DEC'],
+    default: 'APRIL_MARCH',
+  },
   officeLocation: {
     latitude: Number,
     longitude: Number,
@@ -87,6 +92,10 @@ const CompanySettingSchema = new mongoose.Schema({
     lateFlatAmount: {
       type: Number,
       default: 300
+    },
+    allowedLateMarks: {
+      type: Number,
+      default: 2
     },
     approvedLeaveMultiplier: {
       type: Number,

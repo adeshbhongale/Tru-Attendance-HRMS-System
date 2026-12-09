@@ -5,6 +5,7 @@ import {
   Camera,
   CheckCircle,
   ChevronRight,
+  Clock,
   Coffee,
   Eye,
   MapPin,
@@ -147,6 +148,25 @@ const AttendanceScreen = ({ navigation }) => {
   const [earlyPunchOutModal, setEarlyPunchOutModal] = useState(false);
   const [earlyPunchOutReason, setEarlyPunchOutReason] = useState('');
   const [earlyShiftEndLabel, setEarlyShiftEndLabel] = useState('');
+  const [breakModal, setBreakModal] = useState(false);
+  const [breakReason, setBreakReason] = useState('');
+  const [breakNowMs, setBreakNowMs] = useState(Date.now());
+  const [priorMonthBreakMins, setPriorMonthBreakMins] = useState(0);
+
+  const hasRunningBreak = Boolean(
+    todayAttendance &&
+    !todayAttendance.punchOut?.time &&
+    (todayAttendance.breaks || []).some(
+      (b) => b && !b.endTime && (b.startTime || b.requestedAt) && b.status !== 'REJECTED'
+    )
+  );
+
+  useEffect(() => {
+    if (!hasRunningBreak) return;
+    setBreakNowMs(Date.now());
+    const id = setInterval(() => setBreakNowMs(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, [hasRunningBreak]);
 
   const verifyBackgroundPermission = async () => {
     if (Platform.OS === 'android') {
@@ -172,6 +192,9 @@ const AttendanceScreen = ({ navigation }) => {
       const userData = res.data?.data;
       setUser(userData);
       setTodayAttendance(res.data?.todayAttendance || null);
+      if (res.data?.monthlyBreakSummary && typeof res.data.monthlyBreakSummary.priorDaysMins === 'number') {
+        setPriorMonthBreakMins(res.data.monthlyBreakSummary.priorDaysMins);
+      }
       setBackendShiftStatus(res.data?.shiftStatus || null);
       if (userData?._id) {
         try {
@@ -969,36 +992,162 @@ const AttendanceScreen = ({ navigation }) => {
     executePunchOut(trimmed);
   };
 
-  const executeToggleBreak = async () => {
+  const verifyBreakWorkplaceLocation = async (actionLabel = 'started') => {
+    try {
+      const hasServices = await Location.hasServicesEnabledAsync();
+      if (!hasServices) {
+        Alert.alert('GPS Disabled', 'Please enable GPS/Location services to verify that you are inside your workplace geo-fence area.');
+        return null;
+      }
+
+      const fgPerm = await Location.getForegroundPermissionsAsync();
+      if (fgPerm?.status !== 'granted') {
+        Alert.alert('Location Permission Required', 'Location permission is required to verify your workplace geo-fence for breaks.');
+        return null;
+      }
+
+      // Always fetch a fresh live GPS fix (never trust stale cached coordinates from punch-in)
+      let freshFix = await fetchFastLocationFix();
+      if (!freshFix) {
+        try {
+          const direct = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.High });
+          freshFix = extractLocationFix(direct);
+        } catch (_) {}
+      }
+
+      const check = validatePunchLocationInput(freshFix);
+      if (!check.valid) {
+        if (check.code === MOBILE_CODES.MOCK_LOCATION_DETECTED) {
+          Alert.alert('Mock Location Detected', check.message);
+        } else {
+          Alert.alert('Location Required', check.message || 'Unable to verify your live GPS location. Please try again.');
+        }
+        return null;
+      }
+
+      const liveAddress = location?.address && location.address !== 'Detecting address...'
+        ? location.address
+        : (office?.name || `GPS: ${freshFix.latitude.toFixed(5)}, ${freshFix.longitude.toFixed(5)}`);
+
+      setLocation(prev => ({
+        ...freshFix,
+        address: prev?.address && prev.address !== 'Detecting address...' ? prev.address : liveAddress,
+      }));
+
+      // Enforce workplace geo-fence radius strictly on client as well as server
+      if (office && typeof office.latitude === 'number' && typeof office.longitude === 'number') {
+        const liveDist = calculateDistance(freshFix.latitude, freshFix.longitude, office.latitude, office.longitude);
+        const allowedRadius = Number(office.radius) > 0 ? Number(office.radius) : 200;
+        setDistance(liveDist);
+        if (liveDist > allowedRadius) {
+          const outsideBy = Math.max(1, Math.round(liveDist - allowedRadius));
+          Alert.alert(
+            'Outside Workplace Geo-Fence',
+            `You are ${outsideBy}m outside ${office.name || 'your workplace'} geo-fence area (${Math.round(liveDist)}m away; allowed radius ${allowedRadius}m).\n\nBreaks can only be ${actionLabel} inside the workplace geo-fence area.`
+          );
+          return null;
+        }
+      }
+
+      return {
+        latitude: freshFix.latitude,
+        longitude: freshFix.longitude,
+        address: liveAddress,
+      };
+    } catch (_) {
+      Alert.alert('Location Required', 'Unable to verify your live GPS location. Please enable GPS and try again.');
+      return null;
+    }
+  };
+
+  const executeToggleBreak = async (reasonText = '', actionLabel = 'started') => {
     try {
       setPunchLoading(true);
-      const res = await api.post('/attendance/break');
-      setTodayAttendance(res.data.data);
+      const coords = await verifyBreakWorkplaceLocation(actionLabel);
+      if (!coords) {
+        if (actionLabel === 'started') setBreakModal(false);
+        return;
+      }
+      const payload = {
+        latitude: coords.latitude,
+        longitude: coords.longitude,
+        address: coords.address,
+        ...(reasonText ? { reason: reasonText } : {}),
+      };
+      const res = await api.post('/attendance/break', payload);
+      const updatedAtt = res.data.data;
+      setTodayAttendance(updatedAtt);
+      if (typeof res.data?.monthlyBreakMins === 'number') {
+        const todayDone = (updatedAtt?.breaks || []).reduce(
+          (acc, b) => acc + (b && b.endTime && b.status !== 'REJECTED' ? (Number(b.duration) || 0) : 0),
+          0
+        );
+        setPriorMonthBreakMins(Math.max(0, res.data.monthlyBreakMins - todayDone));
+      }
+      setBreakNowMs(Date.now());
+      setBreakModal(false);
+      setBreakReason('');
       setToast({ show: true, message: res.data.message || 'Break updated', type: 'success' });
-      setTimeout(() => setToast(prev => ({ ...prev, show: false })), 2000);
+      setTimeout(() => setToast(prev => ({ ...prev, show: false })), 3500);
     } catch (err) {
-      setToast({ show: true, message: err.response?.data?.message || 'Could not toggle break.', type: 'error' });
-      setTimeout(() => setToast(prev => ({ ...prev, show: false })), 2000);
+      const errMsg = err.response?.data?.message || 'Could not update break.';
+      if (err.response?.data?.requireBreakReason) {
+        setBreakModal(true);
+        return;
+      }
+      if (err.response?.data?.outsideGeofence) {
+        setBreakModal(false);
+        Alert.alert('Outside Workplace Geo-Fence', errMsg);
+        return;
+      }
+      if (breakModal) {
+        Alert.alert('Break Request Failed', errMsg);
+      } else {
+        setToast({ show: true, message: errMsg, type: 'error' });
+        setTimeout(() => setToast(prev => ({ ...prev, show: false })), 3500);
+      }
     } finally {
       setPunchLoading(false);
     }
   };
 
-  const handleToggleBreak = () => {
-    const isEnding = todayAttendance?.breaks?.some(b => !b.endTime);
-    Alert.alert(
-      isEnding ? 'End Break' : 'Start Break',
-      isEnding
-        ? 'Are you sure you want to end your break session and resume work?'
-        : 'Are you sure you want to start a break session?',
-      [
-        { text: 'Cancel', style: 'cancel' },
-        {
-          text: isEnding ? 'End Break' : 'Start Break',
-          onPress: executeToggleBreak,
-        },
-      ]
+  const handleSubmitBreakRequest = () => {
+    const trimmed = breakReason.trim();
+    if (trimmed.length < 3) {
+      Alert.alert('Reason Required', 'Please enter a valid reason for taking a break (at least 3 characters).');
+      return;
+    }
+    executeToggleBreak(trimmed, 'started');
+  };
+
+  const handleToggleBreak = async () => {
+    const breaks = todayAttendance?.breaks || [];
+    const activeBreak = breaks.find(
+      (b) => b && !b.endTime && (b.startTime || b.requestedAt) && b.status !== 'REJECTED'
     );
+
+    setPunchLoading(true);
+    const verifiedCoords = await verifyBreakWorkplaceLocation(activeBreak ? 'ended' : 'started');
+    setPunchLoading(false);
+    if (!verifiedCoords) return;
+
+    if (activeBreak) {
+      Alert.alert(
+        'End Break',
+        'You are inside your workplace geo-fence area. Your break will stop immediately (no approval required) and your Reporting Manager will be notified. Continue?',
+        [
+          { text: 'Cancel', style: 'cancel' },
+          {
+            text: 'End Break',
+            onPress: () => executeToggleBreak('', 'ended'),
+          },
+        ]
+      );
+      return;
+    }
+
+    setBreakReason('');
+    setBreakModal(true);
   };
 
   return (
@@ -1424,13 +1573,41 @@ const AttendanceScreen = ({ navigation }) => {
           const punchOutAddress = todayAttendance.punchOut?.location?.address ||
             (todayAttendance.punchOut?.location?.latitude ? `${todayAttendance.punchOut.location.latitude.toFixed(6)}, ${todayAttendance.punchOut.location.longitude.toFixed(6)}` : 'Location verified');
 
+          const breaks = Array.isArray(todayAttendance.breaks) ? todayAttendance.breaks : [];
+          const activeBreak = !alreadyPunchedOut
+            ? breaks.find((b) => b && !b.endTime && (b.startTime || b.requestedAt) && b.status !== 'REJECTED')
+            : null;
+          const validBreakCount = breaks.filter((b) => b && b.status !== 'REJECTED').length;
+          const completedBreakMins = breaks.reduce(
+            (acc, b) => acc + (b && b.endTime && b.status !== 'REJECTED' ? (Number(b.duration) || 0) : 0),
+            0
+          );
+          const activeStartMs = activeBreak
+            ? new Date(activeBreak.startTime || activeBreak.requestedAt).getTime()
+            : null;
+          const activeElapsedSec = activeStartMs && !isNaN(activeStartMs)
+            ? Math.max(0, Math.floor((breakNowMs - activeStartMs) / 1000))
+            : 0;
+          const liveTotalBreakSec = completedBreakMins * 60 + activeElapsedSec;
+          const totalTodayBreakMins = Math.floor(liveTotalBreakSec / 60);
+          const exceededOneHour = liveTotalBreakSec > 3600;
+          const displayStatus = exceededOneHour ? 'Half Day' : todayAttendance.status;
+          const fmtTimer = (sec) => {
+            const h = Math.floor(sec / 3600);
+            const m = Math.floor((sec % 3600) / 60);
+            const s = sec % 60;
+            const mm = String(m).padStart(2, '0');
+            const ss = String(s).padStart(2, '0');
+            return h > 0 ? `${String(h).padStart(2, '0')}:${mm}:${ss}` : `${mm}:${ss}`;
+          };
+
           return (
             <View className="bg-white w-full rounded-3xl p-5 border border-slate-100 mt-5 shadow-sm">
               <View className="flex-row justify-between items-center mb-3">
                 <Text className="text-[10px] font-bold text-slate-400 tracking-widest">RECENT ATTENDANCE</Text>
-                {todayAttendance.status && (
-                  <View className={`px-2 py-0.5 rounded-md ${todayAttendance.status === 'Late' ? 'bg-amber-50' : todayAttendance.status === 'Half Day' ? 'bg-orange-50' : 'bg-emerald-50'}`}>
-                    <Text className={`text-[8px] font-bold ${todayAttendance.status === 'Late' ? 'text-amber-600' : todayAttendance.status === 'Half Day' ? 'text-orange-600' : 'text-emerald-600'}`}>{todayAttendance.status}</Text>
+                {displayStatus && (
+                  <View className={`px-2 py-0.5 rounded-md ${displayStatus === 'Late' ? 'bg-amber-50' : displayStatus === 'Half Day' ? 'bg-orange-50' : 'bg-emerald-50'}`}>
+                    <Text className={`text-[8px] font-bold ${displayStatus === 'Late' ? 'text-amber-600' : displayStatus === 'Half Day' ? 'text-orange-600' : 'text-emerald-600'}`}>{displayStatus}</Text>
                   </View>
                 )}
               </View>
@@ -1447,7 +1624,7 @@ const AttendanceScreen = ({ navigation }) => {
                     {formatWorkingHours(
                       todayAttendance.punchOut?.time
                         ? todayAttendance.workingHours
-                        : (new Date() - new Date(todayAttendance.punchIn?.time) - (todayAttendance.breaks?.reduce((acc, b) => acc + (b.duration || 0), 0) * 60000)) / 3600000
+                        : Math.max(0, (breakNowMs - new Date(todayAttendance.punchIn?.time).getTime() - liveTotalBreakSec * 1000) / 3600000)
                     )}
                   </Text>
                 </View>
@@ -1455,11 +1632,13 @@ const AttendanceScreen = ({ navigation }) => {
                   <View className="flex-row items-center">
                     <Text className="text-[8px] font-bold text-slate-400">Break</Text>
                     <View className="ml-1 px-1 bg-amber-50 rounded">
-                      <Text className="text-[6px] font-bold text-amber-600">{todayAttendance.breaks?.length || 0}</Text>
+                      <Text className="text-[6px] font-bold text-amber-600">{validBreakCount}</Text>
                     </View>
                   </View>
-                  <Text className="text-sm font-bold text-amber-600">
-                    {Math.floor((todayAttendance.breaks?.reduce((acc, b) => acc + (b.duration || 0), 0) || 0) / 60)}h {(todayAttendance.breaks?.reduce((acc, b) => acc + (b.duration || 0), 0) || 0) % 60}m
+                  <Text className={`text-sm font-bold ${exceededOneHour ? 'text-rose-600' : activeBreak ? 'text-emerald-600' : 'text-amber-600'}`}>
+                    {activeBreak
+                      ? fmtTimer(liveTotalBreakSec)
+                      : `${Math.floor(completedBreakMins / 60)}h ${completedBreakMins % 60}m`}
                   </Text>
                 </View>
                 <View className="items-end flex-1">
@@ -1557,23 +1736,98 @@ const AttendanceScreen = ({ navigation }) => {
               )}
 
               {!alreadyPunchedOut && (
-                <TouchableOpacity
-                  onPress={handleToggleBreak}
-                  activeOpacity={0.8}
-                  className={`mt-4 h-14 rounded-2xl flex-row justify-center items-center border ${todayAttendance.breaks?.some(b => !b.endTime) ? 'bg-emerald-50 border-emerald-200' : 'bg-amber-50 border-amber-200'}`}
-                >
-                  {todayAttendance.breaks?.some(b => !b.endTime) ? (
-                    <>
-                      <PlayCircle size={20} color="#10b981" />
-                      <Text className="ml-3 font-bold text-emerald-600">END BREAK SESSION</Text>
-                    </>
-                  ) : (
-                    <>
-                      <Coffee size={20} color="#f59e0b" />
-                      <Text className="ml-3 font-bold text-amber-600">START BREAK SESSION</Text>
-                    </>
+                <View className="mt-4">
+                  <TouchableOpacity
+                    onPress={handleToggleBreak}
+                    disabled={punchLoading}
+                    activeOpacity={0.8}
+                    className={`h-14 rounded-2xl flex-row justify-center items-center border ${
+                      activeBreak
+                        ? (exceededOneHour ? 'bg-rose-50 border-rose-200' : 'bg-emerald-50 border-emerald-200')
+                        : 'bg-amber-50 border-amber-200'
+                    }`}
+                  >
+                    {activeBreak ? (
+                      <>
+                        <PlayCircle size={20} color={exceededOneHour ? '#e11d48' : '#10b981'} />
+                        <Text className={`ml-3 font-bold ${exceededOneHour ? 'text-rose-600' : 'text-emerald-600'}`}>
+                          END BREAK SESSION • {fmtTimer(activeElapsedSec)}
+                        </Text>
+                      </>
+                    ) : (
+                      <>
+                        <Coffee size={20} color="#f59e0b" />
+                        <Text className="ml-3 font-bold text-amber-600">START / REQUEST BREAK</Text>
+                      </>
+                    )}
+                  </TouchableOpacity>
+                  {activeBreak && activeBreak.status === 'PENDING' && (
+                    <View className="flex-row items-center justify-center mt-1.5">
+                      <Clock size={12} color="#4f46e5" />
+                      <Text className="text-[11px] font-semibold text-indigo-600 ml-1">
+                        Timer running • Manager approval pending (you can end anytime inside workplace)
+                      </Text>
+                    </View>
                   )}
-                </TouchableOpacity>
+                  {exceededOneHour && (
+                    <Text className="text-[11px] font-bold text-rose-600 text-center mt-1">
+                      Break exceeded 1 hr — today&apos;s attendance status is marked Half Day.
+                    </Text>
+                  )}
+                  {office && location && distance > (Number(office.radius) > 0 ? Number(office.radius) : 200) && (
+                    <Text className="text-[11px] font-bold text-rose-500 text-center mt-1.5">
+                      Outside workplace geo-fence ({Math.max(1, Math.round(distance - (Number(office.radius) > 0 ? Number(office.radius) : 200)))}m away) — breaks can only {activeBreak ? 'end' : 'start'} inside workplace
+                    </Text>
+                  )}
+                  {(() => {
+                    const dailyLimitSec = 60 * 60;
+                    const monthlyLimitSec = 120 * 60;
+                    const dailyRemainingSec = Math.max(0, dailyLimitSec - liveTotalBreakSec);
+                    const dailyOverSec = Math.max(0, liveTotalBreakSec - dailyLimitSec);
+                    const liveMonthlyBreakSec = priorMonthBreakMins * 60 + liveTotalBreakSec;
+                    const monthlyRemainingSec = Math.max(0, monthlyLimitSec - liveMonthlyBreakSec);
+                    const monthlyOverSec = Math.max(0, liveMonthlyBreakSec - monthlyLimitSec);
+                    const fmtMinsOrTimer = (sec, isLive) => (
+                      isLive ? fmtTimer(sec) : `${Math.floor(sec / 60)} min`
+                    );
+                    return (
+                      <View className="mt-2.5 bg-slate-50 border border-slate-200/80 rounded-2xl p-3">
+                        <View className="flex-row justify-between items-center pb-2 border-b border-slate-200/70">
+                          <View>
+                            <Text className="text-[10px] font-bold text-slate-400">TODAY&apos;S BREAK (60 min)</Text>
+                            <Text className="text-xs font-extrabold text-slate-700 mt-0.5">
+                              Used: {fmtMinsOrTimer(liveTotalBreakSec, Boolean(activeBreak))}
+                            </Text>
+                          </View>
+                          <View className="items-end">
+                            <Text className="text-[10px] font-bold text-slate-400">REMAINING TODAY</Text>
+                            <Text className={`text-xs font-extrabold mt-0.5 ${dailyOverSec > 0 ? 'text-rose-600' : 'text-emerald-600'}`}>
+                              {dailyOverSec > 0
+                                ? `0 min (Over by ${fmtMinsOrTimer(dailyOverSec, Boolean(activeBreak))})`
+                                : `${fmtMinsOrTimer(dailyRemainingSec, Boolean(activeBreak))} left`}
+                            </Text>
+                          </View>
+                        </View>
+                        <View className="flex-row justify-between items-center pt-2">
+                          <View>
+                            <Text className="text-[10px] font-bold text-slate-400">MONTHLY BREAK (120 min)</Text>
+                            <Text className="text-xs font-extrabold text-slate-700 mt-0.5">
+                              Used: {fmtMinsOrTimer(liveMonthlyBreakSec, Boolean(activeBreak))}
+                            </Text>
+                          </View>
+                          <View className="items-end">
+                            <Text className="text-[10px] font-bold text-slate-400">REMAINING THIS MONTH</Text>
+                            <Text className={`text-xs font-extrabold mt-0.5 ${monthlyOverSec > 0 ? 'text-rose-600' : 'text-indigo-600'}`}>
+                              {monthlyOverSec > 0
+                                ? `0 min (Over by ${fmtMinsOrTimer(monthlyOverSec, Boolean(activeBreak))})`
+                                : `${fmtMinsOrTimer(monthlyRemainingSec, Boolean(activeBreak))} left`}
+                            </Text>
+                          </View>
+                        </View>
+                      </View>
+                    );
+                  })()}
+                </View>
               )}
             </View>
           );
@@ -1656,6 +1910,73 @@ const AttendanceScreen = ({ navigation }) => {
                   <ActivityIndicator size="small" color="#ffffff" />
                 ) : (
                   <Text style={{ fontSize: 13, fontWeight: '800', color: '#ffffff' }}>Submit & Punch Out</Text>
+                )}
+              </TouchableOpacity>
+            </View>
+          </View>
+        </KeyboardAvoidingView>
+      </Modal>
+
+      {/* Break Start Request Modal (Workplace geofence + Reporting Manager approval) */}
+      <Modal
+        visible={breakModal}
+        transparent
+        animationType="fade"
+        onRequestClose={() => !punchLoading && setBreakModal(false)}
+      >
+        <KeyboardAvoidingView
+          style={{ flex: 1, backgroundColor: 'rgba(15,23,42,0.55)', justifyContent: 'center', alignItems: 'center', padding: 20 }}
+          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+        >
+          <View style={{ width: '100%', maxWidth: 420, backgroundColor: '#ffffff', borderRadius: 22, padding: 20 }}>
+            <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+              <Text style={{ fontSize: 16, fontWeight: '800', color: '#0f172a' }}>Request Break</Text>
+              <TouchableOpacity disabled={punchLoading} onPress={() => setBreakModal(false)}>
+                <X size={20} color="#64748b" />
+              </TouchableOpacity>
+            </View>
+            <Text style={{ fontSize: 12, color: '#64748b', lineHeight: 18, marginBottom: 12 }}>
+              Breaks can only be started and stopped inside your workplace geo-fence. Your break timer starts immediately when you apply, and you can stop it without waiting for approval. Exceeding 1 hr/day marks Half Day (2 hrs/month free).
+            </Text>
+            <Text style={{ fontSize: 12, fontWeight: '700', color: '#334155', marginBottom: 6 }}>
+              Reason for Break *
+            </Text>
+            <TextInput
+              value={breakReason}
+              onChangeText={setBreakReason}
+              placeholder="Enter reason for emergency/office break (required)"
+              placeholderTextColor="#94a3b8"
+              multiline
+              maxLength={500}
+              style={{
+                borderWidth: 1,
+                borderColor: '#cbd5e1',
+                borderRadius: 12,
+                padding: 12,
+                minHeight: 84,
+                fontSize: 13,
+                color: '#0f172a',
+                backgroundColor: '#f8fafc',
+                textAlignVertical: 'top',
+              }}
+            />
+            <View style={{ flexDirection: 'row', gap: 10, marginTop: 16 }}>
+              <TouchableOpacity
+                disabled={punchLoading}
+                onPress={() => setBreakModal(false)}
+                style={{ flex: 1, paddingVertical: 12, borderRadius: 12, backgroundColor: '#f1f5f9', alignItems: 'center' }}
+              >
+                <Text style={{ fontSize: 13, fontWeight: '700', color: '#475569' }}>Cancel</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                disabled={punchLoading}
+                onPress={handleSubmitBreakRequest}
+                style={{ flex: 1, paddingVertical: 12, borderRadius: 12, backgroundColor: '#d97706', alignItems: 'center' }}
+              >
+                {punchLoading ? (
+                  <ActivityIndicator size="small" color="#ffffff" />
+                ) : (
+                  <Text style={{ fontSize: 13, fontWeight: '800', color: '#ffffff' }}>Send for Approval</Text>
                 )}
               </TouchableOpacity>
             </View>

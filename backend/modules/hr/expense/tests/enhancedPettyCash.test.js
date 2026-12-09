@@ -25,7 +25,10 @@ const User = require('../../../../models/User');
 const companyId = new mongoose.Types.ObjectId();
 const U = {
   rm: { _id: new mongoose.Types.ObjectId(), name: 'Vikram Manager', role: 'manager', department: 'Service', companyId },
+  ceo: { _id: new mongoose.Types.ObjectId(), name: 'Minal CEO', role: 'ceo', designation: 'CEO', department: 'Management', companyId },
   vp: { _id: new mongoose.Types.ObjectId(), name: 'Meera DeptVP', role: 'vp', department: 'Service', companyId },
+  vp2: { _id: new mongoose.Types.ObjectId(), name: 'Rohan SalesVP', role: 'vp', department: 'Sales', companyId },
+  vp3: { _id: new mongoose.Types.ObjectId(), name: 'Kavita OpsVP', role: 'vp', department: 'Operations', companyId },
   emp: { _id: new mongoose.Types.ObjectId(), name: 'Ravi Engineer', role: 'employee', department: 'Service', companyId },
   emp2: { _id: new mongoose.Types.ObjectId(), name: 'Sita Engineer', role: 'employee', department: 'Service', companyId },
   empSame: { _id: new mongoose.Types.ObjectId(), name: 'Kiran DirectToVP', role: 'employee', department: 'Service', companyId },
@@ -168,6 +171,9 @@ test.before(async () => {
     next();
   });
   app.use('/api/expense', require('../routes'));
+  const adminConsoleCtrl = require('../../../../controllers/adminConsoleController');
+  app.get('/api/admin/console/leadership', adminConsoleCtrl.getCompanyLeadership);
+  app.put('/api/admin/console/leadership', adminConsoleCtrl.updateCompanyLeadership);
 
   // Setup initial normal petty cash wallets (₹5,000 Base Limit & Balance) for emp, emp2, empSame
   for (const user of [U.emp, U.emp2, U.empSame]) {
@@ -381,28 +387,24 @@ it('3. Option B Defer -> Reporting Manager approves in Other Approvals (stays ou
     .send({ remarks: 'Tour completed, return immediately' });
   assert.equal(rejRes.status, 200);
 
-  const wAtReject = await walletOf(U.emp);
-  const expectedExtraPaise = Math.max(0, wAtReject.balancePaise - wAtReject.baseLimitPaise);
-  assert.equal(expectedExtraPaise, 200000, 'Extra above base limit at defer rejection is ₹2,000 (₹7,000 - ₹5,000)');
-
   const afterReject = await EnhancedPettyCashCredit.findById(credit._id).lean();
   assert.equal(afterReject.status, 'RETURN_DUE');
   assert.equal(afterReject.deadlineTrigger, 'DEFER_REJECTED');
-  assert.equal(afterReject.outstandingAmountPaise, expectedExtraPaise, 'Rejected defer must require ONLY exact extra above Base Limit');
+  assert.equal(afterReject.outstandingAmountPaise, 400000, 'Rejected defer must require returning the full enhanced amount (₹4,000)');
   assert.ok(afterReject.returnDeadlineAt);
 
-  // Fail to return within 2 days after rejection -> 10% daily penalty on exact extra above Base Limit (10% of ₹2,000 = ₹200)
+  // Fail to return within 2 days after rejection -> 10% daily penalty on full enhanced amount (10% of ₹4,000 = ₹400)
   const after2Days = new Date(new Date(afterReject.returnDeadlineAt).getTime() + 2 * 3600 * 1000);
   const penRes = await enhancedSvc.runDailyPenaltyCycle({ now: after2Days, companyId });
   assert.equal(penRes.penaltiesApplied, 1);
-  assert.equal((await EnhancedPettyCashCredit.findById(credit._id).lean()).totalPenaltyPaise, 20000);
+  assert.equal((await EnhancedPettyCashCredit.findById(credit._id).lean()).totalPenaltyPaise, 40000);
 
-  // Clean up by returning this credit -> wallet balance settles at exact Base Limit (₹5,000)
+  // Clean up by returning this credit (₹4,000) -> wallet balance goes ₹7,000 -> ₹3,000
   await request(app)
     .post(`/api/expense/petty-cash/admin/enhanced/${credit._id}/confirm-return`)
     .set(as('accounts'))
     .send({ remarks: 'Returned after rejection' });
-  assert.equal((await walletOf(U.emp)).balancePaise, 500000);
+  assert.equal((await walletOf(U.emp)).balancePaise, 300000);
 });
 
 it('4. CRITICAL EXCEPTION: Return request pending with Accounts > 2 days applies ZERO penalty during Accounts pending period', async () => {
@@ -1043,7 +1045,7 @@ it('12. Visibility & Admin Override: AWAITING RM / AWAITING DEPT. VP / TEAM_LEAD
   assert.equal(adminTlRej.body.data.status, 'REJECTED');
 });
 
-it('13. Defer Rejected by RM: employee returns ONLY exact extra amount above Base Limit, return request enforces exact extra amount, and penalty applies on exact extra amount', async () => {
+it('13. Defer Rejected by RM: employee returns ONLY enhanced amount (NOT extra above Base Limit) and can submit return even with NEGATIVE petty cash balance', async () => {
   // Ensure clean defaults (10% penalty, 2-day concession) and clean enhanced credits for emp2
   await request(app).put('/api/expense/petty-cash/admin/settings').set(as('admin'))
     .send({ requireRmApproval: true, requireVpApproval: true, penaltyRatePercent: 10, gracePeriodDays: 2 });
@@ -1066,8 +1068,8 @@ it('13. Defer Rejected by RM: employee returns ONLY exact extra amount above Bas
   }
 
   // Grant ₹5,000 enhanced -> Balance = ₹10,000, Base Limit = ₹5,000
-  const credit = await grantEnhancedPettyCash('emp2', 5000, 'Defer reject extra-above-base test');
-  // Submit Lodging Claim of ₹3,600 choosing DEFER -> Balance = ₹6,400, Exact Extra Above Base Limit = ₹1,400
+  const credit = await grantEnhancedPettyCash('emp2', 5000, 'Defer reject enhanced amount test');
+  // Submit Lodging Claim of ₹3,600 choosing DEFER -> Balance = ₹6,400 (extra above base would be ₹1,400, but enhanced is ₹5,000)
   const lodg = await createLegacyDraft(U.emp2, { claimMode: 'LODGING', claimType: 'LODGING', amount: 3600 });
   const sub = await request(app)
     .post(`/api/expense/claims/${lodg._id}/submit`)
@@ -1076,7 +1078,7 @@ it('13. Defer Rejected by RM: employee returns ONLY exact extra amount above Bas
   assert.equal(sub.status, 200, JSON.stringify(sub.body));
   assert.equal((await walletOf(U.emp2)).balancePaise, 640000);
 
-  // RM rejects defer request
+  // RM rejects defer request -> outstanding MUST remain full enhanced amount (₹5,000), NOT ₹1,400
   const rmQueue = await request(app).get('/api/expense/petty-cash/defer-requests/approvals?status=PENDING').set(as('rm'));
   assert.equal(rmQueue.status, 200);
   const deferRow = (rmQueue.body.data || []).find((d) => String(d.enhancedCreditId) === String(credit._id));
@@ -1085,80 +1087,91 @@ it('13. Defer Rejected by RM: employee returns ONLY exact extra amount above Bas
   const rej = await request(app)
     .post(`/api/expense/petty-cash/defer-requests/${deferRow._id}/reject`)
     .set(as('rm'))
-    .send({ remarks: 'Please return extra cash above base limit' });
+    .send({ remarks: 'Please return enhanced petty cash' });
   assert.equal(rej.status, 200, JSON.stringify(rej.body));
 
   const credAfterRej = await EnhancedPettyCashCredit.findById(credit._id).lean();
   assert.equal(credAfterRej.status, 'RETURN_DUE');
   assert.equal(credAfterRej.deadlineTrigger, 'DEFER_REJECTED');
-  assert.equal(credAfterRej.outstandingAmountPaise, 140000, 'Outstanding must equal exact extra above Base Limit (₹1,400)');
+  assert.equal(credAfterRej.outstandingAmountPaise, 500000, 'Outstanding must equal full enhanced amount (₹5,000), NOT extra above Base Limit');
 
-  // Attempting to submit return request with original ₹5,000 or partial ₹1,000 MUST be blocked (422)
-  const wrongFull = await request(app)
+  // Attempting to submit return request with ₹1,400 (extra above base limit) MUST be blocked (422)
+  const wrongExtra = await request(app)
     .post('/api/expense/petty-cash/return-requests')
     .set(as('emp2'))
-    .send({ amount: 5000, remarks: 'Wrong full amount', attachments: ['https://example.com/p1.jpg'], enhancedCreditId: String(credit._id) });
-  assert.equal(wrongFull.status, 422);
+    .send({ amount: 1400, remarks: 'Wrong extra above base amount', attachments: ['https://example.com/p1.jpg'], enhancedCreditId: String(credit._id) });
+  assert.equal(wrongExtra.status, 422);
 
-  const wrongPartial = await request(app)
-    .post('/api/expense/petty-cash/return-requests')
-    .set(as('emp2'))
-    .send({ amount: 1000, remarks: 'Wrong partial amount', attachments: ['https://example.com/p2.jpg'] });
-  assert.equal(wrongPartial.status, 422, 'Even without passing enhancedCreditId, Company return must enforce exact extra ₹1,400');
-
-  // Penalty after 2-day deadline applies 10% on exact extra above Base Limit (₹1,400 -> ₹140/day, NOT ₹500!)
+  // Penalty after 2-day deadline applies 10% on full enhanced amount (₹5,000 -> ₹500/day)
   const overdueDay1 = new Date(new Date(credAfterRej.returnDeadlineAt).getTime() + 2 * 3600 * 1000);
   const penRes = await enhancedSvc.runDailyPenaltyCycle({ now: overdueDay1, companyId });
   assert.equal(penRes.penaltiesApplied, 1);
   const penDoc = await EnhancedPettyCashPenalty.findOne({ enhancedCreditId: credit._id }).lean();
-  assert.equal(penDoc.outstandingAmountPaise, 140000);
-  assert.equal(penDoc.penaltyAmountPaise, 14000, '10% daily penalty on ₹1,400 = ₹140');
+  assert.equal(penDoc.outstandingAmountPaise, 500000);
+  assert.equal(penDoc.penaltyAmountPaise, 50000, '10% daily penalty on ₹5,000 = ₹500');
 
-  // Submitting return request with exact extra above Base Limit (₹1,400) succeeds and pauses penalty
+  // Submitting return request with full enhanced amount (₹5,000) succeeds and pauses penalty
   const exactRet = await request(app)
     .post('/api/expense/petty-cash/return-requests')
     .set(as('emp2'))
-    .send({ amount: 1400, remarks: 'Returning exact extra above base limit', attachments: ['https://example.com/p3.jpg'], enhancedCreditId: String(credit._id) });
+    .send({ amount: 5000, remarks: 'Returning full enhanced petty cash', attachments: ['https://example.com/p3.jpg'], enhancedCreditId: String(credit._id) });
   assert.equal(exactRet.status, 201, JSON.stringify(exactRet.body));
-  assert.equal(exactRet.body.data.requestedAmount, 1400);
+  assert.equal(exactRet.body.data.requestedAmount, 5000);
 
   // While pending with Accounts, next day penalty MUST be paused (0 applied)
   const overdueDay2 = new Date(overdueDay1.getTime() + 24 * 3600 * 1000);
   const pausedPen = await enhancedSvc.runDailyPenaltyCycle({ now: overdueDay2, companyId });
   assert.equal(pausedPen.penaltiesApplied, 0);
 
-  // Accounts approves the ₹1,400 return -> wallet returns to EXACT Base Limit (₹5,000), credit closes as RETURNED
+  // Accounts approves the ₹5,000 return -> wallet balance = ₹6,400 - ₹5,000 = ₹1,400, credit closes as RETURNED
   const accApprove = await request(app)
     .post(`/api/expense/petty-cash/admin/return-requests/${exactRet.body.data._id}/approve`)
     .set(as('accounts'))
-    .send({ approvedAmount: 1400, remarks: 'Confirmed exact extra return' });
+    .send({ approvedAmount: 5000, remarks: 'Confirmed enhanced return' });
   assert.equal(accApprove.status, 200, JSON.stringify(accApprove.body));
-
-  const wAfter = await walletOf(U.emp2);
-  assert.equal(wAfter.balancePaise, 500000, 'Wallet balance must return to exact Base Limit (₹5,000)');
+  assert.equal((await walletOf(U.emp2)).balancePaise, 140000);
   const credDone = await EnhancedPettyCashCredit.findById(credit._id).lean();
   assert.equal(credDone.status, 'RETURNED');
   assert.equal(credDone.outstandingAmountPaise, 0);
 
-  // Edge case: if balance <= Base Limit at defer rejection (₹0 extra), credit closes immediately with ₹0 return & ₹0 penalty
-  const credit2 = await grantEnhancedPettyCash('emp2', 2000, 'Zero extra edge test'); // balance ₹7,000
-  const lodg2 = await createLegacyDraft(U.emp2, { claimMode: 'LODGING', claimType: 'LODGING', amount: 2500 }); // balance ₹4,500 <= ₹5,000
+  // Negative petty cash balance test: employee CAN STILL return enhanced amount even when wallet balance is NEGATIVE!
+  const credit2 = await grantEnhancedPettyCash('emp2', 2000, 'Negative balance enhanced return test'); // balance ₹3,400
+  const lodg2 = await createLegacyDraft(U.emp2, { claimMode: 'LODGING', claimType: 'LODGING', amount: 5000 }); // balance = -₹1,600 (NEGATIVE!)
   const sub2 = await request(app)
     .post(`/api/expense/claims/${lodg2._id}/submit`)
     .set(as('emp2'))
-    .send({ enhancedPettyCashDecision: { action: 'DEFER', reason: 'Spent full amount on hotel' } });
+    .send({ enhancedPettyCashDecision: { action: 'DEFER', reason: 'Spent beyond wallet balance' } });
   assert.equal(sub2.status, 200);
+  assert.ok((await walletOf(U.emp2)).balancePaise < 0, 'Wallet balance must be negative (-₹1,600)');
+
   const rmQueue2 = await request(app).get('/api/expense/petty-cash/defer-requests/approvals?status=PENDING').set(as('rm'));
   const deferRow2 = (rmQueue2.body.data || []).find((d) => String(d.enhancedCreditId) === String(credit2._id));
   const rej2 = await request(app)
     .post(`/api/expense/petty-cash/defer-requests/${deferRow2._id}/reject`)
     .set(as('rm'))
-    .send({ remarks: 'Rejecting defer when balance <= base limit' });
+    .send({ remarks: 'Rejecting defer even when wallet is negative' });
   assert.equal(rej2.status, 200);
   const cred2After = await EnhancedPettyCashCredit.findById(credit2._id).lean();
-  assert.equal(cred2After.status, 'RETURNED');
-  assert.equal(cred2After.outstandingAmountPaise, 0);
-  assert.equal(cred2After.returnDeadlineAt, null);
+  assert.equal(cred2After.status, 'RETURN_DUE', 'Credit must stay RETURN_DUE for full ₹2,000 even when balance is negative');
+  assert.equal(cred2After.outstandingAmountPaise, 200000);
+
+  // Employee submits return request for full ₹2,000 while balance is NEGATIVE (-₹1,600) -> MUST succeed (201)!
+  const negRet = await request(app)
+    .post('/api/expense/petty-cash/return-requests')
+    .set(as('emp2'))
+    .send({ amount: 2000, remarks: 'Returning enhanced amount while wallet is negative', attachments: ['https://example.com/neg.jpg'], enhancedCreditId: String(credit2._id) });
+  assert.equal(negRet.status, 201, JSON.stringify(negRet.body));
+  assert.equal(negRet.body.data.requestedAmount, 2000);
+
+  // Accounts approves it cleanly even with negative balance
+  const negApprove = await request(app)
+    .post(`/api/expense/petty-cash/admin/return-requests/${negRet.body.data._id}/approve`)
+    .set(as('accounts'))
+    .send({ approvedAmount: 2000, remarks: 'Confirmed negative-balance enhanced return' });
+  assert.equal(negApprove.status, 200, JSON.stringify(negApprove.body));
+  const cred2Done = await EnhancedPettyCashCredit.findById(credit2._id).lean();
+  assert.equal(cred2Done.status, 'RETURNED');
+  assert.equal(cred2Done.outstandingAmountPaise, 0);
 });
 
 it('14. When Accounts 1st Approval is OFF: user CANNOT edit/delete SUBMITTED claims at Accounts, but CAN edit/delete APPROVAL_PENDING claims awaiting RM / Dept. VP', async () => {
@@ -1497,4 +1510,137 @@ it('16. Pending Approvals pagination (15/page), exact counts for Sidebar, and Hi
   assert.equal(pune2.status, 200);
   assert.equal(pune2.body.data.length, 5, 'Load More on filtered query returns remaining 5 items');
   assert.equal(pune2.body.hasMore, false);
+});
+
+it('17. Cross-VP Multi-VP Co-Approval: VP/CEO self-claims (even normal Food/Lodging) require ALL selected Cross-VPs (never self); regular employees still only need their own Dept. VP', async () => {
+  const CompanyExecutiveConfig = require('../../../../models/CompanyExecutiveConfig');
+  const approverSvc = require('../services/approverService');
+
+  // Enable wallets for vp & ceo so they can also file claims / enhancements
+  for (const user of [U.vp, U.ceo]) {
+    await request(app).post(`/api/expense/petty-cash/admin/wallets/${user._id}/enable`).set(as('accounts')).send({ enabled: true });
+    await request(app).post(`/api/expense/petty-cash/admin/wallets/${user._id}/topup`).set(as('accounts')).send({
+      amount: 5000, reason: 'VP/CEO initial wallet', idempotencyKey: key(),
+    });
+  }
+
+  // 1) Admin configures Departmental VPs (including CEO in Management) and Cross-VP mapping:
+  //    - vp -> [vp2, vp3] (self-loop vp->vp stripped)
+  //    - ceo -> [vp, vp2]
+  const saveCfg = await request(app)
+    .put('/api/admin/console/leadership')
+    .set(as('admin'))
+    .send({
+      ceoId: String(U.ceo._id),
+      departmentalVps: [
+        { departmentName: 'Service', vp: String(U.vp._id) },
+        { departmentName: 'Sales', vp: String(U.vp2._id) },
+        { departmentName: 'Operations', vp: String(U.vp3._id) },
+        { departmentName: 'Management', vp: String(U.ceo._id) },
+      ],
+      crossVpApprovals: [
+        { vp: String(U.vp._id), approverVps: [String(U.vp._id), String(U.vp2._id), String(U.vp3._id)] },
+        { vp: String(U.ceo._id), approverVps: [String(U.vp._id), String(U.vp2._id)] },
+      ],
+    });
+  assert.equal(saveCfg.status, 200, `updateCompanyLeadership failed: ${JSON.stringify(saveCfg.body)}`);
+  const savedCross = saveCfg.body.data?.crossVpApprovals || [];
+  assert.equal(savedCross.length, 2);
+  const vpEntry = savedCross.find((r) => String(r.vp._id || r.vp) === String(U.vp._id));
+  assert.equal(vpEntry.approverVps.length, 2, 'Self-loop vp->vp must be stripped, keeping vp2 and vp3');
+
+  // 2a) Regular employee in Service -> resolves ONLY their Dept. VP (U.vp), NOT cross-VPs!
+  const empVpRes = await approverSvc.resolveDepartmentalVpApprover(U.emp, companyId, [U.emp._id]);
+  assert.deepEqual(empVpRes.approvers.map((u) => String(u._id)), [String(U.vp._id)]);
+
+  // 2b) Group claim by employee tagging U.vp -> U.vp is excluded -> falls back to U.vp's Cross-VPs [vp2, vp3]!
+  const groupVpRes = await approverSvc.resolveDepartmentalVpApprover(U.emp, companyId, [U.emp._id, U.vp._id]);
+  assert.deepEqual(groupVpRes.approvers.map((u) => String(u._id)), [String(U.vp2._id), String(U.vp3._id)]);
+
+  // 2c) VP (U.vp) & CEO (U.ceo) with Cross-VP configured MUST NOT bypass approval!
+  assert.equal(await approverSvc.shouldBypassApprovalForUser(U.vp, companyId), false, 'VP with Cross-VPs must NOT bypass approval');
+  assert.equal(await approverSvc.shouldBypassApprovalForUser(U.ceo, companyId), false, 'CEO with Cross-VPs must NOT bypass approval');
+  assert.equal(await approverSvc.shouldBypassApprovalForUser(U.vp2, companyId), true, 'VP without Cross-VPs keeps normal bypass');
+
+  // 3) VP (U.vp) submits their OWN NORMAL Food claim (NOT Full Payment!) -> MUST go to BOTH vp2 & vp3 (NEVER vp!)
+  const vpNormalDraft = await createLegacyDraft(U.vp, { claimMode: 'NORMAL', claimType: 'FOOD', amount: 450 });
+  const vpNormalSub = await request(app).post(`/api/expense/claims/${vpNormalDraft._id}/submit`).set(as('vp')).send({});
+  assert.equal(vpNormalSub.status, 200, JSON.stringify(vpNormalSub.body));
+  assert.equal(vpNormalSub.body.data.status, 'APPROVAL_PENDING', 'VP normal claim must require Cross-VP approval, NOT go straight to Accounts');
+  const vpSlots = vpNormalSub.body.data.managerApproval.approvers || [];
+  assert.deepEqual(vpSlots.map((s) => String(s.approver?._id || s.approver)), [String(U.vp2._id), String(U.vp3._id)]);
+
+  // VP1 (submitter) does NOT see own claim in Pending and CANNOT approve own claim (403)
+  const vpSelfPending = await request(app).get('/api/expense/approvals?status=PENDING').set(as('vp'));
+  assert.ok(!(vpSelfPending.body.data || []).some((c) => String(c._id) === String(vpNormalDraft._id)));
+  const vpSelfApprove = await request(app).post(`/api/expense/claims/${vpNormalDraft._id}/approve`).set(as('vp')).send({ remarks: 'Self' });
+  assert.equal(vpSelfApprove.status, 403);
+
+  // Both vp2 and vp3 see it in Pending; vp2 approves (1/2 -> stays APPROVAL_PENDING, hidden from Accounts)
+  for (const vpKey of ['vp2', 'vp3']) {
+    const q = await request(app).get('/api/expense/approvals?status=PENDING').set(as(vpKey));
+    assert.ok((q.body.data || []).some((c) => String(c._id) === String(vpNormalDraft._id)), `${vpKey} must see VP normal claim`);
+  }
+  const nVp2 = await request(app).post(`/api/expense/claims/${vpNormalDraft._id}/approve`).set(as('vp2')).send({ remarks: 'VP2 OK' });
+  assert.equal(nVp2.status, 200);
+  assert.equal(nVp2.body.data.status, 'APPROVAL_PENDING');
+  assert.equal(nVp2.body.data.managerApproval.status, 'PENDING');
+  // Moves to vp2's Decided tab and leaves vp2's Pending tab
+  const vp2Decided = await request(app).get('/api/expense/approvals?status=DECIDED').set(as('vp2'));
+  assert.ok((vp2Decided.body.data || []).some((c) => String(c._id) === String(vpNormalDraft._id)));
+  // vp3 approves (2/2 -> advances to SUBMITTED / Accounts!)
+  const nVp3 = await request(app).post(`/api/expense/claims/${vpNormalDraft._id}/approve`).set(as('vp3')).send({ remarks: 'VP3 OK' });
+  assert.equal(nVp3.status, 200);
+  assert.equal(nVp3.body.data.status, 'SUBMITTED', 'Claim must advance to Accounts once ALL Cross-VPs approve');
+  assert.equal(nVp3.body.data.managerApproval.status, 'APPROVED');
+
+  // 4) CEO (U.ceo) submits their OWN normal claim -> does NOT bypass; requires vp + vp2; ANY rejection immediately rejects!
+  const ceoDraft = await createLegacyDraft(U.ceo, { claimMode: 'NORMAL', claimType: 'FOOD', amount: 600 });
+  const ceoSub = await request(app).post(`/api/expense/claims/${ceoDraft._id}/submit`).set(as('ceo')).send({});
+  assert.equal(ceoSub.status, 200, JSON.stringify(ceoSub.body));
+  assert.equal(ceoSub.body.data.status, 'APPROVAL_PENDING', 'CEO with Cross-VPs must NOT bypass approval');
+  const ceoVp1 = await request(app).post(`/api/expense/claims/${ceoDraft._id}/approve`).set(as('vp')).send({ remarks: 'VP1 OK' });
+  assert.equal(ceoVp1.status, 200);
+  assert.equal(ceoVp1.body.data.status, 'APPROVAL_PENDING');
+  const ceoVp2Rej = await request(app).post(`/api/expense/claims/${ceoDraft._id}/approval-reject`).set(as('vp2')).send({ reason: 'Missing receipt' });
+  assert.equal(ceoVp2Rej.status, 200);
+  assert.equal(ceoVp2Rej.body.data.status, 'REJECTED', 'Any Cross-VP rejecting must immediately reject the claim');
+
+  // 5) Petty Cash Enhancement: VP (U.vp) requests enhancement -> goes directly to BOTH Cross-VPs [vp2, vp3] (never self!)
+  await request(app).put('/api/expense/petty-cash/admin/settings').set(as('admin'))
+    .send({ requireRmApproval: true, requireVpApproval: true });
+
+  const vpPcReq = await request(app)
+    .post('/api/expense/petty-cash/requests')
+    .set(as('vp'))
+    .send({ amount: 2500, reason: 'VP self petty cash enhancement', providerType: 'COMPANY' });
+  assert.equal(vpPcReq.status, 201, JSON.stringify(vpPcReq.body));
+  const vpPcId = vpPcReq.body.data._id;
+  assert.equal(vpPcReq.body.data.status, 'PENDING_VP_APPROVAL');
+  assert.deepEqual(
+    (vpPcReq.body.data.vpApproval.approvers || []).map((s) => String(s.approver)),
+    [String(U.vp2._id), String(U.vp3._id)]
+  );
+  // vp2 approves -> stays PENDING_VP_APPROVAL (1/2)
+  const pcVp2 = await request(app).post(`/api/expense/petty-cash/enhancement-approvals/${vpPcId}/approve`).set(as('vp2')).send({ remarks: 'VP2 OK' });
+  assert.equal(pcVp2.status, 200);
+  assert.equal(pcVp2.body.nextStatus, 'PENDING_VP_APPROVAL');
+  // vp3 approves -> reaches PENDING (Accounts!)
+  const pcVp3 = await request(app).post(`/api/expense/petty-cash/enhancement-approvals/${vpPcId}/approve`).set(as('vp3')).send({ remarks: 'VP3 OK' });
+  assert.equal(pcVp3.status, 200);
+  assert.equal(pcVp3.body.nextStatus, 'PENDING');
+  const pcFulfill = await request(app).post(`/api/expense/petty-cash/admin/requests/${vpPcId}/approve`).set(as('accounts')).send({ approvedAmount: 2500, remarks: 'Credited' });
+  assert.equal(pcFulfill.status, 200);
+
+  // Regular employee petty cash enhancement -> goes ONLY to U.vp (single VP, not vp2/vp3)
+  const empPcReq = await request(app)
+    .post('/api/expense/petty-cash/requests')
+    .set(as('emp'))
+    .send({ amount: 1000, reason: 'Employee single VP enhancement', providerType: 'COMPANY' });
+  assert.equal(empPcReq.status, 201);
+  assert.equal((empPcReq.body.data.vpApproval.approvers || []).length, 0, 'Employee enhancement must NOT trigger Cross-VPs');
+  assert.equal(String(empPcReq.body.data.vpApproval.approver), String(U.vp._id));
+
+  // Cleanup cross-VP config
+  await CompanyExecutiveConfig.deleteOne({ companyId });
 });

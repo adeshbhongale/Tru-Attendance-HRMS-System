@@ -48,9 +48,16 @@ const isDateAllowedByPolicy = (date, allowedDays) => {
   return valid.some(d => String(d).trim().toLowerCase() === dayName.toLowerCase());
 };
 
-const getNextAllowedDate = (baseDate, allowedDays, maxAdvanceDays) => {
+const getNextAllowedDate = (baseDate, allowedDays, maxAdvanceDays, allowSameDay = true) => {
   const start = baseDate instanceof Date && !isNaN(baseDate.getTime()) ? new Date(baseDate) : new Date();
   start.setHours(0, 0, 0, 0);
+  if (allowSameDay === false) {
+    const today0 = new Date();
+    today0.setHours(0, 0, 0, 0);
+    if (start <= today0) {
+      start.setDate(today0.getDate() + 1);
+    }
+  }
   const valid = Array.isArray(allowedDays) ? allowedDays.filter(d => d && d !== 'All') : [];
   const maxLimit = Number(maxAdvanceDays) > 0 ? Number(maxAdvanceDays) : 14;
   if (valid.length === 0 || valid.length >= 7) return start;
@@ -292,22 +299,24 @@ const LeaveScreen = ({ navigation, route }) => {
     }
   };
 
+  const showApplyPopup = (title, message) => {
+    Alert.alert(title, message, [{ text: 'OK' }]);
+  };
+
   const handleApply = async () => {
     if (!form.reason.trim()) {
-      setToast({ show: true, message: 'Please enter a reason for your leave.', type: 'error' });
-      setTimeout(() => setToast(prev => ({ ...prev, show: false })), 2000);
+      showApplyPopup('Reason Required', 'Please enter a reason for your leave.');
       return;
     }
     const finalEndDate = (form.duration === 'Multiple Days') ? form.endDate : form.startDate;
-    if (form.duration === 'Multiple Days' && finalEndDate < form.startDate) {
-      setToast({ show: true, message: 'End date must be on or after the start date.', type: 'error' });
-      setTimeout(() => setToast(prev => ({ ...prev, show: false })), 2000);
+    // ── Past & range date checks using local YYYY-MM-DD strings (avoids Android Hermes en-CA / UTC bugs blocking today) ──
+    const todayStr = formatLocalDate(new Date());
+    const selStartStr = formatLocalDate(form.startDate);
+    const selEndStr = formatLocalDate(finalEndDate);
+    if (form.duration === 'Multiple Days' && selEndStr < selStartStr) {
+      showApplyPopup('Invalid Date Range', 'End date must be on or after the start date.');
       return;
     }
-    // ── Past date check using local date strings (avoids UTC timezone blocking 'today' in IST) ──
-    const todayStr = new Date().toLocaleDateString('en-CA'); // YYYY-MM-DD in local timezone
-    const selStartStr = `${form.startDate.getFullYear()}-${String(form.startDate.getMonth() + 1).padStart(2, '0')}-${String(form.startDate.getDate()).padStart(2, '0')}`;
-    const selEndStr = `${finalEndDate.getFullYear()}-${String(finalEndDate.getMonth() + 1).padStart(2, '0')}-${String(finalEndDate.getDate()).padStart(2, '0')}`;
 
     // Duration rules enforcement (Half Day, Full Day, Multiple Days)
     if (selectedQuota) {
@@ -317,18 +326,15 @@ const LeaveScreen = ({ navigation, route }) => {
       const allowMulti = selectedQuota.allowMultipleDays !== false && allowed.includes('Multiple Days');
 
       if (form.duration === 'Half Day' && !allowHalf) {
-        setToast({ show: true, message: `${form.leaveType} does not allow Half Day applications.`, type: 'error' });
-        setTimeout(() => setToast(prev => ({ ...prev, show: false })), 2500);
+        showApplyPopup('Duration Not Allowed', `${form.leaveType} does not allow Half Day applications.`);
         return;
       }
       if (form.duration === 'Multiple Days' && !allowMulti) {
-        setToast({ show: true, message: `${form.leaveType} does not allow multiple days applications.`, type: 'error' });
-        setTimeout(() => setToast(prev => ({ ...prev, show: false })), 2500);
+        showApplyPopup('Duration Not Allowed', `${form.leaveType} does not allow Multiple Days applications.`);
         return;
       }
       if (form.duration === 'Full Day' && !allowFull) {
-        setToast({ show: true, message: `${form.leaveType} does not allow single Full Day applications.`, type: 'error' });
-        setTimeout(() => setToast(prev => ({ ...prev, show: false })), 2500);
+        showApplyPopup('Duration Not Allowed', `${form.leaveType} does not allow single Full Day applications.`);
         return;
       }
     }
@@ -339,8 +345,7 @@ const LeaveScreen = ({ navigation, route }) => {
       const endCheck = new Date(finalEndDate.getFullYear(), finalEndDate.getMonth(), finalEndDate.getDate());
       while (cur <= endCheck) {
         if (!isDateAllowedByPolicy(cur, validAllowedDays)) {
-          setToast({ show: true, message: `${form.leaveType} is only applicable on ${validAllowedDays.join(', ')}.`, type: 'error' });
-          setTimeout(() => setToast(prev => ({ ...prev, show: false })), 2500);
+          showApplyPopup('Day Not Allowed', `${form.leaveType} is only applicable on ${validAllowedDays.join(', ')}.`);
           return;
         }
         cur.setDate(cur.getDate() + 1);
@@ -348,8 +353,12 @@ const LeaveScreen = ({ navigation, route }) => {
     }
 
     if (selStartStr < todayStr) {
-      setToast({ show: true, message: 'You cannot apply for leave on past dates.', type: 'error' });
-      setTimeout(() => setToast(prev => ({ ...prev, show: false })), 2000);
+      showApplyPopup('Invalid Date', 'You cannot apply for leave on past dates.');
+      return;
+    }
+
+    if (selectedQuota?.allowSameDay === false && selStartStr === todayStr) {
+      showApplyPopup('Same-Day Leave Not Allowed', `${form.leaveType} cannot be applied on the same day. Please apply at least 1 day in advance.`);
       return;
     }
 
@@ -357,12 +366,10 @@ const LeaveScreen = ({ navigation, route }) => {
     if (maxAdvanceDays > 0) {
       const maxDate = getMaxAllowedDate(maxAdvanceDays);
       if (!isDateWithinAdvanceLimit(form.startDate, maxAdvanceDays) || !isDateWithinAdvanceLimit(finalEndDate, maxAdvanceDays)) {
-        setToast({
-          show: true,
-          message: `${form.leaveType} can only be applied within ${maxAdvanceDays} day(s) from today (up to ${maxDate.toLocaleDateString()}).`,
-          type: 'error',
-        });
-        setTimeout(() => setToast(prev => ({ ...prev, show: false })), 2800);
+        showApplyPopup(
+          'Advance Application Limit',
+          `${form.leaveType} can only be applied within ${maxAdvanceDays} day(s) from today (up to ${maxDate.toLocaleDateString()}).`
+        );
         return;
       }
     }
@@ -374,7 +381,7 @@ const LeaveScreen = ({ navigation, route }) => {
         ? (Math.ceil((finalEndDate - form.startDate) / (1000 * 60 * 60 * 24)) + 1)
         : 1;
 
-    if (!isUnlimited) {
+    if (!isUnlimited && !form.id) {
       const now = new Date();
       const startD = form.startDate instanceof Date ? form.startDate : new Date(form.startDate);
       const isSameMonth = startD.getFullYear() === now.getFullYear() && startD.getMonth() === now.getMonth();
@@ -384,13 +391,11 @@ const LeaveScreen = ({ navigation, route }) => {
       if (shouldCheckClientBalance) {
         const remaining = typeof balance.remaining === 'number' ? balance.remaining : Number(balance.remaining);
         if (!isNaN(remaining) && remaining <= 0) {
-          setToast({ show: true, message: `You have already used your ${balance.limit} leaves for this ${selectedQuota?.limitType?.toLowerCase() || 'period'}.`, type: 'error' });
-          setTimeout(() => setToast(prev => ({ ...prev, show: false })), 2000);
+          showApplyPopup('Leave Limit Reached', `You have already used your ${balance.limit} ${form.leaveType} limit for this ${selectedQuota?.limitType?.toLowerCase() || 'period'}.`);
           return;
         }
         if (!isNaN(remaining) && requestedDays > remaining) {
-          setToast({ show: true, message: `Insufficient balance. ${requestedDays} day(s) requested but only ${remaining} available (${balance.pending || 0} pending).`, type: 'error' });
-          setTimeout(() => setToast(prev => ({ ...prev, show: false })), 2000);
+          showApplyPopup('Insufficient Leave Balance', `${requestedDays} day(s) requested, but only ${remaining} day(s) available (${balance.pending || 0} pending).`);
           return;
         }
       }
@@ -412,21 +417,32 @@ const LeaveScreen = ({ navigation, route }) => {
 
       const wordCount = payload.reason.split(/\s+/).filter(w => w.length > 0).length;
       if (wordCount > 300) {
-        setToast({ show: true, message: 'Reason must be within 300 words.', type: 'error' });
-        setTimeout(() => setToast(prev => ({ ...prev, show: false })), 2000);
+        showApplyPopup('Reason Too Long', 'Reason must be within 300 words.');
         setSubmitting(false);
         return;
       }
 
+      let savedLeave = null;
       if (form.id) {
-        await api.put(`/leaves/update/${form.id}`, payload);
+        const res = await api.put(`/leaves/update/${form.id}`, payload);
+        savedLeave = res.data?.data || null;
         setToast({ show: true, message: 'Leave request updated successfully!', type: 'success' });
       } else {
-        await api.post('/leaves', payload);
+        const res = await api.post('/leaves', payload);
+        savedLeave = res.data?.data || null;
         setToast({ show: true, message: 'Leave applied successfully!', type: 'success' });
       }
-      setTimeout(() => setToast(prev => ({ ...prev, show: false })), 2000);
+      setTimeout(() => setToast(prev => ({ ...prev, show: false })), 2500);
       setModalVisible(false);
+      if (savedLeave && Number(savedLeave.sandwichedDays) > 0) {
+        const sDates = Array.isArray(savedLeave.sandwichedDates) && savedLeave.sandwichedDates.length > 0
+          ? `\nSandwiched off-day(s): ${savedLeave.sandwichedDates.join(', ')}`
+          : '';
+        showApplyPopup(
+          'Sandwich Leave Applied',
+          `Your ${savedLeave.leaveType || form.leaveType} request has been submitted.\n\nTotal leave days counted: ${savedLeave.durationDays} day(s) (includes ${savedLeave.sandwichedDays} sandwich day(s)).${sDates}`
+        );
+      }
       setForm({
         id: null,
         leaveType: quotas[0]?.name || '',
@@ -440,8 +456,18 @@ const LeaveScreen = ({ navigation, route }) => {
       });
       fetchLeaves();
     } catch (err) {
-      setToast({ show: true, message: err.response?.data?.message || 'Could not save your leave request.', type: 'error' });
-      setTimeout(() => setToast(prev => ({ ...prev, show: false })), 2000);
+      const errData = err.response?.data || {};
+      const errMsg = errData.message || 'Could not save your leave request.';
+      const popupTitle =
+        errData.title ||
+        (errData.code === 'SANDWICH_LIMIT_EXCEEDED' || Number(errData.sandwichedDays) > 0
+          ? 'Sandwich Leave Limit Exceeded'
+          : errData.code === 'HALF_YEAR_LIMIT_EXCEEDED'
+            ? 'Half-Quarter Limit Exceeded'
+            : errData.code === 'ANNUAL_CAP_EXCEEDED' || errData.code === 'LEAVE_LIMIT_EXCEEDED'
+              ? 'Leave Limit Reached'
+              : 'Cannot Apply Leave');
+      showApplyPopup(popupTitle, errMsg);
     } finally {
       setSubmitting(false);
     }
@@ -493,7 +519,7 @@ const LeaveScreen = ({ navigation, route }) => {
 
     const defaultSess = 'Session 1';
     const sTimes = getSessionTimes(defaultSess, shift);
-    const initialDate = getNextAllowedDate(new Date(), q?.allowedDays, q?.maxAdvanceDays);
+    const initialDate = getNextAllowedDate(new Date(), q?.allowedDays, q?.maxAdvanceDays, q?.allowSameDay !== false);
 
     setForm({
       id: null,
@@ -552,9 +578,11 @@ const LeaveScreen = ({ navigation, route }) => {
 
   const formatLocalDate = (date) => {
     if (!date) return '';
-    const y = date.getFullYear();
-    const m = String(date.getMonth() + 1).padStart(2, '0');
-    const d = String(date.getDate()).padStart(2, '0');
+    const dt = date instanceof Date ? date : new Date(date);
+    if (isNaN(dt.getTime())) return '';
+    const y = dt.getFullYear();
+    const m = String(dt.getMonth() + 1).padStart(2, '0');
+    const d = String(dt.getDate()).padStart(2, '0');
     return `${y}-${m}-${d}`;
   };
 
@@ -634,12 +662,14 @@ const LeaveScreen = ({ navigation, route }) => {
                     pending: q.pending || 0,
                     remaining: q.hasLimit === false ? 'No Limit' : q.balance
                   });
-                  const nextValid = getNextAllowedDate(new Date(), q?.allowedDays, q?.maxAdvanceDays);
+                  const allowSame = q?.allowSameDay !== false;
+                  const nextValid = getNextAllowedDate(new Date(), q?.allowedDays, q?.maxAdvanceDays, allowSame);
+                  const todayKey = formatLocalDate(new Date());
                   setForm(prev => ({
                     ...prev,
                     leaveType: q.name,
-                    startDate: (isDateAllowedByPolicy(prev.startDate, q?.allowedDays) && isDateWithinAdvanceLimit(prev.startDate, q?.maxAdvanceDays)) ? prev.startDate : nextValid,
-                    endDate: (isDateAllowedByPolicy(prev.endDate, q?.allowedDays) && isDateWithinAdvanceLimit(prev.endDate, q?.maxAdvanceDays)) ? prev.endDate : nextValid,
+                    startDate: ((allowSame || formatLocalDate(prev.startDate) !== todayKey) && isDateAllowedByPolicy(prev.startDate, q?.allowedDays) && isDateWithinAdvanceLimit(prev.startDate, q?.maxAdvanceDays)) ? prev.startDate : nextValid,
+                    endDate: ((allowSame || formatLocalDate(prev.endDate) !== todayKey) && isDateAllowedByPolicy(prev.endDate, q?.allowedDays) && isDateWithinAdvanceLimit(prev.endDate, q?.maxAdvanceDays)) ? prev.endDate : nextValid,
                   }));
                 }}
                 style={{
@@ -1126,12 +1156,14 @@ const LeaveScreen = ({ navigation, route }) => {
                     key={q.name}
                     style={[ms.typeBtn, { minWidth: 100 }, form.leaveType === q.name ? ms.typeBtnActive : ms.typeBtnIdle]}
                     onPress={() => {
-                      const nextValid = getNextAllowedDate(new Date(), q?.allowedDays, q?.maxAdvanceDays);
+                      const allowSame = q?.allowSameDay !== false;
+                  const nextValid = getNextAllowedDate(new Date(), q?.allowedDays, q?.maxAdvanceDays, allowSame);
+                  const todayKey = formatLocalDate(new Date());
                   setForm(prev => ({
                     ...prev,
                     leaveType: q.name,
-                    startDate: (isDateAllowedByPolicy(prev.startDate, q?.allowedDays) && isDateWithinAdvanceLimit(prev.startDate, q?.maxAdvanceDays)) ? prev.startDate : nextValid,
-                    endDate: (isDateAllowedByPolicy(prev.endDate, q?.allowedDays) && isDateWithinAdvanceLimit(prev.endDate, q?.maxAdvanceDays)) ? prev.endDate : nextValid,
+                    startDate: ((allowSame || formatLocalDate(prev.startDate) !== todayKey) && isDateAllowedByPolicy(prev.startDate, q?.allowedDays) && isDateWithinAdvanceLimit(prev.startDate, q?.maxAdvanceDays)) ? prev.startDate : nextValid,
+                    endDate: ((allowSame || formatLocalDate(prev.endDate) !== todayKey) && isDateAllowedByPolicy(prev.endDate, q?.allowedDays) && isDateWithinAdvanceLimit(prev.endDate, q?.maxAdvanceDays)) ? prev.endDate : nextValid,
                   }));
                       setSelectedQuota(q);
                       setBalance({
@@ -1194,6 +1226,8 @@ const LeaveScreen = ({ navigation, route }) => {
                   const ad = Array.isArray(selectedQuota?.allowedDays) ? selectedQuota.allowedDays.filter(d => d && d !== 'All') : [];
                   const maxAdv = Number(selectedQuota?.maxAdvanceDays) || 0;
                   const parts = [];
+                  if (selectedQuota?.sandwichRule) parts.push('Sandwich rule applies');
+                  if (selectedQuota?.allowSameDay === false) parts.push('No same-day apply');
                   if (ad.length > 0 && ad.length < 7) parts.push(`Only on ${ad.join(', ')}`);
                   if (maxAdv > 0) parts.push(`Max ${maxAdv} days window`);
                   if (parts.length > 0) {
@@ -1234,6 +1268,15 @@ const LeaveScreen = ({ navigation, route }) => {
                 </View>
               )}
             </View>
+
+            {/* Same-Day Leave Notice (shown when applying for today) */}
+            {formatLocalDate(form.startDate) === formatLocalDate(new Date()) && (
+              <View style={{ backgroundColor: '#fffbeb', borderColor: '#fde68a', borderWidth: 1, borderRadius: 12, paddingHorizontal: 12, paddingVertical: 8, marginBottom: 16 }}>
+                <Text style={{ fontSize: 11, fontWeight: '700', color: '#92400e', lineHeight: 16 }}>
+                  Same-Day Leave: You are applying for today. Your Reporting Manager will choose the payroll rule (1× or 1.25×) while approving.
+                </Text>
+              </View>
+            )}
 
             {/* Shift Session Selector for Half Day (Company Defined) */}
             {form.duration === 'Half Day' && (() => {
@@ -1411,9 +1454,13 @@ const LeaveScreen = ({ navigation, route }) => {
           const activeDate = showEndPicker ? form.endDate : form.startDate;
           const todayStart = new Date();
           todayStart.setHours(0, 0, 0, 0);
+          const earliestStart = new Date(todayStart);
+          if (activeQuota?.allowSameDay === false) {
+            earliestStart.setDate(earliestStart.getDate() + 1);
+          }
           const minDate = showEndPicker && form.startDate
             ? new Date(form.startDate.getFullYear(), form.startDate.getMonth(), form.startDate.getDate())
-            : todayStart;
+            : earliestStart;
           const maxAdvanceDays = Number(activeQuota?.maxAdvanceDays) || 0;
           const maxDate = getMaxAllowedDate(maxAdvanceDays);
 
@@ -1689,9 +1736,13 @@ const LeaveScreen = ({ navigation, route }) => {
           const activeDate = showEndPicker ? form.endDate : form.startDate;
           const todayStart = new Date();
           todayStart.setHours(0, 0, 0, 0);
+          const earliestStart = new Date(todayStart);
+          if (activeQuota?.allowSameDay === false) {
+            earliestStart.setDate(earliestStart.getDate() + 1);
+          }
           const minDate = showEndPicker && form.startDate
             ? new Date(form.startDate.getFullYear(), form.startDate.getMonth(), form.startDate.getDate())
-            : todayStart;
+            : earliestStart;
 
           return (
             <View style={{ position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, backgroundColor: 'rgba(15,23,42,0.55)', justifyContent: 'center', alignItems: 'center', padding: 20, zIndex: 999 }}>

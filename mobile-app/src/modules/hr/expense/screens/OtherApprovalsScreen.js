@@ -123,6 +123,7 @@ const OtherApprovalsScreen = ({ navigation }) => {
   const [pcRequests, setPcRequests] = useState([]);
   const [pcReturnRequests, setPcReturnRequests] = useState([]);
   const [earlyPunchOutRequests, setEarlyPunchOutRequests] = useState([]);
+  const [breakRequests, setBreakRequests] = useState([]);
   const [enhancedDeferRequests, setEnhancedDeferRequests] = useState([]);
   const [enhancementApprovals, setEnhancementApprovals] = useState([]);
   const [tlWalletSummary, setTlWalletSummary] = useState({ balance: 0, reservedAdvance: 0, availableForAdvance: 0, negative: false });
@@ -155,6 +156,11 @@ const OtherApprovalsScreen = ({ navigation }) => {
   const [epoRemark, setEpoRemark] = useState("");
   const [epoBusy, setEpoBusy] = useState(false);
 
+  // Reporting Manager Break Start Approval modal state: { mode: 'APPROVE' | 'REJECT', rec }
+  const [breakModal, setBreakModal] = useState(null);
+  const [breakRemark, setBreakRemark] = useState("");
+  const [breakBusy, setBreakBusy] = useState(false);
+
   // Reporting Manager Enhanced Petty Cash Defer modal state: { mode: 'APPROVE' | 'REJECT', req }
   const [deferModal, setDeferModal] = useState(null);
   const [deferRemark, setDeferRemark] = useState("");
@@ -183,6 +189,7 @@ const OtherApprovalsScreen = ({ navigation }) => {
           setPcRequests([]);
           setPcReturnRequests([]);
           setEarlyPunchOutRequests([]);
+          setBreakRequests([]);
           setEnhancedDeferRequests([]);
           setEnhancementApprovals([]);
           setPendingCount(0);
@@ -193,11 +200,12 @@ const OtherApprovalsScreen = ({ navigation }) => {
       }
     } catch (_) {}
 
-    const [res, pcRes, pcRetRes, epoRes, deferRes, enhAppRes] = await Promise.all([
+    const [res, pcRes, pcRetRes, epoRes, brkRes, deferRes, enhAppRes] = await Promise.all([
       expenseApi.getMyApprovals(status),
       expenseApi.getTeamLeadPettyCashRequests(status),
       expenseApi.getTeamLeadPettyCashReturnRequests(status),
       expenseApi.getEarlyPunchOutApprovals(status),
+      expenseApi.getBreakApprovals(status),
       expenseApi.getReportingManagerDeferRequests(status),
       expenseApi.getEnhancementApprovals(status),
     ]);
@@ -208,6 +216,7 @@ const OtherApprovalsScreen = ({ navigation }) => {
         setPcRequests([]);
         setPcReturnRequests([]);
         setEarlyPunchOutRequests([]);
+        setBreakRequests([]);
         setEnhancedDeferRequests([]);
         setEnhancementApprovals([]);
         setPendingCount(0);
@@ -217,11 +226,13 @@ const OtherApprovalsScreen = ({ navigation }) => {
         const pcList = pcRes.success && Array.isArray(pcRes.data) ? pcRes.data : [];
         const pcRetList = pcRetRes.success && Array.isArray(pcRetRes.data) ? pcRetRes.data : [];
         const epoList = epoRes.success && Array.isArray(epoRes.data) ? epoRes.data : [];
+        const brkList = brkRes.success && Array.isArray(brkRes.data) ? brkRes.data : [];
         const deferList = deferRes.success && Array.isArray(deferRes.data) ? deferRes.data : [];
         const enhAppList = enhAppRes.success && Array.isArray(enhAppRes.data) ? enhAppRes.data : [];
         setPcRequests(pcList);
         setPcReturnRequests(pcRetList);
         setEarlyPunchOutRequests(epoList);
+        setBreakRequests(brkList);
         setEnhancedDeferRequests(deferList);
         setEnhancementApprovals(enhAppList);
         if (pcRes.success && pcRes.walletSummary) {
@@ -231,16 +242,18 @@ const OtherApprovalsScreen = ({ navigation }) => {
         const pcAdvPending = pcRes.success ? (pcRes.pendingCount || 0) : (res.pettyCashAdvancePendingCount || 0);
         const pcRetPending = pcRetRes.success ? (pcRetRes.pendingCount || 0) : (res.pettyCashReturnPendingCount || 0);
         const epoPending = epoRes.success ? (epoRes.pendingCount || 0) : (res.earlyPunchOutPendingCount || 0);
+        const brkPending = brkRes.success ? (brkRes.pendingCount || 0) : (res.breakPendingCount || 0);
         const deferPending = deferRes.success ? (deferRes.pendingCount || 0) : (res.enhancedDeferPendingCount || 0);
         const enhAppPending = enhAppRes.success ? (enhAppRes.pendingCount || 0) : (res.enhancementApprovalPendingCount || 0);
-        setPendingCount(res.claimPendingCount !== undefined ? claimPending + pcAdvPending + pcRetPending + epoPending + deferPending + enhAppPending : (res.pendingCount || 0));
+        setPendingCount(res.claimPendingCount !== undefined ? claimPending + pcAdvPending + pcRetPending + epoPending + brkPending + deferPending + enhAppPending : (res.pendingCount || 0));
       }
-    } else if (pcRes.success || pcRetRes.success || epoRes.success || deferRes.success || enhAppRes.success) {
+    } else if (pcRes.success || pcRetRes.success || epoRes.success || brkRes.success || deferRes.success || enhAppRes.success) {
       setIsAccessBlocked(false);
       setItems([]);
       setPcRequests(pcRes.success && Array.isArray(pcRes.data) ? pcRes.data : []);
       setPcReturnRequests(pcRetRes.success && Array.isArray(pcRetRes.data) ? pcRetRes.data : []);
       setEarlyPunchOutRequests(epoRes.success && Array.isArray(epoRes.data) ? epoRes.data : []);
+      setBreakRequests(brkRes.success && Array.isArray(brkRes.data) ? brkRes.data : []);
       setEnhancedDeferRequests(deferRes.success && Array.isArray(deferRes.data) ? deferRes.data : []);
       setEnhancementApprovals(enhAppRes.success && Array.isArray(enhAppRes.data) ? enhAppRes.data : []);
       if (pcRes.success && pcRes.walletSummary) setTlWalletSummary(pcRes.walletSummary);
@@ -248,6 +261,7 @@ const OtherApprovalsScreen = ({ navigation }) => {
         (pcRes.success ? (pcRes.pendingCount || 0) : 0) +
         (pcRetRes.success ? (pcRetRes.pendingCount || 0) : 0) +
         (epoRes.success ? (epoRes.pendingCount || 0) : 0) +
+        (brkRes.success ? (brkRes.pendingCount || 0) : 0) +
         (deferRes.success ? (deferRes.pendingCount || 0) : 0) +
         (enhAppRes.success ? (enhAppRes.pendingCount || 0) : 0)
       );
@@ -839,7 +853,9 @@ const OtherApprovalsScreen = ({ navigation }) => {
       closeEnhStepModal();
       const nextMsg = mode === "APPROVE"
         ? (res.nextStatus === "PENDING_VP_APPROVAL"
-          ? `Approved! Forwarded to ${reqItem.vpApproval?.approverName || "Departmental VP"} for 2nd approval.`
+          ? (res.stage === "VP"
+            ? "Your VP approval has been recorded! Awaiting remaining Departmental VP approval(s)."
+            : `Approved! Forwarded to ${reqItem.vpApproval?.approverName || "Departmental VP"} for 2nd approval.`)
           : "Approved! Forwarded to Accounts Admin for crediting.")
         : "Enhancement request rejected. The employee has been notified.";
       Alert.alert(mode === "APPROVE" ? "Approved" : "Rejected", nextMsg);
@@ -932,6 +948,37 @@ const OtherApprovalsScreen = ({ navigation }) => {
                 {r.rmApproval.remarks ? ` (${r.rmApproval.remarks})` : ""}
               </Text>
             )}
+
+            {!r.sameRmAndVp && Array.isArray(r.vpApproval?.approvers) && r.vpApproval.approvers.length > 0 && (() => {
+              const slots = r.vpApproval.approvers;
+              const approvedCnt = slots.filter((s) => String(s?.status || "").toUpperCase() === "APPROVED").length;
+              return (
+                <View style={{ marginTop: 6, padding: 7, borderRadius: 8, backgroundColor: "#eef2ff", borderWidth: 1, borderColor: "#c7d2fe", gap: 4 }}>
+                  <Text style={{ fontSize: 10, fontWeight: "800", color: "#3730a3" }}>
+                    {slots.length > 1
+                      ? `Cross-VP Co-Approval (${approvedCnt}/${slots.length} Approved)`
+                      : `Cross-VP Approval (${approvedCnt}/${slots.length} Approved)`}
+                  </Text>
+                  <View style={{ gap: 4 }}>
+                    {slots.map((slot, sIdx) => {
+                      const st = String(slot?.status || "PENDING").toUpperCase();
+                      const bg = st === "APPROVED" ? "#d1fae5" : st === "REJECTED" ? "#fee2e2" : "#fef3c7";
+                      const fg = st === "APPROVED" ? "#047857" : st === "REJECTED" ? "#b91c1c" : "#b45309";
+                      const icon = st === "APPROVED" ? "✓" : st === "REJECTED" ? "✕" : "⏳";
+                      const stLabel = st === "APPROVED" ? "Approved" : st === "REJECTED" ? "Rejected" : "Pending";
+                      return (
+                        <View key={`enh_vp_${r._id}_${sIdx}`} style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", backgroundColor: bg, paddingHorizontal: 8, paddingVertical: 4, borderRadius: 6 }}>
+                          <Text style={{ fontSize: 10.5, fontWeight: "800", color: "#0f172a", flex: 1 }} numberOfLines={1}>
+                            {icon} {slot?.approverName || "Dept. VP"}
+                          </Text>
+                          <Text style={{ fontSize: 9.5, fontWeight: "800", color: fg }}>{stLabel}</Text>
+                        </View>
+                      );
+                    })}
+                  </View>
+                </View>
+              );
+            })()}
 
             <View style={styles.pcDetailLinkRow}>
               <Text style={styles.pcDetailLinkText}>Tap for full details</Text>
@@ -1101,6 +1148,127 @@ const OtherApprovalsScreen = ({ navigation }) => {
               >
                 <CheckCircle2 size={15} color="#fff" />
                 <Text style={[styles.actionText, { color: "#fff" }]}>Approve Defer</Text>
+              </TouchableOpacity>
+            </View>
+          )}
+        </View>
+      </View>
+    );
+  };
+
+  // ── Reporting Manager Workplace Break Start actions ──
+  const openBreakModal = (mode, rec) => {
+    setBreakModal({ mode, rec });
+    setBreakRemark("");
+  };
+
+  const closeBreakModal = () => {
+    setBreakModal(null);
+    setBreakRemark("");
+  };
+
+  const handleSubmitBreakDecision = async () => {
+    if (!breakModal) return;
+    const { mode, rec } = breakModal;
+    const text = breakRemark.trim();
+    if (mode === "REJECT" && text.length < 3) {
+      Alert.alert("Reason Required", "Please enter a rejection reason (at least 3 characters).");
+      return;
+    }
+    setBreakBusy(true);
+    try {
+      const res = await expenseApi.decideBreakRequest(rec.attendanceId, rec.breakId, mode, text);
+      if (!res.success) {
+        Alert.alert("Failed", res.message || "Could not process break request.");
+        return;
+      }
+      closeBreakModal();
+      Alert.alert(
+        mode === "APPROVE" ? "Break Approved" : "Break Rejected",
+        mode === "APPROVE"
+          ? `${rec.user?.name || "Employee"}'s break has been approved and started.`
+          : `${rec.user?.name || "Employee"}'s break request was rejected.`
+      );
+      load(tab, false);
+    } finally {
+      setBreakBusy(false);
+    }
+  };
+
+  const renderBreakRequestCard = (item) => {
+    const br = item.breakItem || {};
+    const who = item.user?.name || "Employee";
+    const empCode = item.user?.employeeIdCode;
+    const empMeta = [item.user?.designation, item.user?.department].filter(Boolean).join(" • ");
+    const isPending = br.status === "PENDING";
+    const statusPill =
+      br.status === "APPROVED"
+        ? { label: "Approved • Active", color: "#059669", bg: "#d1fae5" }
+        : br.status === "COMPLETED"
+          ? { label: `Completed (${br.duration || 0}m)`, color: "#0284c7", bg: "#e0f2fe" }
+          : br.status === "REJECTED"
+            ? { label: "Rejected", color: "#dc2626", bg: "#fee2e2" }
+            : { label: "Pending", color: "#d97706", bg: "#fef3c7" };
+
+    return (
+      <View key={`brk_${item._id}`} style={styles.card}>
+        <View style={[styles.cardAccent, { backgroundColor: "#d97706" }]} />
+        <View style={styles.cardBody}>
+          <View style={styles.rowBetween}>
+            <View style={[styles.kindPill, { backgroundColor: "#fef3c7" }]}>
+              <Clock size={12} color="#b45309" />
+              <Text style={[styles.kindText, { color: "#b45309" }]}>Break Request</Text>
+            </View>
+            <View style={[styles.kindPill, { backgroundColor: statusPill.bg }]}>
+              <Text style={[styles.kindText, { color: statusPill.color }]}>{statusPill.label}</Text>
+            </View>
+          </View>
+
+          <View style={[styles.rowBetween, { marginTop: 10 }]}>
+            <View style={{ flex: 1 }}>
+              <Text style={styles.claimNo} numberOfLines={1}>{who}</Text>
+              <View style={styles.whoRow}>
+                <User size={12} color="#64748b" />
+                <Text style={styles.whoText} numberOfLines={1}>
+                  {empCode || "Employee"}{empMeta ? ` • ${empMeta}` : ""}
+                </Text>
+              </View>
+              <View style={[styles.whoRow, { marginTop: 2 }]}>
+                <Calendar size={11} color="#94a3b8" />
+                <Text style={[styles.dateText, { fontSize: 11, marginTop: 0 }]}>
+                  Date: {fmtDate(item.date)} • Requested: {fmtTime(br.requestedAt)}
+                </Text>
+              </View>
+            </View>
+          </View>
+
+          {br.reason ? (
+            <Text style={styles.reasonText}>
+              <Text style={{ fontWeight: "800" }}>Reason: </Text>{br.reason}
+            </Text>
+          ) : null}
+
+          {br.remarks ? (
+            <Text style={[styles.reasonText, { marginTop: 4, color: "#475569" }]}>
+              <Text style={{ fontWeight: "800" }}>Your Remark: </Text>{br.remarks}
+            </Text>
+          ) : null}
+
+          {isPending && (
+            <View style={styles.actionRow}>
+              <TouchableOpacity
+                style={[styles.actionBtn, styles.rejectBtn]}
+                onPress={() => openBreakModal("REJECT", item)}
+              >
+                <XCircle size={15} color="#dc2626" />
+                <Text style={[styles.actionText, { color: "#dc2626" }]}>Reject</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[styles.actionBtn, styles.approveBtn]}
+                onPress={() => openBreakModal("APPROVE", item)}
+              >
+                <CheckCircle2 size={15} color="#fff" />
+                <Text style={[styles.actionText, { color: "#fff" }]}>Approve Break</Text>
               </TouchableOpacity>
             </View>
           )}
@@ -1565,6 +1733,38 @@ const OtherApprovalsScreen = ({ navigation }) => {
                   <Text style={{ fontWeight: "700" }}>Remark: </Text>{ma.remarks}
                 </Text>
               ) : null}
+              {Array.isArray(ma.approvers) && ma.approvers.length > 0 && (() => {
+                const slots = ma.approvers;
+                const approvedCnt = slots.filter((s) => String(s?.status || "").toUpperCase() === "APPROVED").length;
+                return (
+                  <View style={{ marginTop: 5, paddingTop: 5, borderTopWidth: 1, borderTopColor: "#eef2f7", gap: 4 }}>
+                    <Text style={{ fontSize: 10, fontWeight: "800", color: "#4338ca" }}>
+                      {slots.length > 1
+                        ? `Cross-VP Co-Approvals (${approvedCnt}/${slots.length} Approved)`
+                        : `Cross-VP Approval (${approvedCnt}/${slots.length} Approved)`}
+                    </Text>
+                    <View style={{ gap: 4 }}>
+                      {slots.map((slot, sIdx) => {
+                        const st = String(slot?.status || "PENDING").toUpperCase();
+                        const sObj = typeof slot?.approver === "object" && slot.approver ? slot.approver : null;
+                        const sName = sObj?.name || slot?.approverName || "Dept. VP";
+                        const bg = st === "APPROVED" ? "#d1fae5" : st === "REJECTED" ? "#fee2e2" : "#fef3c7";
+                        const fg = st === "APPROVED" ? "#047857" : st === "REJECTED" ? "#b91c1c" : "#b45309";
+                        const icon = st === "APPROVED" ? "✓" : st === "REJECTED" ? "✕" : "⏳";
+                        const stLabel = st === "APPROVED" ? "Approved" : st === "REJECTED" ? "Rejected" : "Pending";
+                        return (
+                          <View key={`cl_vp_${c._id}_${sIdx}`} style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", backgroundColor: bg, paddingHorizontal: 8, paddingVertical: 4, borderRadius: 6 }}>
+                            <Text style={{ fontSize: 10.5, fontWeight: "800", color: "#0f172a", flex: 1 }} numberOfLines={1}>
+                              {icon} {sName}
+                            </Text>
+                            <Text style={{ fontSize: 9.5, fontWeight: "800", color: fg }}>{stLabel}</Text>
+                          </View>
+                        );
+                      })}
+                    </View>
+                  </View>
+                );
+              })()}
             </View>
 
             {/* 2nd Approval: CFO / Finance Head (if applicable) */}
@@ -1701,7 +1901,7 @@ const OtherApprovalsScreen = ({ navigation }) => {
             </View>
           ) : null}
 
-          {!error && items.length === 0 && pcRequests.length === 0 && pcReturnRequests.length === 0 && earlyPunchOutRequests.length === 0 && enhancedDeferRequests.length === 0 && enhancementApprovals.length === 0 ? (
+          {!error && items.length === 0 && pcRequests.length === 0 && pcReturnRequests.length === 0 && earlyPunchOutRequests.length === 0 && breakRequests.length === 0 && enhancedDeferRequests.length === 0 && enhancementApprovals.length === 0 ? (
             <View style={styles.empty}>
               <View style={styles.emptyIcon}>
                 <Inbox size={30} color="#6366f1" />
@@ -1719,6 +1919,7 @@ const OtherApprovalsScreen = ({ navigation }) => {
 
           {enhancementApprovals.map(renderEnhancementApprovalCard)}
           {enhancedDeferRequests.map(renderEnhancedDeferCard)}
+          {breakRequests.map(renderBreakRequestCard)}
           {earlyPunchOutRequests.map(renderEarlyPunchOutCard)}
           {pcRequests.map(renderPettyCashCard)}
           {pcReturnRequests.map(renderPettyCashReturnCard)}
@@ -2166,7 +2367,7 @@ const OtherApprovalsScreen = ({ navigation }) => {
             <Text style={styles.modalSub}>
               {deferModal?.req?.employee?.name || "Employee"} — {inr(deferModal?.req?.outstandingAmount)}
               {deferModal?.mode === "REJECT"
-                ? " • Rejecting requires returning the exact extra amount above Base Limit within the return window (daily penalty applies thereafter)."
+                ? " • Rejecting starts the return window for the enhanced petty cash amount (daily penalty applies thereafter)."
                 : " • Approving keeps the enhanced amount outstanding and notifies Accounts Admin."}
             </Text>
             <TextInput
@@ -2199,6 +2400,72 @@ const OtherApprovalsScreen = ({ navigation }) => {
                 ) : (
                   <Text style={[styles.actionText, { color: "#fff" }]}>
                     {deferModal?.mode === "REJECT" ? "Reject (2-Day Due)" : "Approve Defer"}
+                  </Text>
+                )}
+              </TouchableOpacity>
+            </View>
+          </View>
+        </KeyboardAvoidingView>
+      </Modal>
+
+      {/* Reporting Manager Break Start Approve / Reject Modal */}
+      <Modal visible={!!breakModal} transparent animationType="fade" onRequestClose={closeBreakModal}>
+        <KeyboardAvoidingView
+          style={styles.modalBackdrop}
+          behavior={Platform.OS === "ios" ? "padding" : undefined}
+        >
+          <View style={styles.modalCard}>
+            <View
+              style={[
+                styles.modalIcon,
+                { backgroundColor: breakModal?.mode === "REJECT" ? "#fee2e2" : "#d1fae5" },
+              ]}
+            >
+              {breakModal?.mode === "REJECT" ? (
+                <XCircle size={26} color="#dc2626" />
+              ) : (
+                <CheckCircle2 size={26} color="#059669" />
+              )}
+            </View>
+            <Text style={styles.modalTitle}>
+              {breakModal?.mode === "REJECT" ? "Reject Break Request" : "Approve Break Request"}
+            </Text>
+            <Text style={styles.modalSub}>
+              {breakModal?.rec?.user?.name || "Employee"} ({fmtDate(breakModal?.rec?.date)})
+              {breakModal?.mode === "REJECT"
+                ? " — Rejecting will stop and mark this break request as rejected."
+                : " — Break timer started at request time. Approving confirms this break."}
+            </Text>
+            <TextInput
+              style={styles.modalInput}
+              placeholder={
+                breakModal?.mode === "REJECT"
+                  ? "Reason for rejection (required)"
+                  : "Optional remark"
+              }
+              placeholderTextColor="#94a3b8"
+              value={breakRemark}
+              onChangeText={setBreakRemark}
+              multiline
+              maxLength={500}
+            />
+            <View style={styles.modalActions}>
+              <TouchableOpacity style={[styles.modalBtn, styles.modalCancel]} onPress={closeBreakModal} disabled={breakBusy}>
+                <Text style={[styles.actionText, { color: "#475569" }]}>Cancel</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[
+                  styles.modalBtn,
+                  { backgroundColor: breakModal?.mode === "REJECT" ? "#dc2626" : "#059669" },
+                ]}
+                onPress={handleSubmitBreakDecision}
+                disabled={breakBusy}
+              >
+                {breakBusy ? (
+                  <ActivityIndicator size="small" color="#fff" />
+                ) : (
+                  <Text style={[styles.actionText, { color: "#fff" }]}>
+                    {breakModal?.mode === "REJECT" ? "Reject Break" : "Approve & Start"}
                   </Text>
                 )}
               </TouchableOpacity>
@@ -2573,6 +2840,33 @@ const OtherApprovalsScreen = ({ navigation }) => {
                             {item.vpApproval.remarks ? (
                               <Text style={styles.pcDetailStepRemark}>Remark: {item.vpApproval.remarks}</Text>
                             ) : null}
+                            {Array.isArray(item.vpApproval.approvers) && item.vpApproval.approvers.length > 0 && (
+                              <View style={{ marginTop: 6, paddingTop: 6, borderTopWidth: 1, borderTopColor: "#e2e8f0", gap: 4 }}>
+                                <Text style={{ fontSize: 10.5, fontWeight: "800", color: "#4338ca" }}>
+                                  Cross-VP Approvals ({item.vpApproval.approvers.filter((s) => String(s?.status || "").toUpperCase() === "APPROVED").length}/{item.vpApproval.approvers.length})
+                                </Text>
+                                {item.vpApproval.approvers.map((slot, sIdx) => {
+                                  const st = String(slot?.status || "PENDING").toUpperCase();
+                                  const pill = stepPill(st);
+                                  return (
+                                    <View key={`det_vp_${sIdx}`} style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                                      <View style={{ flex: 1 }}>
+                                        <Text style={{ fontSize: 11, fontWeight: "700", color: "#0f172a" }}>
+                                          {slot?.approverName || "Dept. VP"}
+                                          {slot?.decidedAt ? ` • ${fmtDate(slot.decidedAt)}` : ""}
+                                        </Text>
+                                        {slot?.remarks ? (
+                                          <Text style={{ fontSize: 10, color: "#475569" }}>Remark: {slot.remarks}</Text>
+                                        ) : null}
+                                      </View>
+                                      <View style={[styles.kindPill, { backgroundColor: pill.bg }]}>
+                                        <Text style={[styles.kindText, { color: pill.fg }]}>{st}</Text>
+                                      </View>
+                                    </View>
+                                  );
+                                })}
+                              </View>
+                            )}
                           </View>
                         )}
                       </View>

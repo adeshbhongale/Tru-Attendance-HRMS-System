@@ -27,7 +27,7 @@ const LeaveTypeSchema = new mongoose.Schema({
   },
   limitType: {
     type: String,
-    enum: ['Monthly', 'Yearly'],
+    enum: ['Monthly', 'Quarterly', 'Half-Quarter', 'Yearly'],
     default: 'Yearly',
   },
   genderRestriction: {

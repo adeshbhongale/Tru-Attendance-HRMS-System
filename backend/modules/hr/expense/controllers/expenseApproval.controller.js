@@ -30,6 +30,7 @@ const POPULATE = [
   { path: 'submittedBy', select: 'name employeeIdCode department designation role roleCode' },
   { path: 'employeeClaims.employee.employeeId', select: 'name employeeIdCode department designation' },
   { path: 'managerApproval.approver', select: 'name employeeIdCode department designation role roleCode' },
+  { path: 'managerApproval.approvers.approver', select: 'name employeeIdCode department designation role roleCode' },
   { path: 'financeApproval.approver', select: 'name employeeIdCode department designation role roleCode' },
   { path: 'accountsApproval.approvedBy', select: 'name employeeIdCode department designation role roleCode' },
 ];
@@ -56,6 +57,7 @@ exports.listApprovers = async (req, res) => {
     const effectiveListKind = (kind === 'FULL_PAYMENT' || kind === 'OTHER_EXPENSE') ? 'OTHER_EXPENSE' : kind;
     const data = await approvers.listApprovers({ companyId, kind: effectiveListKind, excludeIds: excludeIdsList, search: str(req.query.search, 100) });
     let defaultApprover = null;
+    let defaultApprovers = [];
     let defaultApproverRole = '';
     const requestedAuthority = String(req.query.authority || '').toUpperCase().trim();
     const useDeptVp = requestedAuthority === 'DEPARTMENTAL_VP' || (!requestedAuthority && kind === 'FULL_PAYMENT');
@@ -69,9 +71,13 @@ exports.listApprovers = async (req, res) => {
       if (useDeptVp) {
         const vpRes = await approvers.resolveDepartmentalVpApprover(req.user, companyId, excludeIdsList, { amount });
         defaultApprover = vpRes?.approver || meta.approver || null;
+        defaultApprovers = Array.isArray(vpRes?.approvers) && vpRes.approvers.length
+          ? vpRes.approvers
+          : (defaultApprover ? [defaultApprover] : []);
         defaultApproverRole = vpRes?.approverRole || (defaultApprover ? 'DEPARTMENTAL_VP' : '');
       } else {
         defaultApprover = meta.approver || null;
+        defaultApprovers = defaultApprover ? [defaultApprover] : [];
         defaultApproverRole = defaultApprover ? 'REPORTING_MANAGER' : '';
       }
       if (defaultApprover) {
@@ -88,6 +94,7 @@ exports.listApprovers = async (req, res) => {
       success: true,
       data,
       defaultApprover,
+      defaultApprovers,
       defaultApproverRole,
       defaultApproverRoleLabel: approvers.getApproverRoleLabel(defaultApproverRole),
       approvalLimitRules: req._approvalLimitRules || [],
@@ -179,13 +186,21 @@ exports.myApprovals = async (req, res) => {
     const base = {};
     if (companyId && companyId !== 'ALL') base.companyId = companyId;
     const decided = String(req.query.status || 'PENDING').toUpperCase() === 'DECIDED';
-    // 1st approval (Reporting Manager) is pending until the claim moves to the CFO / Finance Head;
+    // 1st approval (Reporting Manager / Dept. VP / Cross-VP) is pending until all required 1st approvers approve;
     // 2nd approval (CFO / Finance Head) is pending while financeApproval.status is PENDING.
     const pendingFilter = {
       ...base,
       status: 'APPROVAL_PENDING',
       $or: [
-        { 'managerApproval.approver': uid, 'financeApproval.status': { $ne: 'PENDING' } },
+        {
+          'managerApproval.approver': uid,
+          'managerApproval.approvers.0': { $exists: false },
+          'financeApproval.status': { $ne: 'PENDING' },
+        },
+        {
+          'managerApproval.approvers': { $elemMatch: { approver: uid, status: 'PENDING' } },
+          'financeApproval.status': { $ne: 'PENDING' },
+        },
         { 'financeApproval.approver': uid, 'financeApproval.status': 'PENDING' },
       ],
     };
@@ -193,7 +208,14 @@ exports.myApprovals = async (req, res) => {
       ? {
         ...base,
         $or: [
-          { 'managerApproval.approver': uid, 'managerApproval.status': { $in: ['APPROVED', 'REJECTED'] } },
+          {
+            'managerApproval.approver': uid,
+            'managerApproval.approvers.0': { $exists: false },
+            'managerApproval.status': { $in: ['APPROVED', 'REJECTED'] },
+          },
+          {
+            'managerApproval.approvers': { $elemMatch: { approver: uid, status: { $in: ['APPROVED', 'REJECTED'] } } },
+          },
           { 'financeApproval.approver': uid, 'financeApproval.status': { $in: ['APPROVED', 'REJECTED'] } },
         ],
       }
@@ -222,7 +244,8 @@ exports.myApprovals = async (req, res) => {
       providerType: { $ne: 'TEAM_LEAD' },
       $or: [
         { status: 'PENDING_RM_APPROVAL', 'rmApproval.approver': uid },
-        { status: 'PENDING_VP_APPROVAL', 'vpApproval.approver': uid },
+        { status: 'PENDING_VP_APPROVAL', 'vpApproval.approver': uid, 'vpApproval.approvers.0': { $exists: false } },
+        { status: 'PENDING_VP_APPROVAL', 'vpApproval.approvers': { $elemMatch: { approver: uid, status: 'PENDING' } } },
       ],
     };
     const enhApprovalAny = {
@@ -231,9 +254,18 @@ exports.myApprovals = async (req, res) => {
       $or: [
         { 'rmApproval.approver': uid },
         { 'vpApproval.approver': uid },
+        { 'vpApproval.approvers.approver': uid },
       ],
     };
-    const [claims, pendingCount, isApprover, isFinanceHead, headRec, pettyCashAdvPendingCount, pettyCashRetPendingCount, earlyPunchOutPendingCount, enhancedDeferPendingCount, enhancementApprovalPendingCount, isAdvanceProvider, hasAnyPcReq, hasAnyPcRetReq, hasAnyEpoReq, hasAnyDeferReq, hasAnyEnhApproval] = await Promise.all([
+    const breakBase = {
+      ...(companyId && companyId !== 'ALL' ? { companyId } : {}),
+      breaks: { $elemMatch: { approver: uid, status: 'PENDING' } },
+    };
+    const breakAnyBase = {
+      ...(companyId && companyId !== 'ALL' ? { companyId } : {}),
+      breaks: { $elemMatch: { approver: uid, status: { $in: ['PENDING', 'APPROVED', 'REJECTED', 'COMPLETED'] } } },
+    };
+    const [claims, pendingCount, isApprover, isFinanceHead, headRec, pettyCashAdvPendingCount, pettyCashRetPendingCount, earlyPunchOutPendingCount, breakPendingCount, enhancedDeferPendingCount, enhancementApprovalPendingCount, isAdvanceProvider, hasAnyPcReq, hasAnyPcRetReq, hasAnyEpoReq, hasAnyBreakReq, hasAnyDeferReq, hasAnyEnhApproval] = await Promise.all([
       ExpenseClaim.find(filter)
         .populate(POPULATE)
         .sort(decided ? { 'financeApproval.decidedAt': -1, 'managerApproval.decidedAt': -1, updatedAt: -1 } : { submittedAt: 1, createdAt: 1 })
@@ -246,12 +278,14 @@ exports.myApprovals = async (req, res) => {
       PettyCashRequest.countDocuments({ ...pcBase, status: 'PENDING' }),
       PettyCashReturnRequest.countDocuments({ ...pcRetBase, status: 'PENDING' }),
       Attendance.countDocuments({ ...epoBase, 'earlyPunchOutRequest.status': 'PENDING' }),
+      Attendance.countDocuments(breakBase),
       EnhancedPettyCashDeferRequest.countDocuments({ ...deferBase, status: 'PENDING' }),
       PettyCashRequest.countDocuments(enhApprovalBase),
       PettyCashWallet.exists({ ...(companyId && companyId !== 'ALL' ? { companyId } : {}), employeeId: uid, isAdvanceProvider: true }),
       PettyCashRequest.exists(pcBase),
       PettyCashReturnRequest.exists(pcRetBase),
       Attendance.exists({ ...epoBase, 'earlyPunchOutRequest.status': { $in: ['PENDING', 'APPROVED', 'REJECTED'] } }),
+      Attendance.exists(breakAnyBase),
       EnhancedPettyCashDeferRequest.exists(deferBase),
       PettyCashRequest.exists(enhApprovalAny),
     ]);
@@ -274,7 +308,7 @@ exports.myApprovals = async (req, res) => {
         myApprovalStage: access.isFinanceApprover(c, uid) ? 'FINANCE' : 'MANAGER',
       };
     });
-    const totalPending = pendingCount + pettyCashPendingCount + earlyPunchOutPendingCount;
+    const totalPending = pendingCount + pettyCashPendingCount + earlyPunchOutPendingCount + breakPendingCount;
     res.json({
       success: true,
       data,
@@ -286,7 +320,8 @@ exports.myApprovals = async (req, res) => {
       enhancedDeferPendingCount,
       enhancementApprovalPendingCount,
       earlyPunchOutPendingCount,
-      isApprover: Boolean(isApprover || isFinanceHead || isAdvanceProvider || hasAnyPcReq || hasAnyPcRetReq || hasAnyEpoReq || hasAnyDeferReq || hasAnyEnhApproval || totalPending > 0),
+      breakPendingCount,
+      isApprover: Boolean(isApprover || isFinanceHead || isAdvanceProvider || hasAnyPcReq || hasAnyPcRetReq || hasAnyEpoReq || hasAnyBreakReq || hasAnyDeferReq || hasAnyEnhApproval || totalPending > 0),
     });
   } catch (err) {
     res.status(err.status || 500).json({ success: false, message: err.message });
@@ -360,6 +395,9 @@ exports.reportingManagerPending = async (req, res) => {
       for (const c of claims) {
         addU(c.submittedBy);
         addU(c.managerApproval?.approver);
+        if (Array.isArray(c.managerApproval?.approvers)) {
+          for (const slot of c.managerApproval.approvers) addU(slot?.approver);
+        }
         addU(c.financeApproval?.approver);
         addU(c.accountsApproval?.approvedBy);
         if (Array.isArray(c.employeeClaims)) {
@@ -392,6 +430,11 @@ exports.reportingManagerPending = async (req, res) => {
           if (cid && cMap.has(String(cid))) c.companyId = cMap.get(String(cid));
         }
         if (c.managerApproval?.approver) c.managerApproval.approver = pickU(c.managerApproval.approver);
+        if (Array.isArray(c.managerApproval?.approvers)) {
+          for (const slot of c.managerApproval.approvers) {
+            if (slot?.approver) slot.approver = pickU(slot.approver);
+          }
+        }
         if (c.financeApproval?.approver) c.financeApproval.approver = pickU(c.financeApproval.approver);
         if (c.accountsApproval?.approvedBy) c.accountsApproval.approvedBy = pickU(c.accountsApproval.approvedBy);
         if (Array.isArray(c.employeeClaims)) {
@@ -460,10 +503,16 @@ exports.approveClaim = async (req, res) => {
     const before = access.snapshot(claim);
     const isFull = !!claim.fullPayment?.requested;
     const financeStage = access.isFinanceStage(claim);
+    const maSlots = Array.isArray(claim.managerApproval?.approvers) ? claim.managerApproval.approvers : [];
+    const isMultiVp = !financeStage && maSlots.length > 1;
+    const uidStr = String(req.user._id);
+    const myPendingSlot = isMultiVp
+      ? maSlots.find((s) => String(s?.approver?._id || s?.approver || '') === uidStr && String(s?.status || 'PENDING').toUpperCase() === 'PENDING')
+      : null;
 
     // 1st approval of a Full Payment / Stock Purchase claim: forward to the company's
     // CFO / Finance Head for the 2nd approval (skipped when none is configured, or when
-    // the Finance Head is on the claim / is the approver who just approved it).
+    // the Finance Head is on the claim / is one of the 1st-stage approvers).
     let financeHead = null;
     const claimCompanyId = claim.companyId?._id || claim.companyId || claim.company?._id || claim.company || access.resolveCompanyId(req);
     if (!financeStage) {
@@ -471,10 +520,198 @@ exports.approveClaim = async (req, res) => {
       if (finance.needsFinanceApproval(claim, { financeHead: headRec })) {
         const head = headRec?.employee || await finance.getFinanceHead(claimCompanyId).catch(() => null);
         const headId = head ? String(head._id) : '';
-        const managerId = String(claim.managerApproval?.approver?._id || claim.managerApproval?.approver || '');
+        const allManagerIds = new Set([
+          String(claim.managerApproval?.approver?._id || claim.managerApproval?.approver || ''),
+          ...maSlots.map((s) => String(s?.approver?._id || s?.approver || '')),
+        ].filter(Boolean));
         const headOnClaim = headId && (access.isCreator(claim, headId) || access.isOnClaim(claim, headId));
-        if (headId && !headOnClaim && headId !== managerId && headId !== String(req.user._id)) financeHead = head;
+        if (headId && !headOnClaim && !allManagerIds.has(headId) && headId !== uidStr) financeHead = head;
       }
+    }
+
+    const firstRoleLabel = approvers.getApproverRoleLabel(claim.managerApproval?.approverRole);
+
+    // Multi-VP co-approval: ALL mapped VPs must approve before advancing to CFO / Accounts.
+    if (isMultiVp) {
+      let currentClaim = claim;
+      if (myPendingSlot) {
+        const slotUpdated = await ExpenseClaim.findOneAndUpdate(
+          {
+            _id: claim._id,
+            ...(claim.companyId ? { companyId: claim.companyId } : {}),
+            status: 'APPROVAL_PENDING',
+            'financeApproval.status': { $ne: 'PENDING' },
+            'managerApproval.approvers': { $elemMatch: { approver: req.user._id, status: 'PENDING' } },
+          },
+          {
+            $set: {
+              'managerApproval.approvers.$.status': 'APPROVED',
+              'managerApproval.approvers.$.decidedBy': req.user._id,
+              'managerApproval.approvers.$.decidedByName': name,
+              'managerApproval.approvers.$.decidedAt': now,
+              'managerApproval.approvers.$.remarks': remarks,
+            },
+            $push: {
+              approvalHistory: { user: req.user._id, role: req.user.role, action: 'approved', timestamp: now, remarks },
+              timeline: {
+                action: 'APPROVED',
+                description: `${kindLabel(claim.managerApproval, claim)} co-approved by ${name || 'approver'} (${firstRoleLabel})${remarks ? `: ${remarks}` : ''}.`,
+                user: req.user._id,
+                timestamp: now,
+              },
+            },
+          },
+          { new: true }
+        );
+        if (!slotUpdated) return fail(res, 409, 'This claim was already processed.');
+        currentClaim = slotUpdated;
+
+        const updatedSlots = Array.isArray(currentClaim.managerApproval?.approvers) ? currentClaim.managerApproval.approvers : [];
+        const remainingPending = updatedSlots.filter((s) => String(s?.status || 'PENDING').toUpperCase() !== 'APPROVED');
+        if (remainingPending.length > 0) {
+          const pendingNames = remainingPending.map((s) => s.approverName || 'Dept. VP').filter(Boolean).join(', ');
+          await access.audit({
+            req,
+            action: isFull ? 'FULL_PAYMENT_APPROVED' : 'OTHER_EXPENSE_APPROVED',
+            claim: currentClaim,
+            description: `${kindLabel(currentClaim.managerApproval, currentClaim)} co-approved on ${currentClaim.claimNumber} by ${name} (${updatedSlots.length - remainingPending.length}/${updatedSlots.length} VPs). Awaiting: ${pendingNames}.`,
+            before,
+            after: access.snapshot(currentClaim),
+            metadata: { remarks, approvedCount: updatedSlots.length - remainingPending.length, totalCount: updatedSlots.length },
+          });
+          return res.json({ success: true, data: withPermissions(req, currentClaim) });
+        }
+      } else if (!access.isCompanyAdmin(req.user)) {
+        return fail(res, 409, 'You have already approved this claim or are not assigned.');
+      }
+
+      // All mapped VPs have approved (or Company Admin override): finalize Step 1 atomically.
+      const finalizedSlots = (currentClaim.managerApproval?.approvers || []).map((s) => {
+        const plain = s.toObject ? s.toObject() : { ...s };
+        if (String(plain.status || 'PENDING').toUpperCase() !== 'APPROVED') {
+          return {
+            ...plain,
+            status: 'APPROVED',
+            decidedBy: req.user._id,
+            decidedByName: name,
+            decidedAt: now,
+            remarks,
+          };
+        }
+        return plain;
+      });
+      const allRemarks = finalizedSlots
+        .map((s) => (s.remarks ? `${s.approverName || 'VP'}: ${s.remarks}` : ''))
+        .filter(Boolean)
+        .join(' | ')
+        .slice(0, 500) || remarks;
+
+      const finalizeQuery = {
+        _id: claim._id,
+        ...(claim.companyId ? { companyId: claim.companyId } : {}),
+        status: 'APPROVAL_PENDING',
+        'managerApproval.status': 'PENDING',
+        'financeApproval.status': { $ne: 'PENDING' },
+      };
+
+      if (financeHead) {
+        const headName = financeHead.name || 'CFO / Finance Head';
+        const forwarded = await ExpenseClaim.findOneAndUpdate(
+          finalizeQuery,
+          {
+            $set: {
+              'managerApproval.status': 'APPROVED',
+              'managerApproval.decidedAt': now,
+              'managerApproval.remarks': allRemarks,
+              'managerApproval.approvers': finalizedSlots,
+              financeApproval: {
+                approver: financeHead._id,
+                approverName: financeHead.name || '',
+                status: 'PENDING',
+                requestedAt: now,
+                decidedAt: null,
+                remarks: '',
+              },
+            },
+            $push: {
+              ...(!myPendingSlot ? { approvalHistory: { user: req.user._id, role: req.user.role, action: 'approved', timestamp: now, remarks } } : {}),
+              timeline: {
+                action: 'APPROVED',
+                description: `All ${finalizedSlots.length} ${firstRoleLabel} approvals completed${!myPendingSlot ? ` (Admin override by ${name || 'Admin'})` : ''}. Awaiting 2nd approval from ${headName} (CFO / Finance Head).`,
+                user: req.user._id,
+                timestamp: now,
+              },
+            },
+          },
+          { new: true }
+        );
+        if (!forwarded) {
+          const latest = await ExpenseClaim.findById(claim._id);
+          return res.json({ success: true, data: withPermissions(req, latest || currentClaim) });
+        }
+        await access.audit({
+          req,
+          action: 'FINANCE_APPROVAL_REQUESTED',
+          claim: forwarded,
+          description: `All ${finalizedSlots.length} ${firstRoleLabel} approvals completed on ${forwarded.claimNumber}. 2nd approval requested from ${headName} (CFO / Finance Head).`,
+          before,
+          after: access.snapshot(forwarded),
+          metadata: { remarks, financeApprover: financeHead._id },
+        });
+        await require('../services/claimNotifications').notifyFinanceApprovalRequested(req, forwarded);
+        return res.json({ success: true, data: withPermissions(req, forwarded) });
+      }
+
+      const finalSet = {
+        status: 'SUBMITTED',
+        paymentStatus: 'PENDING',
+        'managerApproval.status': 'APPROVED',
+        'managerApproval.decidedAt': now,
+        'managerApproval.remarks': allRemarks,
+        'managerApproval.approvers': finalizedSlots,
+      };
+      if (isFull) {
+        const approvedAmount = round2(claim.grandRequested || 0);
+        Object.assign(finalSet, {
+          'fullPayment.status': 'APPROVED',
+          'fullPayment.approvedAmount': approvedAmount,
+          'fullPayment.decidedBy': req.user._id,
+          'fullPayment.decidedByName': name,
+          'fullPayment.decidedAt': now,
+          'fullPayment.decisionRemarks': allRemarks,
+          payableAmount: computePayable({ ...claim.toObject(), fullPayment: { requested: true, status: 'APPROVED', approvedAmount } }),
+        });
+      }
+      const finalized = await ExpenseClaim.findOneAndUpdate(
+        finalizeQuery,
+        {
+          $set: finalSet,
+          $push: {
+            ...(!myPendingSlot ? { approvalHistory: { user: req.user._id, role: req.user.role, action: 'approved', timestamp: now, remarks } } : {}),
+            timeline: {
+              action: 'APPROVED',
+              description: `All ${finalizedSlots.length} ${firstRoleLabel} approvals completed${!myPendingSlot ? ` (Admin override by ${name || 'Admin'})` : ''}. Sent to Accounts${isFull ? ` (payable ${formatINR(claim.grandRequested)})` : ''}.`,
+              user: req.user._id,
+              timestamp: now,
+            },
+          },
+        },
+        { new: true }
+      );
+      if (!finalized) {
+        const latest = await ExpenseClaim.findById(claim._id);
+        return res.json({ success: true, data: withPermissions(req, latest || currentClaim) });
+      }
+      await access.audit({
+        req,
+        action: isFull ? 'FULL_PAYMENT_APPROVED' : 'OTHER_EXPENSE_APPROVED',
+        claim: finalized,
+        description: `All ${finalizedSlots.length} ${firstRoleLabel} approvals completed on ${finalized.claimNumber}. Sent to Accounts.`,
+        before,
+        after: access.snapshot(finalized),
+        metadata: { remarks },
+      });
+      return res.json({ success: true, data: withPermissions(req, finalized) });
     }
 
     if (financeHead) {
@@ -486,7 +723,6 @@ exports.approveClaim = async (req, res) => {
       };
       if (!access.isCompanyAdmin(req.user)) fwdQuery['managerApproval.approver'] = req.user._id;
       const headName = financeHead.name || 'CFO / Finance Head';
-      const firstRoleLabel = approvers.getApproverRoleLabel(claim.managerApproval?.approverRole);
       const forwarded = await ExpenseClaim.findOneAndUpdate(
         fwdQuery,
         {
@@ -569,7 +805,6 @@ exports.approveClaim = async (req, res) => {
     if (!access.isCompanyAdmin(req.user)) {
       query[financeStage ? 'financeApproval.approver' : 'managerApproval.approver'] = req.user._id;
     }
-    const firstRoleLabel = approvers.getApproverRoleLabel(claim.managerApproval?.approverRole);
     const stageSuffix = financeStage ? ' (2nd approval - CFO / Finance Head)' : ` (${firstRoleLabel})`;
     const updated = await ExpenseClaim.findOneAndUpdate(
       query,
@@ -626,6 +861,12 @@ exports.rejectApproval = async (req, res) => {
     const name = req.user.name || '';
     const before = access.snapshot(claim);
     const financeStage = access.isFinanceStage(claim);
+    const maSlots = Array.isArray(claim.managerApproval?.approvers) ? claim.managerApproval.approvers : [];
+    const isMultiVp = !financeStage && maSlots.length > 1;
+    const uidStr = String(req.user._id);
+    const myPendingSlot = isMultiVp
+      ? maSlots.find((s) => String(s?.approver?._id || s?.approver || '') === uidStr && String(s?.status || 'PENDING').toUpperCase() === 'PENDING')
+      : null;
 
     const set = {
       status: 'REJECTED',
@@ -646,6 +887,15 @@ exports.rejectApproval = async (req, res) => {
         'managerApproval.decidedAt': now,
         'managerApproval.remarks': reason,
       });
+      if (isMultiVp && myPendingSlot) {
+        Object.assign(set, {
+          'managerApproval.approvers.$.status': 'REJECTED',
+          'managerApproval.approvers.$.decidedBy': req.user._id,
+          'managerApproval.approvers.$.decidedByName': name,
+          'managerApproval.approvers.$.decidedAt': now,
+          'managerApproval.approvers.$.remarks': reason,
+        });
+      }
     }
     if (claim.fullPayment?.requested) {
       Object.assign(set, {
@@ -663,8 +913,16 @@ exports.rejectApproval = async (req, res) => {
       status: 'APPROVAL_PENDING',
     };
     query['financeApproval.status'] = financeStage ? 'PENDING' : { $ne: 'PENDING' };
-    if (!access.isCompanyAdmin(req.user)) {
-      query[financeStage ? 'financeApproval.approver' : 'managerApproval.approver'] = req.user._id;
+    if (isMultiVp && myPendingSlot) {
+      query['managerApproval.approvers'] = { $elemMatch: { approver: req.user._id, status: 'PENDING' } };
+    } else if (!access.isCompanyAdmin(req.user)) {
+      if (financeStage) {
+        query['financeApproval.approver'] = req.user._id;
+      } else if (isMultiVp) {
+        query['managerApproval.approvers'] = { $elemMatch: { approver: req.user._id, status: 'PENDING' } };
+      } else {
+        query['managerApproval.approver'] = req.user._id;
+      }
     }
     const firstRoleLabel = approvers.getApproverRoleLabel(claim.managerApproval?.approverRole);
     const rejectSuffix = financeStage ? ' (2nd approval - CFO / Finance Head)' : ` (${firstRoleLabel})`;

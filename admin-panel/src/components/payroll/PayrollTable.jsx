@@ -99,11 +99,10 @@ const UanCell = ({ row, savedUan, disabled = false, disabledTitle = '', onPrevie
         }}
         onChange={handleChange}
         onKeyDown={handleKeyDown}
-        className={`w-full px-2 py-1.5 text-xs font-semibold placeholder:text-slate-400 rounded-lg outline-none transition-all tabular-nums border ${
-          isInvalid
+        className={`w-full px-2 py-1.5 text-xs font-semibold placeholder:text-slate-400 rounded-lg outline-none transition-all tabular-nums border ${isInvalid
             ? 'text-rose-700 bg-rose-50/60 border-rose-400 focus:border-rose-500 focus:ring-2 focus:ring-rose-400/20'
             : 'text-slate-800 bg-slate-50/80 hover:bg-white focus:bg-white border-slate-200 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20'
-        }`}
+          }`}
       />
       {isInvalid && (
         <span className="text-[9.5px] font-bold text-rose-600 leading-tight px-0.5">
@@ -194,11 +193,10 @@ const BasicPayCell = ({ row, savedBasicPay, onPreview, onCommit }) => {
       }}
       onChange={handleChange}
       onKeyDown={handleKeyDown}
-      className={`w-full px-2.5 py-1.5 text-xs font-semibold text-right rounded-lg outline-none transition-all tabular-nums border ${
-        isMissingBasic && !focused
+      className={`w-full px-2.5 py-1.5 text-xs font-semibold text-right rounded-lg outline-none transition-all tabular-nums border ${isMissingBasic && !focused
           ? 'text-rose-700 placeholder:text-rose-400 bg-white border-rose-300 hover:border-rose-400 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20'
           : 'text-slate-800 placeholder:text-slate-400 bg-slate-50/80 hover:bg-white focus:bg-white border-slate-200 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20'
-      }`}
+        }`}
     />
   );
 };
@@ -335,11 +333,10 @@ const LeavesCell = ({ row, payrollSettings, savedLeaves, savedOverridden, onPrev
           }}
           onChange={handleChange}
           onKeyDown={handleKeyDown}
-          className={`w-full px-2 py-1.5 text-xs font-semibold text-center rounded-lg outline-none transition-all tabular-nums border ${
-            row.leavesOverridden
+          className={`w-full px-2 py-1.5 text-xs font-semibold text-center rounded-lg outline-none transition-all tabular-nums border ${row.leavesOverridden
               ? 'bg-amber-50 border-amber-400 text-amber-950 focus:border-amber-500 focus:ring-2 focus:ring-amber-400/30'
               : 'bg-slate-50/80 hover:bg-white focus:bg-white border-slate-200 text-slate-800 placeholder:text-slate-400 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20'
-          }`}
+            }`}
         />
         {row.leavesOverridden && (
           <button
@@ -497,11 +494,10 @@ const LateMarksCell = ({
           }}
           onChange={handleChange}
           onKeyDown={handleKeyDown}
-          className={`w-full px-2 py-1.5 text-xs font-semibold text-right rounded-lg outline-none transition-all tabular-nums border ${
-            row.lateDeductionOverridden
+          className={`w-full px-2 py-1.5 text-xs font-semibold text-right rounded-lg outline-none transition-all tabular-nums border ${row.lateDeductionOverridden
               ? 'bg-amber-50 border-amber-400 text-amber-950 focus:border-amber-500 focus:ring-2 focus:ring-amber-400/30'
               : 'bg-slate-50/80 hover:bg-white focus:bg-white border-slate-200 text-slate-800 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20'
-          }`}
+            }`}
         />
       </div>
 
@@ -740,11 +736,10 @@ const OverridableAmountCell = ({
         }}
         onChange={handleChange}
         onKeyDown={handleKeyDown}
-        className={`w-full px-2 py-1.5 text-xs font-semibold text-right rounded-lg outline-none transition-all tabular-nums border ${
-          overridden
+        className={`w-full px-2 py-1.5 text-xs font-semibold text-right rounded-lg outline-none transition-all tabular-nums border ${overridden
             ? 'bg-amber-50 border-amber-400 text-amber-950 focus:border-amber-500 focus:ring-2 focus:ring-amber-400/30'
             : 'bg-slate-50/80 hover:bg-white focus:bg-white border-slate-200 text-slate-800 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20'
-        }`}
+          }`}
       />
       {overridden && (
         <button
@@ -793,16 +788,15 @@ const PayrollTable = ({
                   col.align === 'right'
                     ? 'text-right'
                     : col.align === 'center'
-                    ? 'text-center'
-                    : 'text-left';
+                      ? 'text-center'
+                      : 'text-left';
                 return (
                   <th
                     key={col.key}
                     rowSpan={2}
                     style={isSticky ? { left: `${col.stickyLeft}px` } : undefined}
-                    className={`px-2 py-2.5 font-bold uppercase tracking-wide text-xs leading-tight border-b border-r border-slate-200 bg-slate-100 ${col.widthClass} ${alignCls} ${
-                      isSticky ? 'sticky z-40' : ''
-                    } ${col.lastSticky ? 'shadow-[4px_0_8px_-2px_rgba(15,23,42,0.12)]' : ''}`}
+                    className={`px-2 py-2.5 font-bold tracking-wide text-xs leading-tight border-b border-r border-slate-200 bg-slate-100 ${col.widthClass} ${alignCls} ${isSticky ? 'sticky z-40' : ''
+                      } ${col.lastSticky ? 'shadow-[4px_0_8px_-2px_rgba(15,23,42,0.12)]' : ''}`}
                   >
                     <div className="flex flex-col gap-0.5">
                       <span>{col.label}</span>
@@ -818,21 +812,21 @@ const PayrollTable = ({
 
               <th
                 colSpan={4}
-                className="px-2 py-2 font-bold uppercase tracking-wide text-xs text-center border-b border-r border-slate-200 bg-rose-50/70 text-rose-900"
+                className="px-2 py-2 font-bold tracking-wide text-xs text-center border-b border-r border-slate-200 bg-rose-50/70 text-rose-900"
               >
                 Deduction
               </th>
 
               <th
                 rowSpan={2}
-                className={`px-2 py-2.5 font-bold uppercase tracking-wide text-xs text-right border-b border-r border-slate-200 bg-emerald-50/70 text-emerald-950 ${netPayCol.widthClass}`}
+                className={`px-2 py-2.5 font-bold tracking-wide text-xs text-right border-b border-r border-slate-200 bg-emerald-50/70 text-emerald-950 ${netPayCol.widthClass}`}
               >
                 {netPayCol.label}
               </th>
 
               <th
                 colSpan={4}
-                className="px-2 py-2 font-bold uppercase tracking-wide text-xs text-center border-b border-r border-slate-200 bg-sky-50/80 text-sky-900"
+                className="px-2 py-2 font-bold tracking-wide text-xs text-center border-b border-r border-slate-200 bg-sky-50/80 text-sky-900"
               >
                 Statutory
               </th>
@@ -841,13 +835,12 @@ const PayrollTable = ({
                 <th
                   key={col.key}
                   rowSpan={2}
-                  className={`px-2 py-2.5 font-bold uppercase tracking-wide text-xs text-right border-b border-r border-slate-200 ${
-                    col.key === 'bankPay'
+                  className={`px-2 py-2.5 font-bold tracking-wide text-xs text-right border-b border-r border-slate-200 ${col.key === 'bankPay'
                       ? 'bg-emerald-100/70 text-emerald-950'
                       : col.key === 'finalPay'
-                      ? 'bg-indigo-50/70 text-indigo-950'
-                      : 'bg-slate-100 text-slate-700'
-                  } ${col.widthClass}`}
+                        ? 'bg-indigo-50/70 text-indigo-950'
+                        : 'bg-slate-100 text-slate-700'
+                    } ${col.widthClass}`}
                 >
                   <div className="flex flex-col items-end gap-0.5">
                     <span>{col.label}</span>
@@ -862,14 +855,13 @@ const PayrollTable = ({
 
               <th
                 rowSpan={2}
-                className={`px-2 py-2.5 font-bold uppercase tracking-wide text-xs text-center border-b border-slate-200 bg-slate-100 text-slate-700 ${verifiedCol.widthClass}`}
+                className={`px-2 py-2.5 font-bold tracking-wide text-xs text-center border-b border-slate-200 bg-slate-100 text-slate-700 ${verifiedCol.widthClass}`}
               >
                 <div className="flex flex-col items-center gap-0.5">
                   <span>{verifiedCol.label}</span>
                   <span
-                    className={`text-[10px] font-bold normal-case tracking-normal ${
-                      allDisplayedVerified ? 'text-emerald-600' : 'text-amber-600'
-                    }`}
+                    className={`text-[10px] font-bold normal-case tracking-normal ${allDisplayedVerified ? 'text-emerald-600' : 'text-amber-600'
+                      }`}
                   >
                     {verifiedCount}/{rows.length}
                   </span>
@@ -882,7 +874,7 @@ const PayrollTable = ({
               {deductionCols.map((col) => (
                 <th
                   key={col.key}
-                  className={`px-2 py-2 font-bold uppercase tracking-wide text-[11px] text-right border-b border-r border-slate-200 bg-rose-50/50 text-rose-900 ${col.widthClass}`}
+                  className={`px-2 py-2 font-bold tracking-wide text-[11px] text-right border-b border-r border-slate-200 bg-rose-50/50 text-rose-900 ${col.widthClass}`}
                 >
                   <div className="flex flex-col items-end gap-0.5">
                     <span>{col.label}</span>
@@ -897,7 +889,7 @@ const PayrollTable = ({
               {statutoryCols.map((col) => (
                 <th
                   key={col.key}
-                  className={`px-2 py-2 font-bold uppercase tracking-wide text-[11px] text-right border-b border-r border-slate-200 bg-sky-50/50 text-sky-900 ${col.widthClass}`}
+                  className={`px-2 py-2 font-bold tracking-wide text-[11px] text-right border-b border-r border-slate-200 bg-sky-50/50 text-sky-900 ${col.widthClass}`}
                 >
                   <div className="flex flex-col items-end gap-0.5">
                     <span>{col.label}</span>
@@ -925,20 +917,20 @@ const PayrollTable = ({
               const rowBg = isVerified
                 ? 'bg-emerald-100'
                 : isMissingBasic
-                ? 'bg-rose-50'
-                : idx % 2 === 0
-                ? 'bg-white'
-                : 'bg-slate-50';
+                  ? 'bg-rose-50'
+                  : idx % 2 === 0
+                    ? 'bg-white'
+                    : 'bg-slate-50';
               const rowHoverBg = isVerified
                 ? 'hover:bg-emerald-200/70'
                 : isMissingBasic
-                ? 'hover:bg-rose-100/70'
-                : 'hover:bg-indigo-50/40';
+                  ? 'hover:bg-rose-100/70'
+                  : 'hover:bg-indigo-50/40';
               const stickyHoverBg = isVerified
                 ? 'group-hover:bg-emerald-200'
                 : isMissingBasic
-                ? 'group-hover:bg-rose-100'
-                : 'group-hover:bg-indigo-50';
+                  ? 'group-hover:bg-rose-100'
+                  : 'group-hover:bg-indigo-50';
 
               return (
                 <tr
@@ -986,13 +978,12 @@ const PayrollTable = ({
                         {row.name || '-'}
                       </div>
                       <span
-                        className={`self-start px-1.5 py-0.25 rounded text-[9px] font-bold leading-tight border ${
-                          isPermanent
+                        className={`self-start px-1.5 py-0.25 rounded text-[9px] font-bold leading-tight border ${isPermanent
                             ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
                             : empStatus === 'Probation'
-                            ? 'bg-amber-50 text-amber-800 border-amber-200'
-                            : 'bg-sky-50 text-sky-700 border-sky-200'
-                        }`}
+                              ? 'bg-amber-50 text-amber-800 border-amber-200'
+                              : 'bg-sky-50 text-sky-700 border-sky-200'
+                          }`}
                       >
                         {empStatus}
                       </span>
@@ -1048,8 +1039,22 @@ const PayrollTable = ({
                   </td>
 
                   {/* 10. Sunday */}
-                  <td className="px-1.5 py-2 text-center text-slate-700 font-medium border-r border-slate-100 tabular-nums">
-                    {row.sunday}
+                  <td
+                    className="px-1.5 py-2 text-center text-slate-700 font-medium border-r border-slate-100 tabular-nums"
+                    title={
+                      row.sundayPayDays > 0
+                        ? `Sunday worked pay: +${row.sundayPayDays} day(s) (+₹${formatRupees(row.sundayWorkPay || 0)})`
+                        : undefined
+                    }
+                  >
+                    <div className="flex flex-col items-center gap-0.5">
+                      <span>{row.sunday}</span>
+                      {row.sundayPayDays > 0 && (
+                        <span className="px-1 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200/80 text-[9px] font-bold leading-tight whitespace-nowrap">
+                          +{row.sundayPayDays}d
+                        </span>
+                      )}
+                    </div>
                   </td>
 
                   {/* 11. Working Days */}
@@ -1156,20 +1161,24 @@ const PayrollTable = ({
                     className="px-3 py-2 text-center text-slate-700 font-medium border-r border-slate-100 tabular-nums"
                     title={(() => {
                       const flatDays = row.lateCounts?.flatDays ?? 0;
+                      const freeAllowed = lateSettings?.allowedLateMarks ?? 2;
+                      const chargeable = Math.max(0, flatDays - freeAllowed);
                       const flatAmt = lateSettings?.lateFlatAmount ?? 300;
                       return flatDays > 0
-                        ? `${flatDays} Late (Attendance status) × ₹${flatAmt}`
+                        ? `${flatDays} Late − ${freeAllowed} Free = ${chargeable} × ₹${flatAmt}`
                         : '0 Late (from Attendance status)';
                     })()}
                   >
                     {(() => {
                       const flatDays = row.lateCounts?.flatDays ?? 0;
+                      const freeAllowed = lateSettings?.allowedLateMarks ?? 2;
+                      const chargeable = Math.max(0, flatDays - freeAllowed);
                       return (
                         <div className="flex flex-col items-center gap-0.5">
                           <span>{flatDays}</span>
                           {flatDays > 0 && (
                             <span className="px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200/80 text-[9.5px] font-bold leading-tight whitespace-nowrap">
-                              {flatDays} Late
+                              {chargeable} Charged
                             </span>
                           )}
                         </div>
@@ -1221,28 +1230,37 @@ const PayrollTable = ({
 
                   {/* 19. Deduction: Other (Editable) */}
                   <td className="px-1.5 py-1.5 border-r border-slate-100">
-                    <EditableAmountCell
-                      key={`oth-${id}-${revCount}`}
-                      value={row.otherDeduction ?? 0}
-                      savedValue={saved.otherDeduction ?? 0}
-                      field="otherDeduction"
-                      ariaLabel={`Other Deduction for ${row.name}`}
-                      onPreview={(patch) => onPreviewChange(id, patch)}
-                      onCommit={(patch) => onCommitPatch(id, patch)}
-                    />
+                    <div className="flex flex-col items-end gap-0.5">
+                      <EditableAmountCell
+                        key={`oth-${id}-${revCount}`}
+                        value={row.otherDeduction ?? 0}
+                        savedValue={saved.otherDeduction ?? 0}
+                        field="otherDeduction"
+                        ariaLabel={`Other Deduction for ${row.name}`}
+                        onPreview={(patch) => onPreviewChange(id, patch)}
+                        onCommit={(patch) => onCommitPatch(id, patch)}
+                      />
+                      {(row.breakDeduction ?? 0) > 0 && (
+                        <span
+                          title={`Monthly break exceeded 2 hrs by ${row.breakExcessMinutes || 0} min`}
+                          className="px-1.5 py-0.5 rounded bg-rose-50 text-rose-700 border border-rose-200/80 text-[9px] font-bold leading-tight whitespace-nowrap"
+                        >
+                          Break −₹{formatRupees(row.breakDeduction)}
+                        </span>
+                      )}
+                    </div>
                   </td>
 
                   {/* 19. Net Pay */}
                   <td
-                    className={`px-2 py-2 text-right font-extrabold border-r border-slate-100 tabular-nums ${
-                      row.netPay < 0
+                    className={`px-2 py-2 text-right font-extrabold border-r border-slate-100 tabular-nums ${row.netPay < 0
                         ? isVerified
                           ? 'text-rose-700'
                           : 'text-rose-600 bg-rose-50/50'
                         : isVerified
-                        ? 'text-emerald-800'
-                        : 'text-emerald-700 bg-emerald-50/20'
-                    }`}
+                          ? 'text-emerald-800'
+                          : 'text-emerald-700 bg-emerald-50/20'
+                      }`}
                   >
                     {formatRupees(row.netPay)}
                   </td>
@@ -1317,15 +1335,14 @@ const PayrollTable = ({
 
                   {/* 24. Final Pay (Net Pay - Statutory Total) */}
                   <td
-                    className={`px-2 py-2 text-right font-bold border-r border-slate-100 tabular-nums ${
-                      (row.finalPay ?? 0) < 0
+                    className={`px-2 py-2 text-right font-bold border-r border-slate-100 tabular-nums ${(row.finalPay ?? 0) < 0
                         ? isVerified
                           ? 'text-rose-700'
                           : 'text-rose-600 bg-rose-50/50'
                         : isVerified
-                        ? 'text-indigo-900'
-                        : 'text-indigo-800 bg-indigo-50/20'
-                    }`}
+                          ? 'text-indigo-900'
+                          : 'text-indigo-800 bg-indigo-50/20'
+                      }`}
                   >
                     {formatRupees(row.finalPay ?? 0)}
                   </td>
@@ -1377,15 +1394,14 @@ const PayrollTable = ({
 
                   {/* 28. Bank Pay (Final Pay - Retention - Advance - Loan) */}
                   <td
-                    className={`px-2 py-2 text-right font-extrabold border-r border-slate-100 tabular-nums ${
-                      (row.bankPay ?? 0) < 0
+                    className={`px-2 py-2 text-right font-extrabold border-r border-slate-100 tabular-nums ${(row.bankPay ?? 0) < 0
                         ? isVerified
                           ? 'text-rose-700'
                           : 'text-rose-600 bg-rose-50/50'
                         : isVerified
-                        ? 'text-emerald-900'
-                        : 'text-emerald-800 bg-emerald-50/30'
-                    }`}
+                          ? 'text-emerald-900'
+                          : 'text-emerald-800 bg-emerald-50/30'
+                      }`}
                   >
                     {formatRupees(row.bankPay ?? 0)}
                   </td>
@@ -1401,11 +1417,10 @@ const PayrollTable = ({
                           onPreviewChange(id, { verified: nextVerified });
                           onCommitPatch(id, { verified: nextVerified });
                         }}
-                        className={`w-full px-2 py-1.5 text-[11px] font-bold rounded-lg border outline-none cursor-pointer transition-all ${
-                          row.verified
+                        className={`w-full px-2 py-1.5 text-[11px] font-bold rounded-lg border outline-none cursor-pointer transition-all ${row.verified
                             ? 'bg-emerald-50 text-emerald-800 border-emerald-300 focus:border-emerald-500 focus:ring-2 focus:ring-emerald-400/30'
                             : 'bg-amber-50 text-amber-800 border-amber-300 focus:border-amber-500 focus:ring-2 focus:ring-amber-400/30'
-                        }`}
+                          }`}
                       >
                         <option value="needs_review">• Needs review</option>
                         <option value="verified">✓ Verified</option>
@@ -1469,9 +1484,8 @@ const PayrollTable = ({
               </td>
               {/* 19. Net Pay Sum */}
               <td
-                className={`px-2 py-2.5 text-right border-r border-slate-200 tabular-nums ${
-                  totals.netPay < 0 ? 'text-rose-600' : 'text-emerald-800'
-                }`}
+                className={`px-2 py-2.5 text-right border-r border-slate-200 tabular-nums ${totals.netPay < 0 ? 'text-rose-600' : 'text-emerald-800'
+                  }`}
               >
                 ₹{formatRupees(totals.netPay)}
               </td>
@@ -1493,9 +1507,8 @@ const PayrollTable = ({
               </td>
               {/* 24. Final Pay Sum */}
               <td
-                className={`px-2 py-2.5 text-right border-r border-slate-200 tabular-nums ${
-                  totals.finalPay < 0 ? 'text-rose-600' : 'text-indigo-900'
-                }`}
+                className={`px-2 py-2.5 text-right border-r border-slate-200 tabular-nums ${totals.finalPay < 0 ? 'text-rose-600' : 'text-indigo-900'
+                  }`}
               >
                 ₹{formatRupees(totals.finalPay)}
               </td>
@@ -1513,17 +1526,15 @@ const PayrollTable = ({
               </td>
               {/* 28. Bank Pay Sum */}
               <td
-                className={`px-2 py-2.5 text-right border-r border-slate-200 tabular-nums ${
-                  totals.bankPay < 0 ? 'text-rose-600' : 'text-emerald-900'
-                }`}
+                className={`px-2 py-2.5 text-right border-r border-slate-200 tabular-nums ${totals.bankPay < 0 ? 'text-rose-600' : 'text-emerald-900'
+                  }`}
               >
                 ₹{formatRupees(totals.bankPay)}
               </td>
               {/* 29. Verified Progress */}
               <td
-                className={`px-2 py-2.5 text-center text-xs font-bold tabular-nums ${
-                  allDisplayedVerified ? 'text-emerald-700' : 'text-amber-700'
-                }`}
+                className={`px-2 py-2.5 text-center text-xs font-bold tabular-nums ${allDisplayedVerified ? 'text-emerald-700' : 'text-amber-700'
+                  }`}
               >
                 {verifiedCount}/{rows.length}
               </td>

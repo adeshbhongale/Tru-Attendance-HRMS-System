@@ -59,20 +59,32 @@ async function notifyApprovalRequested(req, claim) {
     if (!claim || claim.status !== 'APPROVAL_PENDING') return;
     const ma = claim.managerApproval || {};
     if (ma.status !== 'PENDING') return;
-    const recipient = idOf(ma.approver);
-    if (!recipient || String(recipient) === String(req.user?._id)) return;
+    const recipientSet = new Set();
+    if (Array.isArray(ma.approvers) && ma.approvers.length > 0) {
+      ma.approvers.forEach((s) => {
+        if (String(s?.status || 'PENDING').toUpperCase() === 'PENDING') {
+          const rid = idOf(s.approver);
+          if (rid && String(rid) !== String(req.user?._id)) recipientSet.add(String(rid));
+        }
+      });
+    } else {
+      const r0 = idOf(ma.approver);
+      if (r0 && String(r0) !== String(req.user?._id)) recipientSet.add(String(r0));
+    }
+    const recipients = Array.from(recipientSet);
+    if (recipients.length === 0) return;
     const kind = claimKindLabel(claim);
     const amount = formatINR(claim.grandRequested || 0);
     const isFull = kind === 'Full Payment';
-    await send({
+    await Promise.all(recipients.map((recipient) => send({
       recipient,
       title: 'Expense Claim Approval Request 📋',
       description: `${employeeName(claim, req.user?.name)} submitted a ${kind} claim ${claim.claimNumber || ''} of ${amount}${isFull ? ` (policy allows ${formatINR(claim.grandAllowed || 0)})` : ''}. Please review and approve.`,
-      templateDescription: 'Sent automatically to the Reporting Manager when a Full Payment / Stock Purchase / Other expense claim is submitted for approval.',
+      templateDescription: 'Sent automatically to the Reporting Manager / Departmental VP when a Full Payment / Stock Purchase / Other expense claim is submitted for approval.',
       claim,
       stage: 'MANAGER',
       io: req.app?.get?.('io') || null,
-    });
+    })));
   } catch (err) {
     console.error('[Expense Claim Notification] approval request failed:', err.message);
   }
@@ -784,10 +796,23 @@ async function notifyCompanyEnhancementRmRequested({ companyId, requestDoc, empl
 /** Step 1 RM approved -> notify 2nd approver (Departmental VP) in Other Approvals. */
 async function notifyCompanyEnhancementVpRequested({ companyId, requestDoc, employeeName: empName, rmName, io }) {
   try {
-    const recipient = idOf(requestDoc?.vpApproval?.approver);
-    if (!recipient) return;
+    const vpStep = requestDoc?.vpApproval || {};
+    const recipientSet = new Set();
+    if (Array.isArray(vpStep.approvers) && vpStep.approvers.length > 0) {
+      vpStep.approvers.forEach((s) => {
+        if (String(s?.status || 'PENDING').toUpperCase() === 'PENDING') {
+          const rid = idOf(s.approver);
+          if (rid) recipientSet.add(String(rid));
+        }
+      });
+    } else {
+      const r0 = idOf(vpStep.approver);
+      if (r0) recipientSet.add(String(r0));
+    }
+    const recipients = Array.from(recipientSet);
+    if (recipients.length === 0) return;
     const amt = formatINR((Number(requestDoc.requestedAmountPaise) || 0) / 100);
-    await sendPettyCashNotice({
+    await Promise.all(recipients.map((recipient) => sendPettyCashNotice({
       recipient,
       companyId,
       title: 'Petty Cash Enhancement Dept. VP Approval 💰',
@@ -799,7 +824,7 @@ async function notifyCompanyEnhancementVpRequested({ companyId, requestDoc, empl
         notifyKind: 'PETTY_CASH_ENHANCEMENT_VP_REQUEST',
       },
       io,
-    });
+    })));
   } catch (err) {
     console.error('[PettyCash Notification] VP enhancement request notify failed:', err.message);
   }

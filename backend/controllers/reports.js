@@ -420,9 +420,13 @@ exports.getStats = async (req, res) => {
 
     // Count as absent today if they haven't checked in, aren't on leave, and it's not a holiday/weekly off
     const Holiday = require('../models/Holiday');
+    const { resolveDefaultPolicyId, matchesHolidayForUser } = require('../services/holidayPolicyService');
     const targetDateStart = new Date(targetDate); targetDateStart.setUTCHours(0, 0, 0, 0);
     const targetDateEnd = new Date(targetDate); targetDateEnd.setUTCHours(23, 59, 59, 999);
-    const isHoliday = await Holiday.findOne({ ...(req.tenant?.companyId ? { companyId: req.tenant.companyId } : {}), holiday_date: { $gte: targetDateStart, $lte: targetDateEnd }, status: 'active' });
+    const [holidaysOnTarget, defaultHolidayPolicyId1] = await Promise.all([
+      Holiday.find({ ...(req.tenant?.companyId ? { companyId: req.tenant.companyId } : {}), holiday_date: { $gte: targetDateStart, $lte: targetDateEnd }, status: 'active' }).select('holidayPolicyId').lean(),
+      resolveDefaultPolicyId(req.tenant?.companyId),
+    ]);
 
     let presentToday = 0;
     let onLeaveToday = 0;
@@ -490,7 +494,8 @@ exports.getStats = async (req, res) => {
         // Check if we should count them as Absent or skip them
         const dayName = targetDate.toLocaleDateString('en-US', { weekday: 'long', timeZone: 'UTC' });
         const isWeekOff = (settings?.weeklyOffs || ['Sunday']).includes(dayName);
-        if (isWeekOff || isHoliday) {
+        const isUserHoliday = holidaysOnTarget.some((h) => matchesHolidayForUser(h, user.holidayPolicyId, defaultHolidayPolicyId1));
+        if (isWeekOff || isUserHoliday) {
           // Sunday or Holiday -> skip, not counted in any stats
         } else {
           // Check if day is ended
@@ -798,9 +803,13 @@ exports.getTrackingStats = async (req, res) => {
     const onLeaveUserIdsSet = new Set((onLeaveUsers || []).map(id => id ? id.toString() : '').filter(Boolean));
 
     const Holiday = require('../models/Holiday');
+    const { resolveDefaultPolicyId, matchesHolidayForUser } = require('../services/holidayPolicyService');
     const targetDateStart = new Date(targetDate); targetDateStart.setUTCHours(0, 0, 0, 0);
     const targetDateEnd = new Date(targetDate); targetDateEnd.setUTCHours(23, 59, 59, 999);
-    const isHoliday = await Holiday.findOne({ ...companyFilter, holiday_date: { $gte: targetDateStart, $lte: targetDateEnd }, status: 'active' }).select('_id').lean();
+    const [holidaysOnTarget2, defaultHolidayPolicyId2] = await Promise.all([
+      Holiday.find({ ...companyFilter, holiday_date: { $gte: targetDateStart, $lte: targetDateEnd }, status: 'active' }).select('_id holidayPolicyId').lean(),
+      resolveDefaultPolicyId(companyFilter.companyId || req.tenant?.companyId),
+    ]);
 
     let presentCount = 0;
     let onLeaveCount = 0;
@@ -829,7 +838,8 @@ exports.getTrackingStats = async (req, res) => {
         const isWeekOff = (settings?.weeklyOffs || ['Sunday']).includes(dayName);
 
         let isNeutral = false;
-        if (isWeekOff || isHoliday) {
+        const isUserHoliday = holidaysOnTarget2.some((h) => matchesHolidayForUser(h, user.holidayPolicyId, defaultHolidayPolicyId2));
+        if (isWeekOff || isUserHoliday) {
           isNeutral = true;
         } else if (userCreated.getTime() === targetDate.getTime()) {
           isNeutral = true;
@@ -1269,10 +1279,17 @@ exports.getAttendanceDashboard = async (req, res) => {
     }
 
     const Holiday = require('../models/Holiday');
-    const holidays = await Holiday.find({ ...companyFilter, status: 'active' });
-    const holidayDatesSet = new Set(
-      holidays.map(h => new Date(h.holiday_date).toISOString().split('T')[0])
-    );
+    const { resolveDefaultPolicyId, matchesHolidayForUser } = require('../services/holidayPolicyService');
+    const [holidays, defaultHolidayPolicyId3] = await Promise.all([
+      Holiday.find({ ...companyFilter, status: 'active' }).select('holiday_date holidayPolicyId').lean(),
+      resolveDefaultPolicyId(companyFilter.companyId || req.tenant?.companyId),
+    ]);
+    const holidaysByDate = new Map();
+    for (const h of holidays) {
+      const ds = new Date(h.holiday_date).toISOString().split('T')[0];
+      if (!holidaysByDate.has(ds)) holidaysByDate.set(ds, []);
+      holidaysByDate.get(ds).push(h);
+    }
 
     const sDate = startDate ? parseUTCDate(startDate) : (date ? parseUTCDate(date) : todayUTC());
     const eDate = endDate ? parseUTCDate(endDate) : sDate;
@@ -1344,7 +1361,7 @@ exports.getAttendanceDashboard = async (req, res) => {
       const dateStr = tempDate.toISOString().split('T')[0];
       const dayName = tempDate.toLocaleDateString('en-US', { weekday: 'long', timeZone: 'UTC' });
       const isSunday = (settings?.weeklyOffs || ['Sunday']).includes(dayName);
-      const isHoliday = holidayDatesSet.has(dateStr);
+      const dayHolidaysList = holidaysByDate.get(dateStr) || [];
 
       const dayMidnight = new Date(tempDate);
       dayMidnight.setUTCHours(23, 59, 59, 999);
@@ -1410,7 +1427,8 @@ exports.getAttendanceDashboard = async (req, res) => {
           userCreated.setUTCHours(0, 0, 0, 0);
 
           let isUpcoming = false;
-          if (isSunday || isHoliday) {
+          const isUserHoliday = dayHolidaysList.some((h) => matchesHolidayForUser(h, user.holidayPolicyId, defaultHolidayPolicyId3));
+          if (isSunday || isUserHoliday) {
             isUpcoming = true;
           } else if (userCreated.getTime() === dayStart.getTime()) {
             isUpcoming = true;
@@ -1727,10 +1745,15 @@ exports.getEmployeePersonalDetails = async (req, res) => {
 
     const getApprovedLeaveOnDate = (dateStr) => {
       return leaves.find(l => {
+        if (Array.isArray(l.revertedDateKeys) && l.revertedDateKeys.includes(dateStr)) return false;
         const start = getISTDateString(l.startDate);
         const end = getISTDateString(l.endDate);
         return dateStr >= start && dateStr <= end;
       });
+    };
+
+    const getSandwichedLeaveOnDate = (dateStr) => {
+      return leaves.find(l => Array.isArray(l.sandwichedDates) && l.sandwichedDates.includes(dateStr));
     };
 
     const start = new Date(startDate);
@@ -1739,22 +1762,21 @@ exports.getEmployeePersonalDetails = async (req, res) => {
     const todayStr = getISTDateString(now);
 
     const Holiday = require('../models/Holiday');
-    const holidays = await Holiday.find({
-      companyId: req.tenant.companyId,
+    const { getHolidayQueryForUser } = require('../services/holidayPolicyService');
+    const empHolidayQuery = await getHolidayQueryForUser(req.tenant.companyId, user, {
       holiday_date: { $gte: start, $lte: end },
-      status: 'active'
-    }).lean();
+      status: 'active',
+    });
+    const holidays = await Holiday.find(empHolidayQuery).lean();
 
     const isHolidayOnDate = (dateStr) => {
       return holidays.some(h => getISTDateString(h.holiday_date) === dateStr);
     };
 
+    const weeklyOffList = settings?.weeklyOffs?.length ? settings.weeklyOffs : ['Sunday'];
+    const { getISTDateComponents } = require('../utils/timezone');
     const dateList = [];
     for (let d = new Date(start); d <= end; d.setDate(d.getDate() + 1)) {
-      const dateStr = getISTDateString(d);
-      const dayName = d.toLocaleDateString('en-US', { weekday: 'long' });
-      if ((settings?.weeklyOffs || ['Sunday']).includes(dayName)) continue;
-
       const userCreated = new Date(user.createdAt || user.joiningDate || Date.now());
       userCreated.setHours(0, 0, 0, 0);
       const checkD = new Date(d);
@@ -1766,26 +1788,53 @@ exports.getEmployeePersonalDetails = async (req, res) => {
 
     const attendanceDetails = dateList.map(d => {
       const dateStr = getISTDateString(d);
+      const dayName = getISTDateComponents(d).dayName;
+      const isWeekOff = weeklyOffList.includes(dayName);
+      const isSunday = dayName === 'Sunday';
       const record = recordsRaw.find(r => getISTDateString(r.date) === dateStr);
 
-      // An unpunched 'Absent' placeholder on a holiday is shown as Holiday, never Absent
-      if (record && (record.punchIn?.time || record.isManualOverride || record.status !== 'Absent' || !isHolidayOnDate(dateStr))) {
+      // An unpunched 'Absent' placeholder on a holiday or weekly off is shown as Holiday / Week Off, never Absent
+      const hasRealRecord = record && (
+        record.punchIn?.time ||
+        record.isManualOverride ||
+        (record.status !== 'Absent' && !isHolidayOnDate(dateStr) && !isWeekOff)
+      );
+
+      if (hasRealRecord) {
         const recordObj = record.toObject();
         const hrs = statsService.calculateWorkingHours(recordObj);
         const dist = parseFloat((recordObj.distance || recordObj.totalDistance || 0).toFixed(2));
         const breakMins = statsService.calculateBreakMinutes(recordObj);
 
-        let status = (recordObj.isManualOverride && recordObj.status)
-          ? recordObj.status
-          : statsService.resolveStatus(recordObj, user);
+        let status;
+        if (recordObj.isManualOverride && recordObj.status) {
+          status = recordObj.status;
+        } else if (isWeekOff && recordObj.punchIn?.time) {
+          // Sunday / Weekly Off working status: 8+ hrs = Present (Full Day), 5-8 hrs = Half Day, <5 hrs (punched out) = Week Off
+          if (hrs >= 8) {
+            status = 'Present';
+          } else if (hrs >= 5) {
+            status = 'Half Day';
+          } else if (!recordObj.punchOut?.time && dateStr === todayStr) {
+            status = 'Present';
+          } else {
+            status = 'Week Off';
+          }
+        } else {
+          status = statsService.resolveStatus(recordObj, user);
+        }
+
         const leaveObj = getApprovedLeaveOnDate(dateStr);
-        if (leaveObj && !recordObj.overrideLeave) {
+        if (!isWeekOff && leaveObj && !recordObj.overrideLeave) {
           status = leaveObj.duration === 'Half Day' ? 'Leave(Half)' : 'Leave';
         }
 
         return {
           id: recordObj._id,
           date: recordObj.date,
+          dayName,
+          isSunday,
+          isWeekOff,
           status,
           isManualOverride: Boolean(recordObj.isManualOverride),
           punchIn: recordObj.punchIn,
@@ -1799,10 +1848,13 @@ exports.getEmployeePersonalDetails = async (req, res) => {
         };
       } else {
         const leaveObj = getApprovedLeaveOnDate(dateStr);
+        const sandwichedLeave = getSandwichedLeaveOnDate(dateStr);
         let status = 'Absent';
 
         if (isHolidayOnDate(dateStr)) {
           status = 'Holiday';
+        } else if (isWeekOff) {
+          status = sandwichedLeave ? 'Leave' : 'Week Off';
         } else if (leaveObj) {
           status = leaveObj.duration === 'Half Day' ? 'Leave(Half)' : 'Leave';
         } else {
@@ -1839,6 +1891,9 @@ exports.getEmployeePersonalDetails = async (req, res) => {
         return {
           id: `synthetic-${dateStr}`,
           date: new Date(d),
+          dayName,
+          isSunday,
+          isWeekOff,
           status,
           punchIn: null,
           punchOut: null,

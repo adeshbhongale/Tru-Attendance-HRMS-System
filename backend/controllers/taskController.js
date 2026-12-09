@@ -50,14 +50,15 @@ exports.getCalendarMonthEvents = async (req, res) => {
       dueDate: { $gte: startOfMonth, $lte: endOfMonth },
     }).sort({ dueDate: 1, createdAt: 1 });
 
-    // Fetch holidays for the current month
+    // Fetch holidays for the current month (scoped to employee's assigned holiday policy)
     let holidays = [];
     if (companyId) {
-      holidays = await Holiday.find({
-        companyId,
+      const { getHolidayQueryForUser } = require('../services/holidayPolicyService');
+      const taskHolidayQuery = await getHolidayQueryForUser(companyId, userId, {
         holiday_date: { $gte: startOfMonth, $lte: endOfMonth },
         status: 'active',
-      }).sort({ holiday_date: 1 });
+      });
+      holidays = await Holiday.find(taskHolidayQuery).sort({ holiday_date: 1 });
     }
 
     const holidayDays = holidays.map((h) => new Date(h.holiday_date).getDate());

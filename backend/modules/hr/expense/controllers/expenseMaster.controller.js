@@ -14,7 +14,7 @@ const { ensureExpenseMasters, ensureEntitlementIndexes } = require('../services/
 const { getActivePolicy, resolveCityClass, getExpenseTypes } = require('../services/policyEngine');
 
 const access = require('../services/expenseAccess');
-const { parseRelativeStayPercent, resolvePolicyConfig, isDefaultPastDaysExemptLevelName } = require('../services/claimRules');
+const { parseRelativeStayPercent, resolvePolicyConfig, isDefaultPastDaysExemptLevelName, isUserExemptFromNormalPastDays } = require('../services/claimRules');
 
 // Trusted company: tenant middleware value (only global users may pick another company).
 const resolveTenantCompanyId = async (req) => {
@@ -456,6 +456,9 @@ exports.getActivePolicy = async (req, res) => {
       }
       const { resolveDirectAccountLimit } = require('../services/approverService');
       polObj.directAccountLimit = resolveDirectAccountLimit(effectiveUser, polObj.approvalLimitRules || []);
+      if (isUserExemptFromNormalPastDays(effectiveUser, polObj.claimRules)) {
+        polObj.claimRules = { ...polObj.claimRules, normalClaimMaxPastDays: null, normalClaimPastDaysExempt: true };
+      }
     } catch (_) {
       // Non-fatal
     }

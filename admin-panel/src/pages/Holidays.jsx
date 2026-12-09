@@ -12,6 +12,7 @@ import {
   Save,
   Search, Trash2,
   Upload,
+  Users,
   X
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
@@ -21,9 +22,21 @@ import api from '../api/axios';
 
 const Holidays = () => {
   const [holidays, setHolidays] = useState([]);
+  const [policies, setPolicies] = useState([]);
+  const [allEmployees, setAllEmployees] = useState([]);
+  const [selectedPolicyId, setSelectedPolicyId] = useState(null);
   const [loading, setLoading] = useState(true);
   const [showModal, setShowModal] = useState(false);
   const [showImportFormat, setShowImportFormat] = useState(false);
+  const [showPolicyModal, setShowPolicyModal] = useState(false);
+  const [editingPolicy, setEditingPolicy] = useState(null);
+  const [policyForm, setPolicyForm] = useState({ name: '', description: '' });
+  const [savingPolicy, setSavingPolicy] = useState(false);
+  const [showAssignModal, setShowAssignModal] = useState(false);
+  const [assignEmpIds, setAssignEmpIds] = useState([]);
+  const [assignSearch, setAssignSearch] = useState('');
+  const [savingAssign, setSavingAssign] = useState(false);
+  const [deletePolicyConfirm, setDeletePolicyConfirm] = useState({ show: false, policy: null });
   const [editingHoliday, setEditingHoliday] = useState(null);
   const [saving, setSaving] = useState(false);
   const [currentPage, setCurrentPage] = useState(1);
@@ -51,7 +64,7 @@ const Holidays = () => {
   const datePickerRef = useRef(null);
 
   useEffect(() => {
-    fetchHolidays();
+    loadPoliciesAndHolidays();
   }, []);
 
   useEffect(() => {
@@ -70,15 +83,133 @@ const Holidays = () => {
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, []);
 
-  const fetchHolidays = async () => {
+  const loadPoliciesAndHolidays = async (preferredPolicyId = null) => {
     try {
       setLoading(true);
-      const res = await api.get('/holidays');
-      setHolidays(res.data.data);
+      const polRes = await api.get('/holidays/policies');
+      const polList = polRes.data?.data || [];
+      setPolicies(polList);
+      setAllEmployees(polRes.data?.employees || []);
+
+      const targetId =
+        preferredPolicyId ||
+        (selectedPolicyId && polList.some((p) => p._id === selectedPolicyId) ? selectedPolicyId : null) ||
+        polList.find((p) => p.isDefault)?._id ||
+        polList[0]?._id ||
+        null;
+      setSelectedPolicyId(targetId);
+
+      const hRes = await api.get('/holidays', { params: targetId ? { policyId: targetId } : {} });
+      setHolidays(hRes.data?.data || []);
     } catch (err) {
       toast.error('Failed to load holidays');
     } finally {
       setLoading(false);
+    }
+  };
+
+  const fetchHolidays = async (policyOverride = undefined) => {
+    const pid = policyOverride !== undefined ? policyOverride : selectedPolicyId;
+    try {
+      const [hRes, polRes] = await Promise.all([
+        api.get('/holidays', { params: pid ? { policyId: pid } : {} }),
+        api.get('/holidays/policies'),
+      ]);
+      setHolidays(hRes.data?.data || []);
+      setPolicies(polRes.data?.data || []);
+      setAllEmployees(polRes.data?.employees || []);
+    } catch (err) {
+      toast.error('Failed to load holidays');
+    }
+  };
+
+  const handleSelectPolicy = async (pid) => {
+    if (pid === selectedPolicyId) return;
+    setSelectedPolicyId(pid);
+    setCurrentPage(1);
+    try {
+      const res = await api.get('/holidays', { params: pid ? { policyId: pid } : {} });
+      setHolidays(res.data?.data || []);
+    } catch (err) {
+      toast.error('Failed to load holidays for policy');
+    }
+  };
+
+  const selectedPolicy = useMemo(
+    () => policies.find((p) => p._id === selectedPolicyId) || policies[0] || null,
+    [policies, selectedPolicyId]
+  );
+
+  const handleOpenPolicyModal = (policy = null) => {
+    setEditingPolicy(policy);
+    setPolicyForm({
+      name: policy?.name || '',
+      description: policy?.description || '',
+    });
+    setShowPolicyModal(true);
+  };
+
+  const handleSavePolicy = async (e) => {
+    e.preventDefault();
+    if (!policyForm.name.trim()) {
+      toast.error('Please enter a policy name');
+      return;
+    }
+    try {
+      setSavingPolicy(true);
+      if (editingPolicy) {
+        await api.put(`/holidays/policies/${editingPolicy._id}`, policyForm);
+        toast.success('Holiday policy updated');
+        setShowPolicyModal(false);
+        await loadPoliciesAndHolidays(editingPolicy._id);
+      } else {
+        const res = await api.post('/holidays/policies', policyForm);
+        const createdId = res.data?.data?._id || null;
+        toast.success('Holiday policy created');
+        setShowPolicyModal(false);
+        await loadPoliciesAndHolidays(createdId);
+      }
+    } catch (err) {
+      toast.error(err.response?.data?.message || 'Failed to save policy');
+    } finally {
+      setSavingPolicy(false);
+    }
+  };
+
+  const handleDeletePolicy = async (policy) => {
+    if (!policy || policy.isDefault) return;
+    try {
+      await api.delete(`/holidays/policies/${policy._id}`);
+      toast.success(`Deleted "${policy.name}". Assigned employees moved to Office Default.`);
+      setDeletePolicyConfirm({ show: false, policy: null });
+      const defId = policies.find((p) => p.isDefault)?._id || null;
+      await loadPoliciesAndHolidays(defId);
+    } catch (err) {
+      toast.error(err.response?.data?.message || 'Failed to delete policy');
+    }
+  };
+
+  const handleOpenAssignModal = () => {
+    if (!selectedPolicy) return;
+    setAssignEmpIds(selectedPolicy.employeeIds || []);
+    setAssignSearch('');
+    setShowAssignModal(true);
+  };
+
+  const handleSaveAssignEmployees = async () => {
+    if (!selectedPolicy) return;
+    try {
+      setSavingAssign(true);
+      await api.put(`/holidays/policies/${selectedPolicy._id}/employees`, {
+        employeeIds: assignEmpIds,
+      });
+      toast.success(`Updated employee assignments for "${selectedPolicy.name}"`);
+      setShowAssignModal(false);
+      await fetchHolidays(selectedPolicy._id);
+    } catch (err) {
+      toast.error(err.response?.data?.message || 'Failed to assign employees');
+    } finally {
+      setSavingAssign(false);
     }
   };
 
@@ -114,11 +245,15 @@ const Holidays = () => {
     e.preventDefault();
     try {
       setSaving(true);
+      const payload = {
+        ...formData,
+        holidayPolicyId: selectedPolicyId || null,
+      };
       if (editingHoliday) {
-        await api.put(`/holidays/${editingHoliday._id}`, formData);
+        await api.put(`/holidays/${editingHoliday._id}`, payload);
         toast.success('Holiday updated');
       } else {
-        await api.post('/holidays', formData);
+        await api.post('/holidays', payload);
         toast.success('Holiday created');
       }
       fetchHolidays();
@@ -173,10 +308,14 @@ const Holidays = () => {
             holiday_date: item.holiday_date,
             holiday_name: item.holiday_name,
             holiday_type: item.holiday_type || 'd',
-            status: item.status || 'active'
+            status: item.status || 'active',
+            holidayPolicyId: selectedPolicyId || null,
           }));
 
-          const res = await api.post('/holidays/import', formattedData);
+          const res = await api.post('/holidays/import', {
+            holidays: formattedData,
+            holidayPolicyId: selectedPolicyId || null,
+          });
           toast.success(`Successfully imported ${res.data.count} holidays`);
           fetchHolidays();
         } catch (error) {
@@ -296,6 +435,86 @@ const Holidays = () => {
               <Plus size={18} />
               Add Holiday
             </button>
+          </div>
+        </div>
+
+        {/* Holiday Policies Selector Bar */}
+        <div className="bg-white rounded-3xl border border-slate-100 shadow-sm p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h3 className="text-sm font-extrabold text-slate-900 m-0">Holiday Policies (Employee-Specific Calendars)</h3>
+              <p className="text-xs font-semibold text-slate-500 mt-0.5 m-0">
+                Employees assigned to a custom policy follow ONLY that policy&apos;s holidays — not Office Default or other policies.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {selectedPolicy && (
+                <button
+                  type="button"
+                  onClick={handleOpenAssignModal}
+                  className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-indigo-50 text-indigo-700 border border-indigo-200 font-bold text-xs hover:bg-indigo-100 transition-all"
+                >
+                  <Users size={15} />
+                  Assign Employees ({selectedPolicy.employeeCount || 0})
+                </button>
+              )}
+              {selectedPolicy && !selectedPolicy.isDefault && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => handleOpenPolicyModal(selectedPolicy)}
+                    className="p-2.5 rounded-xl bg-slate-50 text-slate-600 border border-slate-200 hover:bg-indigo-50 hover:text-indigo-600 transition-all"
+                    title="Edit Policy"
+                  >
+                    <Edit2 size={14} />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setDeletePolicyConfirm({ show: true, policy: selectedPolicy })}
+                    className="p-2.5 rounded-xl bg-slate-50 text-slate-600 border border-slate-200 hover:bg-rose-50 hover:text-rose-600 transition-all"
+                    title="Delete Policy"
+                  >
+                    <Trash2 size={14} />
+                  </button>
+                </>
+              )}
+              <button
+                type="button"
+                onClick={() => handleOpenPolicyModal(null)}
+                className="flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-slate-900 text-white font-bold text-xs hover:bg-slate-800 transition-all"
+              >
+                <Plus size={14} />
+                New Holiday Policy
+              </button>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap gap-2">
+            {policies.map((pol) => {
+              const active = pol._id === selectedPolicyId;
+              return (
+                <button
+                  key={pol._id}
+                  type="button"
+                  onClick={() => handleSelectPolicy(pol._id)}
+                  className={`flex items-center gap-2 px-4 py-2.5 rounded-2xl text-xs font-bold border transition-all ${
+                    active
+                      ? 'bg-indigo-600 text-white border-indigo-600 shadow-md shadow-indigo-100'
+                      : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                  }`}
+                >
+                  <span>{pol.name}</span>
+                  {pol.isDefault && (
+                    <span className={`px-1.5 py-0.5 rounded-md text-[9px] font-extrabold ${active ? 'bg-white/20 text-white' : 'bg-indigo-100 text-indigo-700'}`}>
+                      DEFAULT
+                    </span>
+                  )}
+                  <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${active ? 'bg-white/20 text-white' : 'bg-white text-slate-500 border border-slate-200'}`}>
+                    {pol.holidayCount || 0} holidays · {pol.employeeCount || 0} emp
+                  </span>
+                </button>
+              );
+            })}
           </div>
         </div>
 
@@ -767,6 +986,226 @@ const Holidays = () => {
         )}
       </AnimatePresence>
 
+
+      {/* Create / Edit Holiday Policy Modal */}
+      <AnimatePresence>
+        {showPolicyModal && (
+          <div className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/50 p-4">
+            <motion.div
+              initial={{ opacity: 0, scale: 0.95, y: 16 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.95, y: 16 }}
+              className="bg-white w-full max-w-md rounded-2xl shadow-2xl overflow-hidden"
+            >
+              <div className="px-6 py-5 border-b border-slate-100 flex justify-between items-center">
+                <h3 className="text-lg font-bold text-slate-900 m-0">
+                  {editingPolicy ? 'Edit Holiday Policy' : 'New Holiday Policy'}
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => setShowPolicyModal(false)}
+                  className="w-9 h-9 rounded-xl bg-slate-50 text-slate-400 flex items-center justify-center hover:bg-rose-50 hover:text-rose-500"
+                >
+                  <X size={18} />
+                </button>
+              </div>
+              <form onSubmit={handleSavePolicy} className="p-6 space-y-4">
+                <div>
+                  <label className="text-[11px] font-bold text-slate-400 tracking-widest block mb-1.5">POLICY NAME *</label>
+                  <input
+                    type="text"
+                    required
+                    value={policyForm.name}
+                    onChange={(e) => setPolicyForm({ ...policyForm, name: e.target.value })}
+                    placeholder="e.g., Client A - Pune Site"
+                    className="w-full bg-slate-50 border border-slate-200 focus:border-indigo-400 px-4 py-3 rounded-xl text-sm font-bold text-slate-800 outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="text-[11px] font-bold text-slate-400 tracking-widest block mb-1.5">DESCRIPTION</label>
+                  <input
+                    type="text"
+                    value={policyForm.description}
+                    onChange={(e) => setPolicyForm({ ...policyForm, description: e.target.value })}
+                    placeholder="Optional notes (e.g., Outstation engineers at Client A)"
+                    className="w-full bg-slate-50 border border-slate-200 focus:border-indigo-400 px-4 py-3 rounded-xl text-sm font-semibold text-slate-700 outline-none"
+                  />
+                </div>
+                <div className="flex gap-3 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowPolicyModal(false)}
+                    className="flex-1 py-3 bg-slate-100 text-slate-600 rounded-xl font-bold text-sm hover:bg-slate-200"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={savingPolicy}
+                    className="flex-1 py-3 bg-indigo-600 text-white rounded-xl font-bold text-sm hover:bg-indigo-700 disabled:opacity-50 flex items-center justify-center gap-2"
+                  >
+                    {savingPolicy ? <Loader2 size={16} className="animate-spin" /> : <Save size={16} />}
+                    {editingPolicy ? 'Save' : 'Create Policy'}
+                  </button>
+                </div>
+              </form>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
+
+      {/* Assign Employees to Holiday Policy Modal */}
+      <AnimatePresence>
+        {showAssignModal && selectedPolicy && (
+          <div className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/50 p-4">
+            <motion.div
+              initial={{ opacity: 0, scale: 0.95, y: 16 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.95, y: 16 }}
+              className="bg-white w-full max-w-lg max-h-[85vh] rounded-2xl shadow-2xl flex flex-col overflow-hidden"
+            >
+              <div className="px-6 py-5 border-b border-slate-100 flex justify-between items-center">
+                <div>
+                  <h3 className="text-lg font-bold text-slate-900 m-0">
+                    Assign Employees — {selectedPolicy.name}
+                  </h3>
+                  <p className="text-xs font-semibold text-slate-500 mt-0.5 m-0">
+                    Selected employees will follow ONLY &quot;{selectedPolicy.name}&quot; holidays.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowAssignModal(false)}
+                  className="w-9 h-9 rounded-xl bg-slate-50 text-slate-400 flex items-center justify-center hover:bg-rose-50 hover:text-rose-500"
+                >
+                  <X size={18} />
+                </button>
+              </div>
+              <div className="p-4 border-b border-slate-100">
+                <div className="relative">
+                  <Search size={15} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400" />
+                  <input
+                    type="text"
+                    placeholder="Search employee by name, code, or department..."
+                    value={assignSearch}
+                    onChange={(e) => setAssignSearch(e.target.value)}
+                    className="w-full bg-slate-50 border border-slate-200 pl-10 pr-4 py-2.5 rounded-xl text-xs font-bold text-slate-700 outline-none focus:border-indigo-400"
+                  />
+                </div>
+              </div>
+              <div className="p-4 overflow-y-auto flex-1 space-y-1.5">
+                {allEmployees
+                  .filter((emp) => {
+                    const q = assignSearch.trim().toLowerCase();
+                    if (!q) return true;
+                    return (
+                      (emp.name || '').toLowerCase().includes(q) ||
+                      (emp.employeeIdCode || '').toLowerCase().includes(q) ||
+                      (emp.department || '').toLowerCase().includes(q)
+                    );
+                  })
+                  .map((emp) => {
+                    const idStr = String(emp._id);
+                    const checked = assignEmpIds.includes(idStr);
+                    const currentPol = policies.find((p) => p._id === String(emp.holidayPolicyId || '')) || policies.find((p) => p.isDefault);
+                    return (
+                      <label
+                        key={idStr}
+                        className={`flex items-center justify-between p-3 rounded-xl border cursor-pointer transition-all ${
+                          checked ? 'bg-indigo-50/70 border-indigo-200' : 'bg-white border-slate-100 hover:bg-slate-50'
+                        }`}
+                      >
+                        <div className="flex items-center gap-3">
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => {
+                              setAssignEmpIds((prev) =>
+                                prev.includes(idStr) ? prev.filter((x) => x !== idStr) : [...prev, idStr]
+                              );
+                            }}
+                            className="w-4 h-4 accent-indigo-600 rounded"
+                          />
+                          <div>
+                            <div className="text-xs font-extrabold text-slate-800">{emp.name}</div>
+                            <div className="text-[11px] font-semibold text-slate-400">
+                              {emp.employeeIdCode || '—'}{emp.department ? ` · ${emp.department}` : ''}
+                            </div>
+                          </div>
+                        </div>
+                        {currentPol && (
+                          <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-slate-100 text-slate-600">
+                            {currentPol.name}
+                          </span>
+                        )}
+                      </label>
+                    );
+                  })}
+                {allEmployees.length === 0 && (
+                  <p className="text-center text-xs font-bold text-slate-400 py-8">No active employees found.</p>
+                )}
+              </div>
+              <div className="p-4 border-t border-slate-100 flex items-center justify-between gap-3">
+                <span className="text-xs font-bold text-slate-500">{assignEmpIds.length} selected</span>
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowAssignModal(false)}
+                    className="px-4 py-2.5 rounded-xl bg-slate-100 text-slate-600 font-bold text-xs hover:bg-slate-200"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    disabled={savingAssign}
+                    onClick={handleSaveAssignEmployees}
+                    className="px-5 py-2.5 rounded-xl bg-indigo-600 text-white font-bold text-xs hover:bg-indigo-700 disabled:opacity-50 flex items-center gap-1.5"
+                  >
+                    {savingAssign ? <Loader2 size={14} className="animate-spin" /> : <Save size={14} />}
+                    Save Assignments
+                  </button>
+                </div>
+              </div>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
+
+      {/* Delete Policy Confirmation */}
+      <AnimatePresence>
+        {deletePolicyConfirm.show && deletePolicyConfirm.policy && (
+          <div className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/50 p-4">
+            <motion.div
+              initial={{ opacity: 0, scale: 0.95 }}
+              animate={{ opacity: 1, scale: 1 }}
+              exit={{ opacity: 0, scale: 0.95 }}
+              className="bg-white w-full max-w-sm rounded-3xl shadow-2xl p-6 flex flex-col items-center text-center"
+            >
+              <div className="w-16 h-16 bg-rose-50 text-rose-500 rounded-full flex items-center justify-center mb-4">
+                <AlertTriangle size={32} />
+              </div>
+              <h3 className="text-xl font-bold text-slate-900 mb-2">Delete Holiday Policy?</h3>
+              <p className="text-sm font-medium text-slate-500 mb-6">
+                This deletes &quot;{deletePolicyConfirm.policy.name}&quot; and its holidays. Any assigned employees will automatically switch back to Office Default.
+              </p>
+              <div className="flex w-full gap-3">
+                <button
+                  onClick={() => setDeletePolicyConfirm({ show: false, policy: null })}
+                  className="flex-1 py-3 bg-slate-50 text-slate-600 rounded-xl font-bold text-sm hover:bg-slate-100"
+                >
+                  Cancel
+                </button>
+                <button
+                  onClick={() => handleDeletePolicy(deletePolicyConfirm.policy)}
+                  className="flex-1 py-3 bg-rose-500 text-white rounded-xl font-bold text-sm shadow-lg shadow-rose-200 hover:bg-rose-600"
+                >
+                  Delete Policy
+                </button>
+              </div>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
 
       <AnimatePresence>
         {deleteConfirm.show && (

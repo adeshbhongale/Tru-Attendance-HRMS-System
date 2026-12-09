@@ -75,6 +75,31 @@ const resolveStatus = (attendance, user) => {
     return attendance.status;
   }
 
+  // If total break time in a single day exceeds 60 minutes (1 hour) — including an unstopped
+  // break whose timer started at request time regardless of approval — status is Half Day.
+  if (Array.isArray(attendance.breaks) && attendance.breaks.length > 0) {
+    const refEndMs = attendance.punchOut?.time
+      ? new Date(attendance.punchOut.time).getTime()
+      : Date.now();
+    const totalBreakMins = attendance.breaks.reduce((acc, b) => {
+      if (!b || b.status === 'REJECTED') return acc;
+      if (b.endTime) {
+        return acc + (Number(b.duration) || 0);
+      }
+      const startRef = b.startTime || b.requestedAt;
+      if (startRef) {
+        const sMs = new Date(startRef).getTime();
+        if (!isNaN(sMs) && refEndMs > sMs) {
+          return acc + Math.max(0, (refEndMs - sMs) / 60000);
+        }
+      }
+      return acc;
+    }, 0);
+    if (totalBreakMins > 60) {
+      return 'Half Day';
+    }
+  }
+
   // Early punch-out manager decision overrides automatic early-exit half-day status
   const epoStatus = attendance.earlyPunchOutRequest?.status;
   if (epoStatus === 'APPROVED') {

@@ -144,10 +144,82 @@ exports.punchIn = async (req, res, next) => {
     let isHalfDay = false;
     let status = 'Present';
 
-    // Check if user has an approved half-day leave for targetDate
+    // Check if user has an approved leave for targetDate:
+    // - Full Day / Multiple Days approved leave -> auto-revert leave & restore balance so status is decided by shift
+    // - Half Day approved leave -> keep halfDaySession for shift resolution
     const Leave = require('../models/Leave');
     const targetDayStart = getStartOfDayIST(new Date(targetDate));
     const targetDayEnd = getEndOfDayIST(new Date(targetDate));
+    const targetKeyParts = getISTDateComponents(new Date(targetDate));
+    const targetDateKey = `${targetKeyParts.year}-${String(targetKeyParts.month + 1).padStart(2, '0')}-${String(targetKeyParts.date).padStart(2, '0')}`;
+
+    const approvedFullLeaves = await Leave.find({
+      companyId: req.tenant.companyId,
+      user: userId,
+      status: 'Approved',
+      duration: { $ne: 'Half Day' },
+      startDate: { $lte: targetDayEnd },
+      endDate: { $gte: targetDayStart }
+    });
+
+    let revertedLeaveCount = 0;
+    if (approvedFullLeaves.length > 0) {
+      const approvalService = require('../services/leave/approvalService');
+      const ledgerService = require('../services/leave/ledgerService');
+      let totalRestoredDays = 0;
+
+      for (const lv of approvedFullLeaves) {
+        const alreadyReverted = Array.isArray(lv.revertedDateKeys) && lv.revertedDateKeys.includes(targetDateKey);
+        if (alreadyReverted) continue;
+
+        const lvStartP = getISTDateComponents(new Date(lv.startDate));
+        const lvEndP = getISTDateComponents(new Date(lv.endDate || lv.startDate));
+        const lvStartKey = `${lvStartP.year}-${String(lvStartP.month + 1).padStart(2, '0')}-${String(lvStartP.date).padStart(2, '0')}`;
+        const lvEndKey = `${lvEndP.year}-${String(lvEndP.month + 1).padStart(2, '0')}-${String(lvEndP.date).padStart(2, '0')}`;
+        const isSingleDayLeave = lv.duration === 'Full Day' || lvStartKey === lvEndKey;
+
+        if (isSingleDayLeave) {
+          await approvalService.recordTransition(lv, 'Cancelled', req.tenant.companyId).catch(() => {});
+          const restored = Number(lv.durationDays) > 0 ? Number(lv.durationDays) : 1;
+          totalRestoredDays += restored;
+          lv.status = 'Cancelled';
+          lv.revertedDateKeys = [...(lv.revertedDateKeys || []), targetDateKey];
+          lv.adminNote = `${lv.adminNote ? `${lv.adminNote} | ` : ''}Auto-reverted: Employee punched in on approved leave day (${targetDateKey})`;
+          await lv.save();
+          revertedLeaveCount += 1;
+        } else {
+          const prevDays = Number(lv.durationDays) > 0 ? Number(lv.durationDays) : 1;
+          const restored = Math.min(1, prevDays);
+          totalRestoredDays += restored;
+          if (lv.ledgerPosted && lv.periodKey && lv.leaveTypeRef && restored > 0) {
+            await ledgerService.postEntry({
+              companyId: req.tenant.companyId,
+              userId: lv.user,
+              leaveTypeRef: lv.leaveTypeRef,
+              periodKey: lv.periodKey,
+              entryType: ledgerService.CANCEL,
+              quantity: +restored,
+              sourceRef: lv._id,
+              note: `Auto-reverted leave day (${targetDateKey}): employee punched in`,
+            }).catch(() => {});
+          }
+          lv.revertedDateKeys = [...(lv.revertedDateKeys || []), targetDateKey];
+          lv.durationDays = Math.max(0, prevDays - restored);
+          if (lv.durationDays <= 0) {
+            lv.status = 'Cancelled';
+          }
+          lv.adminNote = `${lv.adminNote ? `${lv.adminNote} | ` : ''}Day ${targetDateKey} reverted: employee punched in`;
+          await lv.save();
+          revertedLeaveCount += 1;
+        }
+      }
+
+      if (totalRestoredDays > 0) {
+        user.leaveBalance = (user.leaveBalance || 0) + totalRestoredDays;
+        await User.updateOne({ _id: userId }, { $inc: { leaveBalance: totalRestoredDays } }).catch(() => {});
+      }
+    }
+
     const halfDayLeave = await Leave.findOne({
       companyId: req.tenant.companyId,
       user: userId,
@@ -198,6 +270,7 @@ exports.punchIn = async (req, res, next) => {
       isLate,
       lateTime,
       isHalfDay,
+      overrideLeave: revertedLeaveCount > 0,
       halfDaySession,
       isOutside,
       isOutstation,
@@ -861,12 +934,14 @@ exports.getAllAttendance = async (req, res, next) => {
     }
 
     const Holiday = require('../models/Holiday');
+    const { resolveDefaultPolicyId, matchesHolidayForUser } = require('../services/holidayPolicyService');
     const targetIST = getISTDateComponents(searchDate);
     const searchDateStart = new Date(Date.UTC(targetIST.year, targetIST.month, targetIST.date, 0, 0, 0, 0));
     const searchDateEnd = new Date(Date.UTC(targetIST.year, targetIST.month, targetIST.date, 23, 59, 59, 999));
 
-    const [isHoliday, approvedLeaves, settings, mobileConfig] = await Promise.all([
-      Holiday.findOne({ companyId: req.tenant.companyId, holiday_date: { $gte: searchDateStart, $lte: searchDateEnd }, status: 'active' }),
+    const [holidaysOnDate, defaultHolidayPolicyId, approvedLeaves, settings, mobileConfig] = await Promise.all([
+      Holiday.find({ companyId: req.tenant.companyId, holiday_date: { $gte: searchDateStart, $lte: searchDateEnd }, status: 'active' }).select('holidayPolicyId').lean(),
+      resolveDefaultPolicyId(req.tenant.companyId),
       Leave.find({
         companyId: req.tenant.companyId,
         status: 'Approved',
@@ -911,10 +986,11 @@ exports.getAllAttendance = async (req, res, next) => {
         const weeklyOffs = settings?.weeklyOffs || ['Sunday'];
         const dayName = getISTDateComponents(searchDate).dayName;
 
+        const isUserHoliday = holidaysOnDate.some((h) => matchesHolidayForUser(h, user.holidayPolicyId, defaultHolidayPolicyId));
         let status = 'Absent';
         if (leaveUserIdsSet.has(user._id.toString())) {
           status = 'On Leave';
-        } else if (isHoliday) {
+        } else if (isUserHoliday) {
           status = 'Holiday'; // Unpunched holiday is never Absent
         } else if (weeklyOffs.includes(dayName)) {
           status = 'Not Punched In';
@@ -1308,17 +1384,18 @@ exports.getMonthlyView = async (req, res, next) => {
     const dailyStatus = {};
     const now = new Date();
 
+    const { getHolidayQueryForUser } = require('../services/holidayPolicyService');
+    const userHolidayQuery = await getHolidayQueryForUser(req.tenant.companyId, userId, {
+      status: 'active',
+      // ±6h window so IST-midnight and UTC-midnight stored dates both match
+      holiday_date: {
+        $gte: new Date(startDate.getTime() - 6 * 60 * 60 * 1000),
+        $lt: new Date(endDate.getTime() + 6 * 60 * 60 * 1000)
+      }
+    });
     const [settings, monthHolidays] = await Promise.all([
       CompanySetting.findOne({ companyId: req.tenant.companyId }),
-      Holiday.find({
-        companyId: req.tenant.companyId,
-        status: 'active',
-        // ±6h window so IST-midnight and UTC-midnight stored dates both match
-        holiday_date: {
-          $gte: new Date(startDate.getTime() - 6 * 60 * 60 * 1000),
-          $lt: new Date(endDate.getTime() + 6 * 60 * 60 * 1000)
-        }
-      })
+      Holiday.find(userHolidayQuery)
     ]);
 
     const holidayMap = {};
@@ -1356,11 +1433,15 @@ exports.getMonthlyView = async (req, res, next) => {
     }
 
     leaves.forEach(leave => {
+      const revertedSet = new Set(Array.isArray(leave.revertedDateKeys) ? leave.revertedDateKeys : []);
       let start = new Date(leave.startDate);
       let end = new Date(leave.endDate);
       for (let d = new Date(start); d <= end; d.setDate(d.getDate() + 1)) {
-        if (d.getUTCMonth() + 1 === parseInt(month) && d.getUTCFullYear() === parseInt(year)) {
-          const day = d.getUTCDate();
+        const c = getISTDateComponents(d);
+        const dayKey = `${c.year}-${String(c.month + 1).padStart(2, '0')}-${String(c.date).padStart(2, '0')}`;
+        if (revertedSet.has(dayKey)) continue;
+        if (c.month + 1 === parseInt(month) && c.year === parseInt(year)) {
+          const day = c.date;
           if (dailyStatus[day] && !dailyStatus[day].isBeforeJoining) {
             dailyStatus[day] = { ...dailyStatus[day], status: 'On Leave', color: '#f59e0b', isFuture: false, isLeave: true, leaveName: leave.leaveType || '' };
             summary.onLeave++;
@@ -1419,21 +1500,511 @@ exports.getMonthlyView = async (req, res, next) => {
 exports.toggleBreak = async (req, res, next) => {
   try {
     const userId = req.user.id;
-    const attendance = await Attendance.findOne({ companyId: req.tenant.companyId, user: userId, "punchOut.time": { $exists: false } }).sort('-date');
-    if (!attendance) return res.status(400).json({ success: false, message: 'No active punch-in session found' });
+    const companyId = req.tenant.companyId;
+    const { latitude, longitude, address, reason } = req.body || {};
 
-    const activeBreakIndex = attendance.breaks.findIndex(b => !b.endTime);
-    if (activeBreakIndex !== -1) {
-      attendance.breaks[activeBreakIndex].endTime = new Date();
-      const diff = attendance.breaks[activeBreakIndex].endTime - attendance.breaks[activeBreakIndex].startTime;
-      attendance.breaks[activeBreakIndex].duration = Math.round(diff / (1000 * 60));
-    } else {
-      attendance.breaks.push({ startTime: new Date() });
+    const [attendance, user, officeMain, allLocations, companySetting] = await Promise.all([
+      Attendance.findOne({ companyId, user: userId, "punchOut.time": { $exists: false } }).sort('-date'),
+      User.findById(userId).populate('workingPlace').populate('shift'),
+      Location.findOne({ companyId, name: 'Office Main' }).then(loc => loc || Location.findOne({ companyId })),
+      Location.find({ companyId }),
+      CompanySetting.findOne({ companyId }).select('officeLocation').lean(),
+    ]);
+
+    if (!attendance) {
+      return res.status(400).json({ success: false, message: 'No active punch-in session found' });
     }
+
+    const hasLat = latitude !== undefined && latitude !== null && latitude !== '';
+    const hasLng = longitude !== undefined && longitude !== null && longitude !== '';
+    const lat = Number(latitude);
+    const lng = Number(longitude);
+    if (
+      !hasLat ||
+      !hasLng ||
+      !Number.isFinite(lat) ||
+      !Number.isFinite(lng) ||
+      lat < -90 ||
+      lat > 90 ||
+      lng < -180 ||
+      lng > 180 ||
+      (lat === 0 && lng === 0)
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: 'Valid live GPS location is required to start or stop a break.',
+      });
+    }
+
+    // Strict workplace geo-fence evaluation:
+    // 1. If employee has an assigned workingPlace, enforce that exact workplace geo-fence.
+    // 2. Otherwise enforce active company Locations (geofenceEnabled !== false).
+    // 3. Fallback to CompanySetting.officeLocation if no Location docs exist.
+    const workplaceFences = [];
+    const assignedWp = user?.workingPlace && typeof user.workingPlace === 'object' ? user.workingPlace : null;
+    if (assignedWp && Number.isFinite(Number(assignedWp.latitude)) && Number.isFinite(Number(assignedWp.longitude))) {
+      workplaceFences.push({
+        name: assignedWp.name || 'Workplace',
+        latitude: Number(assignedWp.latitude),
+        longitude: Number(assignedWp.longitude),
+        radius: Number(assignedWp.radius) > 0 ? Number(assignedWp.radius) : 200,
+      });
+    } else {
+      const candidateLocs = Array.isArray(allLocations) && allLocations.length > 0
+        ? allLocations
+        : (officeMain ? [officeMain] : []);
+      for (const loc of candidateLocs) {
+        if (
+          loc &&
+          loc.geofenceEnabled !== false &&
+          Number.isFinite(Number(loc.latitude)) &&
+          Number.isFinite(Number(loc.longitude))
+        ) {
+          workplaceFences.push({
+            name: loc.name || 'Workplace',
+            latitude: Number(loc.latitude),
+            longitude: Number(loc.longitude),
+            radius: Number(loc.radius) > 0 ? Number(loc.radius) : 200,
+          });
+        }
+      }
+      if (
+        workplaceFences.length === 0 &&
+        companySetting?.officeLocation &&
+        Number.isFinite(Number(companySetting.officeLocation.latitude)) &&
+        Number.isFinite(Number(companySetting.officeLocation.longitude))
+      ) {
+        const ol = companySetting.officeLocation;
+        workplaceFences.push({
+          name: ol.address || 'Workplace',
+          latitude: Number(ol.latitude),
+          longitude: Number(ol.longitude),
+          radius: Number(ol.radius) > 0 ? Number(ol.radius) : 200,
+        });
+      }
+    }
+
+    if (workplaceFences.length === 0) {
+      return res.status(400).json({
+        success: false,
+        outsideGeofence: true,
+        message: 'Workplace geo-fence is not configured. Please contact HR/Admin.',
+      });
+    }
+
+    let matchedOffice = null;
+    let isInsideWorkplace = false;
+    let minDistance = Infinity;
+    let nearestFence = workplaceFences[0];
+    for (const fence of workplaceFences) {
+      const dist = calculateDistance(lat, lng, fence.latitude, fence.longitude);
+      if (dist < minDistance) {
+        minDistance = dist;
+        nearestFence = fence;
+      }
+      if (dist <= fence.radius) {
+        isInsideWorkplace = true;
+        matchedOffice = fence;
+        minDistance = dist;
+        break;
+      }
+    }
+
+    const now = new Date();
+    const breaks = Array.isArray(attendance.breaks) ? attendance.breaks : [];
+    // Any open break (PENDING or APPROVED) with a startTime is active immediately and can be stopped without waiting for approval
+    const activeBreakIndex = breaks.findIndex(
+      (b) => b && !b.endTime && (b.startTime || b.requestedAt) && b.status !== 'REJECTED'
+    );
+
+    // Compute current IST month break minutes (for 2-hour = 120 min monthly limit tracking)
+    const nowIST = getISTDateComponents(now);
+    const monthStart = createDateFromIST(nowIST.year, nowIST.month, 1, 0, 0, 0, 0);
+    const monthEnd = createDateFromIST(nowIST.year, nowIST.month + 1, 1, 0, 0, 0, 0);
+    const calcMonthlyBreakMins = async () => {
+      const monthRecs = await Attendance.find({
+        companyId,
+        user: userId,
+        date: { $gte: monthStart, $lt: monthEnd },
+      }).select('breaks').lean();
+      return monthRecs.reduce((sum, r) => {
+        const daySum = (r.breaks || []).reduce((acc, b) => {
+          if (!b || b.status === 'REJECTED') return acc;
+          return acc + (Number(b.duration) || 0);
+        }, 0);
+        return sum + daySum;
+      }, 0);
+    };
+
+    const rawManagerId = user?.reportsTo || user?.approver || null;
+    const reportingManagerId = (rawManagerId && String(rawManagerId) !== String(userId)) ? rawManagerId : null;
+
+    // ── STOP ACTIVE BREAK (No approval needed; MUST be inside workplace geo-fence; notify RM) ──
+    if (activeBreakIndex !== -1) {
+      if (!isInsideWorkplace) {
+        return res.status(400).json({
+          success: false,
+          outsideGeofence: true,
+          distanceMeters: Math.round(minDistance),
+          allowedRadiusMeters: nearestFence.radius,
+          message: `You are outside your workplace geo-fence (${Math.round(minDistance)}m from ${nearestFence.name}; allowed ${nearestFence.radius}m). Breaks can only be ended inside the workplace geo-fence area.`,
+        });
+      }
+
+      const activeBreak = attendance.breaks[activeBreakIndex];
+      const effectiveStart = activeBreak.startTime || activeBreak.requestedAt || now;
+      if (!activeBreak.startTime) activeBreak.startTime = effectiveStart;
+      activeBreak.endTime = now;
+      const diffMs = Math.max(0, now.getTime() - new Date(effectiveStart).getTime());
+      const durationMins = Math.max(1, Math.round(diffMs / 60000));
+      activeBreak.duration = durationMins;
+      activeBreak.status = 'COMPLETED';
+      activeBreak.endLocation = {
+        latitude: lat,
+        longitude: lng,
+        address: address || matchedOffice?.name || '',
+      };
+
+      // If total break time for the day exceeds 1 hour (60 mins) -> mark day as Half Day
+      const dailyBreakMins = attendance.breaks.reduce((acc, b) => {
+        if (!b || b.status === 'REJECTED') return acc;
+        return acc + (Number(b.duration) || 0);
+      }, 0);
+
+      let markedHalfDay = false;
+      if (dailyBreakMins > 60) {
+        attendance.status = 'Half Day';
+        attendance.isHalfDay = true;
+        markedHalfDay = true;
+      }
+
+      attendance.markModified('breaks');
+      await attendance.save();
+
+      const monthlyBreakMins = await calcMonthlyBreakMins();
+      const monthlyRemainingMins = Math.max(0, 120 - monthlyBreakMins);
+
+      // Notify Reporting Manager ONLY (no approval required to stop break)
+      const notifyManagerId = activeBreak.approver || reportingManagerId;
+      if (notifyManagerId) {
+        setImmediate(async () => {
+          try {
+            const notificationService = require('../services/notificationService');
+            const io = req.app.get('io') || null;
+            const halfDayNote = markedHalfDay ? ' Daily break exceeded 1 hr — status marked Half Day.' : '';
+            await notificationService.createAndSendNotification({
+              title: 'Employee Break Ended ⏱️',
+              description: `${user?.name || 'An employee'} ended their break (${durationMins} min). Today: ${dailyBreakMins}m | Month: ${monthlyBreakMins}/120m.${halfDayNote}`,
+              type: 'general notification',
+              autoType: null,
+              frequency: 'Instant',
+              targetType: 'Specific Employees',
+              employees: [notifyManagerId],
+              companyId: companyId || null,
+              isAuto: true,
+              data: {
+                attendanceId: String(attendance._id),
+                notifyKind: 'BREAK_ENDED',
+              },
+            }, io);
+          } catch (notifErr) {
+            console.error('[Attendance] Break-ended manager notification failed:', notifErr.message);
+          }
+        });
+      }
+
+      return res.status(200).json({
+        success: true,
+        message: markedHalfDay
+          ? `Break ended (${durationMins}m). Daily break exceeded 1 hr — today is marked Half Day.`
+          : `Break ended (${durationMins}m). Monthly break used: ${monthlyBreakMins}/120m.`,
+        dailyBreakMins,
+        monthlyBreakMins,
+        monthlyRemainingMins,
+        markedHalfDay,
+        data: attendance,
+      });
+    }
+
+    // ── START BREAK (MUST be inside workplace geo-fence; timer starts immediately regardless of approval) ──
+    if (!isInsideWorkplace) {
+      return res.status(400).json({
+        success: false,
+        outsideGeofence: true,
+        distanceMeters: Math.round(minDistance),
+        allowedRadiusMeters: nearestFence.radius,
+        message: `You are outside your workplace geo-fence (${Math.round(minDistance)}m from ${nearestFence.name}; allowed ${nearestFence.radius}m). Breaks can only be started inside the workplace geo-fence area.`,
+      });
+    }
+
+    const cleanReason = String(reason || '').trim().slice(0, 500);
+    if (cleanReason.length < 3) {
+      return res.status(422).json({
+        success: false,
+        requireBreakReason: true,
+        message: 'Please provide a reason for taking a break (at least 3 characters).',
+      });
+    }
+
+    const monthlyBreakMins = await calcMonthlyBreakMins();
+    const startLoc = {
+      latitude: lat,
+      longitude: lng,
+      address: address || matchedOffice?.name || '',
+    };
+
+    if (reportingManagerId) {
+      const mgr = await User.findById(reportingManagerId).select('name').lean();
+      attendance.breaks.push({
+        startTime: now,
+        endTime: null,
+        duration: 0,
+        reason: cleanReason,
+        status: 'PENDING',
+        approver: reportingManagerId,
+        approverName: mgr?.name || '',
+        requestedAt: now,
+        startLocation: startLoc,
+      });
+      attendance.markModified('breaks');
+      await attendance.save();
+
+      const newBreak = attendance.breaks[attendance.breaks.length - 1];
+      setImmediate(async () => {
+        try {
+          const notificationService = require('../services/notificationService');
+          const io = req.app.get('io') || null;
+          await notificationService.createAndSendNotification({
+            title: 'Break Approval Request ☕',
+            description: `${user?.name || 'An employee'} started a break from workplace (timer running). Reason: ${cleanReason}. Open Other Approvals to approve or reject.`,
+            type: 'general notification',
+            autoType: null,
+            frequency: 'Instant',
+            targetType: 'Specific Employees',
+            employees: [reportingManagerId],
+            companyId: companyId || null,
+            isAuto: true,
+            data: {
+              screen: 'OtherApprovals',
+              attendanceId: String(attendance._id),
+              breakId: String(newBreak?._id || ''),
+              notifyKind: 'BREAK_START_REQUEST',
+            },
+          }, io);
+        } catch (notifErr) {
+          console.error('[Attendance] Break-request manager notification failed:', notifErr.message);
+        }
+      });
+
+      return res.status(200).json({
+        success: true,
+        pendingApproval: true,
+        message: `Break started (timer running) and sent to ${mgr?.name || 'Reporting Manager'} for approval. Stop within 1 hr inside workplace.`,
+        monthlyBreakMins,
+        monthlyRemainingMins: Math.max(0, 120 - monthlyBreakMins),
+        data: attendance,
+      });
+    }
+
+    // Fallback when user has no reporting manager: auto-start break immediately
+    attendance.breaks.push({
+      startTime: now,
+      endTime: null,
+      duration: 0,
+      reason: cleanReason,
+      status: 'APPROVED',
+      requestedAt: now,
+      decidedAt: now,
+      startLocation: startLoc,
+    });
+    attendance.markModified('breaks');
     await attendance.save();
-    res.status(200).json({ success: true, message: activeBreakIndex !== -1 ? 'Break ended' : 'Break started', data: attendance });
+
+    return res.status(200).json({
+      success: true,
+      pendingApproval: false,
+      message: 'Break started.',
+      monthlyBreakMins,
+      monthlyRemainingMins: Math.max(0, 120 - monthlyBreakMins),
+      data: attendance,
+    });
   } catch (err) {
     res.status(400).json({ success: false, message: err.message });
+  }
+};
+
+// @desc    Get break start approval requests assigned to the logged-in Reporting Manager
+// @route   GET /api/attendance/break-approvals?status=PENDING|DECIDED
+// @access  Private
+exports.getBreakApprovals = async (req, res) => {
+  try {
+    const uid = req.user._id || req.user.id;
+    const companyId = req.tenant?.companyId;
+    const decided = String(req.query.status || 'PENDING').toUpperCase() === 'DECIDED';
+
+    const matchStatus = decided ? { $in: ['APPROVED', 'REJECTED', 'COMPLETED'] } : 'PENDING';
+    const docs = await Attendance.find({
+      ...(companyId ? { companyId } : {}),
+      breaks: { $elemMatch: { approver: uid, status: matchStatus } },
+    })
+      .populate('user', 'name employeeIdCode department designation')
+      .select('companyId user date punchIn.time status breaks createdAt updatedAt')
+      .sort({ date: -1, updatedAt: -1 })
+      .limit(decided ? 100 : 200)
+      .lean();
+
+    const rows = [];
+    for (const att of docs) {
+      for (const br of att.breaks || []) {
+        if (!br || String(br.approver) !== String(uid)) continue;
+        if (decided && !['APPROVED', 'REJECTED', 'COMPLETED'].includes(br.status)) continue;
+        if (!decided && br.status !== 'PENDING') continue;
+        rows.push({
+          _id: `${att._id}_${br._id}`,
+          attendanceId: att._id,
+          breakId: br._id,
+          user: att.user,
+          date: att.date,
+          punchInTime: att.punchIn?.time || null,
+          breakItem: br,
+        });
+      }
+    }
+
+    rows.sort((a, b) => {
+      const ta = new Date(a.breakItem?.requestedAt || a.date || 0).getTime();
+      const tb = new Date(b.breakItem?.requestedAt || b.date || 0).getTime();
+      return decided ? tb - ta : ta - tb;
+    });
+
+    const pendingAgg = await Attendance.aggregate([
+      {
+        $match: {
+          ...(companyId ? { companyId: new (require('mongoose').Types.ObjectId)(companyId) } : {}),
+          breaks: { $elemMatch: { approver: new (require('mongoose').Types.ObjectId)(uid), status: 'PENDING' } },
+        },
+      },
+      { $unwind: '$breaks' },
+      {
+        $match: {
+          'breaks.approver': new (require('mongoose').Types.ObjectId)(uid),
+          'breaks.status': 'PENDING',
+        },
+      },
+      { $count: 'cnt' },
+    ]);
+    const pendingCount = pendingAgg[0]?.cnt || 0;
+
+    return res.status(200).json({
+      success: true,
+      data: rows,
+      pendingCount,
+    });
+  } catch (err) {
+    return res.status(400).json({ success: false, message: err.message });
+  }
+};
+
+// @desc    Approve or Reject a break start request (Reporting Manager)
+// @route   POST /api/attendance/break-approvals/:attendanceId/:breakId/decide
+// @access  Private
+exports.decideBreakRequest = async (req, res) => {
+  try {
+    const mongoose = require('mongoose');
+    const { attendanceId, breakId } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(attendanceId) || !mongoose.Types.ObjectId.isValid(breakId)) {
+      return res.status(404).json({ success: false, message: 'Break request not found' });
+    }
+    const action = String(req.body?.action || '').trim().toUpperCase();
+    if (!['APPROVE', 'REJECT'].includes(action)) {
+      return res.status(422).json({ success: false, message: 'action must be APPROVE or REJECT' });
+    }
+    const remarks = String(req.body?.remarks || req.body?.reason || '').trim().slice(0, 500);
+    if (action === 'REJECT' && remarks.length < 3) {
+      return res.status(422).json({ success: false, message: 'Please enter a rejection reason (at least 3 characters).' });
+    }
+
+    const uid = req.user._id || req.user.id;
+    const companyId = req.tenant?.companyId;
+    const attendance = await Attendance.findOne({ _id: attendanceId, ...(companyId ? { companyId } : {}) })
+      .populate('user', 'name employeeIdCode department designation');
+    if (!attendance) {
+      return res.status(404).json({ success: false, message: 'Attendance record not found' });
+    }
+
+    const br = (attendance.breaks || []).find((b) => String(b._id) === String(breakId));
+    if (!br) {
+      return res.status(404).json({ success: false, message: 'Break request not found' });
+    }
+    if (String(attendance.user?._id || attendance.user) === String(uid)) {
+      return res.status(403).json({ success: false, message: 'You cannot approve or reject your own break request.' });
+    }
+    if (String(br.approver) !== String(uid)) {
+      return res.status(403).json({ success: false, message: 'Only the assigned Reporting Manager can decide this break request.' });
+    }
+    if (br.status !== 'PENDING') {
+      return res.status(409).json({ success: false, message: 'This break request has already been decided.' });
+    }
+
+    const now = new Date();
+    const isApprove = action === 'APPROVE';
+    br.status = isApprove ? 'APPROVED' : 'REJECTED';
+    if (isApprove) {
+      // Preserve original timer startTime from when the employee applied
+      if (!br.startTime) {
+        br.startTime = br.requestedAt || now;
+      }
+    } else if (!br.endTime && br.startTime) {
+      // Stop running timer if rejected while still open
+      br.endTime = now;
+      const diffMs = Math.max(0, now.getTime() - new Date(br.startTime).getTime());
+      br.duration = Math.max(1, Math.round(diffMs / 60000));
+    }
+    br.decidedAt = now;
+    br.decidedBy = uid;
+    br.decidedByName = req.user?.name || '';
+    br.remarks = remarks;
+
+    attendance.markModified('breaks');
+    await attendance.save();
+
+    // Notify employee of manager decision
+    setImmediate(async () => {
+      try {
+        const notificationService = require('../services/notificationService');
+        const io = req.app.get('io') || null;
+        const empId = attendance.user?._id || attendance.user;
+        await notificationService.createAndSendNotification({
+          title: isApprove ? 'Break Approved ✅' : 'Break Request Rejected ❌',
+          description: isApprove
+            ? `${req.user?.name || 'Your Reporting Manager'} approved your break. Remember to stop your break inside workplace within 1 hr.`
+            : `${req.user?.name || 'Your Reporting Manager'} rejected your break request. Reason: ${remarks}`,
+          type: 'general notification',
+          autoType: null,
+          frequency: 'Instant',
+          targetType: 'Specific Employees',
+          employees: [empId],
+          companyId: attendance.companyId || companyId || null,
+          isAuto: true,
+          data: {
+            screen: 'Attendance',
+            attendanceId: String(attendance._id),
+            breakId: String(br._id),
+            notifyKind: isApprove ? 'BREAK_APPROVED' : 'BREAK_REJECTED',
+          },
+        }, io);
+      } catch (notifErr) {
+        console.error('[Attendance] Break decision employee notification failed:', notifErr.message);
+      }
+    });
+
+    return res.status(200).json({
+      success: true,
+      message: isApprove ? 'Break approved and started.' : 'Break request rejected.',
+      data: attendance,
+    });
+  } catch (err) {
+    return res.status(400).json({ success: false, message: err.message });
   }
 };
 

@@ -84,7 +84,7 @@ const toTimeInput = (dateVal) => {
   return `${h}:${m}`;
 };
 
-const ALL_ATTENDANCE_STATUSES = ['Present', 'Late', 'Half Day', 'Absent', 'Leave', 'Leave(Half)', 'Neutral'];
+const ALL_ATTENDANCE_STATUSES = ['Present', 'Late', 'Half Day', 'Absent', 'Leave', 'Leave(Half)', 'Holiday', 'Week Off', 'Neutral'];
 const FILTER_STATUSES = ['All', ...ALL_ATTENDANCE_STATUSES];
 
 const parse24hTo12h = (timeStr) => {
@@ -953,23 +953,40 @@ const EmployeeDetails = () => {
             <tbody className="divide-y divide-slate-50">
               {attendanceDetails
                 .slice((currentPage - 1) * itemsPerPage, currentPage * itemsPerPage)
-                .map((log, idx) => (
-                  <tr key={idx} className="hover:bg-slate-50/30 transition-colors group">
+                .map((log, idx) => {
+                  const logDate = new Date(log.date);
+                  const isSundayRow = log.isSunday || logDate.toLocaleDateString('en-US', { weekday: 'long', timeZone: 'Asia/Kolkata' }) === 'Sunday';
+                  const dayShort = log.dayName ? log.dayName.slice(0, 3) : logDate.toLocaleDateString('en-US', { weekday: 'short', timeZone: 'Asia/Kolkata' });
+                  return (
+                  <tr key={idx} className={`transition-colors group ${isSundayRow ? 'bg-slate-50/60 hover:bg-slate-100/50' : 'hover:bg-slate-50/30'}`}>
                     <td className="px-6 py-6 text-center font-bold text-[11px] text-slate-700 border border-slate-200">
-                      {new Date(log.date).toLocaleDateString('en-GB', { day: '2-digit', month: '2-digit', year: 'numeric' }).replace(/\//g, '/')}
+                      <div className="flex flex-col items-center gap-0.5">
+                        <span>{logDate.toLocaleDateString('en-GB', { day: '2-digit', month: '2-digit', year: 'numeric', timeZone: 'Asia/Kolkata' }).replace(/\//g, '/')}</span>
+                        <span className={`text-[9px] font-extrabold tracking-wider ${isSundayRow ? 'text-indigo-600' : 'text-slate-400'}`}>
+                          {dayShort}
+                        </span>
+                      </div>
                     </td>
                     <td className="w-28 px-1 py-3 border border-slate-200 text-center">
-                      <span className={`inline-flex items-center justify-center whitespace-nowrap px-2 py-1 rounded-full text-[10px] font-bold border ${log.status === 'Present' ? 'bg-emerald-50 text-emerald-600 border-emerald-100' :
-                        log.status === 'Late' ? 'bg-amber-50 text-amber-600 border-amber-100' :
-                          log.status === 'Half Day' ? 'bg-orange-50 text-orange-600 border-orange-100' :
-                            log.status === 'Absent' ? 'bg-rose-50 text-rose-600 border-rose-100' :
-                              log.status === 'Neutral' ? 'bg-sky-50 text-sky-600 border-sky-100' :
-                                log.status === 'Holiday' ? 'bg-blue-50 text-blue-600 border-blue-100' :
-                                  log.status === 'Leave' || log.status === 'Leave(Half)' ? 'bg-purple-50 text-purple-600 border-purple-100' :
-                                    'bg-indigo-50 text-indigo-600 border-indigo-100'
-                        }`}>
-                        {log.status}
-                      </span>
+                      <div className="flex flex-col items-center gap-1">
+                        <span className={`inline-flex items-center justify-center whitespace-nowrap px-2 py-1 rounded-full text-[10px] font-bold border ${log.status === 'Present' ? 'bg-emerald-50 text-emerald-600 border-emerald-100' :
+                          log.status === 'Late' ? 'bg-amber-50 text-amber-600 border-amber-100' :
+                            log.status === 'Half Day' ? 'bg-orange-50 text-orange-600 border-orange-100' :
+                              log.status === 'Absent' ? 'bg-rose-50 text-rose-600 border-rose-100' :
+                                log.status === 'Neutral' ? 'bg-sky-50 text-sky-600 border-sky-100' :
+                                  log.status === 'Holiday' ? 'bg-blue-50 text-blue-600 border-blue-100' :
+                                    log.status === 'Week Off' ? 'bg-slate-100 text-slate-600 border-slate-200' :
+                                      log.status === 'Leave' || log.status === 'Leave(Half)' ? 'bg-purple-50 text-purple-600 border-purple-100' :
+                                        'bg-indigo-50 text-indigo-600 border-indigo-100'
+                          }`}>
+                          {log.status}
+                        </span>
+                        {isSundayRow && log.punchIn?.time && (
+                          <span className="text-[8.5px] font-extrabold text-indigo-600 bg-indigo-50 border border-indigo-100 px-1.5 py-0.5 rounded-md whitespace-nowrap">
+                            Sunday Work
+                          </span>
+                        )}
+                      </div>
                     </td>
 
                     {/* Punch In */}
@@ -1043,7 +1060,8 @@ const EmployeeDetails = () => {
                       </td>
                     )}
                   </tr>
-                ))}
+                  );
+                })}
             </tbody>
           </table>
         </div>

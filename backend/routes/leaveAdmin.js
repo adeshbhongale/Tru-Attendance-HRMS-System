@@ -12,6 +12,7 @@ const {
   adjustBalance,
   getPolicyBalances,
   getPolicyMeta,
+  updateLeaveYearCycle,
 } = require('../controllers/leavePolicies');
 
 const router = express.Router();
@@ -21,6 +22,7 @@ const { protect, authorize } = require('../middleware/auth');
 router.use(protect);
 
 router.get('/policies/meta', authorize('admin'), getPolicyMeta);
+router.put('/year-cycle', authorize('admin'), updateLeaveYearCycle);
 router.route('/policies')
   .get(authorize('admin'), getPolicies)
   .post(authorize('admin'), createPolicy);

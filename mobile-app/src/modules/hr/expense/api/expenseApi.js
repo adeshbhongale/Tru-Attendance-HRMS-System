@@ -92,44 +92,80 @@ export const expenseApi = {
   },
 
   /**
-   * Upload of one receipt / proof (camera photo or gallery image).
-   * Works reliably on both Web (Blob / base64) and Native (FormData).
-   * onProgress(0..100) drives the per-file progress bar.
+   * Upload of one receipt / proof (camera photo, gallery image, or PDF document).
+   * Preserves PDFs as raw `.pdf` files in Cloudinary (`gatimaan/documents`) — never converted to `.webp`.
+   * Works reliably on both Web (Blob / FormData) and Native (Base64 JSON / FormData).
+   * Supports idempotent retries via `clientUploadId` and live progress via `onProgress(0..100)`.
    */
-  uploadFile: async ({ uri, name, type, file, base64, geoTag }, onProgress, purpose = "receipt") => {
+  uploadFile: async (
+    { uri, name, type, file, base64, geoTag, clientUploadId, relatedModule, relatedClaimId, pdfOnly },
+    onProgress,
+    purpose = "receipt"
+  ) => {
     try {
-      const fileName = name || `proof_${Date.now()}.jpg`;
-      const mimeType = type || "image/jpeg";
+      const rawName = String(name || "").trim();
+      const rawType = String(type || "").trim().toLowerCase();
+      const isPdf = rawType === "application/pdf" || rawName.toLowerCase().endsWith(".pdf");
+      const mimeType = isPdf ? "application/pdf" : (rawType || "image/jpeg");
+      const fileName = rawName
+        ? (isPdf && !rawName.toLowerCase().endsWith(".pdf") ? `${rawName}.pdf` : rawName)
+        : `proof_${Date.now()}.${isPdf ? "pdf" : "jpg"}`;
 
-      // Method 1: Direct JSON base64 upload for images (reliable on all platforms, zero multipart boundary or network errors)
-      const isImg = !mimeType || mimeType.startsWith("image/");
-      let b64 = isImg ? (base64 || (uri && uri.startsWith("data:image") ? uri : null)) : null;
-      if (isImg && !b64 && uri && Platform.OS !== "web") {
+      // Method 1: Direct JSON base64 upload for images & native PDFs (reliable on all mobile platforms, zero multipart boundary errors)
+      const isImg = mimeType.startsWith("image/");
+      const canUseBase64 = isImg || (isPdf && Platform.OS !== "web");
+      let b64 = canUseBase64
+        ? (base64 || (uri && uri.startsWith("data:") ? uri : null))
+        : null;
+      if (canUseBase64 && !b64 && uri && Platform.OS !== "web") {
         try {
           if (typeof FileSystem !== "undefined" && FileSystem && typeof FileSystem.readAsStringAsync === "function") {
+            if (onProgress) onProgress(5);
             b64 = await FileSystem.readAsStringAsync(uri, { encoding: "base64" });
+            if (onProgress) onProgress(15);
           }
         } catch {
-          // ignore read error
+          // ignore read error — fall through to multipart FormData
         }
       }
 
       if (b64) {
-        const payloadImage = b64.startsWith("data:") ? b64 : `data:${mimeType};base64,${b64}`;
+        const payloadData = b64.startsWith("data:") ? b64 : `data:${mimeType};base64,${b64}`;
         const b64Res = await call(() =>
-          api.post("/expense/uploads/base64", {
-            image: payloadImage,
-            name: fileName,
-            ...(geoTag ? { geoTag } : {}),
-          })
+          api.post(
+            "/expense/uploads/base64",
+            {
+              image: payloadData,
+              name: fileName,
+              type: mimeType,
+              purpose,
+              ...(clientUploadId ? { clientUploadId } : {}),
+              ...(relatedModule ? { relatedModule } : {}),
+              ...(relatedClaimId ? { relatedClaimId } : {}),
+              ...(pdfOnly ? { pdfOnly: true } : {}),
+              ...(!isPdf && geoTag ? { geoTag } : {}),
+            },
+            {
+              timeout: 120000,
+              onUploadProgress: (e) => {
+                if (onProgress && e.total) {
+                  onProgress(Math.min(98, Math.max(15, Math.round((e.loaded / e.total) * 100))));
+                }
+              },
+            }
+          )
         );
         if (b64Res.success && b64Res.data?.url) {
           if (onProgress) onProgress(100);
           return b64Res;
         }
+        // Do not retry validation/auth errors (4xx) with a second request
+        if (b64Res.status >= 400 && b64Res.status < 500) {
+          return b64Res;
+        }
       }
 
-      // Method 2: Fallback to Multipart FormData
+      // Method 2: Multipart FormData (primary for Web, fallback for Native)
       const form = new FormData();
       if (Platform.OS === "web" || (typeof window !== "undefined" && typeof document !== "undefined")) {
         let blob = file;
@@ -152,9 +188,13 @@ export const expenseApi = {
         });
       }
       form.append("purpose", purpose);
-      if (geoTag) form.append("geoTag", JSON.stringify(geoTag));
+      if (clientUploadId) form.append("clientUploadId", String(clientUploadId));
+      if (relatedModule) form.append("relatedModule", String(relatedModule));
+      if (relatedClaimId) form.append("relatedClaimId", String(relatedClaimId));
+      if (pdfOnly) form.append("pdfOnly", "true");
+      if (!isPdf && geoTag) form.append("geoTag", JSON.stringify(geoTag));
 
-      return await call(() =>
+      const res = await call(() =>
         api.post("/expense/uploads", form, {
           headers: { "Content-Type": "multipart/form-data" },
           timeout: 120000,
@@ -163,10 +203,27 @@ export const expenseApi = {
           },
         })
       );
+      if (res.success && onProgress) onProgress(100);
+      return res;
     } catch (err) {
       return toResult(err);
     }
   },
+
+  /** Get stored document metadata (authenticated + RBAC). */
+  getDocument: (documentId) => call(() => api.get(`/expense/uploads/documents/${documentId}`)),
+
+  /** Request a fresh short-lived HMAC-signed preview URL for a stored PDF/document. */
+  getDocumentPreviewUrl: (documentId, { download = false } = {}) =>
+    call(() =>
+      api.post(`/expense/uploads/documents/${documentId}/preview-url`, {
+        download: Boolean(download),
+      })
+    ),
+
+  /** Delete a document consistently from Cloudinary and MongoDB. */
+  deleteDocument: (documentId) =>
+    call(() => api.delete(`/expense/uploads/documents/${documentId}`)),
 
   uploadProof: async (base64Image, name = "proof") => {
     try {
@@ -234,6 +291,9 @@ export const expenseApi = {
       if (res.data?.defaultApprover) {
         list.defaultApprover = res.data.defaultApprover;
       }
+      if (Array.isArray(res.data?.defaultApprovers)) {
+        list.defaultApprovers = res.data.defaultApprovers;
+      }
       if (res.data?.defaultApproverRole) {
         list.defaultApproverRole = res.data.defaultApproverRole;
       }
@@ -269,8 +329,8 @@ export const expenseApi = {
   findByRequestId: (requestId) => call(() => api.get(`/expense/claims/by-request/${encodeURIComponent(requestId)}`)),
 
   /** status: ALL | PENDING | SUBMITTED | APPROVED | REJECTED | PAID | LOCKED */
-  getMyClaims: async (status = "ALL") => {
-    const res = await call(() => api.get("/expense/claims/my", { params: { status } }));
+  getMyClaims: async (status = "ALL", params = {}) => {
+    const res = await call(() => api.get("/expense/claims/my", { params: { status, ...params } }));
     return res;
   },
 
@@ -339,6 +399,12 @@ export const expenseApi = {
     call(() => api.get("/attendance/early-punchout-approvals", { params: { status } })),
   decideEarlyPunchOut: (id, action, remarks) =>
     call(() => api.post(`/attendance/early-punchout-approvals/${id}/decide`, { action, remarks })),
+
+  /** Workplace Break start approvals (Reporting Manager in Other Approvals). */
+  getBreakApprovals: (status = "PENDING") =>
+    call(() => api.get("/attendance/break-approvals", { params: { status } })),
+  decideBreakRequest: (attendanceId, breakId, action, remarks = "") =>
+    call(() => api.post(`/attendance/break-approvals/${attendanceId}/${breakId}/decide`, { action, remarks })),
 
   /** Enhanced Petty Cash Return, Defer Approvals (Other Approvals) & Daily Penalty. */
   getMyEnhancedPettyCash: () => call(() => api.get("/expense/petty-cash/enhanced")),

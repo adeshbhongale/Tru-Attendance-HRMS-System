@@ -105,8 +105,9 @@ exports.createPolicy = async (req, res, next) => {
       if (isBirthdayLeave !== undefined) existing.isBirthdayLeave = Boolean(isBirthdayLeave);
       if (allowSameDay !== undefined) existing.allowSameDay = Boolean(allowSameDay);
       await existing.save();
-      if (allowedDays !== undefined || parsedMaxAdvance !== undefined) {
+      if (periodType !== undefined || allowedDays !== undefined || parsedMaxAdvance !== undefined) {
         await LeaveType.findByIdAndUpdate(leaveTypeRef, {
+          ...(periodType !== undefined ? { limitType: periodService.limitTypeFromPeriodType(existing.periodType) } : {}),
           ...(allowedDays !== undefined ? { allowedDays: existing.allowedDays } : {}),
           ...(parsedMaxAdvance !== undefined ? { maxAdvanceDays: existing.maxAdvanceDays } : {}),
         });
@@ -138,6 +139,7 @@ exports.createPolicy = async (req, res, next) => {
       maxAdvanceDays: initialMaxAdvance,
     });
     await LeaveType.findByIdAndUpdate(leaveTypeRef, {
+      ...(periodType !== undefined ? { limitType: periodService.limitTypeFromPeriodType(policy.periodType) } : {}),
       ...(allowedDays !== undefined ? { allowedDays: cleanAllowedDays } : {}),
       maxAdvanceDays: initialMaxAdvance,
     });
@@ -218,20 +220,23 @@ exports.updatePolicy = async (req, res, next) => {
       const { syncCompanyLeaveSequence } = require('./leaveTypes');
       await syncCompanyLeaveSequence(policy.companyId || companyId, policy.leaveTypeRef, Number(req.body.sequenceOrder));
     }
-    if ((allowedDays !== undefined || hasMaxAdvanceUpdate) && policy.leaveTypeRef) {
+    if ((periodType !== undefined || allowedDays !== undefined || hasMaxAdvanceUpdate) && policy.leaveTypeRef) {
       await LeaveType.findByIdAndUpdate(policy.leaveTypeRef, {
+        ...(periodType !== undefined ? { limitType: periodService.limitTypeFromPeriodType(policy.periodType) } : {}),
         ...(allowedDays !== undefined ? { allowedDays: policy.allowedDays } : {}),
         ...(hasMaxAdvanceUpdate ? { maxAdvanceDays: policy.maxAdvanceDays } : {}),
       });
-      await LeavePolicyRule.updateMany(
-        { policyId: policy._id, scopeType: 'company' },
-        {
-          $set: {
-            ...(allowedDays !== undefined ? { allowedDays: policy.allowedDays } : {}),
-            ...(hasMaxAdvanceUpdate ? { maxAdvanceDays: policy.maxAdvanceDays } : {}),
+      if (allowedDays !== undefined || hasMaxAdvanceUpdate) {
+        await LeavePolicyRule.updateMany(
+          { policyId: policy._id, scopeType: 'company' },
+          {
+            $set: {
+              ...(allowedDays !== undefined ? { allowedDays: policy.allowedDays } : {}),
+              ...(hasMaxAdvanceUpdate ? { maxAdvanceDays: policy.maxAdvanceDays } : {}),
+            }
           }
-        }
-      );
+        );
+      }
     }
     res.status(200).json({ success: true, data: policy });
   } catch (err) {

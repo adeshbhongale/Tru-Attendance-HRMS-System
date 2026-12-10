@@ -124,12 +124,19 @@ const resolveAllowedDays = (lt, policy, resolved) => {
   return [];
 };
 
-// Given a leave and a period, decide whether it belongs to that period (by start date).
+// Given a leave and a period, decide whether it belongs to that period.
+// When the leave has an explicit periodKey (e.g. "2026-MONTHLY-11" vs "2026-QUARTERLY-3"),
+// strictly match by periodKey so leaves taken under a previous allocation policy (like old
+// Monthly casual leaves) are never deducted from a newly switched period (like Quarterly).
 const inPeriod = (l, period) => {
   if (!period) return true;
   if (!l || !l.startDate) return false;
-  if (l.periodKey && period.periodKey && l.periodKey === period.periodKey) {
-    return true;
+  if (l.periodKey && period.periodKey) {
+    return l.periodKey === period.periodKey;
+  }
+  const snapPeriodType = l.policySnapshot?.periodType;
+  if (snapPeriodType && period.periodType && snapPeriodType !== period.periodType) {
+    return false;
   }
   const d = restructureDate(l.startDate);
   if (!d || isNaN(d.getTime())) return false;
@@ -138,6 +145,7 @@ const inPeriod = (l, period) => {
   const t = d.getTime();
   return t >= start && t <= end;
 };
+exports.inPeriod = inPeriod;
 
 // Sum working days of leaves filtered to a given type + period.
 const sumDays = (leaves, context, lt, period) =>
@@ -248,12 +256,8 @@ exports.getEmployeeQuotas = async (userId, companyId, refDate = new Date()) => {
         isIneligible = true;
       }
     } else {
-      const isMonthlyType = (lt.limitType || '').toLowerCase() === 'monthly' || (lt.code || '').toUpperCase() === 'CL';
-      period = periodService.getPeriodWindow(
-        isMonthlyType ? 'MONTHLY' : 'YEARLY',
-        refDate,
-        yearCycle
-      );
+      const fallbackPeriodType = periodService.periodTypeFromLimitType(lt.limitType, lt.code);
+      period = periodService.getPeriodWindow(fallbackPeriodType, refDate, yearCycle);
       limit = Math.max(0, effectiveLimit(lt, overrides, userKey));
     }
 
@@ -274,6 +278,7 @@ exports.getEmployeeQuotas = async (userId, companyId, refDate = new Date()) => {
     rows.push({
       name: lt.name,
       code: lt.code,
+      isPaid: Boolean(lt.isPaid),
       hasLimit: !isUnlimited,
       limit: cleanLimit,
       carryForwardDays,
@@ -286,8 +291,10 @@ exports.getEmployeeQuotas = async (userId, companyId, refDate = new Date()) => {
       allowSameDay: policy ? policy.allowSameDay !== false : true,
       encashmentMinYears: encashMinYears,
       encashmentEligible,
-      limitType: policy ? (policy.periodType === 'MONTHLY' ? 'Monthly' : policy.periodType === 'QUARTERLY' ? 'Quarterly' : policy.periodType === 'HALF_YEARLY' ? 'Half-Quarter' : policy.periodType === 'FISCAL_YEAR' ? 'Fiscal Year' : 'Yearly') : (((lt.limitType || '').toLowerCase() === 'monthly' || (lt.code || '').toUpperCase() === 'CL') ? 'Monthly' : (lt.limitType || 'Yearly')),
-      periodType: policy ? policy.periodType : (((lt.limitType || '').toLowerCase() === 'monthly' || (lt.code || '').toUpperCase() === 'CL') ? 'MONTHLY' : 'YEARLY'),
+      limitType: periodService.periodLabelFromPeriodType(
+        policy ? policy.periodType : periodService.periodTypeFromLimitType(lt.limitType, lt.code)
+      ),
+      periodType: policy ? policy.periodType : periodService.periodTypeFromLimitType(lt.limitType, lt.code),
       periodLabel: period?.label || '',
       leaveYearCycle: yearCycle,
       genderRestriction: lt.genderRestriction,
@@ -393,12 +400,8 @@ exports.getEmployeesQuotasMap = async (userIds, companyId, refDate = new Date())
           isIneligible = true;
         }
       } else {
-        const isMonthlyType = (lt.limitType || '').toLowerCase() === 'monthly' || (lt.code || '').toUpperCase() === 'CL';
-        period = periodService.getPeriodWindow(
-          isMonthlyType ? 'MONTHLY' : 'YEARLY',
-          refDate,
-          yearCycle
-        );
+        const fallbackPeriodType = periodService.periodTypeFromLimitType(lt.limitType, lt.code);
+        period = periodService.getPeriodWindow(fallbackPeriodType, refDate, yearCycle);
         limit = effectiveLimit(lt, overrides, key);
       }
 
@@ -418,10 +421,13 @@ exports.getEmployeesQuotasMap = async (userIds, companyId, refDate = new Date())
       rows.push({
         name: lt.name,
         code: lt.code,
+        isPaid: Boolean(lt.isPaid),
         hasLimit: !isUnlimited,
         limit: cleanLimit,
-        limitType: policy ? (policy.periodType === 'MONTHLY' ? 'Monthly' : policy.periodType === 'QUARTERLY' ? 'Quarterly' : 'Yearly') : (((lt.limitType || '').toLowerCase() === 'monthly' || (lt.code || '').toUpperCase() === 'CL') ? 'Monthly' : (lt.limitType || 'Yearly')),
-        periodType: policy ? policy.periodType : (((lt.limitType || '').toLowerCase() === 'monthly' || (lt.code || '').toUpperCase() === 'CL') ? 'MONTHLY' : 'YEARLY'),
+        limitType: periodService.periodLabelFromPeriodType(
+          policy ? policy.periodType : periodService.periodTypeFromLimitType(lt.limitType, lt.code)
+        ),
+        periodType: policy ? policy.periodType : periodService.periodTypeFromLimitType(lt.limitType, lt.code),
         allowedDurations: lt.allowedDurations || ['Full Day', 'Half Day', 'Multiple Days'],
         allowFullDay: lt.allowFullDay !== false,
         allowHalfDay: lt.allowHalfDay !== false,
@@ -505,12 +511,8 @@ exports.canApplyForLeave = async (userId, companyId, lt, requestedDays, refDate 
     });
     limit = baseLimit + carryForwardDays;
   } else {
-    const isMonthlyType = (lt.limitType || '').toLowerCase() === 'monthly' || (lt.code || '').toUpperCase() === 'CL';
-    period = periodService.getPeriodWindow(
-      isMonthlyType ? 'MONTHLY' : 'YEARLY',
-      refDate,
-      yearCycle
-    );
+    const fallbackPeriodType = periodService.periodTypeFromLimitType(lt.limitType, lt.code);
+    period = periodService.getPeriodWindow(fallbackPeriodType, refDate, yearCycle);
     limit = effectiveLimit(lt, overrides, userId.toString());
   }
 

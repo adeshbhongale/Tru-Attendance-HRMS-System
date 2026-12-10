@@ -430,6 +430,7 @@ const LeaveTypes = () => {
         }),
         api.put(`/leave-types/${editingType._id}`, {
           limitType: policyFormData.periodType === 'MONTHLY' ? 'Monthly' : policyFormData.periodType === 'QUARTERLY' ? 'Quarterly' : policyFormData.periodType === 'HALF_YEARLY' ? 'Half-Quarter' : 'Yearly',
+          periodType: policyFormData.periodType,
           allowedDays: cleanAllowedDays,
           maxAdvanceDays: cleanMaxAdvanceDays,
           sequenceOrder: seqNum,

@@ -2,6 +2,7 @@ const LeaveType = require('../models/LeaveType');
 const LeavePolicy = require('../models/LeavePolicy');
 const LeavePolicyRule = require('../models/LeavePolicyRule');
 const policyService = require('../services/leave/policyService');
+const periodService = require('../services/leave/periodService');
 
 // Normalize and reorder sequenceOrder (1..N) across a company's leave types & policies.
 // When `targetId` is given a `requestedOrder` (e.g. 1), it is placed at that 1-based
@@ -97,7 +98,7 @@ exports.createLeaveType = async (req, res, next) => {
         companyId,
         leaveTypeRef: leaveType._id,
         name: `${leaveType.name} Policy`,
-        periodType: req.body.periodType || (leaveType.limitType === 'Monthly' ? 'MONTHLY' : 'YEARLY'),
+        periodType: req.body.periodType || periodService.periodTypeFromLimitType(leaveType.limitType, leaveType.code),
         carryForward: req.body.carryForward || false,
         maxCarryForward: req.body.maxCarryForward || 0,
         prorateNewJoiner: true,
@@ -150,7 +151,7 @@ exports.updateLeaveType = async (req, res, next) => {
     let policy = await LeavePolicy.findOne({ companyId: effectiveCompanyId, leaveTypeRef: leaveType._id });
     if (policy) {
       if (req.body.limitType) {
-        policy.periodType = req.body.limitType === 'Monthly' ? 'MONTHLY' : 'YEARLY';
+        policy.periodType = periodService.periodTypeFromLimitType(req.body.limitType, leaveType.code);
       }
       if (req.body.periodType) {
         policy.periodType = req.body.periodType;
@@ -189,7 +190,7 @@ exports.updateLeaveType = async (req, res, next) => {
         companyId: effectiveCompanyId,
         leaveTypeRef: leaveType._id,
         name: `${leaveType.name} Policy`,
-        periodType: req.body.periodType || (leaveType.limitType === 'Monthly' ? 'MONTHLY' : 'YEARLY'),
+        periodType: req.body.periodType || periodService.periodTypeFromLimitType(leaveType.limitType, leaveType.code),
         carryForward: req.body.carryForward || false,
         maxCarryForward: req.body.maxCarryForward || 0,
         prorateNewJoiner: true,

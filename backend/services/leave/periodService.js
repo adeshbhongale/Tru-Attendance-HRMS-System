@@ -20,6 +20,33 @@ exports.HALF_YEARLY = PERIOD_KEY_HALF_YEARLY;
 exports.YEARLY = PERIOD_KEY_YEARLY;
 exports.FISCAL_YEAR = PERIOD_KEY_FISCAL_YEAR;
 
+exports.periodTypeFromLimitType = (limitType, leaveCode = '') => {
+  const norm = String(limitType || '').trim().toLowerCase();
+  if (norm === 'monthly') return PERIOD_KEY_MONTHLY;
+  if (norm === 'quarterly') return PERIOD_KEY_QUARTERLY;
+  if (norm === 'half-quarter' || norm === 'half_yearly' || norm === 'half-yearly' || norm === 'half yearly') return PERIOD_KEY_HALF_YEARLY;
+  if (norm === 'fiscal year' || norm === 'fiscal_year' || norm === 'fiscal-year') return PERIOD_KEY_FISCAL_YEAR;
+  if (norm === 'yearly') return PERIOD_KEY_YEARLY;
+  return String(leaveCode || '').trim().toUpperCase() === 'CL' ? PERIOD_KEY_MONTHLY : PERIOD_KEY_YEARLY;
+};
+
+// Maps a Policy periodType back to a valid LeaveType.limitType enum value.
+exports.limitTypeFromPeriodType = (periodType) => {
+  if (periodType === PERIOD_KEY_MONTHLY) return 'Monthly';
+  if (periodType === PERIOD_KEY_QUARTERLY) return 'Quarterly';
+  if (periodType === PERIOD_KEY_HALF_YEARLY) return 'Half-Quarter';
+  return 'Yearly';
+};
+
+// User-facing period label (preserves Fiscal Year distinction).
+exports.periodLabelFromPeriodType = (periodType) => {
+  if (periodType === PERIOD_KEY_MONTHLY) return 'Monthly';
+  if (periodType === PERIOD_KEY_QUARTERLY) return 'Quarterly';
+  if (periodType === PERIOD_KEY_HALF_YEARLY) return 'Half-Quarter';
+  if (periodType === PERIOD_KEY_FISCAL_YEAR) return 'Fiscal Year';
+  return 'Yearly';
+};
+
 // Period window for a periodType and a reference date (defaults to today).
 // yearCycle: 'APRIL_MARCH' (default fiscal year) or 'JAN_DEC' (calendar year).
 exports.getPeriodWindow = (periodType, refDate = new Date(), yearCycle = 'APRIL_MARCH') => {
@@ -28,6 +55,7 @@ exports.getPeriodWindow = (periodType, refDate = new Date(), yearCycle = 'APRIL_
 
   if (periodType === PERIOD_KEY_MONTHLY) {
     return {
+      periodType: PERIOD_KEY_MONTHLY,
       periodKey: `${ref.year}-MONTHLY-${String(ref.month + 1).padStart(2, '0')}`,
       label: `${ref.year}-${String(ref.month + 1).padStart(2, '0')}`,
       start: createDateFromIST(ref.year, ref.month, 1, 0, 0, 0, 0),
@@ -44,6 +72,7 @@ exports.getPeriodWindow = (periodType, refDate = new Date(), yearCycle = 'APRIL_
       const startYear = fyStartYear + Math.floor(absStartMonth / 12);
       const startMonth = absStartMonth % 12;
       return {
+        periodType: PERIOD_KEY_QUARTERLY,
         periodKey: `${fyStartYear}-QUARTERLY-${quarter}`,
         label: `FY ${fyStartYear}-${String(fyStartYear + 1).slice(-2)} Q${quarter}`,
         start: createDateFromIST(startYear, startMonth, 1, 0, 0, 0, 0),
@@ -53,6 +82,7 @@ exports.getPeriodWindow = (periodType, refDate = new Date(), yearCycle = 'APRIL_
     const quarter = Math.floor(ref.month / 3) + 1;
     const startMonth = (quarter - 1) * 3;
     return {
+      periodType: PERIOD_KEY_QUARTERLY,
       periodKey: `${ref.year}-QUARTERLY-${quarter}`,
       label: `${ref.year}-Q${quarter}`,
       start: createDateFromIST(ref.year, startMonth, 1, 0, 0, 0, 0),
@@ -67,6 +97,7 @@ exports.getPeriodWindow = (periodType, refDate = new Date(), yearCycle = 'APRIL_
       const half = isH1 ? 1 : 2;
       return isH1
         ? {
+          periodType: PERIOD_KEY_HALF_YEARLY,
           periodKey: `${fyStartYear}-HALF_YEARLY-1`,
           label: `FY ${fyStartYear}-${String(fyStartYear + 1).slice(-2)} H1 (Apr–Sep)`,
           half: 'H1',
@@ -74,6 +105,7 @@ exports.getPeriodWindow = (periodType, refDate = new Date(), yearCycle = 'APRIL_
           end: createDateFromIST(fyStartYear, 8, 30, 23, 59, 59, 999),
         }
         : {
+          periodType: PERIOD_KEY_HALF_YEARLY,
           periodKey: `${fyStartYear}-HALF_YEARLY-2`,
           label: `FY ${fyStartYear}-${String(fyStartYear + 1).slice(-2)} H2 (Oct–Mar)`,
           half: 'H2',
@@ -84,6 +116,7 @@ exports.getPeriodWindow = (periodType, refDate = new Date(), yearCycle = 'APRIL_
     const isH1 = ref.month <= 5; // Jan (0) .. Jun (5)
     return isH1
       ? {
+        periodType: PERIOD_KEY_HALF_YEARLY,
         periodKey: `${ref.year}-HALF_YEARLY-1`,
         label: `${ref.year} H1 (Jan–Jun)`,
         half: 'H1',
@@ -91,6 +124,7 @@ exports.getPeriodWindow = (periodType, refDate = new Date(), yearCycle = 'APRIL_
         end: createDateFromIST(ref.year, 5, 30, 23, 59, 59, 999),
       }
       : {
+        periodType: PERIOD_KEY_HALF_YEARLY,
         periodKey: `${ref.year}-HALF_YEARLY-2`,
         label: `${ref.year} H2 (Jul–Dec)`,
         half: 'H2',
@@ -103,8 +137,10 @@ exports.getPeriodWindow = (periodType, refDate = new Date(), yearCycle = 'APRIL_
     // Indian Fiscal Year: April 1 to March 31
     const fyStartYear = ref.month >= 3 ? ref.year : ref.year - 1;
     const fyEndYear = fyStartYear + 1;
+    const resolvedType = periodType === PERIOD_KEY_FISCAL_YEAR ? PERIOD_KEY_FISCAL_YEAR : PERIOD_KEY_YEARLY;
     return {
-      periodKey: `${fyStartYear}-${periodType === PERIOD_KEY_FISCAL_YEAR ? 'FISCAL_YEAR' : 'YEARLY'}`,
+      periodType: resolvedType,
+      periodKey: `${fyStartYear}-${resolvedType}`,
       label: `FY ${fyStartYear}-${String(fyEndYear).slice(-2)} (Apr–Mar)`,
       start: createDateFromIST(fyStartYear, 3, 1, 0, 0, 0, 0),
       end: createDateFromIST(fyEndYear, 2, 31, 23, 59, 59, 999),
@@ -112,6 +148,7 @@ exports.getPeriodWindow = (periodType, refDate = new Date(), yearCycle = 'APRIL_
   }
 
   return {
+    periodType: PERIOD_KEY_YEARLY,
     periodKey: `${ref.year}-YEARLY`,
     label: `${ref.year} (Jan–Dec)`,
     start: createDateFromIST(ref.year, 0, 1, 0, 0, 0, 0),

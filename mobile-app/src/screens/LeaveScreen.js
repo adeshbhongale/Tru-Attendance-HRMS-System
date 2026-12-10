@@ -384,9 +384,19 @@ const LeaveScreen = ({ navigation, route }) => {
     if (!isUnlimited && !form.id) {
       const now = new Date();
       const startD = form.startDate instanceof Date ? form.startDate : new Date(form.startDate);
-      const isSameMonth = startD.getFullYear() === now.getFullYear() && startD.getMonth() === now.getMonth();
-      const isMonthly = (selectedQuota?.limitType || selectedQuota?.periodType || '').toLowerCase() === 'monthly' || (selectedQuota?.code || '').toUpperCase() === 'CL';
-      const shouldCheckClientBalance = !isMonthly || isSameMonth;
+      const startDayMs = new Date(startD.getFullYear(), startD.getMonth(), startD.getDate()).getTime();
+      let shouldCheckClientBalance = true;
+      if (selectedQuota?.periodStart && selectedQuota?.periodEnd) {
+        const pStart = new Date(selectedQuota.periodStart);
+        const pEnd = new Date(selectedQuota.periodEnd);
+        if (!isNaN(pStart.getTime()) && !isNaN(pEnd.getTime())) {
+          shouldCheckClientBalance = startDayMs >= pStart.getTime() && startDayMs <= pEnd.getTime();
+        }
+      } else {
+        const isSameMonth = startD.getFullYear() === now.getFullYear() && startD.getMonth() === now.getMonth();
+        const isMonthly = (selectedQuota?.periodType || selectedQuota?.limitType || '').toLowerCase() === 'monthly';
+        shouldCheckClientBalance = !isMonthly || isSameMonth;
+      }
 
       if (shouldCheckClientBalance) {
         const remaining = typeof balance.remaining === 'number' ? balance.remaining : Number(balance.remaining);
@@ -1269,8 +1279,8 @@ const LeaveScreen = ({ navigation, route }) => {
               )}
             </View>
 
-            {/* Same-Day Leave Notice (shown when applying for today) */}
-            {formatLocalDate(form.startDate) === formatLocalDate(new Date()) && (
+            {/* Same-Day Leave Notice (shown ONLY for unpaid leaves applied for today) */}
+            {formatLocalDate(form.startDate) === formatLocalDate(new Date()) && !selectedQuota?.isPaid && (
               <View style={{ backgroundColor: '#fffbeb', borderColor: '#fde68a', borderWidth: 1, borderRadius: 12, paddingHorizontal: 12, paddingVertical: 8, marginBottom: 16 }}>
                 <Text style={{ fontSize: 11, fontWeight: '700', color: '#92400e', lineHeight: 16 }}>
                   Same-Day Leave: You are applying for today. Your Reporting Manager will choose the payroll rule (1× or 1.25×) while approving.

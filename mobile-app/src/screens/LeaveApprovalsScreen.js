@@ -122,6 +122,15 @@ const isSameDayAppliedLeave = (item) => {
   return Boolean(startKey && appliedKey && startKey === appliedKey);
 };
 
+const isPaidLeaveItem = (item) => {
+  if (!item) return false;
+  if (item.isPaid === true) return true;
+  if (item.leaveTypeRef && typeof item.leaveTypeRef === 'object' && item.leaveTypeRef.isPaid === true) return true;
+  return false;
+};
+
+const requiresSameDayPayrollRule = (item) => isSameDayAppliedLeave(item) && !isPaidLeaveItem(item);
+
   const [sameDayModal, setSameDayModal] = useState({ visible: false, item: null, multiplier: 1 });
 
   const doAction = async (item, action, reasonText = '', payrollDeductionMultiplier = null) => {
@@ -136,7 +145,7 @@ const isSameDayAppliedLeave = (item) => {
         reason: trimmed,
         adminNote: trimmed,
         ...(action === 'reject' ? { rejectionReason: trimmed } : {}),
-        ...(action === 'approve' && (payrollDeductionMultiplier === 1 || payrollDeductionMultiplier === 1.25)
+        ...(action === 'approve' && !isPaidLeaveItem(item) && (payrollDeductionMultiplier === 1 || payrollDeductionMultiplier === 1.25)
           ? { payrollDeductionMultiplier }
           : {}),
       };
@@ -171,7 +180,7 @@ const isSameDayAppliedLeave = (item) => {
       setActionPrompt({ visible: true, item, action: 'reject', reason: '' });
       return;
     }
-    if (isSameDayAppliedLeave(item)) {
+    if (requiresSameDayPayrollRule(item)) {
       setSameDayModal({ visible: true, item, multiplier: 1 });
       return;
     }

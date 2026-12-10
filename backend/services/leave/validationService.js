@@ -57,7 +57,7 @@ exports.entitlementFor = async (user, companyId, leaveTypeRef, overrides, refDat
     }
   } else {
     period = periodService.getPeriodWindow(
-      lt.limitType === 'Monthly' ? 'MONTHLY' : 'YEARLY',
+      periodService.periodTypeFromLimitType(lt.limitType, lt.code),
       refDate
     );
     entitlement = policyService.legacyEntitlement(lt, overrides, user._id.toString());
@@ -108,9 +108,10 @@ exports.quotaRow = async (
     name: lt.name,
     code: lt.code,
     limit: cleanLimit,
-    limitType: policy?.periodType === 'MONTHLY' ? 'Monthly'
-      : policy?.periodType === 'QUARTERLY' ? 'Quarterly' : 'Yearly',
-    periodType: policy?.periodType || (lt.limitType === 'Monthly' ? 'MONTHLY' : 'YEARLY'),
+    limitType: periodService.periodLabelFromPeriodType(
+      policy?.periodType || periodService.periodTypeFromLimitType(lt.limitType, lt.code)
+    ),
+    periodType: policy?.periodType || periodService.periodTypeFromLimitType(lt.limitType, lt.code),
     periodKey: period.periodKey,
     periodStart: period.start,
     periodEnd: period.end,

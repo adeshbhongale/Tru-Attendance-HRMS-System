@@ -96,6 +96,57 @@ const validateAdvanceDaysForRange = (startDate, endDate, maxAdvanceDays, leaveNa
 
 exports.validateAdvanceDaysForRange = validateAdvanceDaysForRange;
 
+const resolveIsLeavePaid = async (leave, companyId = null) => {
+  if (!leave) return false;
+  if (typeof leave.isPaid === 'boolean') return leave.isPaid;
+  if (leave.leaveTypeRef && typeof leave.leaveTypeRef === 'object' && typeof leave.leaveTypeRef.isPaid === 'boolean') {
+    return leave.leaveTypeRef.isPaid;
+  }
+  if (leave.leaveTypeRef) {
+    const ltDoc = await LeaveType.findById(leave.leaveTypeRef).select('isPaid').lean();
+    if (ltDoc) return Boolean(ltDoc.isPaid);
+  }
+  if (leave.leaveType) {
+    const lt = await leaveBalanceService.resolveLeaveType(companyId || leave.companyId || null, leave.leaveType);
+    if (lt) return Boolean(lt.isPaid);
+  }
+  return false;
+};
+
+// 1x / 1.25x same-day payroll deduction multiplier applies ONLY to Unpaid leaves.
+const resolvePayrollDeductionMultiplier = (requestedMultiplier, isPaidLeave) => {
+  if (isPaidLeave) return null;
+  const parsed = Number(requestedMultiplier);
+  if (parsed === 1 || parsed === 1.25) return parsed;
+  return undefined;
+};
+exports.resolvePayrollDeductionMultiplier = resolvePayrollDeductionMultiplier;
+
+const attachIsPaidFlag = async (leavesList, companyId = null) => {
+  if (!Array.isArray(leavesList) || leavesList.length === 0) return leavesList;
+  const needsLookup = leavesList.some(
+    (lv) => !(lv?.leaveTypeRef && typeof lv.leaveTypeRef === 'object' && typeof lv.leaveTypeRef.isPaid === 'boolean')
+  );
+  let byNameOrCode = null;
+  if (needsLookup) {
+    const ltDocs = await LeaveType.find(companyId ? { companyId } : {}).select('name code isPaid').lean();
+    byNameOrCode = new Map();
+    for (const lt of ltDocs) {
+      if (lt.name) byNameOrCode.set(String(lt.name).trim().toLowerCase(), Boolean(lt.isPaid));
+      if (lt.code) byNameOrCode.set(String(lt.code).trim().toLowerCase(), Boolean(lt.isPaid));
+    }
+  }
+  return leavesList.map((lv) => {
+    let isPaid = false;
+    if (lv?.leaveTypeRef && typeof lv.leaveTypeRef === 'object' && typeof lv.leaveTypeRef.isPaid === 'boolean') {
+      isPaid = lv.leaveTypeRef.isPaid;
+    } else if (byNameOrCode && lv?.leaveType) {
+      isPaid = Boolean(byNameOrCode.get(String(lv.leaveType).trim().toLowerCase()));
+    }
+    return { ...lv, isPaid };
+  });
+};
+
 // @desc    Apply for leave
 // @route   POST /api/leaves
 // @access  Private
@@ -393,7 +444,7 @@ exports.applyLeave = async (req, res, next) => {
 
     // Policy-aware over-limit guard: approved + pending + this request (including sandwich days) must
     // fit within the effective entitlement (policy rule or legacy limit).
-    const isMonthly = (lt.limitType || '').toLowerCase() === 'monthly' || (lt.code || '').toUpperCase() === 'CL';
+    const effectivePeriodType = policy?.periodType || periodService.periodTypeFromLimitType(lt.limitType, lt.code);
     const leaveRefDate = new Date(startDate);
     const check = await leaveBalanceService.canApplyForLeave(userId, companyId, lt, requestedDays, leaveRefDate);
     if (!check.allowed && check.hasLimit !== false) {
@@ -419,9 +470,7 @@ exports.applyLeave = async (req, res, next) => {
           message: check.message,
         });
       }
-      const limitLabel = policy?.periodType === 'HALF_YEARLY'
-        ? 'half-quarter'
-        : (policy?.periodType === 'FISCAL_YEAR' ? 'fiscal year' : (isMonthly ? 'monthly' : 'yearly'));
+      const limitLabel = periodService.periodLabelFromPeriodType(effectivePeriodType).toLowerCase();
       const rem = Math.max(0, Number(check.remaining || 0));
       return res.status(400).json({
         success: false,
@@ -437,9 +486,7 @@ exports.applyLeave = async (req, res, next) => {
     }
 
     // Determine the allocation period + policy snapshot at application time.
-    const period = policy
-      ? periodService.getPeriodWindow(policy.periodType, leaveRefDate, leaveContext.leaveYearCycle)
-      : periodService.getPeriodWindow(isMonthly ? 'MONTHLY' : 'YEARLY', leaveRefDate, leaveContext.leaveYearCycle);
+    const period = periodService.getPeriodWindow(effectivePeriodType, leaveRefDate, leaveContext.leaveYearCycle);
     const policySnapshot = await policyService.buildPolicySnapshot(req.user, companyId, lt._id, leaveRefDate);
 
     // Freeze the reporting manager as approver at creation time.
@@ -521,11 +568,13 @@ exports.getMyLeaves = async (req, res, next) => {
       }
     }
 
-    const leaves = await Leave.find(query)
+    const rawLeaves = await Leave.find(query)
+      .populate('leaveTypeRef', 'name code isPaid')
       .populate('actionedBy', 'name fullName role roleCode designation')
       .populate('approverId', 'name fullName designation')
       .sort('-createdAt')
       .lean();
+    const leaves = await attachIsPaidFlag(rawLeaves, companyId);
     const rawQuotas = await leaveBalanceService.getEmployeeQuotas(userId, companyId);
     const quotas = (rawQuotas || []).filter(q => !q.ineligible);
     const userDoc = await User.findById(userId)
@@ -570,6 +619,7 @@ exports.getAllLeaves = async (req, res, next) => {
     }
 
     const allLeaves = await Leave.find(filter)
+      .populate('leaveTypeRef', 'name code isPaid')
       .populate({
         path: 'user',
         select: 'name email department profileImage designation employeeIdCode phone role roleCode departmentAdminType adminType reportsTo',
@@ -580,7 +630,7 @@ exports.getAllLeaves = async (req, res, next) => {
       .sort('-createdAt')
       .lean();
 
-    const leaves = allLeaves
+    const filteredLeaves = allLeaves
       .filter(l => {
         if (!l.user) return false;
         if (isCompanyAdminUser(l.user)) return false;
@@ -589,6 +639,7 @@ exports.getAllLeaves = async (req, res, next) => {
         if (EXCLUDED_ADMIN_ROLES.includes(uRole) || uRoleCode === 'TCSA1' || uRoleCode === 'TCCA1') return false;
         return true;
       });
+    const leaves = await attachIsPaidFlag(filteredLeaves, companyId);
 
     res.status(200).json({
       success: true,
@@ -712,9 +763,10 @@ exports.updateLeaveStatus = async (req, res, next) => {
       leave.actionedAt = new Date();
     }
     if (status === 'Approved' && oldStatus !== 'Approved') {
-      const reqMult = Number(req.body?.payrollDeductionMultiplier);
-      if (reqMult === 1 || reqMult === 1.25) {
-        leave.payrollDeductionMultiplier = reqMult;
+      const isPaidLeave = await resolveIsLeavePaid(leave, effectiveCompanyId);
+      const nextMult = resolvePayrollDeductionMultiplier(req.body?.payrollDeductionMultiplier, isPaidLeave);
+      if (nextMult !== undefined) {
+        leave.payrollDeductionMultiplier = nextMult;
       }
       const posted = await approvalService.recordTransition(leave, 'Approved', effectiveCompanyId);
       if (posted) leave.ledgerPosted = true;
@@ -895,12 +947,14 @@ exports.getMyApprovals = async (req, res, next) => {
       ];
     }
 
-    const approvals = await Leave.find(filters)
+    const rawApprovals = await Leave.find(filters)
+      .populate('leaveTypeRef', 'name code isPaid')
       .populate('user', 'name email department designation profileImage reportsTo')
       .populate('actionedBy', 'name fullName role roleCode designation')
       .populate('approverId', 'name fullName designation')
       .sort('-createdAt')
       .lean();
+    const approvals = await attachIsPaidFlag(rawApprovals, companyId);
 
     res.status(200).json({
       success: true,
@@ -929,9 +983,10 @@ exports.approveLeave = async (req, res, next) => {
     if (posted) leave.ledgerPosted = true;
 
     const noteText = String(req.body.reason ?? req.body.adminNote ?? '').trim();
-    const reqMult = Number(req.body?.payrollDeductionMultiplier);
-    if (reqMult === 1 || reqMult === 1.25) {
-      leave.payrollDeductionMultiplier = reqMult;
+    const isPaidLeave = await resolveIsLeavePaid(leave, effectiveCompanyId);
+    const nextMult = resolvePayrollDeductionMultiplier(req.body?.payrollDeductionMultiplier, isPaidLeave);
+    if (nextMult !== undefined) {
+      leave.payrollDeductionMultiplier = nextMult;
     }
     leave.status = 'Approved';
     leave.actionedBy = req.user._id || req.user.id;
@@ -1215,6 +1270,9 @@ exports.updateLeave = async (req, res, next) => {
       updateData.durationDays = updReqDays;
       updateData.sandwichedDays = updSandDays;
       updateData.sandwichedDates = updSandDates;
+      if (updCheck?.period?.periodKey) {
+        updateData.periodKey = updCheck.period.periodKey;
+      }
     } else {
       updateData.durationDays = effDuration === 'Half Day' ? 0.5 : (Math.max(1, Math.ceil((new Date(calcEnd) - new Date(calcStart)) / (1000 * 60 * 60 * 24)) + 1));
     }
@@ -1335,7 +1393,7 @@ exports.getLeaveDashboard = async (req, res, next) => {
         stats.leaveTypes[ltKey] = {
           hasLimit: !isUnlimited,
           total: limit,
-          limitType: lt.limitType || 'Yearly',
+          limitType: quota?.limitType || lt.limitType || 'Yearly',
           availed: Math.round(availed * 2) / 2,
           balance: isUnlimited ? 'No Limit' : Math.round(balance * 2) / 2,
           pending: quota ? quota.pending : 0,

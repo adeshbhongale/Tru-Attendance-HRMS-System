@@ -134,6 +134,22 @@ const isSameDayAppliedLeave = (item) => {
         }
     };
 
+    const isPaidLeaveItem = (item) => {
+        if (!item) return false;
+        if (item.isPaid === true) return true;
+        if (item.leaveTypeRef && typeof item.leaveTypeRef === 'object' && item.leaveTypeRef.isPaid === true) return true;
+        const matched = leaveTypes.find(lt =>
+            (item.leaveTypeRef && String(lt._id) === String(item.leaveTypeRef?._id || item.leaveTypeRef)) ||
+            (item.leaveType && (
+                String(lt.name || '').trim().toLowerCase() === String(item.leaveType).trim().toLowerCase() ||
+                String(lt.code || '').trim().toLowerCase() === String(item.leaveType).trim().toLowerCase()
+            ))
+        );
+        return Boolean(matched?.isPaid);
+    };
+
+    const requiresSameDayPayrollRule = (item) => isSameDayAppliedLeave(item) && !isPaidLeaveItem(item);
+
     const handleSubmitAction = async (e) => {
         e.preventDefault();
         if (!actionModal.item) return;
@@ -144,7 +160,7 @@ const isSameDayAppliedLeave = (item) => {
         }
         try {
             setSubmittingAction(true);
-            const isSameDayApprove = actionModal.status === 'Approved' && isSameDayAppliedLeave(actionModal.item);
+            const isSameDayApprove = actionModal.status === 'Approved' && requiresSameDayPayrollRule(actionModal.item);
             await api.patch(`/leaves/${actionModal.item._id}`, {
                 status: actionModal.status,
                 reason: trimmed,
@@ -816,7 +832,7 @@ const isSameDayAppliedLeave = (item) => {
                             </div>
 
                             <form onSubmit={handleSubmitAction} className="space-y-4">
-                                {actionModal.status === 'Approved' && isSameDayAppliedLeave(actionModal.item) && (
+                                {actionModal.status === 'Approved' && requiresSameDayPayrollRule(actionModal.item) && (
                                     <div className="space-y-2">
                                         <label className="text-[11px] font-bold text-slate-600 block">
                                             Same-Day Leave Payroll Rule *

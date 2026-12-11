@@ -510,6 +510,7 @@ exports.applyLeave = async (req, res, next) => {
       status: 'Pending', // Force pending on application
       periodKey: period.periodKey,
       policySnapshot,
+      isPaid: Boolean(lt.isPaid),
       durationDays: requestedDays,
       sandwichedDays,
       sandwichedDates,
@@ -764,6 +765,7 @@ exports.updateLeaveStatus = async (req, res, next) => {
     }
     if (status === 'Approved' && oldStatus !== 'Approved') {
       const isPaidLeave = await resolveIsLeavePaid(leave, effectiveCompanyId);
+      if (typeof leave.isPaid !== 'boolean') leave.isPaid = isPaidLeave;
       const nextMult = resolvePayrollDeductionMultiplier(req.body?.payrollDeductionMultiplier, isPaidLeave);
       if (nextMult !== undefined) {
         leave.payrollDeductionMultiplier = nextMult;
@@ -984,6 +986,7 @@ exports.approveLeave = async (req, res, next) => {
 
     const noteText = String(req.body.reason ?? req.body.adminNote ?? '').trim();
     const isPaidLeave = await resolveIsLeavePaid(leave, effectiveCompanyId);
+    if (typeof leave.isPaid !== 'boolean') leave.isPaid = isPaidLeave;
     const nextMult = resolvePayrollDeductionMultiplier(req.body?.payrollDeductionMultiplier, isPaidLeave);
     if (nextMult !== undefined) {
       leave.payrollDeductionMultiplier = nextMult;

@@ -306,6 +306,19 @@ const expenseClaimSchema = new mongoose.Schema(
       rejectedByName: { type: String, default: '' },
     },
 
+    // Accounts Admin payment confirmation lock (before Mark Paid):
+    // When confirmed, the employee can no longer edit/delete the claim and UI highlights it in yellow.
+    // Accounts Admin can remove/revert this confirmation on any particular confirmed claim.
+    accountsConfirmation: {
+      confirmed: { type: Boolean, default: false },
+      confirmedAt: { type: Date, default: null },
+      confirmedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+      confirmedByName: { type: String, default: '' },
+      revertedAt: { type: Date, default: null },
+      revertedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+      revertedByName: { type: String, default: '' },
+    },
+
     // Petty cash wallet link (submitter's wallet). debitedPaise = net amount currently
     // debited for this claim; creditedPaise = payment credit already posted. Every wallet
     // change for a claim is computed as a delta against these, so nothing is applied twice.

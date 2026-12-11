@@ -705,77 +705,24 @@ const ExpenseReportPage = ({ embedded = false, initialFilters = {} }) => {
     }
   };
 
-  // ── Export Claims Report to CSV (server-side: same filters, sort and access scope) ──
-  const handleExportCSV = async () => {
+  // ── Export Claims Report to Styled Excel (.xlsx) matching Petty Cash Excel UI ──
+  const handleExportExcel = async () => {
     try {
-      const res = await api.get('/expense/reports/export', { params: queryParams(), responseType: 'blob' });
-      const url = URL.createObjectURL(new Blob([res.data], { type: 'text/csv;charset=utf-8;' }));
+      const res = await api.get('/expense/reports/export-excel', {
+        params: queryParams(),
+        responseType: 'blob',
+      });
+      const blob = new Blob([res.data], {
+        type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      });
+      const url = URL.createObjectURL(blob);
       const link = document.createElement('a');
       link.setAttribute('href', url);
-      link.setAttribute('download', `Expense_Claims_Report_${new Date().toISOString().slice(0, 10)}.csv`);
+      link.setAttribute('download', `Expense_Claims_Report_${new Date().toISOString().slice(0, 10)}.xlsx`);
       document.body.appendChild(link);
       link.click();
       document.body.removeChild(link);
       URL.revokeObjectURL(url);
-      toast.success('CSV report exported successfully');
-    } catch (err) {
-      console.error('Failed to export CSV report:', err);
-      toast.error('Failed to export CSV report');
-    }
-  };
-
-  // ── Export Claims Report to Excel (.xlsx) ──
-  const handleExportExcel = async () => {
-    try {
-      const res = await api.get('/expense/reports', { params: { ...queryParams(), page: 1, limit: 1000 } });
-      const rawRows = res.data?.data || [];
-      const rows = rawRows.filter((c) => c && c.status !== 'APPROVAL_PENDING' && c.statusLabel !== 'Awaiting Approval');
-      if (!rows.length) return toast.error('No claim data to export');
-
-      const excelData = rows.map((c) => ({
-        'Claim ID': c.claimNumber || '',
-        'Employee': c.employeeName ? `${c.employeeName}${c.employeeCode ? ` (${c.employeeCode})` : ''}` : '',
-        'Customer': c.customerName || '-',
-        'City': c.city || c.workLocation || '-',
-        'Expense Type': getResolvedClaimType(c).label || c.expenseType || '-',
-        'Expense Date': formatDateDisplay(c.expenseDate),
-        'Submitted': formatDateDisplay(c.submittedAt),
-        'Claimed': Number(c.claimedAmount || 0),
-        'Allowed': Number(c.allowedAmount || 0),
-        'Excess': Number(c.excessAmount || 0),
-        'Paid Amount': c.status === 'PAID' ? roundRupee(c.paidAmount || 0) : 0,
-        'Status': c.statusLabel || c.status || '',
-        'Lodging': Number(c.lodging || 0),
-        'Food': Number(c.food || 0),
-        'Travel': Number(c.travel || 0),
-        'Local': Number(c.local || 0),
-        'Other': Number(c.other || 0),
-      }));
-
-      const ws = XLSX.utils.json_to_sheet(excelData);
-      ws['!cols'] = [
-        { wch: 22 }, // Claim ID
-        { wch: 22 }, // Employee
-        { wch: 18 }, // Customer
-        { wch: 15 }, // City
-        { wch: 14 }, // Expense Type
-        { wch: 13 }, // Expense Date
-        { wch: 13 }, // Submitted
-        { wch: 12 }, // Claimed
-        { wch: 12 }, // Allowed
-        { wch: 12 }, // Excess
-        { wch: 13 }, // Paid Amount
-        { wch: 12 }, // Status
-        { wch: 11 }, // Lodging
-        { wch: 11 }, // Food
-        { wch: 11 }, // Travel
-        { wch: 11 }, // Local
-        { wch: 11 }, // Other
-      ];
-
-      const wb = XLSX.utils.book_new();
-      XLSX.utils.book_append_sheet(wb, ws, 'Expense Claims');
-      XLSX.writeFile(wb, `Expense_Claims_Report_${new Date().toISOString().slice(0, 10)}.xlsx`);
       toast.success('Excel report exported successfully');
     } catch (err) {
       console.error('Failed to export Excel report:', err);
@@ -985,16 +932,6 @@ const ExpenseReportPage = ({ embedded = false, initialFilters = {} }) => {
                   >
                     <FileSpreadsheet size={15} className="text-emerald-600" />
                     Export Excel Report (.xlsx)
-                  </button>
-                  <button
-                    onClick={() => {
-                      handleExportCSV();
-                      setShowExportOptions(false);
-                    }}
-                    className="w-full px-4 py-2.5 text-left text-xs font-bold text-slate-700 hover:bg-slate-50 hover:text-indigo-600 transition-colors flex items-center gap-2.5 cursor-pointer"
-                  >
-                    <FileSpreadsheet size={15} className="text-indigo-600" />
-                    Export CSV Report (.csv)
                   </button>
                   <button
                     onClick={() => {

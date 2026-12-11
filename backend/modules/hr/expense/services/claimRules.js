@@ -662,12 +662,19 @@ function travelFields(src = {}, expenseType = '') {
   };
 }
 
+/** Round valid positive claim rupee inputs to whole integers (>= .5 rounds up); preserve invalid/non-positive values for validation. */
+function toWholeRupeeOrRaw(v) {
+  const n = Number(v);
+  if (!Number.isFinite(n) || n <= 0) return n;
+  return Math.floor(n + 0.5 + 1e-9);
+}
+
 /** Lodging form: optional Food section (several food bills) sharing the lodging date range. */
 function normalizeFoodSection(body, claimMode) {
   if (claimMode !== 'LODGING') return { includeFood: false, foodEntries: [] };
   const raw = Array.isArray(body.foodEntries) ? body.foodEntries.slice(0, 50) : [];
   const foodEntries = raw.map((e) => ({
-    requestedAmount: e?.requestedAmount === '' || e?.requestedAmount === null || e?.requestedAmount === undefined ? null : round2(Number(e.requestedAmount)),
+    requestedAmount: e?.requestedAmount === '' || e?.requestedAmount === null || e?.requestedAmount === undefined ? null : toWholeRupeeOrRaw(e.requestedAmount),
     remark: toStr(e?.remark || e?.description, 1000),
     receipts: (Array.isArray(e?.receipts) ? e.receipts : (Array.isArray(e?.attachments) ? e.attachments : [])).map(sanitizeAttachment).filter(Boolean),
   })).filter((e) => e.requestedAmount !== null || e.remark || e.receipts.length);
@@ -709,7 +716,7 @@ function normalizeInput(body = {}) {
       materialName: (isStockPurchase || isLegacyPurchase) ? toStr(e.materialName || '', 200).trim() : '',
       barcodeNumber: (isStockPurchase || isLegacyPurchase) ? toStr(e.barcodeNumber || e.barcode || '', 100).trim() : '',
       quantity: (isStockPurchase || isLegacyPurchase) ? toStr(e.quantity, 100).trim() : '',
-      requestedAmount: e.requestedAmount === '' || e.requestedAmount === null || e.requestedAmount === undefined ? null : Number(e.requestedAmount),
+      requestedAmount: e.requestedAmount === '' || e.requestedAmount === null || e.requestedAmount === undefined ? null : toWholeRupeeOrRaw(e.requestedAmount),
       remark: toStr(e.remark || e.description, 1000),
       vehicle: toStr(e.vehicle, 50),
       ...conveyanceKm(e),
@@ -722,12 +729,12 @@ function normalizeInput(body = {}) {
 
   const amount = body.requestedAmount === '' || body.requestedAmount === null || body.requestedAmount === undefined
     ? null : Number(body.requestedAmount);
-  let finalAmount = amount === null ? null : round2(amount);
+  let finalAmount = amount === null ? null : toWholeRupeeOrRaw(amount);
   let finalExpenseType = toStr(body.expenseType, 50).toUpperCase();
   let finalRemark = toStr(body.remark, 5000);
 
   if (entries.length > 0) {
-    const totalEntriesAmt = round2(entries.reduce((s, e) => s + (Number(e.requestedAmount) || 0), 0));
+    const totalEntriesAmt = toWholeRupeeOrRaw(entries.reduce((s, e) => s + (Number(e.requestedAmount) || 0), 0));
     if (finalAmount === null || finalAmount === 0 || rawEntries.length > 1) {
       finalAmount = totalEntriesAmt;
     }
@@ -2046,7 +2053,8 @@ async function calculateAmounts({ input, typeConfig, employees, policy, entitlem
       let entryReq = round2(Number(entry.requestedAmount || 0));
       if (entryCode === 'CONVEYANCE' && (!entryReq || entryReq === 0) && Number(entry.distanceKm) > 0) {
         const r = travelPolicy.resolveConveyanceRate(policy, entry.vehicle || 'car');
-        entryReq = round2(Number(entry.distanceKm) * r);
+        const convExact = round2(Number(entry.distanceKm) * r);
+        entryReq = convExact > 0 ? Math.floor(convExact + 0.5 + 1e-9) : 0;
       }
 
       const currentTypeCount = typeCounts[entryCode] || 1;

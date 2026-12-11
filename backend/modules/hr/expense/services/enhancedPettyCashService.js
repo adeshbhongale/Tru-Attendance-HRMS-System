@@ -17,12 +17,25 @@ const claimNotifications = require('./claimNotifications');
 
 const oid = (v) => new mongoose.Types.ObjectId(String(v?._id || v));
 const fromPaise = (p) => Math.round(Number(p || 0)) / 100;
-const rupee = (p) => `₹${fromPaise(p).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+const rupee = (p) => {
+  const v = Math.round(fromPaise(p));
+  return `${v < 0 ? '-₹' : '₹'}${Math.abs(v).toLocaleString('en-IN', { maximumFractionDigits: 0 })}`;
+};
 
 const RETURN_WINDOW_MS = 2 * 24 * 60 * 60 * 1000; // Exact 2 days (48 hours)
 const APPROACHING_WINDOW_MS = 24 * 60 * 60 * 1000; // Within 24h before deadline
 const DAILY_PENALTY_RATE_PERCENT = 10;
 const DECISION_REQUIRED_STATUSES = ['AWAITING_LODGING_DECISION', 'DEFERRED'];
+
+function getUnpaidPenaltyPaise(credit) {
+  if (!credit) return 0;
+  return Math.max(0, (Number(credit.totalPenaltyPaise) || 0) - (Number(credit.penaltyPaidPaise) || 0));
+}
+
+function getEnhancedReturnTotalPaise(credit) {
+  if (!credit) return 0;
+  return Math.max(0, (Number(credit.outstandingAmountPaise) || 0) + getUnpaidPenaltyPaise(credit));
+}
 
 function istDateKey(date = new Date()) {
   const ist = getISTDateComponents(date instanceof Date ? date : new Date(date));
@@ -762,9 +775,15 @@ async function onEnhancedReturnApproved({
   const credit = await EnhancedPettyCashCredit.findById(returnRequest.enhancedCreditId).session(session || null);
   if (!credit || credit.status === 'RETURNED' || credit.status === 'REVERSED') return credit;
 
+  const unpaidPenaltyBefore = getUnpaidPenaltyPaise(credit);
+  const outstandingBefore = credit.outstandingAmountPaise || 0;
+  const penaltyPaidNow = Math.min(unpaidPenaltyBefore, approvedAmountPaise);
+  const principalPaidNow = Math.min(outstandingBefore, Math.max(0, approvedAmountPaise - penaltyPaidNow));
   const nextReturned = (credit.returnedAmountPaise || 0) + approvedAmountPaise;
-  const nextOutstanding = Math.max(0, (credit.outstandingAmountPaise || 0) - approvedAmountPaise);
-  const fullyReturned = nextOutstanding === 0;
+  const nextPenaltyPaid = (credit.penaltyPaidPaise || 0) + penaltyPaidNow;
+  const nextOutstanding = Math.max(0, outstandingBefore - principalPaidNow);
+  const remainingPenalty = Math.max(0, (credit.totalPenaltyPaise || 0) - nextPenaltyPaid);
+  const fullyReturned = nextOutstanding === 0 && remainingPenalty === 0;
 
   // Close open Accounts-paused period
   const periods = (credit.accountsPausedPeriods || []).map((p) => {
@@ -776,6 +795,7 @@ async function onEnhancedReturnApproved({
   });
 
   credit.returnedAmountPaise = nextReturned;
+  credit.penaltyPaidPaise = nextPenaltyPaid;
   credit.outstandingAmountPaise = nextOutstanding;
   credit.status = fullyReturned ? 'RETURNED' : 'RETURN_DUE';
   credit.activeReturnRequestId = null;
@@ -787,15 +807,24 @@ async function onEnhancedReturnApproved({
     credit.confirmedByName = approverUser?.name || 'Accounts';
     credit.returnTxnId = txn?._id || null;
   }
+  const penaltyNote = penaltyPaidNow > 0
+    ? ` (includes ${rupee(principalPaidNow)} enhanced + ${rupee(penaltyPaidNow)} penalty)`
+    : '';
   credit.history.push({
     action: fullyReturned ? 'ENHANCED_FULLY_RETURNED' : 'ENHANCED_PARTIAL_RETURNED',
     description: fullyReturned
-      ? `Return of ${rupee(approvedAmountPaise)} confirmed by ${approverUser?.name || 'Accounts'}. Enhanced petty cash fully returned; all further penalties stopped.`
-      : `Partial return of ${rupee(approvedAmountPaise)} confirmed by ${approverUser?.name || 'Accounts'}. Remaining outstanding: ${rupee(nextOutstanding)}.`,
+      ? `Return of ${rupee(approvedAmountPaise)}${penaltyNote} confirmed by ${approverUser?.name || 'Accounts'}. Enhanced petty cash and penalties fully returned; all further penalties stopped.`
+      : `Partial return of ${rupee(approvedAmountPaise)}${penaltyNote} confirmed by ${approverUser?.name || 'Accounts'}. Remaining payable: ${rupee(nextOutstanding + remainingPenalty)}.`,
     timestamp: ts,
     actorId: approverUser?._id || null,
     actorName: approverUser?.name || 'Accounts',
-    metadata: { returnRequestId: String(returnRequest._id), txnId: txn?._id ? String(txn._id) : null, approvedAmountPaise },
+    metadata: {
+      returnRequestId: String(returnRequest._id),
+      txnId: txn?._id ? String(txn._id) : null,
+      approvedAmountPaise,
+      principalPaidPaise: principalPaidNow,
+      penaltyPaidPaise: penaltyPaidNow,
+    },
   });
   await credit.save({ session: session || undefined });
 
@@ -982,8 +1011,9 @@ async function runDailyPenaltyCycle({ now = new Date(), companyId = null, io = n
     if (ratePercent <= 0) continue;
 
     // Daily penalty always applies on the outstanding enhanced petty cash amount (never capped by Base Limit or wallet balance).
+    // Round to exact whole rupees (multiples of 100 paise) so petty cash and penalty totals never hold floating-point decimals.
     const effectiveOutstandingPaise = credit.outstandingAmountPaise;
-    const penaltyAmountPaise = Math.round(effectiveOutstandingPaise * (ratePercent / 100));
+    const penaltyAmountPaise = Math.floor((effectiveOutstandingPaise / 100) * (ratePercent / 100) + 0.5 + 1e-9) * 100;
     if (penaltyAmountPaise <= 0) continue;
 
     const reason = `Daily ${ratePercent}% penalty for non-remittance of outstanding enhanced petty cash (${rupee(effectiveOutstandingPaise)}) after ${companyCfg.gracePeriodDays}-day deadline (${deadline.toISOString()}).`;
@@ -1070,6 +1100,10 @@ async function runDailyPenaltyCycle({ now = new Date(), companyId = null, io = n
 
 function serializeCredit(c) {
   if (!c) return null;
+  const unpaidPenaltyPaise = c.status === 'RETURNED' || c.status === 'REVERSED' ? 0 : getUnpaidPenaltyPaise(c);
+  const totalReturnablePaise = c.status === 'RETURNED' || c.status === 'REVERSED'
+    ? 0
+    : Math.max(0, (c.outstandingAmountPaise || 0) + unpaidPenaltyPaise);
   return {
     _id: c._id,
     companyId: c.companyId,
@@ -1088,6 +1122,12 @@ function serializeCredit(c) {
     outstandingAmountPaise: c.outstandingAmountPaise || 0,
     totalPenalty: fromPaise(c.totalPenaltyPaise),
     totalPenaltyPaise: c.totalPenaltyPaise || 0,
+    penaltyPaid: fromPaise(c.penaltyPaidPaise),
+    penaltyPaidPaise: c.penaltyPaidPaise || 0,
+    unpaidPenalty: fromPaise(unpaidPenaltyPaise),
+    unpaidPenaltyPaise,
+    totalReturnableAmount: fromPaise(totalReturnablePaise),
+    totalReturnablePaise,
     status: c.status,
     decision: c.decision || {},
     returnDeadlineAt: c.returnDeadlineAt || null,
@@ -1180,29 +1220,35 @@ async function getEmployeeEnhancedSummary(companyId, employeeId) {
       .lean(),
   ]);
 
-  const liveExtraAboveBasePaise = Math.max(0, Number(wallet?.balancePaise || 0) - Number(wallet?.baseLimitPaise || 0));
-  const normalizedCredits = credits.map((c) => {
-    if (c.deadlineTrigger === 'DEFER_REJECTED' && c.status === 'RETURN_DUE') {
-      return { ...c, outstandingAmountPaise: liveExtraAboveBasePaise };
-    }
-    return c;
-  });
+  // Enhanced petty cash obligations are never capped by Base Limit or negative wallet balance.
+  const normalizedCredits = credits;
 
   let totalEnhancedReceivedPaise = 0;
   let totalEnhancedOutstandingPaise = 0;
   let totalEnhancedReturnedPaise = 0;
-  let totalPenaltyPaise = 0;
+  let totalPenaltyPaidPaise = 0;
+  let totalUnpaidPenaltyPaise = 0;
   const requiresDecisionCredits = [];
+  const activeCreditIdSet = new Set();
 
   for (const c of normalizedCredits) {
     totalEnhancedReceivedPaise += c.creditedAmountPaise || 0;
-    totalEnhancedOutstandingPaise += c.outstandingAmountPaise || 0;
     totalEnhancedReturnedPaise += c.returnedAmountPaise || 0;
-    totalPenaltyPaise += c.totalPenaltyPaise || 0;
+    totalPenaltyPaidPaise += c.penaltyPaidPaise || 0;
+    if (c.status !== 'RETURNED' && c.status !== 'REVERSED') {
+      activeCreditIdSet.add(String(c._id));
+      totalEnhancedOutstandingPaise += c.outstandingAmountPaise || 0;
+      totalUnpaidPenaltyPaise += getUnpaidPenaltyPaise(c);
+    }
     if ((c.outstandingAmountPaise || 0) > 0 && DECISION_REQUIRED_STATUSES.includes(c.status)) {
       requiresDecisionCredits.push(serializeCredit(c));
     }
   }
+
+  const serializedCredits = normalizedCredits.map(serializeCredit);
+  const activeCredits = serializedCredits.filter((c) => c.status !== 'RETURNED' && c.status !== 'REVERSED');
+  const activePenalties = penalties.filter((p) => activeCreditIdSet.has(String(p.enhancedCreditId)));
+  const settledPenalties = penalties.filter((p) => !activeCreditIdSet.has(String(p.enhancedCreditId)));
 
   return {
     normalAllowablePettyCash: fromPaise(wallet?.baseLimitPaise || 0),
@@ -1210,17 +1256,25 @@ async function getEmployeeEnhancedSummary(companyId, employeeId) {
     enhancedReceived: fromPaise(totalEnhancedReceivedPaise),
     enhancedOutstanding: fromPaise(totalEnhancedOutstandingPaise),
     enhancedReturned: fromPaise(totalEnhancedReturnedPaise),
-    totalPenalty: fromPaise(totalPenaltyPaise),
+    // Active unpaid penalty only: once full enhanced + penalty amount is returned, penalty clears to 0
+    totalPenalty: fromPaise(totalUnpaidPenaltyPaise),
+    unpaidPenalty: fromPaise(totalUnpaidPenaltyPaise),
+    totalPenaltyPaid: fromPaise(totalPenaltyPaidPaise),
+    totalReturnableWithPenalty: fromPaise(totalEnhancedOutstandingPaise + totalUnpaidPenaltyPaise),
     requiresDecision: requiresDecisionCredits.length > 0,
     requiresDecisionCredits,
-    credits: normalizedCredits.map(serializeCredit),
+    activeCredits,
+    credits: serializedCredits,
     deferRequests: deferRequests.map(serializeDeferRequest),
-    penalties: penalties.map(serializePenalty),
+    penalties: activePenalties.map(serializePenalty),
+    settledPenalties: settledPenalties.map(serializePenalty),
     returnHistory: enhancedReturns.map((r) => ({
       _id: r._id,
       enhancedCreditId: r.enhancedCreditId,
       requestedAmount: fromPaise(r.requestedAmountPaise),
       approvedAmount: fromPaise(r.approvedAmountPaise),
+      enhancedPrincipal: fromPaise(r.enhancedPrincipalPaise),
+      penaltyAmount: fromPaise(r.penaltyAmountPaise),
       status: r.status === 'PROCESSED' ? 'APPROVED' : r.status,
       submittedAt: r.createdAt,
       accountsReceivedAt: r.accountsReceivedAt || r.createdAt,
@@ -1237,6 +1291,8 @@ module.exports = {
   APPROACHING_WINDOW_MS,
   DAILY_PENALTY_RATE_PERCENT,
   DECISION_REQUIRED_STATUSES,
+  getUnpaidPenaltyPaise,
+  getEnhancedReturnTotalPaise,
   istDateKey,
   addDaysExact,
   getCompanyAccountsAdminIds,

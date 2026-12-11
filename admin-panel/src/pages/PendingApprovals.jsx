@@ -26,6 +26,7 @@ import {
   Phone,
   Plane,
   RefreshCw,
+  RotateCcw,
   Search,
   ShieldCheck,
   Trash2,
@@ -640,6 +641,9 @@ const PendingApprovals = () => {
   const [actionType, setActionType] = useState(''); // 'approve' | 'pay' | 'reject'
   const [selectedApprovedIds, setSelectedApprovedIds] = useState([]);
   const [bulkPayProgress, setBulkPayProgress] = useState({ current: 0, total: 0 });
+  const [confirmingClaimIds, setConfirmingClaimIds] = useState({});
+  const [bulkConfirming, setBulkConfirming] = useState(false);
+  const [confirmActionDialog, setConfirmActionDialog] = useState(null); // { mode: 'confirm_single' | 'confirm_bulk' | 'revert_single', item?, items? }
   const [adminNote, setAdminNote] = useState('');
   const [paymentDate, setPaymentDate] = useState(() => new Date().toISOString().split('T')[0]);
   const [paymentReference, setPaymentReference] = useState('');
@@ -2678,6 +2682,10 @@ const PendingApprovals = () => {
     setSearchTerm('');
   };
 
+  const isClaimAccountsConfirmed = (item) =>
+    item?.type === 'accounts_expense' &&
+    Boolean(item.raw?.accountsConfirmation?.confirmed || item.raw?.permissions?.isAccountsConfirmed);
+
   const isApprovedPayableClaim = (item) =>
     item?.type === 'accounts_expense' &&
     (item.isAccountsApproved ||
@@ -2686,6 +2694,12 @@ const PendingApprovals = () => {
       String(item.raw?.status || '').toUpperCase() === 'ACCOUNTS_APPROVED' ||
       String(item.raw?.paymentStatus || '').toUpperCase() === 'AWAITING_DISBURSEMENT');
 
+  const isSelectableExpenseClaim = (item) =>
+    item?.type === 'accounts_expense' &&
+    (isApprovedPayableClaim(item) ||
+      item.raw?.permissions?.canAccountsConfirm === true ||
+      item.raw?.permissions?.canAccountsUnconfirm === true);
+
   const getClaimPayableAmount = (raw = {}) => {
     const claimed = Number(raw.grandRequested || raw.amount || 0);
     const allowed = Number(raw.payableAmount || raw.grandAllowed || 0);
@@ -2693,11 +2707,19 @@ const PendingApprovals = () => {
     return roundRupee(payable > 0 ? payable : (claimed > 0 ? claimed : 0));
   };
 
-  const selectableApprovedItems = visibleItems.filter(isApprovedPayableClaim);
+  const selectableApprovedItems = visibleItems.filter(isSelectableExpenseClaim);
   const selectedApprovedIdSet = new Set(selectedApprovedIds.map(String));
   const selectedApprovedItems = selectableApprovedItems.filter((item) =>
     selectedApprovedIdSet.has(String(item._id))
   );
+  const selectedPayableItems = selectedApprovedItems.filter(isApprovedPayableClaim);
+  const selectedConfirmableItems = selectedApprovedItems.filter(
+    (item) => !isClaimAccountsConfirmed(item) && item.raw?.permissions?.canAccountsConfirm !== false
+  );
+  const allSelectedConfirmed =
+    selectedApprovedItems.length > 0 &&
+    selectedConfirmableItems.length === 0 &&
+    selectedApprovedItems.every(isClaimAccountsConfirmed);
   const allVisibleApprovedSelected =
     selectableApprovedItems.length > 0 &&
     selectedApprovedItems.length === selectableApprovedItems.length;
@@ -2705,6 +2727,126 @@ const PendingApprovals = () => {
     (sum, item) => sum + getClaimPayableAmount(item.raw),
     0
   );
+
+  const applyUpdatedClaimToState = (updatedClaim) => {
+    if (!updatedClaim?._id) return;
+    const targetId = String(updatedClaim._id);
+    setExpenseClaims((prev) =>
+      prev.map((c) => (String(c._id) === targetId ? { ...c, ...updatedClaim } : c))
+    );
+    setDetailItem((prev) =>
+      prev && String(prev.raw?._id || prev._id) === targetId
+        ? { ...prev, raw: { ...prev.raw, ...updatedClaim } }
+        : prev
+    );
+  };
+
+  const runConfirmSingleClaim = async (item) => {
+    const id = String(item?._id || '');
+    if (!id || confirmingClaimIds[id]) return;
+    setConfirmingClaimIds((prev) => ({ ...prev, [id]: true }));
+    try {
+      const res = await api.post(`/expense/claims/${id}/accounts-confirm`);
+      if (res.data?.data) {
+        applyUpdatedClaimToState(res.data.data);
+      }
+      toast.success('Claim confirmed for payment. Employee editing is now locked.');
+    } catch (err) {
+      toast.error(err?.response?.data?.message || 'Failed to confirm claim.');
+    } finally {
+      setConfirmingClaimIds((prev) => {
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
+    }
+  };
+
+  const runUnconfirmSingleClaim = async (item) => {
+    const id = String(item?._id || '');
+    if (!id || confirmingClaimIds[id]) return;
+    if (!isClaimAccountsConfirmed(item)) {
+      toast.error('Only confirmed claims can have their confirmation removed.');
+      return;
+    }
+    setConfirmingClaimIds((prev) => ({ ...prev, [id]: true }));
+    try {
+      const res = await api.post(`/expense/claims/${id}/accounts-unconfirm`);
+      if (res.data?.data) {
+        applyUpdatedClaimToState(res.data.data);
+      }
+      toast.success('Confirmation removed. Employee can edit this claim again.');
+    } catch (err) {
+      toast.error(err?.response?.data?.message || 'Failed to remove confirmation.');
+    } finally {
+      setConfirmingClaimIds((prev) => {
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
+    }
+  };
+
+  const runBulkConfirmClaims = async (itemsToConfirm) => {
+    if (!Array.isArray(itemsToConfirm) || itemsToConfirm.length === 0) {
+      toast.error('Please select at least one unconfirmed claim to confirm.');
+      return;
+    }
+    setBulkConfirming(true);
+    try {
+      const claimIds = itemsToConfirm.map((i) => String(i._id));
+      const res = await api.post('/expense/claims/accounts-confirm-bulk', { claimIds });
+      const updatedList = Array.isArray(res.data?.data) ? res.data.data : [];
+      if (updatedList.length > 0) {
+        const byId = new Map(updatedList.map((c) => [String(c._id), c]));
+        setExpenseClaims((prev) =>
+          prev.map((c) => (byId.has(String(c._id)) ? { ...c, ...byId.get(String(c._id)) } : c))
+        );
+      }
+      toast.success(`${updatedList.length || claimIds.length} claim(s) confirmed for payment!`);
+    } catch (err) {
+      toast.error(err?.response?.data?.message || 'Failed to confirm selected claims.');
+    } finally {
+      setBulkConfirming(false);
+    }
+  };
+
+  const handleConfirmSingleClaim = (item) => {
+    const id = String(item?._id || '');
+    if (!id || confirmingClaimIds[id]) return;
+    setConfirmActionDialog({ mode: 'confirm_single', item });
+  };
+
+  const handleUnconfirmSingleClaim = (item) => {
+    const id = String(item?._id || '');
+    if (!id || confirmingClaimIds[id]) return;
+    if (!isClaimAccountsConfirmed(item)) {
+      toast.error('Only confirmed claims can have their confirmation removed.');
+      return;
+    }
+    setConfirmActionDialog({ mode: 'revert_single', item });
+  };
+
+  const handleBulkConfirmClaims = () => {
+    if (selectedConfirmableItems.length === 0) {
+      toast.error('Please select at least one unconfirmed claim to confirm.');
+      return;
+    }
+    setConfirmActionDialog({ mode: 'confirm_bulk', items: [...selectedConfirmableItems] });
+  };
+
+  const executeConfirmActionDialog = async () => {
+    const dlg = confirmActionDialog;
+    if (!dlg) return;
+    if (dlg.mode === 'confirm_single' && dlg.item) {
+      await runConfirmSingleClaim(dlg.item);
+    } else if (dlg.mode === 'revert_single' && dlg.item) {
+      await runUnconfirmSingleClaim(dlg.item);
+    } else if (dlg.mode === 'confirm_bulk' && Array.isArray(dlg.items)) {
+      await runBulkConfirmClaims(dlg.items);
+    }
+    setConfirmActionDialog(null);
+  };
 
   const toggleSelectApprovedClaim = (id) => {
     const idStr = String(id);
@@ -2723,14 +2865,14 @@ const PendingApprovals = () => {
   };
 
   const openBulkPayModal = () => {
-    if (selectedApprovedItems.length === 0) {
-      toast.error('Please select at least one approved claim to mark as paid.');
+    if (selectedPayableItems.length === 0) {
+      toast.error('Please select at least one approved/payable claim to mark as paid.');
       return;
     }
-    const uniqueApplicants = [...new Set(selectedApprovedItems.map((i) => i.applicant).filter(Boolean))];
-    const totalReq = selectedApprovedItems.reduce((s, i) => s + Number(i.raw?.grandRequested || i.raw?.amount || 0), 0);
-    const totalAllowed = selectedApprovedItems.reduce((s, i) => s + Number(i.raw?.grandAllowed || 0), 0);
-    const totalPayable = selectedApprovedItems.reduce((s, i) => s + getClaimPayableAmount(i.raw), 0);
+    const uniqueApplicants = [...new Set(selectedPayableItems.map((i) => i.applicant).filter(Boolean))];
+    const totalReq = selectedPayableItems.reduce((s, i) => s + Number(i.raw?.grandRequested || i.raw?.amount || 0), 0);
+    const totalAllowed = selectedPayableItems.reduce((s, i) => s + Number(i.raw?.grandAllowed || 0), 0);
+    const totalPayable = selectedPayableItems.reduce((s, i) => s + getClaimPayableAmount(i.raw), 0);
 
     openActionModal(
       {
@@ -2738,13 +2880,13 @@ const PendingApprovals = () => {
         category: 'accounts',
         type: 'accounts_expense',
         isBulkPay: true,
-        bulkItems: selectedApprovedItems,
-        title: `${selectedApprovedItems.length} Approved Expense Claim${selectedApprovedItems.length > 1 ? 's' : ''} • ₹${totalPayable.toLocaleString('en-IN')}`,
+        bulkItems: selectedPayableItems,
+        title: `${selectedPayableItems.length} Approved Expense Claim${selectedPayableItems.length > 1 ? 's' : ''} • ₹${totalPayable.toLocaleString('en-IN')}`,
         applicant:
           uniqueApplicants.length === 1
             ? uniqueApplicants[0]
             : `${uniqueApplicants.length} Employees (${uniqueApplicants.slice(0, 3).join(', ')}${uniqueApplicants.length > 3 ? ` +${uniqueApplicants.length - 3} more` : ''})`,
-        details: `${selectedApprovedItems.length} Claim(s) Selected • Req: ₹${totalReq.toLocaleString('en-IN')} • Allowed: ₹${totalAllowed.toLocaleString('en-IN')}`,
+        details: `${selectedPayableItems.length} Claim(s) Selected • Req: ₹${totalReq.toLocaleString('en-IN')} • Allowed: ₹${totalAllowed.toLocaleString('en-IN')}`,
         raw: {
           payableAmount: totalPayable,
           grandAllowed: totalAllowed,
@@ -3185,32 +3327,57 @@ const PendingApprovals = () => {
                 )}
               </div>
 
-              <button
-                type="button"
-                onClick={openBulkPayModal}
-                disabled={selectedApprovedItems.length === 0}
-                className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-45 disabled:cursor-not-allowed text-white rounded-xl font-bold text-xs shadow-sm shadow-emerald-200 transition-all flex items-center gap-1.5 active:scale-95 cursor-pointer"
-              >
-                <CheckCircle2 size={15} />
-                {selectedApprovedItems.length > 0
-                  ? `Mark Selected as Paid (${selectedApprovedItems.length})`
-                  : 'Mark Selected as Paid'}
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleBulkConfirmClaims}
+                  disabled={bulkConfirming || selectedConfirmableItems.length === 0}
+                  className={`px-4 py-2 rounded-xl font-bold text-xs shadow-sm transition-all flex items-center gap-1.5 active:scale-95 cursor-pointer ${
+                    allSelectedConfirmed
+                      ? 'bg-yellow-400 text-yellow-950 border border-yellow-500 shadow-yellow-200 cursor-default'
+                      : 'bg-amber-500 hover:bg-amber-600 disabled:opacity-45 disabled:cursor-not-allowed text-white shadow-amber-200'
+                  }`}
+                >
+                  {bulkConfirming ? <Loader2 size={15} className="animate-spin" /> : <ShieldCheck size={15} />}
+                  {allSelectedConfirmed
+                    ? `Confirmed (${selectedApprovedItems.length})`
+                    : selectedConfirmableItems.length > 0
+                      ? `Confirm Selected (${selectedConfirmableItems.length})`
+                      : 'Confirm Selected'}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={openBulkPayModal}
+                  disabled={selectedPayableItems.length === 0}
+                  className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-45 disabled:cursor-not-allowed text-white rounded-xl font-bold text-xs shadow-sm shadow-emerald-200 transition-all flex items-center gap-1.5 active:scale-95 cursor-pointer"
+                >
+                  <CheckCircle2 size={15} />
+                  {selectedPayableItems.length > 0
+                    ? `Mark Selected as Paid (${selectedPayableItems.length})`
+                    : 'Mark Selected as Paid'}
+                </button>
+              </div>
             </div>
           )}
 
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
           {visibleItems.map((item) => {
-            const isSelectableApproved = isApprovedPayableClaim(item);
+            const isSelectableApproved = isSelectableExpenseClaim(item);
             const isCardSelected = isSelectableApproved && selectedApprovedIdSet.has(String(item._id));
+            const isCardConfirmed = isClaimAccountsConfirmed(item);
             return (
             <div
               key={item._id}
               onClick={() => setDetailItem(item)}
-              className={`bg-white rounded-3xl p-6 shadow-sm hover:shadow-xl transition-shadow flex flex-col justify-between space-y-4 group cursor-pointer relative border ${
-                isCardSelected
-                  ? 'border-emerald-500 ring-2 ring-emerald-200 bg-emerald-50/20'
-                  : 'border-slate-200/80 hover:border-indigo-300'
+              className={`bg-white rounded-3xl p-6 shadow-sm hover:shadow-xl transition-shadow flex flex-col justify-between space-y-4 group cursor-pointer relative ${
+                isCardConfirmed
+                  ? isCardSelected
+                    ? 'border-2 border-yellow-500 ring-2 ring-yellow-300 bg-yellow-50/30'
+                    : 'border-2 border-yellow-400 ring-2 ring-yellow-200/80 bg-yellow-50/20'
+                  : isCardSelected
+                    ? 'border border-emerald-500 ring-2 ring-emerald-200 bg-emerald-50/20'
+                    : 'border border-slate-200/80 hover:border-indigo-300'
               }`}
             >
               <div>
@@ -3223,17 +3390,19 @@ const PendingApprovals = () => {
                         checked={isCardSelected}
                         onClick={(e) => e.stopPropagation()}
                         onChange={() => toggleSelectApprovedClaim(item._id)}
-                        title="Select claim for bulk payment"
-                        aria-label={`Select ${item.empCode || item.title} for payment`}
+                        title="Select claim for confirm / bulk payment"
+                        aria-label={`Select ${item.empCode || item.title}`}
                         className="w-4 h-4 rounded border-emerald-400 text-emerald-600 focus:ring-emerald-500 cursor-pointer accent-emerald-600 shrink-0"
                       />
                     )}
                     <span className={`text-[10px] font-extrabold px-3 py-1 rounded-full tracking-wider border ${
                       item.type === 'rm_pending_expense'
                         ? 'bg-amber-50 text-amber-800 border-amber-200'
-                        : item.type === 'accounts_expense' && (item.isAccountsApproved || String(item.raw?.status || '').toUpperCase() === 'ACCOUNTS_APPROVED')
-                          ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                          : 'bg-indigo-50 text-indigo-600 border-indigo-200'
+                        : isCardConfirmed
+                          ? 'bg-yellow-100 text-yellow-900 border-yellow-400'
+                          : item.type === 'accounts_expense' && (item.isAccountsApproved || String(item.raw?.status || '').toUpperCase() === 'ACCOUNTS_APPROVED')
+                            ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                            : 'bg-indigo-50 text-indigo-600 border-indigo-200'
                     }`}>
                       {item.isMaterialRequest || item.type?.startsWith('close_request') || item.type === 'material'
                         ? '📦 Material Movement'
@@ -3241,13 +3410,15 @@ const PendingApprovals = () => {
                           ? '📋 Expense History'
                           : item.type === 'rm_pending_expense'
                             ? '👤 Reporting Manager Pending'
-                            : item.type === 'accounts_expense'
-                              ? ((item.isAccountsApproved || String(item.raw?.status || '').toUpperCase() === 'ACCOUNTS_APPROVED')
-                                ? '✅ Approved • Payment Pending'
-                                : (item.isDirectPay || item.raw?.permissions?.accountsApprovalRequired === false)
-                                  ? '⏳ Accounts Pending'
-                                  : '⏳ Expense Claim • Pending')
-                              : '💰 Customer Visit Claim'}
+                            : isCardConfirmed
+                              ? '🔒 Confirmed for Payment'
+                              : item.type === 'accounts_expense'
+                                ? ((item.isAccountsApproved || String(item.raw?.status || '').toUpperCase() === 'ACCOUNTS_APPROVED')
+                                  ? '✅ Approved • Payment Pending'
+                                  : (item.isDirectPay || item.raw?.permissions?.accountsApprovalRequired === false)
+                                    ? '⏳ Accounts Pending'
+                                    : '⏳ Expense Claim • Pending')
+                                : '💰 Customer Visit Claim'}
                     </span>
                   </div>
 
@@ -3263,6 +3434,21 @@ const PendingApprovals = () => {
                     <div className="p-1 rounded-lg bg-slate-50 text-slate-400 group-hover:text-indigo-600 group-hover:bg-indigo-50 transition-colors">
                       <Eye size={13} />
                     </div>
+                    {isCardConfirmed && item.type === 'accounts_expense' && item.raw?.permissions?.canAccountsUnconfirm !== false && (
+                      <button
+                        type="button"
+                        disabled={Boolean(confirmingClaimIds[String(item._id)])}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleUnconfirmSingleClaim(item);
+                        }}
+                        title="Revert payment confirmation"
+                        aria-label="Revert payment confirmation"
+                        className="p-1 rounded-lg bg-yellow-100 hover:bg-yellow-200 text-yellow-900 border border-yellow-400 transition-colors cursor-pointer disabled:opacity-50"
+                      >
+                        {confirmingClaimIds[String(item._id)] ? <Loader2 size={13} className="animate-spin" /> : <RotateCcw size={13} />}
+                      </button>
+                    )}
                   </div>
                 </div>
 
@@ -4235,9 +4421,36 @@ const PendingApprovals = () => {
                           isDetailAccApproved ||
                           (detailItem.type === 'accounts_expense' &&
                             (detailItem.isDirectPay || detailItem.raw?.permissions?.accountsApprovalRequired === false));
+                        const isDetailConfirmed = isClaimAccountsConfirmed(detailItem);
+                        const detailIdStr = String(detailItem._id || '');
                         const showRejectBtn = !isDetailAccApproved || isSuperAdmin;
                         return (
                           <>
+                            {detailItem.type === 'accounts_expense' && (
+                              isDetailConfirmed ? (
+                                detailItem.raw?.permissions?.canAccountsUnconfirm !== false && (
+                                  <button
+                                    type="button"
+                                    disabled={Boolean(confirmingClaimIds[detailIdStr])}
+                                    onClick={() => handleUnconfirmSingleClaim(detailItem)}
+                                    className="px-3.5 sm:px-4 py-2.5 rounded-xl font-extrabold text-xs text-yellow-950 bg-yellow-400 hover:bg-yellow-500 border border-yellow-500 transition-all flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+                                  >
+                                    {confirmingClaimIds[detailIdStr] ? <Loader2 size={14} className="animate-spin" /> : <RotateCcw size={14} />}
+                                    <span>Remove Confirmation</span>
+                                  </button>
+                                )
+                              ) : detailItem.raw?.permissions?.canAccountsConfirm !== false ? (
+                                <button
+                                  type="button"
+                                  disabled={Boolean(confirmingClaimIds[detailIdStr])}
+                                  onClick={() => handleConfirmSingleClaim(detailItem)}
+                                  className="px-3.5 sm:px-4 py-2.5 rounded-xl font-bold text-xs text-amber-800 bg-amber-50 hover:bg-amber-100 border border-amber-300 transition-all flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+                                >
+                                  {confirmingClaimIds[detailIdStr] ? <Loader2 size={14} className="animate-spin" /> : <ShieldCheck size={14} />}
+                                  <span>Confirm</span>
+                                </button>
+                              ) : null
+                            )}
                             {showRejectBtn && (
                               <button
                                 type="button"
@@ -4793,6 +5006,113 @@ const PendingApprovals = () => {
               </motion.div>
             </div>
           )}
+        </AnimatePresence>,
+        document.body
+      )}
+
+      {/* Confirmation Box for Accounts Confirm / Bulk Confirm / Revert Confirmation */}
+      {typeof document !== 'undefined' && createPortal(
+        <AnimatePresence>
+          {confirmActionDialog && (() => {
+            const isRevert = confirmActionDialog.mode === 'revert_single';
+            const isBulk = confirmActionDialog.mode === 'confirm_bulk';
+            const busy = isBulk
+              ? bulkConfirming
+              : Boolean(confirmingClaimIds[String(confirmActionDialog.item?._id || '')]);
+            const bulkCount = confirmActionDialog.items?.length || 0;
+            return (
+              <div
+                className="fixed inset-0 z-[10000] flex items-center justify-center bg-slate-900/50 backdrop-blur-xs p-4"
+                onClick={() => !busy && setConfirmActionDialog(null)}
+              >
+                <motion.div
+                  initial={{ opacity: 0, scale: 0.95, y: 8 }}
+                  animate={{ opacity: 1, scale: 1, y: 0 }}
+                  exit={{ opacity: 0, scale: 0.95, y: 8 }}
+                  onClick={(e) => e.stopPropagation()}
+                  className="bg-white w-full max-w-md rounded-3xl shadow-2xl border border-slate-200 p-6 space-y-4"
+                >
+                  <div className="flex items-start gap-3">
+                    <div
+                      className={`w-11 h-11 rounded-2xl flex items-center justify-center shrink-0 ${
+                        isRevert
+                          ? 'bg-amber-100 text-amber-800 border border-amber-300'
+                          : 'bg-yellow-100 text-yellow-800 border border-yellow-400'
+                      }`}
+                    >
+                      {isRevert ? <RotateCcw size={20} /> : <ShieldCheck size={20} />}
+                    </div>
+                    <div className="flex-1 min-w-0">
+                      <h3 className="text-base font-extrabold text-slate-900 m-0">
+                        {isRevert
+                          ? 'Revert Payment Confirmation?'
+                          : isBulk
+                            ? `Confirm ${bulkCount} Selected Claim${bulkCount > 1 ? 's' : ''}?`
+                            : 'Confirm Claim for Payment?'}
+                      </h3>
+                      <p className="text-xs font-medium text-slate-600 mt-1 mb-0 leading-relaxed">
+                        {isRevert
+                          ? 'Are you sure you want to remove payment confirmation for this claim? Once reverted, the employee will be able to edit this claim again.'
+                          : isBulk
+                            ? `Are you sure you want to confirm ${bulkCount} selected claim${bulkCount > 1 ? 's' : ''} for payment? Once confirmed, employees will not be able to edit these claims.`
+                            : 'Are you sure you want to confirm this claim for payment? Once confirmed, the employee will not be able to edit the claim.'}
+                      </p>
+                    </div>
+                  </div>
+
+                  {!isBulk && confirmActionDialog.item && (
+                    <div className="rounded-2xl bg-slate-50 border border-slate-200 px-3.5 py-2.5 text-xs space-y-0.5">
+                      <div className="font-extrabold text-slate-900">{confirmActionDialog.item.title}</div>
+                      <div className="font-semibold text-slate-500">
+                        By {confirmActionDialog.item.applicant} ({confirmActionDialog.item.empCode})
+                      </div>
+                    </div>
+                  )}
+
+                  {isBulk && Array.isArray(confirmActionDialog.items) && confirmActionDialog.items.length > 0 && (
+                    <div className="rounded-2xl bg-yellow-50/70 border border-yellow-300 px-3.5 py-2.5 max-h-36 overflow-y-auto space-y-1 text-xs">
+                      {confirmActionDialog.items.map((it) => (
+                        <div key={it._id} className="flex items-center justify-between gap-2">
+                          <span className="font-bold text-slate-800 truncate">{it.applicant} ({it.empCode})</span>
+                          <span className="font-extrabold text-amber-800 shrink-0">₹{getClaimPayableAmount(it.raw).toLocaleString('en-IN')}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  <div className="flex justify-end gap-2.5 pt-2">
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => setConfirmActionDialog(null)}
+                      className="px-4 py-2 rounded-xl font-bold text-xs text-slate-600 bg-slate-100 hover:bg-slate-200 transition-colors cursor-pointer disabled:opacity-50"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={executeConfirmActionDialog}
+                      className={`px-5 py-2 rounded-xl font-extrabold text-xs transition-all flex items-center gap-1.5 shadow-sm active:scale-95 cursor-pointer disabled:opacity-50 ${
+                        isRevert
+                          ? 'bg-amber-600 hover:bg-amber-700 text-white'
+                          : 'bg-yellow-400 hover:bg-yellow-500 text-yellow-950 border border-yellow-500'
+                      }`}
+                    >
+                      {busy ? <Loader2 size={14} className="animate-spin" /> : (isRevert ? <RotateCcw size={14} /> : <ShieldCheck size={14} />)}
+                      {busy
+                        ? 'Processing...'
+                        : isRevert
+                          ? 'OK, Revert Confirmation'
+                          : isBulk
+                            ? `OK, Confirm (${bulkCount})`
+                            : 'OK, Confirm'}
+                    </button>
+                  </div>
+                </motion.div>
+              </div>
+            );
+          })()}
         </AnimatePresence>,
         document.body
       )}

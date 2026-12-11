@@ -80,6 +80,7 @@ const enhancedCreditSchema = new mongoose.Schema({
 
   // Daily penalty tracking
   totalPenaltyPaise: intPaise,
+  penaltyPaidPaise: intPaise,
   lastPenaltyDate: { type: String, default: '' }, // YYYY-MM-DD (IST)
   deadlineApproachingNotifiedAt: { type: Date, default: null },
   deadlineExpiredNotifiedAt: { type: Date, default: null },

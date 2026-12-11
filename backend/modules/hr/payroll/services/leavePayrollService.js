@@ -33,8 +33,29 @@ function resolveLeaveHalfDaySession(lv) {
 
 /**
  * Determine whether a leave record uses a Paid LeaveType.
+ * - Priority 1: explicit frozen `lv.isPaid` boolean captured at leave creation/approval time
+ *   (so future LeaveType edits never retroactively alter past months).
+ * - When `useLiveLeaveTypePaidFlag` is false (previous-month legacy rules before LeaveType.isPaid flip):
+ *   only leave records explicitly named "Paid Leave" / code "PL" (or with policySnapshot.isPaid === true)
+ *   are treated as paid; Casual Leave / Sick Leave remain unpaid (1x deduction) per previous rules.
+ * - When `useLiveLeaveTypePaidFlag` is true (current/new policy): falls back to live LeaveType.isPaid.
  */
-function isLeaveDocPaid(lv, leaveTypesByNameOrCode = null) {
+function isLeaveDocPaid(lv, leaveTypesByNameOrCode = null, { useLiveLeaveTypePaidFlag = true } = {}) {
+  if (typeof lv?.isPaid === 'boolean') {
+    return lv.isPaid;
+  }
+  if (!useLiveLeaveTypePaidFlag) {
+    if (typeof lv?.policySnapshot?.isPaid === 'boolean') {
+      return lv.policySnapshot.isPaid;
+    }
+    const rawName = String(
+      (lv?.leaveType && typeof lv.leaveType === 'object' ? lv.leaveType.name : lv?.leaveType) || ''
+    )
+      .trim()
+      .toLowerCase();
+    const rawCode = String(lv?.leaveTypeRef?.code || '').trim().toLowerCase();
+    return rawName === 'paid leave' || rawCode === 'pl';
+  }
   if (lv?.leaveTypeRef && typeof lv.leaveTypeRef === 'object' && typeof lv.leaveTypeRef.isPaid === 'boolean') {
     return lv.leaveTypeRef.isPaid;
   }
@@ -89,6 +110,17 @@ function summarizeApprovedLeavesDetailed(
     };
   }
 
+  const resolvedPolicy = resolveSettings(settings);
+  const {
+    approvedLeaveMultiplier,
+    uninformedAbsentMultiplier,
+    rejectedLeaveAbsentMultiplier,
+    enableSundayWorkPay,
+    enableBreakDeduction,
+    enableSameDayLeavePenalty,
+    useLiveLeaveTypePaidFlag,
+  } = resolvedPolicy;
+
   let approvedLeaveDays = 0;
   let sameDay100LeaveDays = 0;
   let sameDay125LeaveDays = 0;
@@ -99,11 +131,11 @@ function summarizeApprovedLeavesDetailed(
   for (const lv of Array.isArray(leaveDocs) ? leaveDocs : []) {
     if (!lv?.startDate) continue;
     const status = String(lv.status || '');
-    const isPaidLeave = isLeaveDocPaid(lv, leaveTypesByNameOrCode);
+    const isPaidLeave = isLeaveDocPaid(lv, leaveTypesByNameOrCode, { useLiveLeaveTypePaidFlag });
     const revertedSet = new Set(Array.isArray(lv.revertedDateKeys) ? lv.revertedDateKeys : []);
     const customMult = Number(lv.payrollDeductionMultiplier);
-    const isSameDay125 = !isPaidLeave && customMult === 1.25;
-    const isSameDay100 = !isPaidLeave && customMult === 1;
+    const isSameDay125 = enableSameDayLeavePenalty && !isPaidLeave && customMult === 1.25;
+    const isSameDay100 = enableSameDayLeavePenalty && !isPaidLeave && customMult === 1;
     const startIST = getISTDate(lv.startDate);
     const endIST = getISTDate(lv.endDate || lv.startDate);
     if (Number.isNaN(startIST.getTime()) || Number.isNaN(endIST.getTime())) continue;
@@ -214,8 +246,8 @@ function summarizeApprovedLeavesDetailed(
       if (!attendanceByDay.has(dayKey)) {
         attendanceByDay.set(dayKey, rec);
 
-        // Sunday working pay: 5-8 hrs = 0.5 day, 8+ hrs = 1 full day
-        if (isSundayIST(attIST) && rec.punchIn?.time) {
+        // Sunday working pay: 5-8 hrs = 0.5 day, 8+ hrs = 1 full day (only when enabled by month's policy)
+        if (enableSundayWorkPay && isSundayIST(attIST) && rec.punchIn?.time) {
           let workedHrs = Number(rec.workingHours) || 0;
           if (workedHrs <= 0 && rec.punchOut?.time) {
             const rawMs = new Date(rec.punchOut.time).getTime() - new Date(rec.punchIn.time).getTime();
@@ -233,8 +265,8 @@ function summarizeApprovedLeavesDetailed(
           }
         }
 
-        // Accumulate monthly break minutes on working days (2 hrs = 120 min/month cap)
-        if (!isSundayIST(attIST) && Array.isArray(rec.breaks) && rec.breaks.length > 0) {
+        // Accumulate monthly break minutes on working days (2 hrs = 120 min/month cap) — only when enabled by month's policy
+        if (enableBreakDeduction && !isSundayIST(attIST) && Array.isArray(rec.breaks) && rec.breaks.length > 0) {
           const dayBreakMins = rec.breaks.reduce((acc, b) => {
             if (!b || b.status === 'REJECTED') return acc;
             if (b.endTime) {
@@ -289,13 +321,7 @@ function summarizeApprovedLeavesDetailed(
     }
   }
 
-  breakSummary.excessMinutes = Math.max(0, breakSummary.totalMinutes - 120);
-
-  const {
-    approvedLeaveMultiplier,
-    uninformedAbsentMultiplier,
-    rejectedLeaveAbsentMultiplier,
-  } = resolveSettings(settings);
+  breakSummary.excessMinutes = enableBreakDeduction ? Math.max(0, breakSummary.totalMinutes - 120) : 0;
 
   const totalLeaves =
     Math.round(
@@ -405,7 +431,7 @@ async function computeLeavesForEmployees({
       startDate: { $lte: queryEnd },
       endDate: { $gte: queryStart },
     })
-      .select('user leaveType leaveTypeRef startDate endDate duration session startTime status payrollDeductionMultiplier revertedDateKeys')
+      .select('user leaveType leaveTypeRef isPaid policySnapshot startDate endDate duration session startTime status payrollDeductionMultiplier revertedDateKeys')
       .populate('leaveTypeRef', 'name code isPaid')
       .lean(),
     Attendance.find({
@@ -433,6 +459,15 @@ async function computeLeavesForEmployees({
     if (lt.code) leaveTypesByNameOrCode.set(String(lt.code).trim().toLowerCase(), lt);
   }
 
+  const { enableHolidayPolicyFilter } = resolveSettings(settings);
+
+  const allCompanyHolidayKeys = new Set();
+  for (const h of holidays) {
+    if (h?.holiday_date) {
+      allCompanyHolidayKeys.add(getISTDateKey(getISTDate(h.holiday_date)));
+    }
+  }
+
   const userHolidayPolicyByUid = new Map();
   for (const u of holidayUsers) {
     if (u?._id) userHolidayPolicyByUid.set(String(u._id), u.holidayPolicyId || null);
@@ -440,6 +475,10 @@ async function computeLeavesForEmployees({
 
   const holidayKeysForPolicyCache = new Map();
   const getHolidayKeysForUser = (uid) => {
+    // Under previous rules (before multi-policy holidays were introduced), all active company holidays apply company-wide
+    if (!enableHolidayPolicyFilter) {
+      return allCompanyHolidayKeys;
+    }
     const policyVal = userHolidayPolicyByUid.get(String(uid)) || null;
     const cacheKey = policyVal ? String(policyVal) : '__default__';
     if (holidayKeysForPolicyCache.has(cacheKey)) {

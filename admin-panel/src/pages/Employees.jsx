@@ -186,6 +186,7 @@ const Employees = () => {
   const [grades, setGrades] = useState([]);
 
   const [formData, setFormData] = useState({
+    employeeIdCode: '',
     name: '',
     email: '',
     mobile: '',
@@ -449,6 +450,7 @@ const Employees = () => {
         name: emp.name || '',
         email: emp.email || '',
         mobile: emp.mobile || '',
+        employeeIdCode: emp.employeeIdCode || '',
         password: '',
         department: emp.department || '',
         designation: emp.designation || '',
@@ -484,6 +486,7 @@ const Employees = () => {
         name: '',
         email: '',
         mobile: '',
+        employeeIdCode: '',
         password: '',
         department: '',
         designation: '',
@@ -1413,6 +1416,12 @@ const Employees = () => {
                           Full Name <span className="text-rose-500 font-bold">*</span>
                         </label>
                         <input type="text" value={formData.name} onChange={(e) => setFormData({ ...formData, name: e.target.value })} required className="w-full bg-slate-50 border-2 border-transparent focus:border-indigo-100 focus:bg-white px-5 py-4 rounded-2xl outline-none transition-all text-sm font-bold text-slate-800" placeholder="e.g., John Doe" />
+                      </div>
+                      <div className="space-y-3">
+                        <label className="text-[11px] font-bold text-slate-400 tracking-widest ml-1">
+                          Employee ID (Emp ID)
+                        </label>
+                        <input type="text" value={formData.employeeIdCode || ''} onChange={(e) => setFormData({ ...formData, employeeIdCode: e.target.value.toUpperCase() })} className="w-full bg-slate-50 border-2 border-transparent focus:border-indigo-100 focus:bg-white px-5 py-4 rounded-2xl outline-none transition-all text-sm font-bold text-slate-800 uppercase" placeholder="e.g., EMP001 (auto-generated if blank)" />
                       </div>
                       <div className="space-y-3">
                         <label className="text-[11px] font-bold text-slate-400 tracking-widest ml-1">
@@ -2518,9 +2527,32 @@ const Employees = () => {
                         <td className="py-3 border border-slate-200 px-2 text-xs">Main Office</td>
                         <td className="py-3 text-[11px] font-medium text-slate-500 border border-slate-200 px-2 ">Assigned location</td>
                       </tr>
+                      <tr>
+                        <td className="py-3 text-indigo-600 border border-slate-200 px-2 ">Emp ID / Role Code</td>
+                        <td className="py-3 border border-slate-200 px-2 text-xs">EMP001 / TCIT1</td>
+                        <td className="py-3 text-[11px] font-medium text-slate-500 border border-slate-200 px-2 ">Optional Employee ID &amp; Role Code</td>
+                      </tr>
+                      <tr>
+                        <td className="py-3 text-indigo-600 border border-slate-200 px-2 ">Address / Date of Birth / Blood Group</td>
+                        <td className="py-3 border border-slate-200 px-2 text-xs">Pune / 15 Aug 1995 / O+</td>
+                        <td className="py-3 text-[11px] font-medium text-slate-500 border border-slate-200 px-2 ">Personal profile details (optional)</td>
+                      </tr>
+                      <tr>
+                        <td className="py-3 text-indigo-600 border border-slate-200 px-2 ">Reference 1 &amp; Reference 2 (Name / Number)</td>
+                        <td className="py-3 border border-slate-200 px-2 text-xs">Ramesh / 9876543210</td>
+                        <td className="py-3 text-[11px] font-medium text-slate-500 border border-slate-200 px-2 ">Supports separate Name/Number or combined Name (Number)</td>
+                      </tr>
+                      <tr>
+                        <td className="py-3 text-indigo-600 border border-slate-200 px-2 ">Joining Date / Employment Status</td>
+                        <td className="py-3 border border-slate-200 px-2 text-xs">01 Jan 2025 / Permanent</td>
+                        <td className="py-3 text-[11px] font-medium text-slate-500 border border-slate-200 px-2 ">Joining date &amp; Training / Probation / Permanent</td>
+                      </tr>
                     </tbody>
                   </table>
                 </div>
+                <p className="text-[11px] font-semibold text-slate-500 m-0">
+                  Existing employees are never overwritten — re-uploading an exported sheet only fills missing fields and never touches documents, passwords, or existing data.
+                </p>
 
                 <div className="flex justify-end gap-3">
                   <button

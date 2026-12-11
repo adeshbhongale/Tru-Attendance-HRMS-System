@@ -2263,5 +2263,123 @@ exports.uploadPunchSelfie = async (req, res, next) => {
   }
 };
 
+/**
+ * @desc    Export styled Attendance Performance Report as Excel (.xlsx) matching Petty Cash Excel UI
+ * @route   POST /api/attendance/reports/export-excel
+ * @access  Private/Admin
+ */
+exports.exportAttendanceReportExcel = async (req, res) => {
+  try {
+    const { buildStyledTableWorkbook, formatReadableDate } = require('../utils/styledExcelBuilder');
+    const reportType = String(req.body?.reportType || 'Present Timing Sheet').trim();
+    const startDate = req.body?.startDate || '';
+    const endDate = req.body?.endDate || '';
+    const rawRows = Array.isArray(req.body?.rows) ? req.body.rows : [];
+    const isPresentSheet = reportType === 'Present Timing Sheet';
+
+    const rangeLabel = startDate && endDate
+      ? `Period: ${formatReadableDate(startDate)} to ${formatReadableDate(endDate)}`
+      : '';
+    const subtitle = [rangeLabel, `Total Records: ${rawRows.length}`].filter(Boolean).join('   |   ');
+
+    let columns;
+    let rows;
+    let kpis;
+
+    if (isPresentSheet) {
+      let presentCnt = 0;
+      let absentCnt = 0;
+      let otherCnt = 0;
+      rows = rawRows.map((r, idx) => {
+        const st = String(r.status || '—');
+        const stUpper = st.toUpperCase();
+        if (stUpper.includes('PRESENT')) presentCnt += 1;
+        else if (stUpper.includes('ABSENT')) absentCnt += 1;
+        else otherCnt += 1;
+        return {
+          srNo: idx + 1,
+          date: formatReadableDate(r.date),
+          name: r.name || '—',
+          mobile: r.mobile || '—',
+          shift: r.shift || '—',
+          status: st,
+          checkIn: r.checkIn || '—',
+          checkOut: r.checkOut || '—',
+          dayWorked: r.dayWorked || '—',
+        };
+      });
+      columns = [
+        { header: 'Sr No', key: 'srNo', width: 8, align: 'center' },
+        { header: 'Date', key: 'date', width: 18, align: 'center', bold: true },
+        { header: 'Employee Name', key: 'name', width: 26, bold: true },
+        { header: 'Mobile', key: 'mobile', width: 16, align: 'center' },
+        { header: 'Shift', key: 'shift', width: 18, align: 'center' },
+        { header: 'Status', key: 'status', width: 16, align: 'center', isStatus: true },
+        { header: 'Check-In (Location)', key: 'checkIn', width: 36, wrapText: true },
+        { header: 'Check-Out (Location)', key: 'checkOut', width: 36, wrapText: true },
+        { header: 'Day Worked', key: 'dayWorked', width: 16, align: 'center', bold: true },
+      ];
+      kpis = [
+        { label: 'Total Records', value: rows.length, color: 'FF0F172A' },
+        { label: 'Present', value: presentCnt, color: 'FF047857' },
+        { label: 'Absent', value: absentCnt, color: 'FFBE123C' },
+        { label: 'Half Day / Leave / Other', value: otherCnt, color: 'FFB45309' },
+      ];
+    } else {
+      let totalBreaks = 0;
+      rows = rawRows.map((r, idx) => {
+        const bCnt = Number(r.breaksCount || 0);
+        totalBreaks += Number.isFinite(bCnt) ? bCnt : 0;
+        return {
+          srNo: idx + 1,
+          date: formatReadableDate(r.date),
+          name: r.name || '—',
+          mobile: r.mobile || '—',
+          shift: r.shift || '—',
+          dayWorked: r.dayWorked || '—',
+          breaksCount: bCnt,
+          totalBreakTime: r.totalBreakTime || '0h 0m',
+          breaksDetails: r.breaksDetails || 'No breaks',
+        };
+      });
+      columns = [
+        { header: 'Sr No', key: 'srNo', width: 8, align: 'center' },
+        { header: 'Date', key: 'date', width: 18, align: 'center', bold: true },
+        { header: 'Employee Name', key: 'name', width: 26, bold: true },
+        { header: 'Mobile', key: 'mobile', width: 16, align: 'center' },
+        { header: 'Shift', key: 'shift', width: 18, align: 'center' },
+        { header: 'Day Worked', key: 'dayWorked', width: 16, align: 'center', bold: true },
+        { header: 'Breaks Count', key: 'breaksCount', width: 15, align: 'center', bold: true },
+        { header: 'Total Break Time', key: 'totalBreakTime', width: 18, align: 'center' },
+        { header: 'Breaks Details', key: 'breaksDetails', width: 42, wrapText: true },
+      ];
+      kpis = [
+        { label: 'Total Records', value: rows.length, color: 'FF0F172A' },
+        { label: 'Total Breaks Taken', value: totalBreaks, color: 'FF4338CA' },
+      ];
+    }
+
+    const wb = await buildStyledTableWorkbook({
+      sheetName: isPresentSheet ? 'Present Timing Sheet' : 'Break & Work Timing',
+      title: `Attendance Report — ${reportType}`,
+      subtitle,
+      kpis,
+      columns,
+      rows,
+    });
+
+    const safeFile = reportType.replace(/&/g, 'and').replace(/\s+/g, '_');
+    const filename = `${safeFile}_${startDate || 'report'}_to_${endDate || 'today'}.xlsx`;
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    await wb.xlsx.write(res);
+    res.end();
+  } catch (err) {
+    console.error('[Attendance] Excel export error:', err.message);
+    if (res.headersSent) return res.end();
+    res.status(500).json({ success: false, message: err.message || 'Failed to export Excel report' });
+  }
+};
+
 
 

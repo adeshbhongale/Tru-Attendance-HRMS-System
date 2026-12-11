@@ -14,7 +14,8 @@ const {
   getEarlyPunchOutApprovals,
   decideEarlyPunchOut,
   getBreakApprovals,
-  decideBreakRequest
+  decideBreakRequest,
+  exportAttendanceReportExcel
 } = require('../controllers/attendance');
 
 const router = express.Router();
@@ -37,6 +38,7 @@ router.post('/track', trackLocation);
 router.post('/track-batch', trackBatch);
 router.post('/gps-status', gpsStatusUpdate);
 router.get('/', authorize('admin'), getAllAttendance);
+router.post('/reports/export-excel', authorize('admin'), exportAttendanceReportExcel);
 
 // Admin-only: edit any attendance record directly
 router.put('/admin-edit/:attendanceId', authorize('admin'), adminEditAttendance);

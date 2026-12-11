@@ -70,6 +70,11 @@ const LeaveSchema = new mongoose.Schema({
     type: mongoose.Schema.Types.Mixed,
     default: null,
   },
+  // Frozen paid/unpaid flag from LeaveType at application/approval time so later LeaveType edits never alter past payroll
+  isPaid: {
+    type: Boolean,
+    default: null,
+  },
   // Calculated working days (0.5 for half day) at application time — the exact
   // amount that flows through the ledger on approve/cancel.
   durationDays: {

@@ -23,6 +23,12 @@ const claimNotifications = require('./claimNotifications');
  */
 
 const toPaise = (rupees) => Math.round((Number(rupees) || 0) * 100);
+/** Convert rupee value to exact whole-rupee paise (multiples of 100 paise, half-up) so petty cash never accumulates floating-point decimals. */
+const toWholeRupeePaise = (rupees) => {
+  const n = Number(rupees);
+  if (!Number.isFinite(n)) return 0;
+  return (n >= 0 ? Math.floor(n + 0.5 + 1e-9) : -Math.floor(-n + 0.5 + 1e-9)) * 100;
+};
 const fromPaise = (paise) => Math.round(Number(paise) || 0) / 100;
 const oid = (v) => new mongoose.Types.ObjectId(String(v?._id || v));
 
@@ -345,7 +351,10 @@ async function postTransaction(p, session) {
 }
 
 // ─── Claim integration ───────────────────────────────────────────────────────
-const rupee = (paise) => `₹${fromPaise(paise).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+const rupee = (paise) => {
+  const v = Math.round(fromPaise(paise));
+  return `${v < 0 ? '-₹' : '₹'}${Math.abs(v).toLocaleString('en-IN', { maximumFractionDigits: 0 })}`;
+};
 const isFullPaymentClaim = (claim) => Boolean(claim?.fullPayment?.requested || claim?.requestFullPayment);
 
 /**
@@ -369,7 +378,7 @@ async function syncClaimDebit(claim, { session, req, deleted = false } = {}) {
   else if (access.isAccountsApproved(claim)) return null;
   else if (bs === 'PENDING') {
     const debitAmount = isFullPayment ? (claim.grandRequested ?? claim.grandAllowed) : claim.grandAllowed;
-    target = Math.max(0, toPaise(debitAmount));
+    target = Math.max(0, toWholeRupeePaise(debitAmount));
   }
   else return null;
 
@@ -445,7 +454,7 @@ async function creditClaimPayment(claim, { session, req } = {}) {
   const pc = claim.pettyCash || {};
   const debited = pc.debitedPaise || 0;
   if (debited <= 0 || (pc.creditedPaise || 0) > 0) return null;
-  const amountPaise = Math.min(toPaise(claim.paidAmount), debited);
+  const amountPaise = Math.min(toWholeRupeePaise(claim.paidAmount), debited);
   if (amountPaise <= 0) return null;
 
   const guard = await mongoose.model('ExpenseClaim').updateOne(
@@ -1362,7 +1371,7 @@ async function submitTeamLeadAdvance({ companyId, requestId, teamLeadId, approve
     throw new PettyCashError(422, `Team Lead petty cash balance is ${rupee(balancePaise)}. Cannot transfer an advance while balance is zero or negative.`);
   }
   if (availablePaise <= 0) {
-    throw new PettyCashError(422, `Team Lead available petty cash balance is ₹0.00 (${rupee(reservedPaise)} is awaiting employee acceptance).`);
+    throw new PettyCashError(422, `Team Lead available petty cash balance is ₹0 (${rupee(reservedPaise)} is awaiting employee acceptance).`);
   }
   if (approvedAmountPaise > availablePaise) {
     throw new PettyCashError(422, `Transfer amount (${rupee(approvedAmountPaise)}) cannot exceed Team Lead available petty cash balance (${rupee(availablePaise)}) so balance does not go negative.`);
@@ -1617,31 +1626,39 @@ async function createReturnRequest({
   const wallet = await ensureWallet(companyId, employeeId);
   const now = new Date();
 
+  // Enhanced petty cash & penalty rules apply ONLY for Company (Accounts) returns — never for Team Lead returns.
   let enhancedCredit = null;
-  if (enhancedCreditId) {
-    enhancedCredit = await EnhancedPettyCashCredit.findOne({
-      _id: oid(enhancedCreditId),
-      companyId: oid(companyId),
-      employeeId: oid(employeeId),
-    }).lean();
-    if (!enhancedCredit) {
-      throw new PettyCashError(404, 'Enhanced petty cash record not found.');
+  if (recipientType !== 'TEAM_LEAD') {
+    if (enhancedCreditId) {
+      enhancedCredit = await EnhancedPettyCashCredit.findOne({
+        _id: oid(enhancedCreditId),
+        companyId: oid(companyId),
+        employeeId: oid(employeeId),
+      }).lean();
+      if (!enhancedCredit) {
+        throw new PettyCashError(404, 'Enhanced petty cash record not found.');
+      }
+    } else {
+      // If employee has an active enhanced credit due for return, bind the Company return request to it
+      // so it returns the enhanced amount (even if wallet balance is negative) and pauses penalty during Accounts review.
+      enhancedCredit = await EnhancedPettyCashCredit.findOne({
+        companyId: oid(companyId),
+        employeeId: oid(employeeId),
+        sourceType: 'COMPANY_REQUEST',
+        status: 'RETURN_DUE',
+        outstandingAmountPaise: { $gt: 0 },
+        activeReturnRequestId: null,
+      }).sort({ returnDeadlineAt: 1, createdAt: 1 }).lean();
     }
-  } else if (recipientType !== 'TEAM_LEAD') {
-    // If employee has an active enhanced credit due for return, bind the Company return request to it
-    // so it returns the enhanced amount (even if wallet balance is negative) and pauses penalty during Accounts review.
-    enhancedCredit = await EnhancedPettyCashCredit.findOne({
-      companyId: oid(companyId),
-      employeeId: oid(employeeId),
-      sourceType: 'COMPANY_REQUEST',
-      status: 'RETURN_DUE',
-      outstandingAmountPaise: { $gt: 0 },
-      activeReturnRequestId: null,
-    }).sort({ returnDeadlineAt: 1, createdAt: 1 }).lean();
   }
 
+  let enhPrincipalPaise = 0;
+  let enhPenaltyPaise = 0;
   if (enhancedCredit) {
-    if (enhancedCredit.status === 'RETURNED' || enhancedCredit.status === 'REVERSED' || !(enhancedCredit.outstandingAmountPaise > 0)) {
+    enhPrincipalPaise = enhancedCredit.outstandingAmountPaise || 0;
+    enhPenaltyPaise = enhancedSvc.getUnpaidPenaltyPaise(enhancedCredit);
+    const totalDuePaise = enhancedSvc.getEnhancedReturnTotalPaise(enhancedCredit);
+    if (enhancedCredit.status === 'RETURNED' || enhancedCredit.status === 'REVERSED' || !(totalDuePaise > 0)) {
       throw new PettyCashError(409, 'This enhanced petty cash amount has already been fully returned.');
     }
     const existingPendingForCredit = await PettyCashReturnRequest.exists({
@@ -1653,35 +1670,18 @@ async function createReturnRequest({
     if (existingPendingForCredit) {
       throw new PettyCashError(409, 'A return request for this enhanced petty cash is already pending with Accounts.');
     }
-    // Enhanced petty cash return is always for the outstanding enhanced amount — NO wallet balance or Base Limit restriction (allowed even if petty cash balance is negative).
-    if (requestedAmountPaise !== enhancedCredit.outstandingAmountPaise) {
-      throw new PettyCashError(
-        422,
-        `Return request must be for the complete outstanding enhanced petty cash amount (${rupee(enhancedCredit.outstandingAmountPaise)}).`
-      );
+    // Enhanced petty cash return is always for the combined outstanding enhanced + unpaid penalty amount — NO wallet balance or Base Limit restriction (allowed even if balance goes below Base Limit or negative).
+    if (requestedAmountPaise !== totalDuePaise) {
+      const msg = enhPenaltyPaise > 0
+        ? `Return request must be for the complete combined enhanced petty cash + penalty amount (${rupee(totalDuePaise)} = ${rupee(enhPrincipalPaise)} enhanced + ${rupee(enhPenaltyPaise)} penalty).`
+        : `Return request must be for the complete outstanding enhanced petty cash amount (${rupee(totalDuePaise)}).`;
+      throw new PettyCashError(422, msg);
     }
   } else {
-    const { baseLimitPaise, balancePaise, excessPaise, reservedPaise, availablePaise, openCount } = await getAvailableForReturn(companyId, employeeId);
+    // Normal return requests allow returning any positive amount regardless of Base Limit or negative balance.
+    const { openCount } = await getAvailableForReturn(companyId, employeeId);
     if (openCount >= 3) {
       throw new PettyCashError(409, 'You already have 3 open return requests. Wait for them to be reviewed.');
-    }
-    if (balancePaise <= baseLimitPaise || excessPaise <= 0) {
-      throw new PettyCashError(
-        422,
-        `Return request is only allowed when your Petty Cash Balance (${rupee(balancePaise)}) is greater than your Base Limit (${rupee(baseLimitPaise)}).`
-      );
-    }
-    if (requestedAmountPaise > excessPaise) {
-      throw new PettyCashError(
-        422,
-        `Return amount (${rupee(requestedAmountPaise)}) cannot exceed the extra amount above your Base Limit (${rupee(excessPaise)} = ${rupee(balancePaise)} − ${rupee(baseLimitPaise)}).`
-      );
-    }
-    if (requestedAmountPaise > availablePaise) {
-      throw new PettyCashError(
-        422,
-        `Return amount (${rupee(requestedAmountPaise)}) exceeds available returnable excess (${rupee(availablePaise)}) after accounting for pending return requests (${rupee(reservedPaise)}).`
-      );
     }
   }
 
@@ -1700,6 +1700,8 @@ async function createReturnRequest({
     status: 'PENDING',
     enhancedCreditId: isEnh ? enhancedCredit._id : null,
     isEnhancedReturn: isEnh,
+    enhancedPrincipalPaise: isEnh ? enhPrincipalPaise : 0,
+    penaltyAmountPaise: isEnh ? enhPenaltyPaise : 0,
     accountsReceivedAt: isEnh || recipientType !== 'TEAM_LEAD' ? now : null,
   });
   const plain = doc.toObject();
@@ -1764,37 +1766,17 @@ async function updateReturnRequest({
   const linkedEnhCredit = existing.enhancedCreditId
     ? await EnhancedPettyCashCredit.findById(existing.enhancedCreditId).lean()
     : null;
+  let updPrincipalPaise = 0;
+  let updPenaltyPaise = 0;
   if (linkedEnhCredit) {
-    if (requestedAmountPaise !== linkedEnhCredit.outstandingAmountPaise) {
-      throw new PettyCashError(
-        422,
-        `Return request must be for the complete outstanding enhanced petty cash amount (${rupee(linkedEnhCredit.outstandingAmountPaise)}).`
-      );
-    }
-  } else {
-    // Exclude this return request itself from reserved pending return amount when checking available excess
-    const { baseLimitPaise, balancePaise, excessPaise, reservedPaise, availablePaise } = await getAvailableForReturn(
-      companyId,
-      employeeId,
-      existing._id
-    );
-    if (balancePaise <= baseLimitPaise || excessPaise <= 0) {
-      throw new PettyCashError(
-        422,
-        `Return request is only allowed when your Petty Cash Balance (${rupee(balancePaise)}) is greater than your Base Limit (${rupee(baseLimitPaise)}).`
-      );
-    }
-    if (requestedAmountPaise > excessPaise) {
-      throw new PettyCashError(
-        422,
-        `Return amount (${rupee(requestedAmountPaise)}) cannot exceed the extra amount above your Base Limit (${rupee(excessPaise)} = ${rupee(balancePaise)} − ${rupee(baseLimitPaise)}).`
-      );
-    }
-    if (requestedAmountPaise > availablePaise) {
-      throw new PettyCashError(
-        422,
-        `Return amount (${rupee(requestedAmountPaise)}) exceeds available returnable excess (${rupee(availablePaise)}) after accounting for other pending return requests (${rupee(reservedPaise)}).`
-      );
+    updPrincipalPaise = linkedEnhCredit.outstandingAmountPaise || 0;
+    updPenaltyPaise = enhancedSvc.getUnpaidPenaltyPaise(linkedEnhCredit);
+    const totalDuePaise = enhancedSvc.getEnhancedReturnTotalPaise(linkedEnhCredit);
+    if (requestedAmountPaise !== totalDuePaise) {
+      const msg = updPenaltyPaise > 0
+        ? `Return request must be for the complete combined enhanced petty cash + penalty amount (${rupee(totalDuePaise)} = ${rupee(updPrincipalPaise)} enhanced + ${rupee(updPenaltyPaise)} penalty).`
+        : `Return request must be for the complete outstanding enhanced petty cash amount (${rupee(totalDuePaise)}).`;
+      throw new PettyCashError(422, msg);
     }
   }
 
@@ -1813,6 +1795,8 @@ async function updateReturnRequest({
         recipientEmployeeId: !isLinkedEnh && recipientType === 'TEAM_LEAD' && recipientEmployeeId ? oid(recipientEmployeeId) : null,
         recipientEmployeeName: !isLinkedEnh && recipientType === 'TEAM_LEAD' ? String(recipientEmployeeName || '').trim() : '',
         requestedAmountPaise,
+        enhancedPrincipalPaise: isLinkedEnh ? updPrincipalPaise : 0,
+        penaltyAmountPaise: isLinkedEnh ? updPenaltyPaise : 0,
         reason: cleanReason.slice(0, 500),
         remarks: cleanRemarks.slice(0, 500),
         attachments: cleanAttachments,
@@ -1886,9 +1870,26 @@ async function approveReturnRequest({ companyId, returnRequestId, approvedAmount
     throw new PettyCashError(422, 'Please provide a remark for approving the return request (at least 3 characters).');
   }
 
-  const amountPaise = approvedAmountPaise !== undefined && approvedAmountPaise !== null
+  let amountPaise = approvedAmountPaise !== undefined && approvedAmountPaise !== null
     ? approvedAmountPaise
     : existing.requestedAmountPaise;
+  if (existing.enhancedCreditId) {
+    const linkedCredit = await EnhancedPettyCashCredit.findById(existing.enhancedCreditId).lean();
+    if (linkedCredit && linkedCredit.status !== 'RETURNED' && linkedCredit.status !== 'REVERSED') {
+      const expectedPaise = enhancedSvc.getEnhancedReturnTotalPaise(linkedCredit) || existing.requestedAmountPaise;
+      if (approvedAmountPaise !== undefined && approvedAmountPaise !== null && approvedAmountPaise !== expectedPaise) {
+        const enhPart = linkedCredit.outstandingAmountPaise || 0;
+        const penPart = enhancedSvc.getUnpaidPenaltyPaise(linkedCredit);
+        const msg = penPart > 0
+          ? `Enhanced return amount cannot be edited. Exact auto-fetched amount (${rupee(expectedPaise)} = ${rupee(enhPart)} enhanced + ${rupee(penPart)} penalty) must be approved.`
+          : `Enhanced return amount cannot be edited. Exact auto-fetched amount (${rupee(expectedPaise)}) must be approved.`;
+        throw new PettyCashError(422, msg);
+      }
+      amountPaise = expectedPaise;
+    } else if (approvedAmountPaise !== undefined && approvedAmountPaise !== null && approvedAmountPaise !== existing.requestedAmountPaise) {
+      throw new PettyCashError(422, `Enhanced return amount cannot be edited. Exact amount (${rupee(existing.requestedAmountPaise)}) must be approved.`);
+    }
+  }
   if (!Number.isInteger(amountPaise) || amountPaise <= 0) {
     throw new PettyCashError(422, 'Approved return amount must be greater than zero.');
   }
@@ -2013,7 +2014,9 @@ async function confirmEnhancedReturn({ companyId, enhancedCreditId, remarks, ref
     companyId: oid(companyId),
   }).lean();
   if (!credit) throw new PettyCashError(404, 'Enhanced petty cash record not found.');
-  if (credit.status === 'RETURNED' || !(credit.outstandingAmountPaise > 0)) {
+  const unpaidPenaltyPaise = enhancedSvc.getUnpaidPenaltyPaise(credit);
+  const totalDuePaise = enhancedSvc.getEnhancedReturnTotalPaise(credit);
+  if (credit.status === 'RETURNED' || !(totalDuePaise > 0)) {
     throw new PettyCashError(409, 'This enhanced petty cash has already been fully returned.');
   }
   if (credit.status === 'REVERSED') {
@@ -2039,7 +2042,7 @@ async function confirmEnhancedReturn({ companyId, enhancedCreditId, remarks, ref
     return approveReturnRequest({
       companyId,
       returnRequestId: pendingReq._id,
-      approvedAmountPaise: credit.outstandingAmountPaise,
+      approvedAmountPaise: totalDuePaise,
       reviewRemarks: cleanRemarks,
       reference,
       req,
@@ -2047,7 +2050,10 @@ async function confirmEnhancedReturn({ companyId, enhancedCreditId, remarks, ref
   }
 
   await ensureWallet(companyId, credit.employeeId);
-  const amountPaise = credit.outstandingAmountPaise;
+  const amountPaise = totalDuePaise;
+  const penaltyDesc = unpaidPenaltyPaise > 0
+    ? ` (${rupee(credit.outstandingAmountPaise)} enhanced + ${rupee(unpaidPenaltyPaise)} penalty)`
+    : '';
   return runAtomic(async (session) => {
     const now = new Date();
     const res = await postTransaction({
@@ -2060,7 +2066,7 @@ async function confirmEnhancedReturn({ companyId, enhancedCreditId, remarks, ref
       amountPaise,
       idempotencyKey: `ENH_RET_DIRECT:${credit._id}`,
       paymentReference: String(reference || '').trim().slice(0, 100),
-      description: `Enhanced petty cash return confirmed by Accounts: ${rupee(amountPaise)}.`,
+      description: `Enhanced petty cash return confirmed by Accounts: ${rupee(amountPaise)}${penaltyDesc}.`,
       remarks: cleanRemarks.slice(0, 500),
       req,
     }, session);
@@ -2250,6 +2256,7 @@ async function rejectTeamLeadReturnRequest({ companyId, returnRequestId, teamLea
 
 module.exports = {
   toPaise,
+  toWholeRupeePaise,
   fromPaise,
   PettyCashError,
   runAtomic,

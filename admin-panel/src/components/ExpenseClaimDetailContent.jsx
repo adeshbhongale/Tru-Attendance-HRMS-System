@@ -909,8 +909,25 @@ export default function ExpenseClaimDetailContent({ claim }) {
     }
   };
 
+  const isAccountsConfirmedPending = Boolean(
+    claim?.accountsConfirmation?.confirmed &&
+    !['PAID', 'DISBURSED', 'SETTLED', 'REJECTED', 'ACCOUNTS_REJECTED', 'HR_REJECTED', 'CANCELLED', 'DRAFT'].includes(statusUpper) &&
+    !['PAID', 'DISBURSED'].includes(String(claim?.paymentStatus || '').toUpperCase())
+  );
+
   return (
     <div className="space-y-4 text-slate-800">
+      {isAccountsConfirmedPending && (
+        <div className="rounded-xl border-2 border-yellow-400 bg-yellow-50 px-3.5 py-2.5 flex items-center gap-2 text-xs font-bold text-yellow-900 shadow-xs">
+          <span className="inline-flex items-center px-2 py-0.5 rounded-full bg-yellow-400 text-yellow-950 text-[10px] font-extrabold tracking-wide shrink-0">
+            Confirmed for Payment
+          </span>
+          <span>
+            This claim is confirmed for payment, so the employee cannot edit the claim.
+            {claim.accountsConfirmation?.confirmedByName ? ` (Confirmed by ${claim.accountsConfirmation.confirmedByName})` : ''}
+          </span>
+        </div>
+      )}
       {/* 1. Claim Date / Lodging Stay Dates */}
       <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
         <h4 className="text-sm font-extrabold text-slate-900 mb-3">
@@ -1271,18 +1288,39 @@ export default function ExpenseClaimDetailContent({ claim }) {
                                   )}`}
                                 />
                               ) : null}
-                              {entry.entitlementStatus ? (
-                                <DetailRow
-                                  label="Entitlement"
-                                  value={
-                                    entry.entitlementStatus === 'ALLOWED'
-                                      ? 'Allowed — Within Policy'
-                                      : entry.entitlementStatus === 'MAX_LIMIT'
-                                        ? `Max Limit ${fmtINR(entryLim)}`
-                                        : 'Not Allowed — Treated as Excess'
-                                  }
-                                />
-                              ) : null}
+                              {(() => {
+                                const entSt = String(entry.entitlementStatus || '').toUpperCase().trim();
+                                if (!entSt) return null;
+                                if (entSt === 'NOT_ENTITLED' || entSt === 'NOT_ALLOWED') {
+                                  if (entryAllow > 0 && !(entryExc > 0)) return null;
+                                  return (
+                                    <DetailRow
+                                      label="Entitlement"
+                                      value="Not Allowed — Treated as Excess"
+                                      valueClass="text-rose-700 font-bold"
+                                    />
+                                  );
+                                }
+                                if (entSt === 'ALLOWED' || entSt === 'ENTITLED' || entSt === 'ACTUALS') {
+                                  return (
+                                    <DetailRow
+                                      label="Entitlement"
+                                      value={entSt === 'ACTUALS' ? 'Allowed — Actuals (Within Policy)' : 'Allowed — Within Policy'}
+                                      valueClass="text-emerald-700 font-bold"
+                                    />
+                                  );
+                                }
+                                if (entSt === 'MAX_LIMIT' || entSt === 'PARTIAL') {
+                                  return (
+                                    <DetailRow
+                                      label="Entitlement"
+                                      value={`Max Limit ${fmtINR(entryLim)}`}
+                                      valueClass="text-amber-700 font-bold"
+                                    />
+                                  );
+                                }
+                                return null;
+                              })()}
                               {entry.plainExplanation && !(isKmTravelEntry && !(entryExc > 0) && /limit|cap|km\/day/i.test(String(entry.plainExplanation))) ? (
                                 <DetailRow
                                   label="Policy Note"

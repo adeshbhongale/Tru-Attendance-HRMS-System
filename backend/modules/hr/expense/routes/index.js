@@ -93,6 +93,9 @@ router.put('/finance-head', financeHead.setFinanceHead);
 
 // Decisions: an approved / Pending claim is marked Paid or Rejected by Accounts
 router.get('/accounts/pending', workflow.pendingQueue);
+router.post('/claims/accounts-confirm-bulk', workflow.bulkConfirmClaims);
+router.post('/claims/:id/accounts-confirm', workflow.confirmClaim);
+router.post('/claims/:id/accounts-unconfirm', workflow.unconfirmClaim);
 router.post('/claims/:id/accounts-approve', workflow.accountsApproveClaim);
 router.post('/claims/:id/payment', workflow.markPaid);
 router.post('/claims/:id/reject', workflow.rejectClaim);
@@ -103,6 +106,7 @@ router.get('/reports', workflow.getExpenseReports);
 router.get('/reports/summary', workflow.getExpenseReportsSummary);
 router.get('/reports/filter-options', workflow.getReportFilterOptions);
 router.get('/reports/export', workflow.exportExpenseReportsCSV);
+router.get('/reports/export-excel', workflow.exportExpenseReportsExcel);
 router.get('/audit', workflow.auditLogs);
 router.get('/dashboard-analytics', workflow.getExpenseDashboardAnalytics);
 

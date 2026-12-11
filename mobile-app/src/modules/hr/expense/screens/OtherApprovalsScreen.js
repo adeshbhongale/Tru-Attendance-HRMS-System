@@ -946,42 +946,43 @@ const OtherApprovalsScreen = ({ navigation }) => {
             </View>
 
             {r.reason ? (
-              <Text style={styles.reasonText}>
+              <Text style={styles.reasonText} numberOfLines={2}>
                 <Text style={{ fontWeight: "800" }}>Reason: </Text>{r.reason}
               </Text>
             ) : null}
 
             {!r.sameRmAndVp && r.rmApproval?.status === "APPROVED" && (
-              <Text style={[styles.reasonText, { marginTop: 4, color: "#059669" }]}>
-                <Text style={{ fontWeight: "800" }}>1st Approval (RM): </Text>
+              <Text style={[styles.reasonText, { marginTop: 4, color: "#059669" }]} numberOfLines={1}>
+                <Text style={{ fontWeight: "800" }}>1st (RM): </Text>
                 Approved by {r.rmApproval.decidedByName || r.rmApproval.approverName || "Reporting Manager"}
-                {r.rmApproval.remarks ? ` (${r.rmApproval.remarks})` : ""}
               </Text>
             )}
 
-            {!r.sameRmAndVp && Array.isArray(r.vpApproval?.approvers) && r.vpApproval.approvers.length > 0 && (() => {
+            {Array.isArray(r.vpApproval?.approvers) && r.vpApproval.approvers.length > 0 && (() => {
               const slots = r.vpApproval.approvers;
               const approvedCnt = slots.filter((s) => String(s?.status || "").toUpperCase() === "APPROVED").length;
               return (
-                <View style={{ marginTop: 6, padding: 7, borderRadius: 8, backgroundColor: "#eef2ff", borderWidth: 1, borderColor: "#c7d2fe", gap: 4 }}>
+                <View style={{ marginTop: 6, padding: 7, borderRadius: 8, backgroundColor: "#eef2ff", borderWidth: 1, borderColor: "#c7d2fe", gap: 5 }}>
                   <Text style={{ fontSize: 10, fontWeight: "800", color: "#3730a3" }}>
                     {slots.length > 1
-                      ? `Cross-VP Co-Approval (${approvedCnt}/${slots.length} Approved)`
-                      : `Cross-VP Approval (${approvedCnt}/${slots.length} Approved)`}
+                      ? `Cross-VP Approvals (${approvedCnt}/${slots.length} Approved)`
+                      : `Dept. VP Approval (${approvedCnt}/${slots.length} Approved)`}
                   </Text>
-                  <View style={{ gap: 4 }}>
+                  <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 5 }}>
                     {slots.map((slot, sIdx) => {
                       const st = String(slot?.status || "PENDING").toUpperCase();
+                      const sObj = typeof slot?.approver === "object" && slot.approver ? slot.approver : null;
+                      const sName = sObj?.name || slot?.approverName || "Dept. VP";
                       const bg = st === "APPROVED" ? "#d1fae5" : st === "REJECTED" ? "#fee2e2" : "#fef3c7";
                       const fg = st === "APPROVED" ? "#047857" : st === "REJECTED" ? "#b91c1c" : "#b45309";
                       const icon = st === "APPROVED" ? "✓" : st === "REJECTED" ? "✕" : "⏳";
                       const stLabel = st === "APPROVED" ? "Approved" : st === "REJECTED" ? "Rejected" : "Pending";
                       return (
-                        <View key={`enh_vp_${r._id}_${sIdx}`} style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", backgroundColor: bg, paddingHorizontal: 8, paddingVertical: 4, borderRadius: 6 }}>
-                          <Text style={{ fontSize: 10.5, fontWeight: "800", color: "#0f172a", flex: 1 }} numberOfLines={1}>
-                            {icon} {slot?.approverName || "Dept. VP"}
+                        <View key={`enh_vp_${r._id}_${sIdx}`} style={{ flexDirection: "row", alignItems: "center", gap: 4, backgroundColor: bg, paddingHorizontal: 7, paddingVertical: 3, borderRadius: 6 }}>
+                          <Text style={{ fontSize: 10, fontWeight: "800", color: "#0f172a" }} numberOfLines={1}>
+                            {icon} {sName}
                           </Text>
-                          <Text style={{ fontSize: 9.5, fontWeight: "800", color: fg }}>{stLabel}</Text>
+                          <Text style={{ fontSize: 9.5, fontWeight: "800", color: fg }}>({stLabel})</Text>
                         </View>
                       );
                     })}
@@ -1502,9 +1503,14 @@ const OtherApprovalsScreen = ({ navigation }) => {
     // 1st & 2nd approval status summary
     const maStatus = String(ma.status || "").toUpperCase();
     const faStatus = String(fa.status || "").toUpperCase();
+    const maSlots = Array.isArray(ma.approvers) && ma.approvers.length > 0 ? ma.approvers : [];
+    const maSlotsApprovedCnt = maSlots.filter((s) => String(s?.status || "").toUpperCase() === "APPROVED").length;
+    const maSlotsRejectedCnt = maSlots.filter((s) => String(s?.status || "").toUpperCase() === "REJECTED").length;
+    const isCrossVp = maSlots.length > 1;
     const maRoleUpper = String(ma.approverRole || "").toUpperCase();
-    const maRoleLabel =
-      maRoleUpper === "DEPARTMENTAL_VP"
+    const maRoleLabel = isCrossVp
+      ? "Cross-VP"
+      : maRoleUpper === "DEPARTMENTAL_VP"
         ? "Departmental VP"
         : maRoleUpper === "CEO"
           ? "CEO"
@@ -1513,13 +1519,13 @@ const OtherApprovalsScreen = ({ navigation }) => {
             : "Reporting Manager";
     const mgrApproverObj = typeof ma.approver === "object" && ma.approver ? ma.approver : null;
     const mgrName = mgrApproverObj?.name || ma.approverName || maRoleLabel;
-    const mgrCode = mgrApproverObj?.employeeIdCode ? ` (${mgrApproverObj.employeeIdCode})` : "";
-    const mgrRoleSub = [mgrApproverObj?.designation, mgrApproverObj?.department].filter(Boolean).join(" • ");
-    const mgrBadge = maStatus === "APPROVED"
+    const mgrBadge = maStatus === "APPROVED" || (maSlots.length > 0 && maSlotsApprovedCnt === maSlots.length)
       ? { label: "Approved", color: "#059669", bg: "#d1fae5" }
-      : maStatus === "REJECTED"
+      : maStatus === "REJECTED" || maSlotsRejectedCnt > 0
         ? { label: "Rejected", color: "#dc2626", bg: "#fee2e2" }
-        : { label: "Pending", color: "#d97706", bg: "#fef3c7" };
+        : maSlots.length > 1 && maSlotsApprovedCnt > 0
+          ? { label: `${maSlotsApprovedCnt}/${maSlots.length} Approved`, color: "#4338ca", bg: "#e0e7ff" }
+          : { label: "Pending", color: "#d97706", bg: "#fef3c7" };
 
     const hasSecondApproval = Boolean(
       c.requiresSecondApproval ||
@@ -1529,8 +1535,6 @@ const OtherApprovalsScreen = ({ navigation }) => {
     );
     const finApproverObj = typeof fa.approver === "object" && fa.approver ? fa.approver : null;
     const finName = finApproverObj?.name || fa.approverName || "CFO / Finance Head";
-    const finCode = finApproverObj?.employeeIdCode ? ` (${finApproverObj.employeeIdCode})` : "";
-    const finRoleSub = [finApproverObj?.designation, finApproverObj?.department].filter(Boolean).join(" • ");
     const finBadge = faStatus === "APPROVED"
       ? { label: "Approved", color: "#059669", bg: "#d1fae5" }
       : faStatus === "REJECTED"
@@ -1538,8 +1542,16 @@ const OtherApprovalsScreen = ({ navigation }) => {
         : maStatus === "REJECTED"
           ? { label: "Cancelled", color: "#64748b", bg: "#f1f5f9" }
           : (awaitingSecond || faStatus === "PENDING")
-            ? { label: "Awaiting 2nd Approval", color: "#b45309", bg: "#fef3c7" }
-            : { label: "After 1st Approval", color: "#64748b", bg: "#f1f5f9" };
+            ? { label: "Pending", color: "#b45309", bg: "#fef3c7" }
+            : { label: "After 1st", color: "#64748b", bg: "#f1f5f9" };
+
+    // Compact 1-line entry summary (full entries remain inside Claim Detail screen)
+    const entryTitles = entriesList.map((entry) => getEntryIconAndTitle(entry, c).title).filter(Boolean);
+    const uniqueEntryTitles = Array.from(new Set(entryTitles));
+    const compactEntrySummary = entriesList.length > 1
+      ? `${entriesList.length} entries: ${uniqueEntryTitles.slice(0, 3).join(", ")}${uniqueEntryTitles.length > 3 ? ` +${uniqueEntryTitles.length - 3}` : ""}`
+      : `${getEntryIconAndTitle(entriesList[0], c).icon} ${uniqueEntryTitles[0] || kind.label}${remark ? ` • ${remark}` : ""}`;
+    const totalProofsBadge = proofsCount + fpProofsCount;
 
     return (
       <TouchableOpacity
@@ -1558,7 +1570,7 @@ const OtherApprovalsScreen = ({ navigation }) => {
               </View>
               <View style={[styles.kindPill, { backgroundColor: isMyFinanceStage ? "#fef3c7" : "#eef2ff" }]}>
                 <Text style={[styles.kindText, { color: isMyFinanceStage ? "#b45309" : "#4f46e5" }]}>
-                  {isMyFinanceStage ? "2nd Approval • CFO" : "1st Approval • Manager"}
+                  {isMyFinanceStage ? "2nd • CFO" : isCrossVp ? "1st • Cross-VP" : "1st • Manager"}
                 </Text>
               </View>
             </View>
@@ -1576,23 +1588,15 @@ const OtherApprovalsScreen = ({ navigation }) => {
             )}
           </View>
 
-          <View style={[styles.rowBetween, { marginTop: 10 }]}>
+          <View style={[styles.rowBetween, { marginTop: 8 }]}>
             <View style={{ flex: 1 }}>
               <Text style={styles.claimNo} numberOfLines={1}>{c.claimNumber || "Expense Claim"}</Text>
               <View style={styles.whoRow}>
                 <User size={12} color="#64748b" />
                 <Text style={styles.whoText} numberOfLines={1}>
-                  {who}{empCode ? ` • ${empCode}` : ""}{empDeptOrDesig ? ` (${empDeptOrDesig})` : ""}
+                  {who}{empCode ? ` • ${empCode}` : ""}{claimDate ? ` • ${claimDate}` : ""}
                 </Text>
               </View>
-              {claimDate ? (
-                <View style={[styles.whoRow, { marginTop: 2 }]}>
-                  <Calendar size={11} color="#94a3b8" />
-                  <Text style={[styles.dateText, { fontSize: 11 }]}>
-                    Date: {claimDate}
-                  </Text>
-                </View>
-              ) : null}
             </View>
             <ChevronRight size={18} color="#94a3b8" />
           </View>
@@ -1614,196 +1618,77 @@ const OtherApprovalsScreen = ({ navigation }) => {
             </View>
           </View>
 
-          {/* Claim Entries List with Entry 01, Entry 02 Icons */}
-          <View style={{ marginTop: 10, padding: 8, backgroundColor: "#f8fafc", borderRadius: 10, borderWidth: 1, borderColor: "#e2e8f0", gap: 6 }}>
-            <Text style={{ fontSize: 10, fontWeight: "800", color: "#475569", textTransform: "uppercase", letterSpacing: 0.4 }}>
-              Claim Entries ({entriesList.length})
+          {/* Compact 1-line summary (tap card to view all entries & proofs) */}
+          <View style={{ marginTop: 8, flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+            <Text style={{ flex: 1, fontSize: 11.5, fontWeight: "600", color: "#475569" }} numberOfLines={1}>
+              {compactEntrySummary}
             </Text>
-            {entriesList.map((entry, idx) => {
-              const { icon, title } = getEntryIconAndTitle(entry, c);
-              const eReq = Number(entry.requestedAmount ?? c.grandRequested ?? 0);
-              const eAllow = Number(entry.allowedAmount ?? eReq);
-              const eExc = Number(entry.excessAmount ?? Math.max(0, eReq - eAllow));
-              const eSub = [
-                entry.materialName && title !== entry.materialName ? `Material: ${entry.materialName}` : null,
-                entry.barcodeNumber ? `Barcode: ${entry.barcodeNumber}` : null,
-                entry.quantity ? `Qty: ${entry.quantity}` : null,
-                entry.distanceKm ? `${entry.distanceKm} km` : null,
-                entry.remark || entry.description || null,
-              ].filter(Boolean).join(" · ");
-
-              return (
-                <View
-                  key={idx}
-                  style={{
-                    flexDirection: "row",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    backgroundColor: "#ffffff",
-                    paddingHorizontal: 8,
-                    paddingVertical: 6,
-                    borderRadius: 8,
-                    borderWidth: 1,
-                    borderColor: "#eef2f7",
-                    gap: 8,
-                  }}
-                >
-                  <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1 }}>
-                    <View style={{ flexDirection: "row", alignItems: "center", gap: 3, backgroundColor: "#4f46e5", paddingHorizontal: 6, paddingVertical: 2.5, borderRadius: 5 }}>
-                      <Text style={{ fontSize: 10 }}>{icon}</Text>
-                      <Text style={{ fontSize: 9.5, fontWeight: "800", color: "#ffffff" }}>
-                        Entry {String(idx + 1).padStart(2, "0")}
-                      </Text>
-                    </View>
-                    <View style={{ flex: 1 }}>
-                      <Text style={{ fontSize: 11.5, fontWeight: "800", color: "#0f172a" }} numberOfLines={1}>
-                        {icon} {title}
-                      </Text>
-                      {eSub ? (
-                        <Text style={{ fontSize: 10, color: "#64748b", marginTop: 1 }} numberOfLines={1}>
-                          {eSub}
-                        </Text>
-                      ) : null}
-                    </View>
-                  </View>
-                  <View style={{ alignItems: "flex-end" }}>
-                    <Text style={{ fontSize: 12, fontWeight: "800", color: "#0f172a" }}>{inr(eReq)}</Text>
-                    {eExc > 0 ? (
-                      <Text style={{ fontSize: 9.5, fontWeight: "800", color: "#dc2626" }}>
-                        {inr(eExc)} Excess
-                      </Text>
-                    ) : null}
-                  </View>
-                </View>
-              );
-            })}
-            {remark && entriesList.length === 1 && !entriesList[0]?.remark && !entriesList[0]?.description ? (
-              <Text style={{ fontSize: 11, color: "#334155" }} numberOfLines={2}>
-                <Text style={{ fontWeight: "700" }}>Purpose: </Text>{remark}
-              </Text>
-            ) : null}
-            {proofsCount > 0 ? (
-              <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-                <FileText size={11} color="#4f46e5" />
-                <Text style={{ fontSize: 10, fontWeight: "700", color: "#4f46e5" }}>
-                  {proofsCount} Bill Proof{proofsCount > 1 ? "s" : ""} Attached
-                </Text>
+            {totalProofsBadge > 0 ? (
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 3, backgroundColor: "#eef2ff", paddingHorizontal: 6, paddingVertical: 2, borderRadius: 6 }}>
+                <FileText size={10} color="#4f46e5" />
+                <Text style={{ fontSize: 10, fontWeight: "700", color: "#4f46e5" }}>{totalProofsBadge}</Text>
               </View>
             ) : null}
           </View>
 
-          {isFull && c.fullPayment?.reason ? (
-            <View style={{ marginTop: 8, padding: 8, backgroundColor: "#fff7ed", borderRadius: 8, gap: 4 }}>
-              <Text style={{ fontSize: 11, color: "#9a3412" }} numberOfLines={2}>
-                <Text style={{ fontWeight: "700" }}>Full Payment Reason: </Text>{c.fullPayment.reason}
-              </Text>
-              {fpProofsCount > 0 ? (
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 4, marginTop: 2 }}>
-                  <FileText size={11} color="#c2410c" />
-                  <Text style={{ fontSize: 10, fontWeight: "700", color: "#c2410c" }}>
-                    {fpProofsCount} Full Payment Proof{fpProofsCount > 1 ? "s" : ""}
+          {/* Compact Approval Status Strip (shows ALL Cross-VP names & statuses directly in 1st Approval) */}
+          <View style={{ marginTop: 8, padding: 8, backgroundColor: "#f8faff", borderRadius: 10, borderWidth: 1, borderColor: "#e0e7ff", gap: 6 }}>
+            {maSlots.length > 0 ? (
+              <View style={{ gap: 5 }}>
+                <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                  <Text style={{ fontSize: 10.5, fontWeight: "800", color: "#3730a3" }}>
+                    {maSlots.length > 1
+                      ? `1st Approval • Cross-VP (${maSlotsApprovedCnt}/${maSlots.length} Approved)`
+                      : `1st Approval • ${maRoleLabel}`}
                   </Text>
+                  <View style={{ paddingHorizontal: 7, paddingVertical: 2, borderRadius: 6, backgroundColor: mgrBadge.bg }}>
+                    <Text style={{ fontSize: 9.5, fontWeight: "800", color: mgrBadge.color }}>{mgrBadge.label}</Text>
+                  </View>
                 </View>
-              ) : null}
-            </View>
-          ) : null}
-
-          {/* Structured Approval Info (1st Approval & 2nd Approval) */}
-          <View style={{ marginTop: 10, padding: 10, backgroundColor: "#f8faff", borderRadius: 10, borderWidth: 1, borderColor: "#e0e7ff", gap: 8 }}>
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
-              <ShieldCheck size={13} color="#4f46e5" />
-              <Text style={{ fontSize: 10.5, fontWeight: "800", color: "#3730a3", textTransform: "uppercase", letterSpacing: 0.4 }}>
-                Approval Hierarchy & Status
-              </Text>
-            </View>
-
-            {/* 1st Approval: Departmental VP / CEO / Reporting Manager */}
-            <View style={{ backgroundColor: "#ffffff", borderRadius: 8, padding: 8, borderWidth: 1, borderColor: "#e2e8f0", gap: 3 }}>
+                <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 5 }}>
+                  {maSlots.map((slot, sIdx) => {
+                    const st = String(slot?.status || "PENDING").toUpperCase();
+                    const sObj = typeof slot?.approver === "object" && slot.approver ? slot.approver : null;
+                    const sName = sObj?.name || slot?.approverName || "Dept. VP";
+                    const bg = st === "APPROVED" ? "#d1fae5" : st === "REJECTED" ? "#fee2e2" : "#fef3c7";
+                    const fg = st === "APPROVED" ? "#047857" : st === "REJECTED" ? "#b91c1c" : "#b45309";
+                    const icon = st === "APPROVED" ? "✓" : st === "REJECTED" ? "✕" : "⏳";
+                    const stLabel = st === "APPROVED" ? "Approved" : st === "REJECTED" ? "Rejected" : "Pending";
+                    return (
+                      <View
+                        key={`cl_vp_${c._id}_${sIdx}`}
+                        style={{ flexDirection: "row", alignItems: "center", gap: 4, backgroundColor: bg, paddingHorizontal: 7, paddingVertical: 3, borderRadius: 6 }}
+                      >
+                        <Text style={{ fontSize: 10.5, fontWeight: "800", color: "#0f172a" }} numberOfLines={1}>
+                          {icon} {sName}
+                        </Text>
+                        <Text style={{ fontSize: 9.5, fontWeight: "800", color: fg }}>({stLabel})</Text>
+                      </View>
+                    );
+                  })}
+                </View>
+              </View>
+            ) : (
               <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
-                <Text style={{ fontSize: 10.5, fontWeight: "800", color: "#475569" }}>
-                  {hasSecondApproval ? `1st Approval • ${maRoleLabel}` : maRoleLabel}
+                <Text style={{ flex: 1, fontSize: 11, fontWeight: "700", color: "#334155" }} numberOfLines={1}>
+                  <Text style={{ color: "#4f46e5", fontWeight: "800" }}>1st ({maRoleLabel}): </Text>
+                  {mgrName}
                 </Text>
                 <View style={{ paddingHorizontal: 7, paddingVertical: 2, borderRadius: 6, backgroundColor: mgrBadge.bg }}>
                   <Text style={{ fontSize: 9.5, fontWeight: "800", color: mgrBadge.color }}>{mgrBadge.label}</Text>
                 </View>
               </View>
-              <Text style={{ fontSize: 11.5, fontWeight: "800", color: "#0f172a" }}>
-                {mgrName}{mgrCode}
-              </Text>
-              {mgrRoleSub ? (
-                <Text style={{ fontSize: 10, color: "#64748b" }}>{mgrRoleSub}</Text>
-              ) : null}
-              {ma.decidedAt ? (
-                <Text style={{ fontSize: 10, color: "#64748b", fontWeight: "600" }}>
-                  Decided on {fmtDate(ma.decidedAt)}
-                </Text>
-              ) : null}
-              {ma.remarks ? (
-                <Text style={{ fontSize: 10.5, color: "#334155", marginTop: 2 }} numberOfLines={2}>
-                  <Text style={{ fontWeight: "700" }}>Remark: </Text>{ma.remarks}
-                </Text>
-              ) : null}
-              {Array.isArray(ma.approvers) && ma.approvers.length > 0 && (() => {
-                const slots = ma.approvers;
-                const approvedCnt = slots.filter((s) => String(s?.status || "").toUpperCase() === "APPROVED").length;
-                return (
-                  <View style={{ marginTop: 5, paddingTop: 5, borderTopWidth: 1, borderTopColor: "#eef2f7", gap: 4 }}>
-                    <Text style={{ fontSize: 10, fontWeight: "800", color: "#4338ca" }}>
-                      {slots.length > 1
-                        ? `Cross-VP Co-Approvals (${approvedCnt}/${slots.length} Approved)`
-                        : `Cross-VP Approval (${approvedCnt}/${slots.length} Approved)`}
-                    </Text>
-                    <View style={{ gap: 4 }}>
-                      {slots.map((slot, sIdx) => {
-                        const st = String(slot?.status || "PENDING").toUpperCase();
-                        const sObj = typeof slot?.approver === "object" && slot.approver ? slot.approver : null;
-                        const sName = sObj?.name || slot?.approverName || "Dept. VP";
-                        const bg = st === "APPROVED" ? "#d1fae5" : st === "REJECTED" ? "#fee2e2" : "#fef3c7";
-                        const fg = st === "APPROVED" ? "#047857" : st === "REJECTED" ? "#b91c1c" : "#b45309";
-                        const icon = st === "APPROVED" ? "✓" : st === "REJECTED" ? "✕" : "⏳";
-                        const stLabel = st === "APPROVED" ? "Approved" : st === "REJECTED" ? "Rejected" : "Pending";
-                        return (
-                          <View key={`cl_vp_${c._id}_${sIdx}`} style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", backgroundColor: bg, paddingHorizontal: 8, paddingVertical: 4, borderRadius: 6 }}>
-                            <Text style={{ fontSize: 10.5, fontWeight: "800", color: "#0f172a", flex: 1 }} numberOfLines={1}>
-                              {icon} {sName}
-                            </Text>
-                            <Text style={{ fontSize: 9.5, fontWeight: "800", color: fg }}>{stLabel}</Text>
-                          </View>
-                        );
-                      })}
-                    </View>
-                  </View>
-                );
-              })()}
-            </View>
+            )}
 
-            {/* 2nd Approval: CFO / Finance Head (if applicable) */}
             {hasSecondApproval ? (
-              <View style={{ backgroundColor: "#fffbeb", borderRadius: 8, padding: 8, borderWidth: 1, borderColor: "#fde68a", gap: 3 }}>
-                <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
-                  <Text style={{ fontSize: 10.5, fontWeight: "800", color: "#92400e" }}>
-                    2nd Approval • CFO / Finance Head
-                  </Text>
-                  <View style={{ paddingHorizontal: 7, paddingVertical: 2, borderRadius: 6, backgroundColor: finBadge.bg }}>
-                    <Text style={{ fontSize: 9.5, fontWeight: "800", color: finBadge.color }}>{finBadge.label}</Text>
-                  </View>
-                </View>
-                <Text style={{ fontSize: 11.5, fontWeight: "800", color: "#0f172a" }}>
-                  {finName}{finCode}
+              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 6, paddingTop: 5, borderTopWidth: 1, borderTopColor: "#e0e7ff" }}>
+                <Text style={{ flex: 1, fontSize: 11, fontWeight: "700", color: "#334155" }} numberOfLines={1}>
+                  <Text style={{ color: "#92400e", fontWeight: "800" }}>2nd (CFO): </Text>
+                  {finName}
                 </Text>
-                {finRoleSub ? (
-                  <Text style={{ fontSize: 10, color: "#64748b" }}>{finRoleSub}</Text>
-                ) : null}
-                {fa.decidedAt ? (
-                  <Text style={{ fontSize: 10, color: "#64748b", fontWeight: "600" }}>
-                    Decided on {fmtDate(fa.decidedAt)}
-                  </Text>
-                ) : null}
-                {fa.remarks ? (
-                  <Text style={{ fontSize: 10.5, color: "#334155", marginTop: 2 }} numberOfLines={2}>
-                    <Text style={{ fontWeight: "700" }}>Remark: </Text>{fa.remarks}
-                  </Text>
-                ) : null}
+                <View style={{ paddingHorizontal: 7, paddingVertical: 2, borderRadius: 6, backgroundColor: finBadge.bg }}>
+                  <Text style={{ fontSize: 9.5, fontWeight: "800", color: finBadge.color }}>{finBadge.label}</Text>
+                </View>
               </View>
             ) : null}
           </View>
@@ -1833,7 +1718,12 @@ const OtherApprovalsScreen = ({ navigation }) => {
                 )}
               </TouchableOpacity>
             </View>
-          ) : null}
+          ) : (
+            <View style={styles.pcDetailLinkRow}>
+              <Text style={styles.pcDetailLinkText}>Tap for full details</Text>
+              <ChevronRight size={13} color="#4f46e5" />
+            </View>
+          )}
         </View>
       </TouchableOpacity>
     );
@@ -1927,13 +1817,55 @@ const OtherApprovalsScreen = ({ navigation }) => {
             </View>
           ) : null}
 
-          {enhancementApprovals.map(renderEnhancementApprovalCard)}
-          {enhancedDeferRequests.map(renderEnhancedDeferCard)}
-          {breakRequests.map(renderBreakRequestCard)}
-          {earlyPunchOutRequests.map(renderEarlyPunchOutCard)}
-          {pcRequests.map(renderPettyCashCard)}
-          {pcReturnRequests.map(renderPettyCashReturnCard)}
-          {items.map(renderCard)}
+          {tab === "DECIDED" ? (() => {
+            const toTs = (v) => {
+              if (!v) return 0;
+              const t = new Date(v).getTime();
+              return Number.isFinite(t) ? t : 0;
+            };
+            const maxTs = (...vals) => Math.max(0, ...vals.map(toTs));
+            const mergedHistory = [
+              ...enhancementApprovals.map((r) => ({
+                sortTs: maxTs(r.createdAt, r.rmApproval?.decidedAt, r.vpApproval?.decidedAt, r.reviewedAt),
+                render: () => renderEnhancementApprovalCard(r),
+              })),
+              ...enhancedDeferRequests.map((d) => ({
+                sortTs: maxTs(d.createdAt, d.decidedAt),
+                render: () => renderEnhancedDeferCard(d),
+              })),
+              ...breakRequests.map((b) => ({
+                sortTs: maxTs(b.breakItem?.requestedAt, b.breakItem?.decidedAt, b.breakItem?.approvedAt, b.breakItem?.endedAt, b.date, b.createdAt),
+                render: () => renderBreakRequestCard(b),
+              })),
+              ...earlyPunchOutRequests.map((a) => ({
+                sortTs: maxTs(a.earlyPunchOutRequest?.requestedAt, a.earlyPunchOutRequest?.decidedAt, a.date, a.createdAt),
+                render: () => renderEarlyPunchOutCard(a),
+              })),
+              ...pcRequests.map((r) => ({
+                sortTs: maxTs(r.createdAt, r.tlSubmittedAt, r.reviewedAt),
+                render: () => renderPettyCashCard(r),
+              })),
+              ...pcReturnRequests.map((r) => ({
+                sortTs: maxTs(r.createdAt, r.reviewedAt),
+                render: () => renderPettyCashReturnCard(r),
+              })),
+              ...items.map((c) => ({
+                sortTs: maxTs(c.financeApproval?.decidedAt, c.managerApproval?.decidedAt, c.managerApproval?.requestedAt, c.submittedAt, c.createdAt),
+                render: () => renderCard(c),
+              })),
+            ].sort((a, b) => b.sortTs - a.sortTs);
+            return mergedHistory.map((entry) => entry.render());
+          })() : (
+            <>
+              {enhancementApprovals.map(renderEnhancementApprovalCard)}
+              {enhancedDeferRequests.map(renderEnhancedDeferCard)}
+              {breakRequests.map(renderBreakRequestCard)}
+              {earlyPunchOutRequests.map(renderEarlyPunchOutCard)}
+              {pcRequests.map(renderPettyCashCard)}
+              {pcReturnRequests.map(renderPettyCashReturnCard)}
+              {items.map(renderCard)}
+            </>
+          )}
         </ScrollView>
       )}
 

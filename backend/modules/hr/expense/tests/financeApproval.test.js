@@ -861,7 +861,7 @@ it('P. Edit & Delete lock after 1st applicable approval (Reporting Manager or Di
     financeApproval: { status: 'NOT_REQUIRED' },
   };
   assert.equal(access.claimPermissions(reqEmp, rmPendingClaim).canEdit, true, 'Editable before RM approves');
-  assert.equal(access.claimPermissions(reqEmp, rmPendingClaim).canDelete, true, 'Deletable before RM approves');
+  assert.equal(access.claimPermissions(reqEmp, rmPendingClaim).canDelete, false, 'Not deletable until rejected');
 
   // 2. Once RM approves and claim moves to CFO (2nd approval) -> NOT editable & NOT deletable
   const cfoPendingClaim = {
@@ -892,7 +892,7 @@ it('P. Edit & Delete lock after 1st applicable approval (Reporting Manager or Di
     accountsApproval: { status: 'PENDING' },
   };
   assert.equal(access.claimPermissions(reqEmp, directAccountsClaim).canEdit, true, 'Editable when routed directly to Accounts before Accounts approves');
-  assert.equal(access.claimPermissions(reqEmp, directAccountsClaim).canDelete, true, 'Deletable when routed directly to Accounts before Accounts approves');
+  assert.equal(access.claimPermissions(reqEmp, directAccountsClaim).canDelete, false, 'Not deletable until rejected');
 
   // 5. Direct-to-Accounts claim after Accounts Step 1 approves -> NOT editable & NOT deletable
   const accountsApprovedClaim = {

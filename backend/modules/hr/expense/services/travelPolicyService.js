@@ -572,7 +572,8 @@ function resolveTravelEntry(entry, { modes, policy, prefix = '' }) {
     if (!rate) add('travelSubtypeId', 'RATE_NOT_CONFIGURED', `No per-km rate is configured for ${subtype?.name || mode.name}. Please contact HR / Admin.`);
 
     if (ok) {
-      const computed = round2(distance * rate);
+      const exactFloat = round2(distance * rate);
+      const computed = exactFloat > 0 ? Math.floor(exactFloat + 0.5 + 1e-9) : 0;
       if (hasStartOrEnd) {
         // Never trust client totals: a differing distance / amount means a stale or manipulated form.
         const clientKm = toNum(entry.distanceKm);
@@ -581,7 +582,10 @@ function resolveTravelEntry(entry, { modes, policy, prefix = '' }) {
         }
       }
       const clientAmt = toNum(entry.requestedAmount);
-      if (rate && clientAmt !== null && clientAmt !== 0 && Math.abs(clientAmt - computed) > 0.01) {
+      const matchesComputed = clientAmt !== null && (
+        Math.abs(clientAmt - computed) <= 0.01 || Math.abs(clientAmt - exactFloat) <= 0.01
+      );
+      if (rate && clientAmt !== null && clientAmt !== 0 && !matchesComputed) {
         add('requestedAmount', 'AMOUNT_MISMATCH', `Claim amount must be ${formatINR(computed)} (${distance} km × ${formatINR(rate)}/km). Please refresh the form.`);
       }
       travel.startKm = hasStartOrEnd ? startKm : null;

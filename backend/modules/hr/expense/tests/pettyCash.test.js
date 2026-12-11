@@ -491,21 +491,19 @@ it('19. Base Limit lifecycle: initial allocation, enhancement, allocation adjust
   assert.equal(w.balance, 4800);
 });
 
-it('20. Return Request validation: blocks return > excess (balance - baseLimit), blocks when balance <= baseLimit, and rejected request changes nothing', async () => {
-  // Currently U.tagged has Base Limit ₹4,000, Balance ₹4,800 -> Returnable excess is ₹800
+it('20. Return Request validation: allows normal return below Base Limit & into negative, still requires payment proof, and rejected request changes nothing', async () => {
+  // Currently U.tagged has Base Limit ₹4,000, Balance ₹4,800 (excess ₹800)
+  // Missing payment proof is still blocked for Company return (422)
   let r = await request(app).post('/api/expense/petty-cash/return-requests').set(as('tagged'))
-    .send({ amount: 1000, remarks: 'Trying to return more than excess above base limit', attachments: ['https://example.com/proof-x.jpg'] });
-  assert.equal(r.status, 422, 'Cannot return more than (balance - baseLimit)');
-
-  // Missing payment proof is blocked for Company return (422)
-  r = await request(app).post('/api/expense/petty-cash/return-requests').set(as('tagged'))
     .send({ amount: 500, remarks: 'Missing payment proof test' });
   assert.equal(r.status, 422, 'Payment proof is required for Company return request');
 
-  // Submit valid return request of ₹800 (= 4800 - 4000) with proof and reject it -> balances stay at Base ₹4,000, Balance ₹4,800
+  // Returning more than excess (₹1,000 when excess is ₹800 -> below Base Limit) IS ALLOWED (201)
   r = await request(app).post('/api/expense/petty-cash/return-requests').set(as('tagged'))
-    .send({ amount: 800, remarks: 'Return request to be rejected', attachments: ['https://example.com/proof-rej.jpg'] });
-  assert.equal(r.status, 201);
+    .send({ amount: 1000, remarks: 'Returning ₹1,000 (below Base Limit allowed)', attachments: ['https://example.com/proof-x.jpg'] });
+  assert.equal(r.status, 201, 'Normal return below Base Limit must be allowed');
+
+  // Rejecting that request leaves balances unchanged (Base ₹4,000, Balance ₹4,800)
   const rejRes = await request(app).post(`/api/expense/petty-cash/admin/return-requests/${r.body.data._id}/reject`).set(as('accounts'))
     .send({ reason: 'Keep petty cash for next week tour' });
   assert.equal(rejRes.status, 200);
@@ -515,10 +513,10 @@ it('20. Return Request validation: blocks return > excess (balance - baseLimit),
   assert.equal(w.baseLimit, 4000);
   assert.equal(w.balance, 4800);
 
-  // Employee submits a PENDING return request of ₹500 (when excess is ₹800), then submits a ₹500 claim so excess drops to ₹300.
-  // Accounts Admin still approves and cuts ₹500 without being blocked by the reduced excess!
+  // Employee submits a PENDING return request of ₹500, then submits a ₹500 claim so balance drops to ₹4,300.
+  // Accounts Admin approves and cuts ₹500 cleanly -> balance becomes ₹3,800 (below Base Limit ₹4,000).
   const pendingRet = await request(app).post('/api/expense/petty-cash/return-requests').set(as('tagged'))
-    .send({ amount: 500, remarks: 'Returning ₹500 excess cash', attachments: ['https://example.com/proof-500.jpg'] });
+    .send({ amount: 500, remarks: 'Returning ₹500 cash', attachments: ['https://example.com/proof-500.jpg'] });
   assert.equal(pendingRet.status, 201);
 
   const midClaim = await ExpenseClaim.create({
@@ -529,7 +527,6 @@ it('20. Return Request validation: blocks return > excess (balance - baseLimit),
   });
   await request(app).post(`/api/expense/claims/${midClaim._id}/submit`).set(as('tagged'));
 
-  // Now Balance is ₹4,300 and Base Limit is ₹4,000 (excess is only ₹300), but Accounts approves ₹500 return
   const appAfterClaim = await request(app).post(`/api/expense/petty-cash/admin/return-requests/${pendingRet.body.data._id}/approve`).set(as('accounts'))
     .send({ approvedAmount: 500, remarks: 'Cut ₹500 return even after claim submitted' });
   assert.equal(appAfterClaim.status, 200, 'Accounts can cut ₹500 even if employee submitted a claim while return was pending');
@@ -539,12 +536,15 @@ it('20. Return Request validation: blocks return > excess (balance - baseLimit),
   assert.equal(w.baseLimit, 4000, 'Base Limit unchanged at ₹4,000');
   assert.equal(w.balance, 3800, 'Balance reduced from ₹4,300 by ₹500 to ₹3,800');
 
-  // Set Base Limit to ₹3,800 so Balance == Base Limit -> Return Request must be blocked
+  // Set Base Limit to ₹3,800 so Balance == Base Limit -> Normal Return Request IS ALLOWED (201)
   await request(app).post(`/api/expense/petty-cash/admin/wallets/${U.tagged._id}/base-limit`).set(as('accounts'))
     .send({ baseLimit: 3800, reason: 'Match balance' });
   const eqRet = await request(app).post('/api/expense/petty-cash/return-requests').set(as('tagged'))
-    .send({ amount: 100, remarks: 'Try return when balance equals base limit' });
-  assert.equal(eqRet.status, 422, 'Return request blocked when balance <= baseLimit');
+    .send({ amount: 100, remarks: 'Normal return when balance equals base limit', attachments: ['https://example.com/proof-eq.jpg'] });
+  assert.equal(eqRet.status, 201, 'Normal return must be allowed when balance <= baseLimit');
+  // Clean up via Accounts reject so balance stays ₹3,800 for next step
+  await request(app).post(`/api/expense/petty-cash/admin/return-requests/${eqRet.body.data._id}/reject`).set(as('accounts'))
+    .send({ reason: 'Cleanup eqRet' });
 
   // Submit a large claim of ₹5,000 so Balance goes negative (-₹1,200) while Base Limit remains ₹3,800
   const bigClaim = await ExpenseClaim.create({
@@ -559,10 +559,16 @@ it('20. Return Request validation: blocks return > excess (balance - baseLimit),
   assert.equal(w.baseLimit, 3800, 'Negative wallet balance never reduces Base Limit');
   assert.equal(w.balance, -1200, 'Wallet balance is negative -₹1,200');
 
-  // Return request when balance is negative must be blocked
+  // Normal return request when balance is already negative (-₹1,200) IS ALLOWED (201) and reduces balance further into negative on approval!
   const negRet = await request(app).post('/api/expense/petty-cash/return-requests').set(as('tagged'))
-    .send({ amount: 100, remarks: 'Try return with negative balance' });
-  assert.equal(negRet.status, 422, 'Return request blocked when balance <= 0');
+    .send({ amount: 300, remarks: 'Normal return with negative balance', attachments: ['https://example.com/proof-neg.jpg'] });
+  assert.equal(negRet.status, 201, 'Normal return must be allowed even when wallet balance is negative');
+  const negApp = await request(app).post(`/api/expense/petty-cash/admin/return-requests/${negRet.body.data._id}/approve`).set(as('accounts'))
+    .send({ approvedAmount: 300, remarks: 'Approved negative-balance normal return' });
+  assert.equal(negApp.status, 200);
+  w = (await request(app).get('/api/expense/petty-cash/wallet').set(as('tagged'))).body.data;
+  assert.equal(w.baseLimit, 3800, 'Base Limit unchanged at ₹3,800');
+  assert.equal(w.balance, -1500, 'Wallet balance dropped from -₹1,200 to -₹1,500');
 });
 
 it('21. Historical migration: migrateOtherPurchaseClaims converts OTHER+PURCHASE claims to STOCK_PURCHASE and preserves normal OTHER claims', async () => {
@@ -1086,5 +1092,85 @@ test('28. Employee can edit & delete PENDING enhancement and return requests, an
   r = await request(app).delete(`/api/expense/petty-cash/return-requests/${retAppId}`).set(as('emp'));
   assert.equal(r.status, 409);
 });
+
+it('30. Whole-number enforcement: claims & petty cash never produce floating-point decimals', async () => {
+  // 1) Petty Cash API rejects fractional rupee inputs (topup, adjust, base-limit, request, return)
+  for (const dec of [10.5, 99.99, 0.25]) {
+    const rTop = await request(app).post(`/api/expense/petty-cash/admin/wallets/${U.emp._id}/topup`).set(as('accounts'))
+      .send({ amount: dec, reason: 'Decimal test', idempotencyKey: key() });
+    assert.equal(rTop.status, 422, `topup rejects decimal ${dec}`);
+  }
+  const rBase = await request(app).post(`/api/expense/petty-cash/admin/wallets/${U.emp._id}/base-limit`).set(as('accounts'))
+    .send({ baseLimit: 3500.5, reason: 'Decimal base limit' });
+  assert.equal(rBase.status, 422, 'base-limit rejects decimals');
+
+  const rReq = await request(app).post('/api/expense/petty-cash/requests').set(as('emp'))
+    .send({ amount: 250.75, reason: 'Decimal enhance request' });
+  assert.equal(rReq.status, 422, 'enhance request rejects decimals');
+
+  const rRet = await request(app).post('/api/expense/petty-cash/return-requests').set(as('emp'))
+    .send({ amount: 100.5, remarks: 'Decimal return', attachments: ['https://example.com/dec.jpg'] });
+  assert.equal(rRet.status, 422, 'return request rejects decimals');
+
+  // 2) Expense claim normalization, KM×rate calculation, and Petty Cash sync all enforce whole rupees
+  const claimRules = require('../services/claimRules');
+  const travelPolicy = require('../services/travelPolicyService');
+
+  const norm = claimRules.normalizeInput({
+    claimMode: 'NORMAL',
+    claimDate: new Date().toISOString().slice(0, 10),
+    numberOfEmployees: 1,
+    employeeIds: [String(U.emp._id)],
+    customerName: 'Whole Number Test',
+    destinationCity: 'Mumbai',
+    expenseType: 'OTHER',
+    requestedAmount: 249.6,
+    remark: 'Fractional input rounds to whole rupee 250',
+  });
+  assert.equal(norm.requestedAmount, 250, 'normalizeInput rounds 249.6 to whole rupee 250');
+
+  // 15 km × ₹3.5/km = 52.5 -> rounds to whole rupee ₹53
+  const kmEntry = {
+    expenseType: 'TRAVEL',
+    travelModeCode: 'OWN_VEHICLE',
+    travelSubtypeCode: 'TWO_WHEELER',
+    distanceKm: 15,
+    requestedAmount: 53,
+    numberPlatePhotos: [{ url: 'https://example.com/p1.jpg' }],
+    startKmPhotos: [{ url: 'https://example.com/p2.jpg' }],
+    endKmPhotos: [{ url: 'https://example.com/p3.jpg' }],
+  };
+  const kmErrs = travelPolicy.resolveTravelEntry(kmEntry, {
+    modes: [{
+      _id: new mongoose.Types.ObjectId(),
+      code: 'OWN_VEHICLE',
+      name: 'Own Vehicle',
+      isActive: true,
+      subtypes: [{ _id: new mongoose.Types.ObjectId(), code: 'TWO_WHEELER', name: 'Two Wheeler', workflowType: 'KM_RATE', ratePerKm: 3.5, isActive: true }],
+    }],
+    policy: { conveyanceRates: { twoWheeler: 3.5 } },
+  });
+  assert.equal(kmErrs.length, 0, JSON.stringify(kmErrs));
+  assert.equal(kmEntry.requestedAmount, 53, '15 km × ₹3.5/km = 52.5 rounds to exact whole ₹53');
+
+  // Even if a draft claim carries fractional allowed/requested (e.g. 249.6 or 52.5),
+  // Petty Cash sync debits exact whole rupees (multiples of 100 paise) — never floating-point balance!
+  const balBefore = await balance(U.emp);
+  assert.equal(balBefore % 100, 0, 'Starting wallet balance is exact whole rupees');
+
+  const fracClaim = await draftClaim(U.emp, 249.6, 249.6);
+  const subRes = await request(app).post(`/api/expense/claims/${fracClaim._id}/submit`).set(as('emp')).send({});
+  assert.equal(subRes.status, 200, JSON.stringify(subRes.body));
+
+  const balAfter = await balance(U.emp);
+  assert.equal(balAfter, balBefore - 25000, 'Petty cash debited exact whole ₹250 (25000 paise, not 24960)');
+  assert.equal(balAfter % 100, 0, 'Wallet balancePaise stays exact multiple of 100 paise');
+
+  const wRes = await request(app).get('/api/expense/petty-cash/wallet').set(as('emp'));
+  assert.equal(wRes.status, 200);
+  assert.equal(Number.isInteger(wRes.body.data.balance), true, 'API wallet balance is a whole integer');
+  assert.equal(Number.isInteger(wRes.body.data.baseLimit), true, 'API wallet baseLimit is a whole integer');
+});
+
 
 

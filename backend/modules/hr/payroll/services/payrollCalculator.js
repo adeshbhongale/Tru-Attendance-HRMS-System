@@ -29,6 +29,11 @@ const DEFAULT_SETTINGS = {
   approvedLeaveMultiplier: 1,
   uninformedAbsentMultiplier: 2,
   rejectedLeaveAbsentMultiplier: 2.5,
+  enableSundayWorkPay: true,
+  enableBreakDeduction: true,
+  enableSameDayLeavePenalty: true,
+  enableHolidayPolicyFilter: true,
+  useLiveLeaveTypePaidFlag: true,
 };
 
 /**
@@ -69,6 +74,26 @@ function resolveSettings(settings = {}) {
     settings?.rejectedLeaveAbsentMultiplier,
     DEFAULT_SETTINGS.rejectedLeaveAbsentMultiplier
   );
+  const enableSundayWorkPay =
+    typeof settings?.enableSundayWorkPay === 'boolean'
+      ? settings.enableSundayWorkPay
+      : DEFAULT_SETTINGS.enableSundayWorkPay;
+  const enableBreakDeduction =
+    typeof settings?.enableBreakDeduction === 'boolean'
+      ? settings.enableBreakDeduction
+      : DEFAULT_SETTINGS.enableBreakDeduction;
+  const enableSameDayLeavePenalty =
+    typeof settings?.enableSameDayLeavePenalty === 'boolean'
+      ? settings.enableSameDayLeavePenalty
+      : DEFAULT_SETTINGS.enableSameDayLeavePenalty;
+  const enableHolidayPolicyFilter =
+    typeof settings?.enableHolidayPolicyFilter === 'boolean'
+      ? settings.enableHolidayPolicyFilter
+      : DEFAULT_SETTINGS.enableHolidayPolicyFilter;
+  const useLiveLeaveTypePaidFlag =
+    typeof settings?.useLiveLeaveTypePaidFlag === 'boolean'
+      ? settings.useLiveLeaveTypePaidFlag
+      : DEFAULT_SETTINGS.useLiveLeaveTypePaidFlag;
 
   return {
     lateStartTime: settings?.lateStartTime || DEFAULT_SETTINGS.lateStartTime,
@@ -80,6 +105,11 @@ function resolveSettings(settings = {}) {
     approvedLeaveMultiplier,
     uninformedAbsentMultiplier,
     rejectedLeaveAbsentMultiplier,
+    enableSundayWorkPay,
+    enableBreakDeduction,
+    enableSameDayLeavePenalty,
+    enableHolidayPolicyFilter,
+    useLiveLeaveTypePaidFlag,
   };
 }
 
@@ -320,7 +350,15 @@ function calculateRow({
     ? Math.round(Number(breakExcessMinutes))
     : 0;
 
-  const { lateFlatAmount, allowedLateMarks } = resolveSettings(settings);
+  const {
+    lateFlatAmount,
+    allowedLateMarks,
+    enableSundayWorkPay,
+    enableBreakDeduction,
+  } = resolveSettings(settings);
+
+  const effectiveSundayPayDays = enableSundayWorkPay ? safeSundayPayDays : 0;
+  const effectiveBreakExcessMinutes = enableBreakDeduction ? safeBreakExcessMinutes : 0;
 
   const workingDays = Math.max(0, safeCountedDays - safeSunday);
 
@@ -330,12 +368,12 @@ function calculateRow({
   // Displayed pay per day (rounded up integer)
   const payPerDay = roundUpRupee(payPerDayExact);
 
-  // Sunday working extra pay (5-8 hrs = 0.5 day, 8+ hrs = 1 day)
-  const sundayWorkPay = safeSundayPayDays > 0 ? roundUpRupee(safeSundayPayDays * payPerDayExact) : 0;
+  // Sunday working extra pay (5-8 hrs = 0.5 day, 8+ hrs = 1 day) — only when enabled by month's policy
+  const sundayWorkPay = effectiveSundayPayDays > 0 ? roundUpRupee(effectiveSundayPayDays * payPerDayExact) : 0;
 
   // Gross pay (exact Pay Per Day * (Working Days + Sunday Pay Days), rounded to whole rupee)
-  const total = workingDays > 0 || safeSundayPayDays > 0
-    ? roundUpRupee((workingDays + safeSundayPayDays) * payPerDayExact)
+  const total = workingDays > 0 || effectiveSundayPayDays > 0
+    ? roundUpRupee((workingDays + effectiveSundayPayDays) * payPerDayExact)
     : 0;
 
   // Leave deduction (uses exact leave units when auto-computed from half-day / 2.5x rules, or integer safeLeaves when manually entered)
@@ -374,9 +412,9 @@ function calculateRow({
     ? roundUpRupee(Number(otherDeduction))
     : 0;
 
-  // Excess monthly break deduction (> 2 hrs/month deducted on hourly basis: 8.5 actual working hrs/day)
-  const breakDeduction = safeBreakExcessMinutes > 0 && payPerDayExact > 0
-    ? roundUpRupee((safeBreakExcessMinutes / 60) * (payPerDayExact / 8.5))
+  // Excess monthly break deduction (> 2 hrs/month deducted on hourly basis: 8.5 actual working hrs/day) — only when enabled by month's policy
+  const breakDeduction = effectiveBreakExcessMinutes > 0 && payPerDayExact > 0
+    ? roundUpRupee((effectiveBreakExcessMinutes / 60) * (payPerDayExact / 8.5))
     : 0;
 
   // Net pay uses rounded displayed values so every row visibly adds up; never clamped to 0
@@ -466,7 +504,7 @@ function calculateRow({
     daysOfMonth: safeDaysOfMonth,
     payPerDay,
     sunday: safeSunday,
-    sundayPayDays: safeSundayPayDays,
+    sundayPayDays: effectiveSundayPayDays,
     sundayWorkPay,
     leaves: safeLeaves,
     workingDays,
@@ -479,7 +517,7 @@ function calculateRow({
     lateDeductionComputed,
     lateDeductionOverridden,
     otherDeduction: safeOtherDeduction,
-    breakExcessMinutes: safeBreakExcessMinutes,
+    breakExcessMinutes: effectiveBreakExcessMinutes,
     breakDeduction,
     lateCounts: {
       flatDays: safeFlatDays,

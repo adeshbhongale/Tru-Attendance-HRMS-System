@@ -1,4 +1,4 @@
-import { AlertCircle, Info, Loader2, RotateCcw } from 'lucide-react';
+import { AlertCircle, Info, Loader2, Lock, RotateCcw, Unlock } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import {
   PAYROLL_COLUMNS,
@@ -15,7 +15,7 @@ const DEBOUNCE_MS = 500;
  * Editable UAN input cell (strictly 12 numeric digits; Permanent employees only).
  * Training / Probation employees display '-' and cannot enter UAN until Permanent.
  */
-const UanCell = ({ row, savedUan, disabled = false, disabledTitle = '', onPreview, onCommit }) => {
+const UanCell = ({ row, savedUan, disabled = false, disabledTitle = '', locked = false, onLockedClick, onPreview, onCommit }) => {
   const [focused, setFocused] = useState(false);
   const [draft, setDraft] = useState(row.uan || '');
   const [errorMsg, setErrorMsg] = useState('');
@@ -35,6 +35,26 @@ const UanCell = ({ row, savedUan, disabled = false, disabledTitle = '', onPrevie
         className="w-full px-2 py-1.5 text-xs font-semibold text-center text-slate-400 bg-slate-100/80 border border-slate-200/70 rounded-lg select-none cursor-not-allowed"
       >
         -
+      </div>
+    );
+  }
+
+  if (locked) {
+    return (
+      <div
+        role="button"
+        tabIndex={0}
+        onClick={() => onLockedClick?.()}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            onLockedClick?.();
+          }
+        }}
+        title="Verified & locked for previous month — click to confirm edit"
+        className="w-full px-2 py-1.5 text-xs font-semibold text-slate-700 bg-emerald-50/60 hover:bg-amber-50 border border-emerald-300/70 hover:border-amber-400 rounded-lg tabular-nums cursor-pointer select-none truncate"
+      >
+        {row.uan || '-'}
       </div>
     );
   }
@@ -117,7 +137,7 @@ const UanCell = ({ row, savedUan, disabled = false, disabledTitle = '', onPrevie
  * Editable Basic Pay input cell (integer >= 0).
  * Missing/zero basic pay shows placeholder '0' when empty; never saves if unchanged.
  */
-const BasicPayCell = ({ row, savedBasicPay, onPreview, onCommit }) => {
+const BasicPayCell = ({ row, savedBasicPay, locked = false, onLockedClick, onPreview, onCommit }) => {
   const toDisplay = (n) => (Number(n) > 0 ? String(Math.round(Number(n))) : '');
   const [focused, setFocused] = useState(false);
   const [draft, setDraft] = useState(() => toDisplay(row.basicPay));
@@ -170,6 +190,26 @@ const BasicPayCell = ({ row, savedBasicPay, onPreview, onCommit }) => {
     }
   };
 
+  if (locked) {
+    return (
+      <div
+        role="button"
+        tabIndex={0}
+        onClick={() => onLockedClick?.()}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            onLockedClick?.();
+          }
+        }}
+        title="Verified & locked for previous month — click to confirm edit"
+        className="w-full px-2.5 py-1.5 text-xs font-semibold text-right text-slate-800 bg-emerald-50/60 hover:bg-amber-50 border border-emerald-300/70 hover:border-amber-400 rounded-lg tabular-nums cursor-pointer select-none"
+      >
+        {Number(row.basicPay) > 0 ? formatRupees(row.basicPay) : '0'}
+      </div>
+    );
+  }
+
   const isMissingBasic = !(Number(row.basicPay) > 0);
   const shownValue = focused
     ? draft
@@ -205,7 +245,7 @@ const BasicPayCell = ({ row, savedBasicPay, onPreview, onCommit }) => {
  * Editable Leaves cell: strictly non-negative integers (0, 1, 2, 3, ...).
  * Shows integer leaves computed from backend by default; allows manual HR override and reset.
  */
-const LeavesCell = ({ row, payrollSettings, savedLeaves, savedOverridden, onPreview, onCommit }) => {
+const LeavesCell = ({ row, payrollSettings, savedLeaves, savedOverridden, locked = false, onLockedClick, onPreview, onCommit }) => {
   const formatLeaves = (v) => {
     const n = Number(v);
     return Number.isFinite(n) && n > 0 ? String(Math.floor(n)) : '0';
@@ -316,37 +356,60 @@ const LeavesCell = ({ row, payrollSettings, savedLeaves, savedOverridden, onPrev
   return (
     <div className="flex flex-col gap-1" title={tooltip}>
       <div className="flex items-center justify-center gap-1">
-        <input
-          type="text"
-          inputMode="numeric"
-          value={shownValue}
-          placeholder="0"
-          aria-label={`Leaves for ${row.name}`}
-          onFocus={() => {
-            setDraft(formatLeaves(row.leaves));
-            setDirty(false);
-            setFocused(true);
-          }}
-          onBlur={() => {
-            setFocused(false);
-            flush(draft, dirty);
-          }}
-          onChange={handleChange}
-          onKeyDown={handleKeyDown}
-          className={`w-full px-2 py-1.5 text-xs font-semibold text-center rounded-lg outline-none transition-all tabular-nums border ${row.leavesOverridden
-              ? 'bg-amber-50 border-amber-400 text-amber-950 focus:border-amber-500 focus:ring-2 focus:ring-amber-400/30'
-              : 'bg-slate-50/80 hover:bg-white focus:bg-white border-slate-200 text-slate-800 placeholder:text-slate-400 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20'
+        {locked ? (
+          <div
+            role="button"
+            tabIndex={0}
+            onClick={() => onLockedClick?.()}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                onLockedClick?.();
+              }
+            }}
+            title={`Verified & locked — click to confirm edit. ${tooltip}`}
+            className={`w-full px-2 py-1.5 text-xs font-semibold text-center rounded-lg tabular-nums cursor-pointer select-none border ${row.leavesOverridden
+              ? 'bg-amber-50/80 border-amber-400 text-amber-950'
+              : 'bg-emerald-50/60 hover:bg-amber-50 border-emerald-300/70 hover:border-amber-400 text-slate-800'
             }`}
-        />
-        {row.leavesOverridden && (
-          <button
-            type="button"
-            onClick={handleReset}
-            title={`Reset override (restore backend leaves: ${computedLeaves})`}
-            className="p-1 rounded-md bg-amber-100 hover:bg-amber-200 text-amber-800 transition-colors shrink-0 cursor-pointer"
           >
-            <RotateCcw size={13} />
-          </button>
+            {formatLeaves(row.leaves)}
+          </div>
+        ) : (
+          <>
+            <input
+              type="text"
+              inputMode="numeric"
+              value={shownValue}
+              placeholder="0"
+              aria-label={`Leaves for ${row.name}`}
+              onFocus={() => {
+                setDraft(formatLeaves(row.leaves));
+                setDirty(false);
+                setFocused(true);
+              }}
+              onBlur={() => {
+                setFocused(false);
+                flush(draft, dirty);
+              }}
+              onChange={handleChange}
+              onKeyDown={handleKeyDown}
+              className={`w-full px-2 py-1.5 text-xs font-semibold text-center rounded-lg outline-none transition-all tabular-nums border ${row.leavesOverridden
+                  ? 'bg-amber-50 border-amber-400 text-amber-950 focus:border-amber-500 focus:ring-2 focus:ring-amber-400/30'
+                  : 'bg-slate-50/80 hover:bg-white focus:bg-white border-slate-200 text-slate-800 placeholder:text-slate-400 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20'
+                }`}
+            />
+            {row.leavesOverridden && (
+              <button
+                type="button"
+                onClick={handleReset}
+                title={`Reset override (restore backend leaves: ${computedLeaves})`}
+                className="p-1 rounded-md bg-amber-100 hover:bg-amber-200 text-amber-800 transition-colors shrink-0 cursor-pointer"
+              >
+                <RotateCcw size={13} />
+              </button>
+            )}
+          </>
         )}
       </div>
       {(paidDays > 0 || paidHalfDays > 0 || appDays > 0 || uninfDays > 0 || rejDays > 0) && (
@@ -390,6 +453,8 @@ const LateMarksCell = ({
   lateSettings,
   savedLateDeduction,
   savedOverridden,
+  locked = false,
+  onLockedClick,
   onPreview,
   onCommit,
 }) => {
@@ -474,6 +539,33 @@ const LateMarksCell = ({
   const tooltip = buildLateTooltip(row, lateSettings);
   const shownValue = focused ? draft : formatRupees(row.lateDeduction);
 
+  if (locked) {
+    return (
+      <div className="flex items-center justify-end gap-1" title={`Verified & locked — click to confirm edit. ${tooltip}`}>
+        <div
+          role="button"
+          tabIndex={0}
+          onClick={() => onLockedClick?.()}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              onLockedClick?.();
+            }
+          }}
+          className={`flex-1 min-w-[78px] px-2 py-1.5 text-xs font-semibold text-right rounded-lg tabular-nums cursor-pointer select-none border ${row.lateDeductionOverridden
+            ? 'bg-amber-50/80 border-amber-400 text-amber-950'
+            : 'bg-emerald-50/60 hover:bg-amber-50 border-emerald-300/70 hover:border-amber-400 text-slate-800'
+          }`}
+        >
+          {formatRupees(row.lateDeduction)}
+        </div>
+        <span title={tooltip} className="p-1 text-slate-400 shrink-0 cursor-help">
+          <Info size={13} />
+        </span>
+      </div>
+    );
+  }
+
   return (
     <div className="flex items-center justify-end gap-1" title={tooltip}>
       <div className="relative flex-1 min-w-[78px]">
@@ -525,7 +617,7 @@ const LateMarksCell = ({
 /**
  * Generic editable integer rupee cell (PF, ESIC, PT, Advance, Loan).
  */
-const EditableAmountCell = ({ value, savedValue, field, ariaLabel, disabled = false, disabledTitle = '', onPreview, onCommit }) => {
+const EditableAmountCell = ({ value, savedValue, field, ariaLabel, disabled = false, disabledTitle = '', locked = false, onLockedClick, onPreview, onCommit }) => {
   const toDisplay = (n) => (Number(n) > 0 ? String(Math.round(Number(n))) : '');
   const [focused, setFocused] = useState(false);
   const [draft, setDraft] = useState(() => toDisplay(value));
@@ -591,6 +683,26 @@ const EditableAmountCell = ({ value, savedValue, field, ariaLabel, disabled = fa
     );
   }
 
+  if (locked) {
+    return (
+      <div
+        role="button"
+        tabIndex={0}
+        onClick={() => onLockedClick?.()}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            onLockedClick?.();
+          }
+        }}
+        title="Verified & locked for previous month — click to confirm edit"
+        className="w-full px-2 py-1.5 text-xs font-semibold text-right text-slate-800 bg-emerald-50/60 hover:bg-amber-50 border border-emerald-300/70 hover:border-amber-400 rounded-lg tabular-nums cursor-pointer select-none"
+      >
+        {Number(value) > 0 ? formatRupees(value) : '0'}
+      </div>
+    );
+  }
+
   return (
     <input
       type="text"
@@ -629,6 +741,8 @@ const OverridableAmountCell = ({
   tooltip,
   disabled = false,
   disabledTitle = '',
+  locked = false,
+  onLockedClick,
   onPreview,
   onCommit,
 }) => {
@@ -717,6 +831,29 @@ const OverridableAmountCell = ({
     );
   }
 
+  if (locked) {
+    return (
+      <div
+        role="button"
+        tabIndex={0}
+        onClick={() => onLockedClick?.()}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            onLockedClick?.();
+          }
+        }}
+        title={`Verified & locked — click to confirm edit. ${tooltip || ''}`}
+        className={`w-full px-2 py-1.5 text-xs font-semibold text-right rounded-lg tabular-nums cursor-pointer select-none border ${overridden
+          ? 'bg-amber-50/80 border-amber-400 text-amber-950'
+          : 'bg-emerald-50/60 hover:bg-amber-50 border-emerald-300/70 hover:border-amber-400 text-slate-800'
+        }`}
+      >
+        {formatRupees(value)}
+      </div>
+    );
+  }
+
   return (
     <div className="flex items-center justify-end gap-1" title={tooltip}>
       <input
@@ -761,6 +898,9 @@ const PayrollTable = ({
   savedRowsMap,
   rowStates,
   revertCounters,
+  unlockedRowIds,
+  onRequestUnlockRow,
+  onRelockRow,
   onPreviewChange,
   onCommitPatch,
 }) => {
@@ -911,6 +1051,8 @@ const PayrollTable = ({
               const status = rowStates[id];
               const revCount = revertCounters[id] || 0;
               const isVerified = Boolean(row.verified);
+              const isRowLocked = Boolean(row.locked && !unlockedRowIds?.has(id));
+              const isRowUnlocked = Boolean(row.locked && unlockedRowIds?.has(id));
               const isMissingBasic = !(Number(row.basicPay) > 0);
               const empStatus = row.employmentStatus || 'Training';
               const isPermanent = empStatus.toLowerCase() === 'permanent';
@@ -1017,6 +1159,8 @@ const PayrollTable = ({
                       savedUan={saved.uan}
                       disabled={!isPermanent}
                       disabledTitle={`UAN not applicable in ${empStatus} phase (available once Permanent)`}
+                      locked={isRowLocked}
+                      onLockedClick={() => onRequestUnlockRow?.(row, 'UAN No.')}
                       onPreview={(patch) => onPreviewChange(id, patch)}
                       onCommit={(patch) => onCommitPatch(id, patch)}
                     />
@@ -1028,6 +1172,8 @@ const PayrollTable = ({
                       key={`bp-${id}-${revCount}`}
                       row={row}
                       savedBasicPay={saved.basicPay}
+                      locked={isRowLocked}
+                      onLockedClick={() => onRequestUnlockRow?.(row, 'Basic Pay')}
                       onPreview={(patch) => onPreviewChange(id, patch)}
                       onCommit={(patch) => onCommitPatch(id, patch)}
                     />
@@ -1080,6 +1226,8 @@ const PayrollTable = ({
                       payrollSettings={lateSettings}
                       savedLeaves={saved.leaves}
                       savedOverridden={saved.leavesOverridden}
+                      locked={isRowLocked}
+                      onLockedClick={() => onRequestUnlockRow?.(row, 'Leaves')}
                       onPreview={(patch) => onPreviewChange(id, patch)}
                       onCommit={(patch) => onCommitPatch(id, patch)}
                     />
@@ -1210,6 +1358,8 @@ const PayrollTable = ({
                           ? `${totalHalf} Half Day(s) (${appHalf} Approved + ${lateHalf} Late) = ₹${formatRupees(row.halfDayDeductionComputed ?? 0)}`
                           : '0 Half Days';
                       })()}
+                      locked={isRowLocked}
+                      onLockedClick={() => onRequestUnlockRow?.(row, 'Half Day Deduction')}
                       onPreview={(patch) => onPreviewChange(id, patch)}
                       onCommit={(patch) => onCommitPatch(id, patch)}
                     />
@@ -1223,6 +1373,8 @@ const PayrollTable = ({
                       lateSettings={lateSettings}
                       savedLateDeduction={saved.lateDeduction}
                       savedOverridden={saved.lateDeductionOverridden}
+                      locked={isRowLocked}
+                      onLockedClick={() => onRequestUnlockRow?.(row, 'Late Marks Deduction')}
                       onPreview={(patch) => onPreviewChange(id, patch)}
                       onCommit={(patch) => onCommitPatch(id, patch)}
                     />
@@ -1237,6 +1389,8 @@ const PayrollTable = ({
                         savedValue={saved.otherDeduction ?? 0}
                         field="otherDeduction"
                         ariaLabel={`Other Deduction for ${row.name}`}
+                        locked={isRowLocked}
+                        onLockedClick={() => onRequestUnlockRow?.(row, 'Other Deduction')}
                         onPreview={(patch) => onPreviewChange(id, patch)}
                         onCommit={(patch) => onCommitPatch(id, patch)}
                       />
@@ -1275,6 +1429,8 @@ const PayrollTable = ({
                       ariaLabel={`PF for ${row.name}`}
                       disabled={!isPermanent}
                       disabledTitle={`Not applicable in ${empStatus} phase (only Retention applies)`}
+                      locked={isRowLocked}
+                      onLockedClick={() => onRequestUnlockRow?.(row, 'PF')}
                       onPreview={(patch) => onPreviewChange(id, patch)}
                       onCommit={(patch) => onCommitPatch(id, patch)}
                     />
@@ -1290,6 +1446,8 @@ const PayrollTable = ({
                       ariaLabel={`ESIC for ${row.name}`}
                       disabled={!isPermanent}
                       disabledTitle={`Not applicable in ${empStatus} phase (only Retention applies)`}
+                      locked={isRowLocked}
+                      onLockedClick={() => onRequestUnlockRow?.(row, 'ESIC')}
                       onPreview={(patch) => onPreviewChange(id, patch)}
                       onCommit={(patch) => onCommitPatch(id, patch)}
                     />
@@ -1309,6 +1467,8 @@ const PayrollTable = ({
                       tooltip={`Maharashtra PT (${row.gender || 'Male'}${Number(row.month) === 2 ? ', Feb' : ''}): ₹${formatRupees(row.ptComputed ?? 0)}`}
                       disabled={!isPermanent}
                       disabledTitle={`Not applicable in ${empStatus} phase (only Retention applies)`}
+                      locked={isRowLocked}
+                      onLockedClick={() => onRequestUnlockRow?.(row, 'PT')}
                       onPreview={(patch) => onPreviewChange(id, patch)}
                       onCommit={(patch) => onCommitPatch(id, patch)}
                     />
@@ -1328,6 +1488,8 @@ const PayrollTable = ({
                       tooltip={`PF + ESIC + PT = ₹${formatRupees(row.statutoryTotalComputed ?? ((row.pf ?? 0) + (row.esic ?? 0) + (row.pt ?? 0)))}`}
                       disabled={!isPermanent}
                       disabledTitle={`Not applicable in ${empStatus} phase (only Retention applies)`}
+                      locked={isRowLocked}
+                      onLockedClick={() => onRequestUnlockRow?.(row, 'Statutory Total')}
                       onPreview={(patch) => onPreviewChange(id, patch)}
                       onCommit={(patch) => onCommitPatch(id, patch)}
                     />
@@ -1361,6 +1523,8 @@ const PayrollTable = ({
                       tooltip={`5% of Basic Pay = ₹${formatRupees(row.retentionComputed ?? 0)} (${empStatus})`}
                       disabled={isPermanent}
                       disabledTitle="Not applicable for Permanent employees (only PF, ESIC, PT apply)"
+                      locked={isRowLocked}
+                      onLockedClick={() => onRequestUnlockRow?.(row, 'Retention')}
                       onPreview={(patch) => onPreviewChange(id, patch)}
                       onCommit={(patch) => onCommitPatch(id, patch)}
                     />
@@ -1374,6 +1538,8 @@ const PayrollTable = ({
                       savedValue={saved.advance ?? 0}
                       field="advance"
                       ariaLabel={`Advance for ${row.name}`}
+                      locked={isRowLocked}
+                      onLockedClick={() => onRequestUnlockRow?.(row, 'Advance')}
                       onPreview={(patch) => onPreviewChange(id, patch)}
                       onCommit={(patch) => onCommitPatch(id, patch)}
                     />
@@ -1387,6 +1553,8 @@ const PayrollTable = ({
                       savedValue={saved.loan ?? 0}
                       field="loan"
                       ariaLabel={`Loan for ${row.name}`}
+                      locked={isRowLocked}
+                      onLockedClick={() => onRequestUnlockRow?.(row, 'Loan')}
                       onPreview={(patch) => onPreviewChange(id, patch)}
                       onCommit={(patch) => onCommitPatch(id, patch)}
                     />
@@ -1414,6 +1582,10 @@ const PayrollTable = ({
                         aria-label={`Verification status for ${row.name}`}
                         onChange={(e) => {
                           const nextVerified = e.target.value === 'verified';
+                          if (isRowLocked) {
+                            onRequestUnlockRow?.(row, 'Status', { pendingVerified: nextVerified });
+                            return;
+                          }
                           onPreviewChange(id, { verified: nextVerified });
                           onCommitPatch(id, { verified: nextVerified });
                         }}
@@ -1425,6 +1597,28 @@ const PayrollTable = ({
                         <option value="needs_review">• Needs review</option>
                         <option value="verified">✓ Verified</option>
                       </select>
+                      {isRowLocked && (
+                        <button
+                          type="button"
+                          onClick={() => onRequestUnlockRow?.(row, 'Salary fields')}
+                          title="Salary is locked for previous month — click to confirm unlock"
+                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-100 hover:bg-amber-100 text-emerald-800 hover:text-amber-900 border border-emerald-300 hover:border-amber-300 text-[9.5px] font-bold leading-tight whitespace-nowrap cursor-pointer transition-colors"
+                        >
+                          <Lock size={9} />
+                          Locked
+                        </button>
+                      )}
+                      {isRowUnlocked && (
+                        <button
+                          type="button"
+                          onClick={() => onRelockRow?.(id)}
+                          title="Unlocked for editing — click to lock again"
+                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-100 hover:bg-emerald-100 text-amber-900 hover:text-emerald-800 border border-amber-300 hover:border-emerald-300 text-[9.5px] font-bold leading-tight whitespace-nowrap cursor-pointer transition-colors"
+                        >
+                          <Unlock size={9} />
+                          Unlocked · Lock
+                        </button>
+                      )}
                       {isMissingBasic && !row.verified && (
                         <span className="px-1.5 py-0.5 rounded bg-rose-100 text-rose-700 border border-rose-200 text-[9.5px] font-bold leading-tight whitespace-nowrap">
                           ! Basic Pay missing

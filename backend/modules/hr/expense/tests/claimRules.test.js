@@ -403,12 +403,12 @@ test('TC21/TC22 employee can edit and delete unapproved pending claim, cannot de
   assert.equal(p.canMarkPaid, false);
   assert.equal(p.canReject, false);
   assert.equal(p.canEdit, true);
-  assert.equal(p.canDelete, true);
-  // Awaiting approval (before 1st approval) -> still editable & deletable by creator
+  assert.equal(p.canDelete, false);
+  // Awaiting approval (before 1st approval) -> still editable by creator, but NOT deletable until rejected
   const awaiting = { ...claim, status: 'APPROVAL_PENDING', managerApproval: { kind: 'OTHER_EXPENSE', status: 'PENDING', approver: EMP2 } };
   p = access.claimPermissions(req, awaiting);
   assert.equal(p.canEdit, true);
-  assert.equal(p.canDelete, true);
+  assert.equal(p.canDelete, false);
   // Once 1st approver approves -> neither editable nor deletable
   const mgrApproved = { ...claim, status: 'SUBMITTED', managerApproval: { kind: 'OTHER_EXPENSE', status: 'APPROVED', approver: EMP2, decidedAt: new Date() } };
   p = access.claimPermissions(req, mgrApproved);

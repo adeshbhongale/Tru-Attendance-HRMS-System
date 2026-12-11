@@ -49,13 +49,13 @@ const handle = (fn) => async (req, res) => {
   }
 };
 
-/** Positive rupee amount with at most 2 decimals -> integer paise. */
+/** Positive whole-number rupee amount -> integer paise (exact multiple of 100). */
 function parseAmount(value, label = 'Amount') {
   const n = Number(value);
   if (value === '' || value === null || value === undefined || !Number.isFinite(n) || n <= 0) throw new PettyCashError(422, `${label} must be greater than zero.`);
-  if (Math.abs(n * 100 - Math.round(n * 100)) > 1e-6) throw new PettyCashError(422, `${label} can have at most 2 decimal places.`);
+  if (Math.abs(n - Math.round(n)) > 1e-6) throw new PettyCashError(422, `${label} must be a whole number (no decimals).`);
   if (n > MAX_AMOUNT_RUPEES) throw new PettyCashError(422, `${label} cannot exceed ₹${MAX_AMOUNT_RUPEES.toLocaleString('en-IN')}.`);
-  return toPaise(n);
+  return Math.round(n) * 100;
 }
 
 function companyOf(req) {
@@ -247,6 +247,8 @@ const returnRequestOut = (r) => {
     creditTxnId: r.creditTxnId || null,
     enhancedCreditId: r.enhancedCreditId || null,
     isEnhancedReturn: !!r.isEnhancedReturn,
+    enhancedPrincipal: fromPaise(r.enhancedPrincipalPaise),
+    penaltyAmount: fromPaise(r.penaltyAmountPaise),
     accountsReceivedAt: r.accountsReceivedAt || r.createdAt || null,
     createdAt: r.createdAt,
     updatedAt: r.updatedAt,
@@ -318,6 +320,8 @@ exports.myWallet = handle(async (req, res) => {
           enhancedOutstanding: enhancedSummary.enhancedOutstanding,
           enhancedReturned: enhancedSummary.enhancedReturned,
           totalPenalty: enhancedSummary.totalPenalty,
+          unpaidPenalty: enhancedSummary.unpaidPenalty || 0,
+          totalReturnableWithPenalty: enhancedSummary.totalReturnableWithPenalty ?? enhancedSummary.enhancedOutstanding,
           requiresDecision: enhancedSummary.requiresDecision,
           requiresDecisionCount: enhancedSummary.requiresDecisionCredits.length,
         }
@@ -833,7 +837,8 @@ exports.createReturnRequest = handle(async (req, res) => {
     recipientEmployeeName = tlUser.name || '';
   }
 
-  const rawEnhancedCreditId = str(req.body?.enhancedCreditId, 40);
+  // Enhanced petty cash & penalty return rules apply ONLY when returning to Company (Accounts), NEVER to a Team Lead.
+  const rawEnhancedCreditId = rawRecipientType === 'TEAM_LEAD' ? '' : str(req.body?.enhancedCreditId, 40);
   const enhancedCreditId = rawEnhancedCreditId ? (isOid(rawEnhancedCreditId) ? rawEnhancedCreditId : null) : null;
   if (rawEnhancedCreditId && !enhancedCreditId) {
     throw new PettyCashError(422, 'Invalid enhancedCreditId.');
@@ -846,10 +851,10 @@ exports.createReturnRequest = handle(async (req, res) => {
     reason,
     remarks,
     attachments,
-    recipientType: enhancedCreditId ? 'COMPANY' : rawRecipientType,
-    recipientEmployeeId: enhancedCreditId ? null : recipientEmployeeId,
-    recipientEmployeeName: enhancedCreditId ? '' : recipientEmployeeName,
-    enhancedCreditId,
+    recipientType: rawRecipientType === 'TEAM_LEAD' ? 'TEAM_LEAD' : (enhancedCreditId ? 'COMPANY' : rawRecipientType),
+    recipientEmployeeId: rawRecipientType === 'TEAM_LEAD' ? recipientEmployeeId : null,
+    recipientEmployeeName: rawRecipientType === 'TEAM_LEAD' ? recipientEmployeeName : '',
+    enhancedCreditId: rawRecipientType === 'TEAM_LEAD' ? null : enhancedCreditId,
     employeeName: req.user?.name || '',
     io: req.app?.get?.('io') || null,
   });
@@ -1274,13 +1279,13 @@ exports.setBaseLimit = handle(async (req, res) => {
   if (rawVal === '' || rawVal === null || rawVal === undefined || !Number.isFinite(n) || n < 0) {
     throw new PettyCashError(422, 'Base Limit must be zero or a positive amount.');
   }
-  if (Math.abs(n * 100 - Math.round(n * 100)) > 1e-6) {
-    throw new PettyCashError(422, 'Base Limit can have at most 2 decimal places.');
+  if (Math.abs(n - Math.round(n)) > 1e-6) {
+    throw new PettyCashError(422, 'Base Limit must be a whole number (no decimals).');
   }
   if (n > MAX_AMOUNT_RUPEES) {
     throw new PettyCashError(422, `Base Limit cannot exceed ₹${MAX_AMOUNT_RUPEES.toLocaleString('en-IN')}.`);
   }
-  const baseLimitPaise = toPaise(n);
+  const baseLimitPaise = Math.round(n) * 100;
   const reason = str(req.body?.reason || req.body?.remarks, 500);
   const { wallet } = await svc.setBaseLimit({ companyId, employeeId: employee._id, baseLimitPaise, reason });
   await auditPetty(
@@ -1951,31 +1956,36 @@ exports.adminEnhancedOverview = handle(async (req, res) => {
   const statusFilter = str(req.query.status || 'ALL', 40).toUpperCase();
   const search = str(req.query.search, 80).toLowerCase();
 
-  const [allCredits, approvedDefers, pendingReturns] = await Promise.all([
+  const [allCredits, allDefers, allEnhancedReturns] = await Promise.all([
     EnhancedPettyCashCredit.find({ companyId: cid, sourceType: 'COMPANY_REQUEST', status: { $ne: 'REVERSED' } })
       .populate('employeeId', 'name employeeIdCode department designation')
       .populate('activeReturnRequestId')
       .populate('activeDeferRequestId')
       .sort({ creditedAt: -1 })
       .lean(),
-    EnhancedPettyCashDeferRequest.find({ companyId: cid, status: 'APPROVED' })
+    EnhancedPettyCashDeferRequest.find({ companyId: cid })
       .populate('employeeId', 'name employeeIdCode department designation')
       .populate('reportingManagerId', 'name employeeIdCode')
-      .sort({ decidedAt: -1 })
+      .sort({ decidedAt: -1, createdAt: -1 })
       .limit(200)
       .lean(),
-    PettyCashReturnRequest.find({ companyId: cid, isEnhancedReturn: true, status: 'PENDING', transactionId: null })
+    PettyCashReturnRequest.find({ companyId: cid, isEnhancedReturn: true })
       .populate('employeeId', 'name employeeIdCode department designation')
       .populate('enhancedCreditId')
-      .sort({ createdAt: 1 })
+      .sort({ reviewedAt: -1, createdAt: -1 })
+      .limit(200)
       .lean(),
   ]);
+  const approvedDefers = allDefers.filter((d) => d.status === 'APPROVED');
+  const pendingReturns = allEnhancedReturns.filter((r) => r.status === 'PENDING' && !r.transactionId);
 
   const now = Date.now();
   let totalEnhancedReceivedPaise = 0;
   let totalEnhancedOutstandingPaise = 0;
   let totalEnhancedReturnedPaise = 0;
   let totalPenaltyPaise = 0;
+  let totalPenaltyPaidPaise = 0;
+  let totalReturnableWithPenaltyPaise = 0;
   let outstandingCount = 0;
   let deferredCount = 0;
   let pendingReturnCount = 0;
@@ -1989,9 +1999,13 @@ exports.adminEnhancedOverview = handle(async (req, res) => {
 
   const enriched = allCredits.map((c) => {
     totalEnhancedReceivedPaise += c.creditedAmountPaise || 0;
-    totalEnhancedOutstandingPaise += c.outstandingAmountPaise || 0;
     totalEnhancedReturnedPaise += c.returnedAmountPaise || 0;
-    totalPenaltyPaise += c.totalPenaltyPaise || 0;
+    totalPenaltyPaidPaise += c.penaltyPaidPaise || 0;
+    if (c.status !== 'RETURNED' && c.status !== 'REVERSED') {
+      totalEnhancedOutstandingPaise += c.outstandingAmountPaise || 0;
+      totalPenaltyPaise += enhancedSvc.getUnpaidPenaltyPaise(c);
+      totalReturnableWithPenaltyPaise += enhancedSvc.getEnhancedReturnTotalPaise(c);
+    }
     const isOverdue = c.status === 'RETURN_DUE' && c.returnDeadlineAt && new Date(c.returnDeadlineAt).getTime() < now;
     if (c.status === 'RETURNED') returnedCount++;
     else outstandingCount++;
@@ -2041,6 +2055,8 @@ exports.adminEnhancedOverview = handle(async (req, res) => {
       totalEnhancedOutstanding: fromPaise(totalEnhancedOutstandingPaise),
       totalEnhancedReturned: fromPaise(totalEnhancedReturnedPaise),
       totalPenalty: fromPaise(totalPenaltyPaise),
+      totalPenaltyPaid: fromPaise(totalPenaltyPaidPaise),
+      totalReturnableWithPenalty: fromPaise(totalReturnableWithPenaltyPaise),
       totalCount: allCredits.length,
       outstandingCount,
       deferredCount,
@@ -2051,7 +2067,13 @@ exports.adminEnhancedOverview = handle(async (req, res) => {
     },
     credits: filtered,
     approvedDefers: approvedDefers.map(enhancedSvc.serializeDeferRequest),
+    deferRequests: allDefers.map(enhancedSvc.serializeDeferRequest),
     pendingReturns: pendingReturns.map((r) => ({
+      ...returnRequestOut(r),
+      employee: r.employeeId,
+      enhancedCredit: r.enhancedCreditId && typeof r.enhancedCreditId === 'object' ? enhancedSvc.serializeCredit(r.enhancedCreditId) : null,
+    })),
+    returnRequests: allEnhancedReturns.map((r) => ({
       ...returnRequestOut(r),
       employee: r.employeeId,
       enhancedCredit: r.enhancedCreditId && typeof r.enhancedCreditId === 'object' ? enhancedSvc.serializeCredit(r.enhancedCreditId) : null,

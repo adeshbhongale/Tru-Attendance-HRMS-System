@@ -50,9 +50,9 @@ import PdfPreviewModal from "../components/PdfPreviewModal";
 import ZoomableImage from "../components/ZoomableImage";
 
 const formatINR = (n) => {
-  const v = Number(n || 0);
+  const v = Math.round(Number(n || 0));
   if (!Number.isFinite(v)) return "₹0";
-  return `₹${v.toLocaleString("en-IN", { minimumFractionDigits: v % 1 ? 2 : 0, maximumFractionDigits: 2 })}`;
+  return `${v < 0 ? "-₹" : "₹"}${Math.abs(v).toLocaleString("en-IN", { maximumFractionDigits: 0 })}`;
 };
 
 const getTravelModeIcon = (modeName = "", subtypeName = "") => {
@@ -546,9 +546,21 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
     claim.permissions?.isFirstApprovalApproved
   );
 
-  // User can edit and delete the claim until someone approves it (Draft, Rejected, Submitted, or Awaiting Approval before 1st approval)
-  const isEditable = isOwner && !isApprovedOrPaid && !isFirstApprovalDone && (claim.permissions?.canEdit !== false);
-  const isDeletable = isOwner && !isApprovedOrPaid && !isFirstApprovalDone && (claim.permissions?.canDelete !== false);
+  const isAccountsConfirmed = !isDisbursedOrPaid && !isDraftOrRejected && Boolean(
+    claim.accountsConfirmation?.confirmed || claim.permissions?.isAccountsConfirmed
+  );
+  const isConfirmationReverted = !isDisbursedOrPaid && !isDraftOrRejected && !isAccountsConfirmed && Boolean(
+    claim.accountsConfirmation?.revertedAt || claim.permissions?.isAccountsConfirmationReverted
+  );
+  const isRejectedStatus = ["REJECTED", "ACCOUNTS_REJECTED", "HR_REJECTED"].includes(statusUpper);
+
+  // User can edit the claim until RM / Dept. VP / Accounts approves OR Accounts confirms for payment;
+  // If Accounts Admin explicitly reverts confirmation on a confirmed claim, user can edit it again.
+  // User can NEVER delete any claim until the claim is REJECTED.
+  const isEditable = isOwner && !isDisbursedOrPaid && !isAccountsConfirmed && (
+    isConfirmationReverted || (!isApprovedOrPaid && !isFirstApprovalDone)
+  ) && (claim.permissions?.canEdit !== false);
+  const isDeletable = isOwner && isRejectedStatus && !isApprovedOrPaid && (claim.permissions?.canDelete !== false);
 
   // Financial figures
   const reqAmt = claim.requestedAmount !== undefined ? claim.requestedAmount : (claim.grandRequested || claim.amount || 0);
@@ -1486,6 +1498,38 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
           />
         }
       >
+        {isAccountsConfirmed ? (
+          <View
+            style={{
+              backgroundColor: "#fefce8",
+              borderColor: "#facc15",
+              borderWidth: 1.5,
+              borderRadius: 12,
+              paddingHorizontal: 12,
+              paddingVertical: 10,
+              marginBottom: 12,
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 8,
+            }}
+          >
+            <View
+              style={{
+                backgroundColor: "#facc15",
+                paddingHorizontal: 8,
+                paddingVertical: 3,
+                borderRadius: 999,
+              }}
+            >
+              <Text style={{ fontSize: 10, fontWeight: "800", color: "#713f12" }}>
+                Confirmed
+              </Text>
+            </View>
+            <Text style={{ flex: 1, fontSize: 12, fontWeight: "700", color: "#854d0e" }}>
+              Your claim is confirmed for payment, so you cannot edit the claim.
+            </Text>
+          </View>
+        ) : null}
 
         {/* ======================================================== */}
         {/* STEP 1: DATE (Claim Date OR Lodging Stay Dates)          */}
@@ -3537,7 +3581,7 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
                 <Text style={styles.editBtnText}>
                   {claim.status === "DRAFT"
                     ? "Edit Draft"
-                    : ["SUBMITTED", "APPROVAL_PENDING", "HR_PENDING", "FULL_PAYMENT_PENDING", "ACCOUNTS_PENDING"].includes(statusUpper)
+                    : ["SUBMITTED", "APPROVAL_PENDING", "HR_PENDING", "FULL_PAYMENT_PENDING", "ACCOUNTS_PENDING", "ACCOUNTS_APPROVED"].includes(statusUpper)
                       ? "Edit Claim"
                       : "Edit & Resubmit"}
                 </Text>

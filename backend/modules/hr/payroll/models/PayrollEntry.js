@@ -84,9 +84,41 @@ const PayrollEntrySchema = new mongoose.Schema({
     default: 0,
     min: 0,
   },
+  // Per-month overrides used when editing a previous/locked month without mutating current Employee master
+  basicPayOverride: {
+    type: Number,
+    default: null,
+    min: 0,
+  },
+  uanOverride: {
+    type: String,
+    default: null,
+  },
+  employmentStatusOverride: {
+    type: String,
+    default: null,
+  },
   verified: {
     type: Boolean,
     default: false,
+  },
+  locked: {
+    type: Boolean,
+    default: false,
+  },
+  lockedAt: {
+    type: Date,
+    default: null,
+  },
+  lockedBy: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'User',
+    default: null,
+  },
+  // Frozen snapshot of computed payroll row so previous-month verified salaries never change under new policies
+  lockedSnapshot: {
+    type: mongoose.Schema.Types.Mixed,
+    default: null,
   },
   updatedBy: {
     type: mongoose.Schema.Types.ObjectId,

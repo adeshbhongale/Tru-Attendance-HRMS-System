@@ -12,6 +12,7 @@ const { computePayable, formatINR, approvalKindFor } = require('../services/clai
 const { round2, roundRupee } = require('../services/calculationEngine');
 const pettyCash = require('../services/pettyCashService');
 const enhancedPettyCash = require('../services/enhancedPettyCashService');
+const { buildExpenseReportWorkbook, formatReadableDate } = require('../services/expenseReportExcelService');
 
 /**
  * Conditional claim update + petty cash wallet effect in ONE transaction.
@@ -443,6 +444,231 @@ exports.accountsApproveClaim = async (req, res) => {
 };
 
 /**
+ * POST /api/expense/claims/:id/accounts-confirm — Accounts Admin confirms a pending claim for payment.
+ * Locks the claim from employee edits/deletes and highlights it in yellow until paid or confirmation is reverted.
+ */
+exports.confirmClaim = async (req, res) => {
+  try {
+    if (!isAccounts(req.user)) return fail(res, 403, 'Only Accounts Admin, Company Admin or Super Admin can confirm claims for payment.');
+    const claim = await loadClaim(req, res);
+    if (!claim) return;
+    const accountsApprovalRequired = await access.isAccountsApprovalRequired(claim.companyId);
+    const perms = access.claimPermissions(req, claim, { accountsApprovalRequired });
+    if (access.isAccountsConfirmed(claim)) {
+      return fail(res, 409, 'This claim is already confirmed for payment.');
+    }
+    if (!perms.canAccountsConfirm) {
+      return fail(res, perms.businessStatus === 'PENDING' ? 403 : 409, 'Only pending claims at Accounts can be confirmed for payment.');
+    }
+
+    const now = new Date();
+    const before = access.snapshot(claim);
+    const confirmedByName = req.user.name || 'Accounts Admin';
+    const updated = await ExpenseClaim.findOneAndUpdate(
+      {
+        _id: claim._id,
+        status: { $in: [...access.PENDING_STATUSES, 'PENDING'] },
+        paymentStatus: { $nin: ['PAID', 'DISBURSED'] },
+        'accountsConfirmation.confirmed': { $ne: true },
+      },
+      {
+        $set: {
+          'accountsConfirmation.confirmed': true,
+          'accountsConfirmation.confirmedAt': now,
+          'accountsConfirmation.confirmedBy': req.user._id,
+          'accountsConfirmation.confirmedByName': confirmedByName,
+          'accountsConfirmation.revertedAt': null,
+          'accountsConfirmation.revertedBy': null,
+          'accountsConfirmation.revertedByName': '',
+        },
+        $push: {
+          timeline: {
+            action: 'ACCOUNTS_CONFIRMED',
+            description: `Claim confirmed for payment by ${confirmedByName}. Employee editing is locked.`,
+            user: req.user._id,
+            timestamp: now,
+          },
+        },
+      },
+      { new: true }
+    );
+    if (!updated) return fail(res, 409, 'This claim was already confirmed or processed.');
+
+    await access.audit({
+      req,
+      action: 'CLAIM_ACCOUNTS_CONFIRMED',
+      claim: updated,
+      description: `Claim ${updated.claimNumber} confirmed for payment by ${confirmedByName}.`,
+      before,
+      after: access.snapshot(updated),
+    });
+
+    res.json({ success: true, data: withPermissions(req, updated, { accountsApprovalRequired }) });
+  } catch (err) {
+    res.status(err.status || 500).json({ success: false, message: err.message });
+  }
+};
+
+/**
+ * POST /api/expense/claims/accounts-confirm-bulk — Accounts Admin confirms multiple selected pending claims for payment.
+ * Body: { claimIds: string[] }
+ */
+exports.bulkConfirmClaims = async (req, res) => {
+  try {
+    if (!isAccounts(req.user)) return fail(res, 403, 'Only Accounts Admin, Company Admin or Super Admin can confirm claims for payment.');
+    const rawIds = Array.isArray(req.body?.claimIds) ? req.body.claimIds : [];
+    const uniqueIds = [...new Set(rawIds.map((id) => String(id || '').trim()).filter((id) => mongoose.Types.ObjectId.isValid(id)))];
+    if (!uniqueIds.length) return fail(res, 422, 'Please select at least one claim to confirm.');
+
+    const tenantCompanyId = await resolveTenantCompanyId(req);
+    const claims = await ExpenseClaim.find({ _id: { $in: uniqueIds } });
+    const accReqMap = await access.getAccountsApprovalRequiredMap(claims);
+    const now = new Date();
+    const confirmedByName = req.user.name || 'Accounts Admin';
+
+    const confirmed = [];
+    const skipped = [];
+
+    for (const claim of claims) {
+      if (!access.sameCompany(claim, tenantCompanyId)) {
+        skipped.push({ id: String(claim._id), reason: 'Claim not in active company' });
+        continue;
+      }
+      const accountsApprovalRequired = flagForClaim(accReqMap, claim);
+      const perms = access.claimPermissions(req, claim, { accountsApprovalRequired });
+      if (access.isAccountsConfirmed(claim)) {
+        skipped.push({ id: String(claim._id), reason: 'Already confirmed' });
+        continue;
+      }
+      if (!perms.canAccountsConfirm) {
+        skipped.push({ id: String(claim._id), reason: 'Not eligible for confirmation' });
+        continue;
+      }
+      const before = access.snapshot(claim);
+      const updated = await ExpenseClaim.findOneAndUpdate(
+        {
+          _id: claim._id,
+          status: { $in: [...access.PENDING_STATUSES, 'PENDING'] },
+          paymentStatus: { $nin: ['PAID', 'DISBURSED'] },
+          'accountsConfirmation.confirmed': { $ne: true },
+        },
+        {
+          $set: {
+            'accountsConfirmation.confirmed': true,
+            'accountsConfirmation.confirmedAt': now,
+            'accountsConfirmation.confirmedBy': req.user._id,
+            'accountsConfirmation.confirmedByName': confirmedByName,
+            'accountsConfirmation.revertedAt': null,
+            'accountsConfirmation.revertedBy': null,
+            'accountsConfirmation.revertedByName': '',
+          },
+          $push: {
+            timeline: {
+              action: 'ACCOUNTS_CONFIRMED',
+              description: `Claim confirmed for payment by ${confirmedByName}. Employee editing is locked.`,
+              user: req.user._id,
+              timestamp: now,
+            },
+          },
+        },
+        { new: true }
+      );
+      if (updated) {
+        await access.audit({
+          req,
+          action: 'CLAIM_ACCOUNTS_CONFIRMED',
+          claim: updated,
+          description: `Claim ${updated.claimNumber} confirmed for payment by ${confirmedByName}.`,
+          before,
+          after: access.snapshot(updated),
+        });
+        confirmed.push(withPermissions(req, updated, { accountsApprovalRequired }));
+      } else {
+        skipped.push({ id: String(claim._id), reason: 'Already processed' });
+      }
+    }
+
+    if (!confirmed.length) {
+      return fail(res, 409, skipped[0]?.reason || 'No selected claims were eligible to confirm.');
+    }
+
+    res.json({
+      success: true,
+      confirmedCount: confirmed.length,
+      confirmedIds: confirmed.map((c) => String(c._id)),
+      skipped,
+      data: confirmed,
+    });
+  } catch (err) {
+    res.status(err.status || 500).json({ success: false, message: err.message });
+  }
+};
+
+/**
+ * POST /api/expense/claims/:id/accounts-unconfirm — Accounts Admin removes/reverts payment confirmation
+ * from a particular confirmed pending claim so the employee can edit that claim again.
+ * Strictly works ONLY on confirmed pending claims (not unconfirmed, paid, or rejected claims).
+ */
+exports.unconfirmClaim = async (req, res) => {
+  try {
+    if (!isAccounts(req.user)) return fail(res, 403, 'Only Accounts Admin, Company Admin or Super Admin can remove payment confirmation.');
+    const claim = await loadClaim(req, res);
+    if (!claim) return;
+    const accountsApprovalRequired = await access.isAccountsApprovalRequired(claim.companyId);
+    const perms = access.claimPermissions(req, claim, { accountsApprovalRequired });
+    if (!access.isAccountsConfirmed(claim)) {
+      return fail(res, 409, 'Only confirmed pending claims can have their confirmation removed.');
+    }
+    if (!perms.canAccountsUnconfirm) {
+      return fail(res, 403, 'Not authorized to remove payment confirmation for this claim.');
+    }
+
+    const now = new Date();
+    const before = access.snapshot(claim);
+    const revertedByName = req.user.name || 'Accounts Admin';
+    const updated = await ExpenseClaim.findOneAndUpdate(
+      {
+        _id: claim._id,
+        status: { $in: [...access.PENDING_STATUSES, 'PENDING'] },
+        paymentStatus: { $nin: ['PAID', 'DISBURSED'] },
+        'accountsConfirmation.confirmed': true,
+      },
+      {
+        $set: {
+          'accountsConfirmation.confirmed': false,
+          'accountsConfirmation.revertedAt': now,
+          'accountsConfirmation.revertedBy': req.user._id,
+          'accountsConfirmation.revertedByName': revertedByName,
+        },
+        $push: {
+          timeline: {
+            action: 'ACCOUNTS_CONFIRMATION_REVERTED',
+            description: `Payment confirmation removed by ${revertedByName}. Employee can edit this claim again.`,
+            user: req.user._id,
+            timestamp: now,
+          },
+        },
+      },
+      { new: true }
+    );
+    if (!updated) return fail(res, 409, 'Only confirmed pending claims can have their confirmation removed.');
+
+    await access.audit({
+      req,
+      action: 'CLAIM_ACCOUNTS_UNCONFIRMED',
+      claim: updated,
+      description: `Payment confirmation removed on claim ${updated.claimNumber} by ${revertedByName}.`,
+      before,
+      after: access.snapshot(updated),
+    });
+
+    res.json({ success: true, data: withPermissions(req, updated, { accountsApprovalRequired }) });
+  } catch (err) {
+    res.status(err.status || 500).json({ success: false, message: err.message });
+  }
+};
+
+/**
  * POST /api/expense/claims/:id/payment — Step 2 of Accounts Admin workflow: Mark as Paid (requires ACCOUNTS_APPROVED).
  * Body: { paymentDate?, paidAmount?, paymentMethod?, paymentReference?, remarks? }
  */
@@ -665,6 +891,7 @@ exports.rejectClaim = async (req, res) => {
         approvedAt: now,
         remarks: reason,
       },
+      'accountsConfirmation.confirmed': false,
     };
     if (isApprovalPending) {
       if (claim.financeApproval?.status === 'PENDING') {
@@ -1706,29 +1933,35 @@ exports.getReportFilterOptions = async (req, res) => {
   }
 };
 
+const formatCsvDate = (v) => {
+  const txt = formatReadableDate(v);
+  // Leading space inside quoted CSV text prevents Excel from converting to numeric date serial and showing "###"
+  return txt === '—' ? '-' : ` ${txt}`;
+};
+
 const CSV_COLUMNS = [
   ['Claim ID', (c) => c.claimNumber || ''],
   ['Employee', (c) => (c.employeeName ? `${c.employeeName}${c.employeeCode ? ` (${c.employeeCode})` : ''}` : '')],
   ['Customer', (c) => c.customerName || '-'],
   ['City', (c) => c.city || '-'],
   ['Expense Type', (c) => c.expenseType || '-'],
-  ['Expense Date', (c) => (c.expenseDate ? (c.expenseDate instanceof Date ? c.expenseDate.toLocaleDateString('en-GB', { timeZone: 'Asia/Kolkata' }) : String(c.expenseDate).split('T')[0]) : '-')],
-  ['Submitted', (c) => (c.submittedAt ? (c.submittedAt instanceof Date ? c.submittedAt.toLocaleDateString('en-GB', { timeZone: 'Asia/Kolkata' }) : String(c.submittedAt).split('T')[0]) : '-')],
-  ['Claimed', (c) => c.claimedAmount ?? 0],
-  ['Allowed', (c) => c.allowedAmount ?? 0],
-  ['Excess', (c) => c.excessAmount ?? 0],
+  ['Expense Date', (c) => formatCsvDate(c.expenseDate)],
+  ['Submitted', (c) => formatCsvDate(c.submittedAt)],
+  ['Claimed', (c) => roundRupee(c.claimedAmount ?? 0)],
+  ['Allowed', (c) => roundRupee(c.allowedAmount ?? 0)],
+  ['Excess', (c) => roundRupee(c.excessAmount ?? 0)],
   ['Paid Amount', (c) => (c.status === 'PAID' ? roundRupee(c.paidAmount ?? 0) : 0)],
   ['Status', (c) => c.statusLabel || c.status || ''],
-  ['Lodging', (c) => c.lodging ?? 0],
-  ['Food', (c) => c.food ?? 0],
-  ['Travel', (c) => c.travel ?? 0],
-  ['Local', (c) => c.local ?? 0],
-  ['Other', (c) => c.other ?? 0],
+  ['Lodging', (c) => roundRupee(c.lodging ?? 0)],
+  ['Food', (c) => roundRupee(c.food ?? 0)],
+  ['Travel', (c) => roundRupee(c.travel ?? 0)],
+  ['Local', (c) => roundRupee(c.local ?? 0)],
+  ['Other', (c) => roundRupee(c.other ?? 0)],
 ];
 
 const csvCell = (v) => {
   if (v === null || v === undefined) return '';
-  if (v instanceof Date) return v.toLocaleDateString('en-GB', { timeZone: 'Asia/Kolkata' });
+  if (v instanceof Date) return `" ${formatReadableDate(v)}"`;
   if (typeof v === 'number') return String(v);
   return `"${String(v).replace(/"/g, '""')}"`;
 };
@@ -1749,6 +1982,42 @@ exports.exportExpenseReportsCSV = async (req, res) => {
       const row = normalizeClaimForReport(claim);
       res.write(`${CSV_COLUMNS.map(([, get]) => csvCell(get(row))).join(',')}\r\n`);
     }
+    res.end();
+  } catch (err) {
+    if (res.headersSent) return res.end();
+    res.status(err.status || 500).json({ success: false, message: err.message });
+  }
+};
+
+/** GET /api/expense/reports/export-excel — Styled Excel (.xlsx) report matching Petty Cash Excel UI with readable dates. */
+exports.exportExpenseReportsExcel = async (req, res) => {
+  try {
+    const { blocked, filter } = await resolveReportFilter(req);
+    if (blocked) return fail(res, 403, 'Access denied: expense reports are not available for your role.');
+    const field = SORT_FIELDS[req.query.sortField] || 'submittedAt';
+    const dir = req.query.sortDirection === 'asc' ? 1 : -1;
+
+    const companyId = await resolveTenantCompanyId(req);
+    const [claims, company] = await Promise.all([
+      ExpenseClaim.find(filter).populate(REPORT_POPULATE).sort({ [field]: dir, _id: dir }).lean(),
+      companyId && companyId !== 'ALL' && mongoose.Types.ObjectId.isValid(String(companyId))
+        ? Company.findById(companyId).select('name').lean()
+        : Promise.resolve(null),
+    ]);
+
+    const rows = claims
+      .map(normalizeClaimForReport)
+      .filter((c) => c && c.status !== 'APPROVAL_PENDING' && c.statusLabel !== 'Awaiting Approval');
+
+    const wb = await buildExpenseReportWorkbook({
+      companyName: company?.name || '',
+      rows,
+    });
+
+    const filename = `Expense_Claims_Report_${new Date().toISOString().slice(0, 10)}.xlsx`;
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    await wb.xlsx.write(res);
     res.end();
   } catch (err) {
     if (res.headersSent) return res.end();

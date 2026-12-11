@@ -203,6 +203,8 @@ const returnRequestSchema = new mongoose.Schema({
   // Enhanced Petty Cash Return tracking (additive; null/false for normal returns)
   enhancedCreditId: { type: ObjectId, ref: 'EnhancedPettyCashCredit', default: null, index: true },
   isEnhancedReturn: { type: Boolean, default: false },
+  enhancedPrincipalPaise: intPaise,
+  penaltyAmountPaise: intPaise,
   accountsReceivedAt: { type: Date, default: null },
 }, { timestamps: true });
 returnRequestSchema.index({ companyId: 1, status: 1, createdAt: -1 });

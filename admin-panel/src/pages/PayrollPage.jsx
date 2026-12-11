@@ -6,9 +6,11 @@ import {
   Clock,
   Download,
   IndianRupee,
+  Lock,
   Pencil,
   RefreshCw,
   Search,
+  ShieldCheck,
   Users,
   X,
 } from 'lucide-react';
@@ -58,7 +60,15 @@ const PayrollPage = () => {
     approvedLeaveMultiplier: 1,
     uninformedAbsentMultiplier: 2,
     rejectedLeaveAbsentMultiplier: 2.5,
+    enableSundayWorkPay: true,
+    enableBreakDeduction: true,
+    enableSameDayLeavePenalty: true,
   });
+  const [isPreviousMonth, setIsPreviousMonth] = useState(false);
+  const [policyInfo, setPolicyInfo] = useState(null);
+  const [unlockedRowIds, setUnlockedRowIds] = useState(() => new Set());
+  const unlockedRowIdsRef = useRef(new Set());
+  const [lockConfirmTarget, setLockConfirmTarget] = useState(null);
   const [isRuleModalOpen, setIsRuleModalOpen] = useState(false);
   const [ruleForm, setRuleForm] = useState({
     lateFlatAmount: '300',
@@ -108,6 +118,11 @@ const PayrollPage = () => {
         setSavedRowsSnapshot(map);
         setRows(fetchedRows);
         setDaysOfMonth(payload.daysOfMonth || 30);
+        setIsPreviousMonth(Boolean(payload.isPreviousMonth));
+        setPolicyInfo(payload.policyInfo || null);
+        unlockedRowIdsRef.current = new Set();
+        setUnlockedRowIds(new Set());
+        setLockConfirmTarget(null);
         if (payload.settings) {
           setLateSettings({
             lateStartTime: payload.settings.lateStartTime || '09:30',
@@ -132,6 +147,9 @@ const PayrollPage = () => {
               payload.settings.rejectedLeaveAbsentMultiplier !== undefined
                 ? Number(payload.settings.rejectedLeaveAbsentMultiplier)
                 : 2.5,
+            enableSundayWorkPay: payload.settings.enableSundayWorkPay !== false,
+            enableBreakDeduction: payload.settings.enableBreakDeduction !== false,
+            enableSameDayLeavePenalty: payload.settings.enableSameDayLeavePenalty !== false,
           });
         }
         setRowStates({});
@@ -233,6 +251,11 @@ const PayrollPage = () => {
     return count;
   }, [year, month, daysOfMonth]);
 
+  const lockedCount = useMemo(
+    () => rows.filter((r) => Boolean(r.locked)).length,
+    [rows]
+  );
+
   // Instant client-side preview recalculation
   const handlePreviewChange = useCallback((employeeObjectId, patch) => {
     setRows((prev) =>
@@ -244,9 +267,45 @@ const PayrollPage = () => {
     );
   }, [lateSettings]);
 
+  // Open small HR Admin confirmation box before allowing edits on a locked previous-month row
+  const handleRequestUnlockRow = useCallback((row, fieldLabel = 'fields', extra = null) => {
+    if (!row?.employeeObjectId) return;
+    setLockConfirmTarget({
+      employeeObjectId: row.employeeObjectId,
+      employeeId: row.employeeId || '',
+      name: row.name || 'Employee',
+      fieldLabel,
+      pendingVerified: extra?.pendingVerified,
+    });
+  }, []);
+
+  const handleRelockRow = useCallback((employeeObjectId) => {
+    const next = new Set(unlockedRowIdsRef.current);
+    next.delete(employeeObjectId);
+    unlockedRowIdsRef.current = next;
+    setUnlockedRowIds(next);
+  }, []);
+
   // Persist edit to /api/payroll/entry (POST avoids PATCH CORS preflight issues) and replace row with server calculation
   const handleCommitPatch = useCallback(
-    async (employeeObjectId, patch) => {
+    async (employeeObjectId, patch, options = {}) => {
+      const savedRow = savedRowsRef.current[employeeObjectId];
+      const isUnlocked = unlockedRowIdsRef.current.has(employeeObjectId) || Boolean(options.confirmLockedEdit);
+      if (savedRow?.locked && !isUnlocked) {
+        setRows((prev) =>
+          prev.map((r) =>
+            r.employeeObjectId === employeeObjectId ? savedRow : r
+          )
+        );
+        setLockConfirmTarget({
+          employeeObjectId,
+          employeeId: savedRow.employeeId || '',
+          name: savedRow.name || 'Employee',
+          fieldLabel: 'fields',
+        });
+        return;
+      }
+
       setRowStates((prev) => ({ ...prev, [employeeObjectId]: 'saving' }));
       try {
         const res = await api.post('/payroll/entry', {
@@ -254,6 +313,7 @@ const PayrollPage = () => {
           month,
           year,
           ...patch,
+          ...(isUnlocked || savedRow?.locked ? { confirmLockedEdit: true } : {}),
         });
         const serverRow = res.data?.data;
         if (serverRow) {
@@ -270,6 +330,13 @@ const PayrollPage = () => {
               r.employeeObjectId === employeeObjectId ? serverRow : r
             )
           );
+          // If HR unverified a previously unlocked row, remove it from unlockedRowIds (it's no longer locked)
+          if (!serverRow.locked && unlockedRowIdsRef.current.has(employeeObjectId)) {
+            const next = new Set(unlockedRowIdsRef.current);
+            next.delete(employeeObjectId);
+            unlockedRowIdsRef.current = next;
+            setUnlockedRowIds(next);
+          }
         }
         setRowStates((prev) => {
           const next = { ...prev };
@@ -277,11 +344,13 @@ const PayrollPage = () => {
           return next;
         });
       } catch (err) {
+        const isLockedErr =
+          err.response?.status === 409 &&
+          (err.response?.data?.code === 'PAYROLL_ROW_LOCKED' || err.response?.data?.requiresConfirmation);
         const msg =
           err.response?.data?.message ||
           err.message ||
           'Failed to save payroll change.';
-        toast.error(msg);
 
         // Revert row to last server-confirmed snapshot
         const lastSaved = savedRowsRef.current[employeeObjectId];
@@ -296,6 +365,23 @@ const PayrollPage = () => {
           ...prev,
           [employeeObjectId]: (prev[employeeObjectId] || 0) + 1,
         }));
+
+        if (isLockedErr && lastSaved) {
+          setRowStates((prev) => {
+            const next = { ...prev };
+            delete next[employeeObjectId];
+            return next;
+          });
+          setLockConfirmTarget({
+            employeeObjectId,
+            employeeId: lastSaved.employeeId || '',
+            name: lastSaved.name || 'Employee',
+            fieldLabel: 'fields',
+          });
+          return;
+        }
+
+        toast.error(msg);
         setRowStates((prev) => ({ ...prev, [employeeObjectId]: 'error' }));
         setTimeout(() => {
           setRowStates((prev) => {
@@ -309,6 +395,23 @@ const PayrollPage = () => {
     },
     [month, year]
   );
+
+  const handleConfirmUnlockRow = useCallback(() => {
+    if (!lockConfirmTarget) return;
+    const { employeeObjectId, name, pendingVerified } = lockConfirmTarget;
+    const next = new Set(unlockedRowIdsRef.current);
+    next.add(employeeObjectId);
+    unlockedRowIdsRef.current = next;
+    setUnlockedRowIds(next);
+    setLockConfirmTarget(null);
+
+    if (pendingVerified !== undefined) {
+      handlePreviewChange(employeeObjectId, { verified: pendingVerified });
+      handleCommitPatch(employeeObjectId, { verified: pendingVerified }, { confirmLockedEdit: true });
+    } else {
+      toast.success(`Unlocked ${name} for editing.`);
+    }
+  }, [lockConfirmTarget, handlePreviewChange, handleCommitPatch]);
 
   const handleExportExcel = async () => {
     if (!allRowsVerified) {
@@ -528,7 +631,11 @@ const PayrollPage = () => {
             {rows.length === 0
               ? 'No employees loaded'
               : allRowsVerified
-              ? 'All verified — ready to export'
+              ? isPreviousMonth
+                ? `All ${lockedCount} verified & locked — ready to export`
+                : 'All verified — ready to export'
+              : isPreviousMonth && lockedCount > 0
+              ? `${lockedCount} locked · ${rows.length - verifiedCount} still need review`
               : `${rows.length - verifiedCount} still need review`}
           </p>
         </div>
@@ -586,6 +693,20 @@ const PayrollPage = () => {
         </button>
       </div>
 
+      {/* Previous Month Policy Preservation & Verified Salary Lock Notice */}
+      {isPreviousMonth && (
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 px-4 py-2.5 rounded-2xl bg-emerald-50/90 border border-emerald-200 text-emerald-950 text-xs font-medium shadow-xs">
+          <div className="flex items-start sm:items-center gap-2.5">
+            <ShieldCheck size={16} className="text-emerald-700 shrink-0 mt-0.5 sm:mt-0" />
+            <span className="leading-relaxed">
+              <strong className="font-bold">Previous Month Protection ({monthDisplayLabel}):</strong>{' '}
+              Salaries follow the <strong className="font-bold">{policyInfo?.isPreviousRules ? 'previous payroll rules' : 'rules active for that month'}</strong> (new policies do not affect previous months).{' '}
+              Verified rows (<strong className="font-bold">{lockedCount}/{rows.length}</strong>) are <strong className="font-bold">locked</strong> — HR Admin confirmation is required before changing any field.
+            </span>
+          </div>
+        </div>
+      )}
+
       {/* 3. Rules Banners (both in color) */}
       <div className="grid grid-cols-1 xl:grid-cols-2 gap-3">
         <div className="flex items-center justify-between gap-3 px-4 py-2.5 rounded-2xl bg-amber-50/85 border border-amber-200/85 text-amber-950 text-xs font-medium shadow-xs">
@@ -593,20 +714,35 @@ const PayrollPage = () => {
             <Clock size={15} className="text-amber-600 shrink-0 mt-0.5 sm:mt-0" />
             <span className="leading-relaxed">
               <strong className="font-bold">Late-mark rule:</strong>{' '}
-              <strong className="font-bold">{lateSettings.allowedLateMarks ?? 2}</strong> free/month · Extra{' '}
+              <strong className="font-bold">{lateSettings.allowedLateMarks ?? 0}</strong> free/month ·{' '}
+              {Number(lateSettings.allowedLateMarks ?? 0) > 0 ? 'Extra ' : ''}
               <strong className="font-bold">Late</strong> = ₹{formatRupees(lateSettings.lateFlatAmount)} flat ·{' '}
-              <strong className="font-bold">Half Day</strong> = Half-day pay ·{' '}
-              <strong className="font-bold">Sunday</strong>: 5–8h = ½ day, 8h+ = Full day
+              <strong className="font-bold">Half Day</strong> = Half-day pay
+              {lateSettings.enableSundayWorkPay !== false ? (
+                <>
+                  {' '}· <strong className="font-bold">Sunday</strong>: 5–8h = ½ day, 8h+ = Full day
+                </>
+              ) : null}
             </span>
           </div>
-          <button
-            type="button"
-            onClick={openRuleModal}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white hover:bg-amber-100 text-amber-900 border border-amber-300 text-[11px] font-bold transition-colors cursor-pointer shrink-0 shadow-2xs"
-          >
-            <Pencil size={12} />
-            Edit
-          </button>
+          {isPreviousMonth ? (
+            <span
+              title="Previous month rules are preserved. Switch to the current month to update future payroll rules."
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-amber-100/80 text-amber-900 border border-amber-300/80 text-[11px] font-bold shrink-0 select-none"
+            >
+              <Lock size={11} />
+              Previous rules
+            </span>
+          ) : (
+            <button
+              type="button"
+              onClick={openRuleModal}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white hover:bg-amber-100 text-amber-900 border border-amber-300 text-[11px] font-bold transition-colors cursor-pointer shrink-0 shadow-2xs"
+            >
+              <Pencil size={12} />
+              Edit
+            </button>
+          )}
         </div>
 
         <div className="flex items-center justify-between gap-3 px-4 py-2.5 rounded-2xl bg-indigo-50/80 border border-indigo-200/85 text-indigo-950 text-xs font-medium shadow-xs">
@@ -619,14 +755,24 @@ const PayrollPage = () => {
               <strong className="font-bold">{lateSettings.rejectedLeaveAbsentMultiplier}×</strong> day pay
             </span>
           </div>
-          <button
-            type="button"
-            onClick={openLeaveRuleModal}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white hover:bg-indigo-100 text-indigo-900 border border-indigo-300 text-[11px] font-bold transition-colors cursor-pointer shrink-0 shadow-2xs"
-          >
-            <Pencil size={12} />
-            Edit
-          </button>
+          {isPreviousMonth ? (
+            <span
+              title="Previous month rules are preserved. Switch to the current month to update future payroll rules."
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-indigo-100/80 text-indigo-900 border border-indigo-300/80 text-[11px] font-bold shrink-0 select-none"
+            >
+              <Lock size={11} />
+              Previous rules
+            </span>
+          ) : (
+            <button
+              type="button"
+              onClick={openLeaveRuleModal}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white hover:bg-indigo-100 text-indigo-900 border border-indigo-300 text-[11px] font-bold transition-colors cursor-pointer shrink-0 shadow-2xs"
+            >
+              <Pencil size={12} />
+              Edit
+            </button>
+          )}
         </div>
       </div>
 
@@ -825,6 +971,9 @@ const PayrollPage = () => {
             savedRowsMap={savedRowsSnapshot}
             rowStates={rowStates}
             revertCounters={revertCounters}
+            unlockedRowIds={unlockedRowIds}
+            onRequestUnlockRow={handleRequestUnlockRow}
+            onRelockRow={handleRelockRow}
             onPreviewChange={handlePreviewChange}
             onCommitPatch={handleCommitPatch}
           />
@@ -848,7 +997,7 @@ const PayrollPage = () => {
                     Edit Late-Mark Rules
                   </h2>
                   <p className="text-[11px] text-slate-500">
-                    Applies to all payroll calculations for this company (IST)
+                    Applies from current month onward (previous months keep previous rules)
                   </p>
                 </div>
               </div>
@@ -935,7 +1084,7 @@ const PayrollPage = () => {
                     Edit Leave &amp; Absent Rules
                   </h2>
                   <p className="text-[11px] text-slate-500">
-                    Multiplier applied to Pay Per Day for each scenario
+                    Applies from current month onward (previous months keep previous rules)
                   </p>
                 </div>
               </div>
@@ -1032,6 +1181,58 @@ const PayrollPage = () => {
                 </Button>
               </div>
             </form>
+          </div>
+        </div>,
+        document.body
+      )}
+      {/* Small HR Admin Confirmation Box before editing a Locked Previous-Month Salary */}
+      {lockConfirmTarget && createPortal(
+        <div
+          className="fixed inset-0 z-[9999] flex items-center justify-center bg-slate-900/45 backdrop-blur-xs p-4"
+          onClick={() => setLockConfirmTarget(null)}
+        >
+          <div
+            className="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-sm p-5 animate-fade-up space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start gap-3">
+              <div className="w-9 h-9 rounded-xl bg-amber-50 text-amber-600 border border-amber-200 flex items-center justify-center shrink-0">
+                <Lock size={17} />
+              </div>
+              <div className="min-w-0 flex-1">
+                <h3 className="text-sm font-extrabold text-slate-900 leading-snug">
+                  Confirm Edit Locked Salary
+                </h3>
+                <p className="text-xs text-slate-600 mt-1 leading-relaxed">
+                  Salary for <strong className="font-bold text-slate-900">{lockConfirmTarget.name}</strong>
+                  {lockConfirmTarget.employeeId ? ` (${lockConfirmTarget.employeeId})` : ''} is{' '}
+                  <strong className="font-bold text-emerald-700">Verified &amp; Locked</strong> for{' '}
+                  <strong className="font-bold text-slate-800">{monthDisplayLabel}</strong>.
+                </p>
+                <p className="text-xs text-slate-600 mt-1.5 leading-relaxed">
+                  Do you want to change <strong className="font-semibold text-slate-800">{lockConfirmTarget.fieldLabel || 'fields'}</strong>? Click <strong className="font-bold text-indigo-700">OK</strong> to unlock.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => setLockConfirmTarget(null)}
+              >
+                Cancel
+              </Button>
+              <Button
+                type="button"
+                variant="primary"
+                size="sm"
+                onClick={handleConfirmUnlockRow}
+              >
+                OK
+              </Button>
+            </div>
           </div>
         </div>,
         document.body

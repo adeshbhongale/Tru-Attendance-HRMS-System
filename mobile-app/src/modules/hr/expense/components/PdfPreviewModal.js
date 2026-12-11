@@ -17,13 +17,13 @@ import {
   Linking,
   Modal,
   Platform,
-  SafeAreaView,
   Share,
   StyleSheet,
   Text,
   TouchableOpacity,
   View,
 } from "react-native";
+import { SafeAreaView } from "react-native-safe-area-context";
 import { WebView } from "react-native-webview";
 import api from "../../../../api/axios";
 import { resolveProofImageUrl } from "../../../../utils/imageUrl";

@@ -28,8 +28,8 @@ import api from '../api/axios';
 import { getViewableProofUrl, isPdfProof, openProofDocument } from '../utils/proofUrl';
 
 const fmtINR = (n) => {
-  const v = Number(n) || 0;
-  const abs = Math.abs(v).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const v = Math.round(Number(n) || 0);
+  const abs = Math.abs(v).toLocaleString('en-IN', { maximumFractionDigits: 0 });
   return `${v < 0 ? '-₹' : '₹'}${abs}`;
 };
 
@@ -191,8 +191,8 @@ const PettyCashManagement = () => {
   const [summary, setSummary] = useState(null);
 
   // Enhanced Petty Cash & Daily Penalty tab state (Accounts Admin)
-  const [enhancedOverview, setEnhancedOverview] = useState({ summary: null, credits: [], approvedDefers: [], pendingReturns: [] });
-  const [enhancedFilter, setEnhancedFilter] = useState('ALL');
+  const [enhancedOverview, setEnhancedOverview] = useState({ summary: null, credits: [], approvedDefers: [], deferRequests: [], pendingReturns: [], returnRequests: [] });
+  const [enhancedFilter, setEnhancedFilter] = useState('OUTSTANDING');
   const [enhancedSearch, setEnhancedSearch] = useState('');
   const [loadingEnhanced, setLoadingEnhanced] = useState(false);
   const [runningPenalties, setRunningPenalties] = useState(false);
@@ -407,7 +407,9 @@ const PettyCashManagement = () => {
         summary: res.data.summary || null,
         credits: res.data.credits || [],
         approvedDefers: res.data.approvedDefers || [],
+        deferRequests: res.data.deferRequests || res.data.approvedDefers || [],
         pendingReturns: res.data.pendingReturns || [],
+        returnRequests: res.data.returnRequests || res.data.pendingReturns || [],
       });
     } catch (err) {
       toast.error(err.response?.data?.message || 'Failed to load enhanced petty cash tracking');
@@ -1019,6 +1021,13 @@ const PettyCashManagement = () => {
             icon: <Wallet size={14} className="shrink-0" />,
           },
           {
+            id: 'enhanced',
+            label: 'Enhanced & Penalties',
+            badge: enhancedOverview.summary?.overdueCount ? String(enhancedOverview.summary.overdueCount) : null,
+            badgeTone: 'rose',
+            icon: <AlertTriangle size={14} className="shrink-0" />,
+          },
+          {
             id: 'requests',
             label: 'Enhancement Requests',
             badge: summary?.pendingRequests ? String(summary.pendingRequests) : null,
@@ -1031,13 +1040,6 @@ const PettyCashManagement = () => {
             badge: summary?.pendingReturnRequests ? String(summary.pendingReturnRequests) : null,
             badgeTone: 'rose',
             icon: <CornerUpLeft size={14} className="shrink-0" />,
-          },
-          {
-            id: 'enhanced',
-            label: 'Enhanced & Penalties',
-            badge: enhancedOverview.summary?.overdueCount ? String(enhancedOverview.summary.overdueCount) : null,
-            badgeTone: 'rose',
-            icon: <AlertTriangle size={14} className="shrink-0" />,
           },
           {
             id: 'ledger',
@@ -1087,9 +1089,32 @@ const PettyCashManagement = () => {
         })}
       </div>
 
-      {/* TAB: ENHANCED PETTY CASH & DAILY PENALTIES */}
+      {/* TAB: ENHANCED PETTY CASH & DAILY PENALTIES (Read-only overview; return actions happen in Return Requests) */}
       {tab === 'enhanced' && (
         <div className="space-y-4">
+          {/* Clear guidance banner: read-only tracker, all Return approvals/rejections happen in Return Requests tab */}
+          <div className="bg-amber-50 border border-amber-300 rounded-2xl p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-start gap-2.5 text-xs text-amber-950">
+              <AlertTriangle size={16} className="text-amber-600 shrink-0 mt-0.5" />
+              <div>
+                <div className="font-extrabold text-amber-950">
+                  Tracking Only — Return Actions Are Performed in the &ldquo;Return Requests&rdquo; Tab
+                </div>
+                <p className="text-[11px] font-semibold text-amber-800 mt-0.5 m-0">
+                  This tab shows Enhanced Petty Cash balances, daily penalty status ({pcSettings.penaltyRatePercent}%/day after {pcSettings.gracePeriodDays} day{pcSettings.gracePeriodDays === 1 ? '' : 's'}), Defer Request decisions (Approved / Rejected), and Return Request decisions (Pending / Approved / Rejected). To approve or reject an employee&apos;s return, open <strong>Return Requests</strong>.
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setTab('return_requests')}
+              className="px-3.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-extrabold whitespace-nowrap shrink-0 flex items-center justify-center gap-1.5 cursor-pointer shadow-xs"
+            >
+              <CornerUpLeft size={14} />
+              Go to Return Requests
+            </button>
+          </div>
+
           <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
             <StatCard
               title="Enhanced Outstanding"
@@ -1128,29 +1153,14 @@ const PettyCashManagement = () => {
             />
           </div>
 
+          {/* Section 1: Penalty & Enhanced Petty Cash Status Table (Read-only) */}
           <div className="bg-white border border-slate-200 rounded-2xl p-4 shadow-xs space-y-4">
             <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
-              <div className="flex flex-wrap items-center gap-2">
-                {[
-                  { id: 'ALL', label: 'All' },
-                  { id: 'OUTSTANDING', label: 'Outstanding' },
-                  { id: 'OVERDUE', label: 'Overdue' },
-                  { id: 'PENDING_RETURN', label: 'Return Pending Accounts' },
-                  { id: 'DEFERRED', label: 'Deferred' },
-                  { id: 'RETURNED', label: 'Returned' },
-                ].map((f) => (
-                  <button
-                    key={f.id}
-                    onClick={() => setEnhancedFilter(f.id)}
-                    className={`px-3 py-1.5 rounded-xl text-xs font-extrabold cursor-pointer transition-all ${
-                      enhancedFilter === f.id
-                        ? 'bg-indigo-600 text-white'
-                        : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-                    }`}
-                  >
-                    {f.label}
-                  </button>
-                ))}
+              <div>
+                <h3 className="text-sm font-extrabold text-slate-900">Enhanced Petty Cash &amp; Daily Penalties</h3>
+                <p className="text-[11px] font-semibold text-slate-500 mt-0.5">
+                  Shows each employee&apos;s enhanced amount, chosen action (Return or Defer), return deadline, and daily penalty status.
+                </p>
               </div>
               <div className="flex items-center gap-2">
                 <div className="relative">
@@ -1166,13 +1176,36 @@ const PettyCashManagement = () => {
                   <button
                     onClick={handleRunPenaltiesNow}
                     disabled={runningPenalties}
-                    className="px-3 py-1.5 rounded-xl bg-rose-50 text-rose-700 border border-rose-200 text-xs font-extrabold hover:bg-rose-100 cursor-pointer flex items-center gap-1.5 disabled:opacity-50"
+                    className="px-3 py-1.5 rounded-xl bg-rose-50 text-rose-700 border border-rose-200 text-xs font-extrabold hover:bg-rose-100 cursor-pointer flex items-center gap-1.5 disabled:opacity-50 whitespace-nowrap"
                   >
                     {runningPenalties ? <Loader2 size={13} className="animate-spin" /> : <RefreshCw size={13} />}
-                    Run Penalty Check
+                    Check Penalties
                   </button>
                 )}
               </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {[
+                { id: 'ALL', label: 'All' },
+                { id: 'OUTSTANDING', label: 'Active / Outstanding' },
+                { id: 'OVERDUE', label: 'Overdue (Penalty Active)' },
+                { id: 'PENDING_RETURN', label: 'Return Pending Accounts' },
+                { id: 'DEFERRED', label: 'Deferred' },
+                { id: 'RETURNED', label: 'Returned & Cleared' },
+              ].map((f) => (
+                <button
+                  key={f.id}
+                  onClick={() => setEnhancedFilter(f.id)}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-extrabold cursor-pointer transition-all ${
+                    enhancedFilter === f.id
+                      ? 'bg-indigo-600 text-white'
+                      : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                  }`}
+                >
+                  {f.label}
+                </button>
+              ))}
             </div>
 
             {loadingEnhanced ? (
@@ -1189,18 +1222,40 @@ const PettyCashManagement = () => {
                   <thead>
                     <tr className="border-b border-slate-200 text-slate-500 text-left">
                       <th className="py-2.5 px-2">Employee</th>
-                      <th className="py-2.5 px-2">Credited</th>
-                      <th className="py-2.5 px-2 text-right">Enhanced</th>
+                      <th className="py-2.5 px-2">Credited On</th>
+                      <th className="py-2.5 px-2 text-right">Enhanced Amt</th>
                       <th className="py-2.5 px-2 text-right">Outstanding</th>
-                      <th className="py-2.5 px-2">Status</th>
+                      <th className="py-2.5 px-2">Current Stage &amp; Employee Choice</th>
                       <th className="py-2.5 px-2">Return Deadline</th>
                       <th className="py-2.5 px-2 text-right">Penalty ({pcSettings.penaltyRatePercent}%/d)</th>
-                      <th className="py-2.5 px-2 text-right">Actions</th>
+                      <th className="py-2.5 px-2 text-right">Total Payable Back</th>
+                      <th className="py-2.5 px-2 text-right">View</th>
                     </tr>
                   </thead>
                   <tbody>
                     {enhancedOverview.credits.map((c) => {
                       const emp = c.employee || {};
+                      const unpaidPen = c.unpaidPenalty ?? Math.max(0, Number(c.totalPenalty || 0) - Number(c.penaltyPaid || 0));
+                      const totalReturnable = c.totalReturnableAmount ?? (Number(c.outstandingAmount || 0) + unpaidPen);
+                      const userChoice = c.decision?.lastChoice
+                        || (c.status === 'RETURN_AWAITING_CLAIM_PAYMENT' ? 'RETURN' : null)
+                        || (c.status === 'DEFER_PENDING_RM' || c.status === 'DEFERRED' ? 'DEFER' : null);
+                      const statusLabel =
+                        c.status === 'RETURNED'
+                          ? 'Returned & Cleared'
+                          : c.status === 'RETURN_REQUEST_PENDING_ACCOUNTS'
+                            ? 'Return Submitted (In Return Requests)'
+                            : c.status === 'DEFER_PENDING_RM'
+                              ? 'Defer Requested (Waiting RM)'
+                              : c.status === 'DEFERRED'
+                                ? 'Defer Approved by RM'
+                                : c.status === 'RETURN_AWAITING_CLAIM_PAYMENT'
+                                  ? 'Return Chosen (After Lodging Paid)'
+                                  : c.status === 'AWAITING_LODGING_DECISION'
+                                    ? 'Waiting for Lodging Claim'
+                                    : c.isOverdue
+                                      ? 'Overdue — Daily Penalty Active'
+                                      : 'Return Due (Within Grace Period)';
                       const badgeCls =
                         c.status === 'RETURNED'
                           ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
@@ -1224,11 +1279,24 @@ const PettyCashManagement = () => {
                           <td className="py-2.5 px-2 text-right font-extrabold text-indigo-700">{fmtINR(c.outstandingAmount)}</td>
                           <td className="py-2.5 px-2">
                             <span className={`inline-block px-2 py-0.5 rounded-md border text-[10px] font-extrabold ${badgeCls}`}>
-                              {c.status.replace(/_/g, ' ')}
+                              {statusLabel}
                             </span>
+                            {userChoice && (
+                              <div className="mt-1">
+                                <span
+                                  className={`inline-block px-1.5 py-0.5 rounded text-[10px] font-extrabold border ${
+                                    userChoice === 'RETURN'
+                                      ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                      : 'bg-indigo-50 text-indigo-800 border-indigo-200'
+                                  }`}
+                                >
+                                  Choice: {userChoice}{c.decision?.lodgingClaimNumber ? ` (#${c.decision.lodgingClaimNumber})` : ''}
+                                </span>
+                              </div>
+                            )}
                             {c.status === 'RETURN_REQUEST_PENDING_ACCOUNTS' && (
                               <div className="text-[10px] text-cyan-700 font-bold mt-0.5">
-                                Penalty paused since {fmtDate(c.pendingAccountsSince)}
+                                Penalty paused while pending in Return Requests
                               </div>
                             )}
                           </td>
@@ -1239,8 +1307,14 @@ const PettyCashManagement = () => {
                               </span>
                             ) : '—'}
                           </td>
-                          <td className={`py-2.5 px-2 text-right font-extrabold ${c.totalPenalty > 0 ? 'text-rose-600' : 'text-slate-400'}`}>
-                            {fmtINR(c.totalPenalty)}
+                          <td className={`py-2.5 px-2 text-right font-extrabold ${unpaidPen > 0 ? 'text-rose-600' : 'text-slate-400'}`}>
+                            {fmtINR(unpaidPen)}
+                            {c.status === 'RETURNED' && c.totalPenalty > 0 && (
+                              <div className="text-[10px] font-bold text-emerald-600">Cleared</div>
+                            )}
+                          </td>
+                          <td className={`py-2.5 px-2 text-right font-extrabold ${unpaidPen > 0 ? 'text-rose-700' : 'text-slate-800'}`}>
+                            {fmtINR(totalReturnable)}
                           </td>
                           <td className="py-2.5 px-2 text-right whitespace-nowrap">
                             <div className="inline-flex items-center gap-1.5">
@@ -1248,18 +1322,14 @@ const PettyCashManagement = () => {
                                 onClick={() => openEmployeeEnhancedHistory(c.employeeId, emp)}
                                 className="px-2.5 py-1 rounded-lg bg-slate-100 text-slate-700 hover:bg-slate-200 font-extrabold text-[11px] cursor-pointer"
                               >
-                                History
+                                Details
                               </button>
-                              {canManage && c.status !== 'RETURNED' && c.outstandingAmount > 0 && (
+                              {c.status === 'RETURN_REQUEST_PENDING_ACCOUNTS' && (
                                 <button
-                                  onClick={() => {
-                                    setConfirmEnhancedModal(c);
-                                    setConfirmEnhancedRemarks('Confirmed receipt of complete enhanced petty cash return.');
-                                    setConfirmEnhancedRef('');
-                                  }}
-                                  className="px-2.5 py-1 rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 font-extrabold text-[11px] cursor-pointer"
+                                  onClick={() => setTab('return_requests')}
+                                  className="px-2.5 py-1 rounded-lg bg-indigo-50 text-indigo-700 hover:bg-indigo-100 border border-indigo-200 font-extrabold text-[11px] cursor-pointer"
                                 >
-                                  Confirm Return
+                                  Open Return Tab
                                 </button>
                               )}
                             </div>
@@ -1273,13 +1343,18 @@ const PettyCashManagement = () => {
             )}
           </div>
 
-          {/* Approved Defer Requests Log */}
+          {/* Section 2: Defer Requests (Approved / Rejected / Pending) */}
           <div className="bg-white border border-slate-200 rounded-2xl p-4 shadow-xs">
-            <h3 className="text-sm font-extrabold text-slate-900 mb-3">
-              Approved Defer Requests ({enhancedOverview.approvedDefers.length})
-            </h3>
-            {enhancedOverview.approvedDefers.length === 0 ? (
-              <p className="text-xs font-bold text-slate-400">No approved defer requests yet.</p>
+            <div className="mb-3">
+              <h3 className="text-sm font-extrabold text-slate-900">
+                Defer Requests — Approval &amp; Rejection Log ({(enhancedOverview.deferRequests || []).length})
+              </h3>
+              <p className="text-[11px] font-semibold text-slate-500 mt-0.5">
+                Shows all employee Defer requests decided by Reporting Managers (Approved, Rejected, or Pending RM review).
+              </p>
+            </div>
+            {(enhancedOverview.deferRequests || []).length === 0 ? (
+              <p className="text-xs font-bold text-slate-400">No defer requests recorded yet.</p>
             ) : (
               <div className="overflow-x-auto">
                 <table className="w-full text-xs">
@@ -1287,25 +1362,122 @@ const PettyCashManagement = () => {
                     <tr className="border-b border-slate-200 text-slate-500 text-left">
                       <th className="py-2 px-2">Employee</th>
                       <th className="py-2 px-2">Lodging Claim</th>
-                      <th className="py-2 px-2 text-right">Enhanced Amount</th>
-                      <th className="py-2 px-2">Approved By (RM)</th>
-                      <th className="py-2 px-2">Approved On</th>
-                      <th className="py-2 px-2">Reason / Remarks</th>
+                      <th className="py-2 px-2 text-right">Enhanced Amt</th>
+                      <th className="py-2 px-2">Decision</th>
+                      <th className="py-2 px-2">Reporting Manager</th>
+                      <th className="py-2 px-2">Date</th>
+                      <th className="py-2 px-2">Reason / RM Remarks</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {enhancedOverview.approvedDefers.map((d) => (
-                      <tr key={d._id} className="border-b border-slate-100">
-                        <td className="py-2 px-2 font-extrabold text-slate-900">
-                          {d.employee?.name || 'Employee'} <span className="text-slate-400 font-normal">({d.employee?.employeeIdCode || ''})</span>
-                        </td>
-                        <td className="py-2 px-2 font-bold text-indigo-600">{d.lodgingClaimNumber || '—'}</td>
-                        <td className="py-2 px-2 text-right font-extrabold text-purple-700">{fmtINR(d.outstandingAmount)}</td>
-                        <td className="py-2 px-2 font-bold text-slate-700">{d.decidedByName || d.reportingManagerName || '—'}</td>
-                        <td className="py-2 px-2 text-slate-500">{fmtDate(d.decidedAt)}</td>
-                        <td className="py-2 px-2 text-slate-600">{d.reason}{d.decisionRemarks ? ` • RM: ${d.decisionRemarks}` : ''}</td>
-                      </tr>
-                    ))}
+                    {(enhancedOverview.deferRequests || []).map((d) => {
+                      const dSt = String(d.status || 'PENDING').toUpperCase();
+                      const dBadge =
+                        dSt === 'APPROVED'
+                          ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                          : dSt === 'REJECTED'
+                            ? 'bg-rose-50 text-rose-700 border-rose-200'
+                            : 'bg-amber-50 text-amber-700 border-amber-200';
+                      const dLabel = dSt === 'APPROVED' ? 'Approved' : dSt === 'REJECTED' ? 'Rejected' : 'Pending RM';
+                      return (
+                        <tr key={d._id} className="border-b border-slate-100">
+                          <td className="py-2 px-2 font-extrabold text-slate-900">
+                            {d.employee?.name || 'Employee'} <span className="text-slate-400 font-normal">({d.employee?.employeeIdCode || ''})</span>
+                          </td>
+                          <td className="py-2 px-2 font-bold text-indigo-600">{d.lodgingClaimNumber || '—'}</td>
+                          <td className="py-2 px-2 text-right font-extrabold text-purple-700">{fmtINR(d.outstandingAmount)}</td>
+                          <td className="py-2 px-2">
+                            <span className={`inline-block px-2 py-0.5 rounded-md border text-[10px] font-extrabold ${dBadge}`}>
+                              {dLabel}
+                            </span>
+                          </td>
+                          <td className="py-2 px-2 font-bold text-slate-700">{d.decidedByName || d.reportingManagerName || '—'}</td>
+                          <td className="py-2 px-2 text-slate-500 whitespace-nowrap">{fmtDate(d.decidedAt || d.createdAt)}</td>
+                          <td className="py-2 px-2 text-slate-600">{d.reason || '—'}{d.decisionRemarks ? ` • RM: ${d.decisionRemarks}` : ''}</td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+
+          {/* Section 3: Enhanced Return Requests (Approved / Rejected / Pending) */}
+          <div className="bg-white border border-slate-200 rounded-2xl p-4 shadow-xs">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 mb-3">
+              <div>
+                <h3 className="text-sm font-extrabold text-slate-900">
+                  Enhanced Return Requests — Approval &amp; Rejection Log ({(enhancedOverview.returnRequests || []).length})
+                </h3>
+                <p className="text-[11px] font-semibold text-slate-500 mt-0.5">
+                  Read-only status of all Enhanced Petty Cash returns (Enhanced + Penalty). Approve or reject pending returns from the <strong>Return Requests</strong> tab.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setTab('return_requests')}
+                className="px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-indigo-50 text-indigo-700 border border-slate-200 text-xs font-extrabold whitespace-nowrap cursor-pointer"
+              >
+                Manage in Return Requests →
+              </button>
+            </div>
+            {(enhancedOverview.returnRequests || []).length === 0 ? (
+              <p className="text-xs font-bold text-slate-400">No enhanced return requests submitted yet.</p>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs">
+                  <thead>
+                    <tr className="border-b border-slate-200 text-slate-500 text-left">
+                      <th className="py-2 px-2">Employee</th>
+                      <th className="py-2 px-2 text-right">Return Amount</th>
+                      <th className="py-2 px-2">Decision</th>
+                      <th className="py-2 px-2">Reviewed By</th>
+                      <th className="py-2 px-2">Date</th>
+                      <th className="py-2 px-2">Remarks</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {(enhancedOverview.returnRequests || []).map((r) => {
+                      const rSt = String(r.status || 'PENDING').toUpperCase();
+                      const rBadge =
+                        rSt === 'APPROVED' || rSt === 'PROCESSED'
+                          ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                          : rSt === 'REJECTED'
+                            ? 'bg-rose-50 text-rose-700 border-rose-200'
+                            : 'bg-amber-50 text-amber-700 border-amber-200';
+                      const rLabel =
+                        rSt === 'APPROVED' || rSt === 'PROCESSED'
+                          ? 'Approved'
+                          : rSt === 'REJECTED'
+                            ? 'Rejected'
+                            : 'Pending (Act in Return Requests)';
+                      return (
+                        <tr key={r._id} className="border-b border-slate-100">
+                          <td className="py-2 px-2 font-extrabold text-slate-900">
+                            {r.employee?.name || 'Employee'} <span className="text-slate-400 font-normal">({r.employee?.employeeIdCode || ''})</span>
+                          </td>
+                          <td className="py-2 px-2 text-right">
+                            <div className="font-extrabold text-slate-900">{fmtINR(r.requestedAmount)}</div>
+                            {Number(r.penaltyAmount || 0) > 0 && (
+                              <div className="text-[10px] font-bold text-rose-600">
+                                Enhanced {fmtINR(r.enhancedPrincipal)} + Penalty {fmtINR(r.penaltyAmount)}
+                              </div>
+                            )}
+                          </td>
+                          <td className="py-2 px-2">
+                            <span className={`inline-block px-2 py-0.5 rounded-md border text-[10px] font-extrabold ${rBadge}`}>
+                              {rLabel}
+                            </span>
+                          </td>
+                          <td className="py-2 px-2 font-bold text-slate-700">{r.reviewedByName || '—'}</td>
+                          <td className="py-2 px-2 text-slate-500 whitespace-nowrap">{fmtDate(r.reviewedAt || r.createdAt)}</td>
+                          <td className="py-2 px-2 text-slate-600">
+                            {r.accountsRemarks || r.reviewRemarks || r.remarks || '—'}
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
@@ -2473,9 +2645,9 @@ const PettyCashManagement = () => {
                 <input
                   type="number"
                   min="0"
-                  step="0.01"
+                  step="1"
                   value={baseLimitModal.baseLimit}
-                  onChange={(e) => setBaseLimitModal({ ...baseLimitModal, baseLimit: e.target.value })}
+                  onChange={(e) => setBaseLimitModal({ ...baseLimitModal, baseLimit: e.target.value.replace(/[^0-9]/g, '') })}
                   className="w-full px-3.5 py-2 border border-slate-200 rounded-xl font-extrabold text-sm"
                   placeholder="e.g. 5000"
                 />
@@ -2540,9 +2712,9 @@ const PettyCashManagement = () => {
                   <input
                     type="number"
                     min="1"
-                    step="0.01"
+                    step="1"
                     value={adjustModal.amount}
-                    onChange={(e) => setAdjustModal({ ...adjustModal, amount: e.target.value })}
+                    onChange={(e) => setAdjustModal({ ...adjustModal, amount: e.target.value.replace(/[^0-9]/g, '') })}
                     className="w-full px-3.5 py-2 border border-slate-200 rounded-xl font-extrabold text-sm"
                   />
                 </div>
@@ -2634,9 +2806,9 @@ const PettyCashManagement = () => {
                 <input
                   type="number"
                   min="1"
-                  step="0.01"
+                  step="1"
                   value={requestModal.approvedAmount}
-                  onChange={(e) => setRequestModal({ ...requestModal, approvedAmount: e.target.value })}
+                  onChange={(e) => setRequestModal({ ...requestModal, approvedAmount: e.target.value.replace(/[^0-9]/g, '') })}
                   className="w-full px-3.5 py-2 border border-slate-200 rounded-xl font-extrabold text-sm"
                 />
               </div>
@@ -2728,6 +2900,18 @@ const PettyCashManagement = () => {
                   <span className="font-bold text-slate-500">Requested Return Amount:</span>
                   <span className="font-extrabold text-rose-600">-{fmtINR(returnModal.req.requestedAmount)}</span>
                 </div>
+                {returnModal.req.isEnhancedReturn && Number(returnModal.req.penaltyAmount || 0) > 0 && (
+                  <div className="bg-rose-50 border border-rose-200 rounded-lg px-2.5 py-1.5 space-y-0.5 text-[11px]">
+                    <div className="flex justify-between">
+                      <span className="font-bold text-rose-800">Enhanced Principal:</span>
+                      <span className="font-extrabold text-rose-900">{fmtINR(returnModal.req.enhancedPrincipal)}</span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="font-bold text-rose-800">Penalty Included:</span>
+                      <span className="font-extrabold text-rose-700">{fmtINR(returnModal.req.penaltyAmount)}</span>
+                    </div>
+                  </div>
+                )}
                 {returnModal.req.approvedAmount > 0 && (
                   <div className="flex justify-between">
                     <span className="font-bold text-slate-500">Approved Return Amount:</span>
@@ -2804,16 +2988,29 @@ const PettyCashManagement = () => {
                 {returnModal.mode === 'approve' && (
                   <div>
                     <label className="font-bold text-slate-600 block mb-1">
-                      Return Amount Accepted (₹) * (Requested: {fmtINR(returnModal.req.requestedAmount)})
+                      {returnModal.req.isEnhancedReturn
+                        ? 'Auto-Fetched Return Amount (Enhanced + Penalty) — Non-Editable'
+                        : `Return Amount Accepted (₹) * (Requested: ${fmtINR(returnModal.req.requestedAmount)})`}
                     </label>
-                    <input
-                      type="number"
-                      min="1"
-                      step="0.01"
-                      value={returnModal.approvedAmount}
-                      onChange={(e) => setReturnModal({ ...returnModal, approvedAmount: e.target.value })}
-                      className="w-full px-3.5 py-2 border border-slate-200 rounded-xl font-extrabold text-sm"
-                    />
+                    {returnModal.req.isEnhancedReturn ? (
+                      <div className="w-full px-3.5 py-2.5 bg-slate-100 border border-slate-300 rounded-xl flex items-center justify-between">
+                        <span className="font-extrabold text-sm text-rose-700">
+                          {fmtINR(returnModal.req.requestedAmount)}
+                        </span>
+                        <span className="px-2 py-0.5 rounded-full bg-slate-200 text-slate-600 text-[10px] font-extrabold">
+                          AUTO-FETCHED · FIXED
+                        </span>
+                      </div>
+                    ) : (
+                      <input
+                        type="number"
+                        min="1"
+                        step="1"
+                        value={returnModal.approvedAmount}
+                        onChange={(e) => setReturnModal({ ...returnModal, approvedAmount: e.target.value.replace(/[^0-9]/g, '') })}
+                        className="w-full px-3.5 py-2 border border-slate-200 rounded-xl font-extrabold text-sm"
+                      />
+                    )}
                   </div>
                 )}
 
@@ -2977,7 +3174,10 @@ const PettyCashManagement = () => {
       )}
 
       {/* Modal: Accounts Admin Confirm Enhanced Petty Cash Return */}
-      {confirmEnhancedModal && (
+      {confirmEnhancedModal && (() => {
+        const unpaidPen = confirmEnhancedModal.unpaidPenalty ?? Math.max(0, Number(confirmEnhancedModal.totalPenalty || 0) - Number(confirmEnhancedModal.penaltyPaid || 0));
+        const totalReturnable = confirmEnhancedModal.totalReturnableAmount ?? (Number(confirmEnhancedModal.outstandingAmount || 0) + unpaidPen);
+        return (
         <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
           <div className="bg-white rounded-2xl max-w-md w-full p-5 shadow-2xl space-y-4">
             <div className="flex items-center justify-between">
@@ -2988,11 +3188,24 @@ const PettyCashManagement = () => {
             </div>
             <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-3 text-xs space-y-1">
               <div className="font-extrabold text-emerald-900">{confirmEnhancedModal.employee?.name || 'Employee'}</div>
+              {confirmEnhancedModal.decision?.lastChoice && (
+                <div className="text-emerald-800">
+                  Employee Choice: <span className="font-extrabold">{confirmEnhancedModal.decision.lastChoice}</span>
+                </div>
+              )}
               <div className="text-emerald-800">
-                Complete Return Amount: <span className="font-extrabold">{fmtINR(confirmEnhancedModal.outstandingAmount)}</span>
+                Enhanced Outstanding: <span className="font-extrabold">{fmtINR(confirmEnhancedModal.outstandingAmount)}</span>
+              </div>
+              {unpaidPen > 0 && (
+                <div className="text-rose-700">
+                  Unpaid Penalty: <span className="font-extrabold">{fmtINR(unpaidPen)}</span>
+                </div>
+              )}
+              <div className="text-emerald-900 pt-1 border-t border-emerald-200">
+                Total Return Amount{unpaidPen > 0 ? ' (Enhanced + Penalty)' : ''}: <span className="font-extrabold">{fmtINR(totalReturnable)}</span>
               </div>
               <div className="text-emerald-700 text-[11px]">
-                Confirming reduces the employee's Petty Cash Balance once (Base Limit unchanged) and stops all further daily penalties.
+                Confirming reduces the employee's Petty Cash Balance once by the full amount (Base Limit unchanged) and stops all further daily penalties.
               </div>
             </div>
             <div>
@@ -3027,12 +3240,13 @@ const PettyCashManagement = () => {
                 className="px-4 py-2 rounded-xl bg-emerald-600 text-white text-xs font-extrabold hover:bg-emerald-700 cursor-pointer flex items-center gap-1.5 disabled:opacity-50"
               >
                 {confirmingEnhanced && <Loader2 size={13} className="animate-spin" />}
-                Confirm Return ({fmtINR(confirmEnhancedModal.outstandingAmount)})
+                Confirm Return ({fmtINR(totalReturnable)})
               </button>
             </div>
           </div>
         </div>
-      )}
+        );
+      })()}
 
       {/* Modal: Employee-wise Enhanced Return & Penalty History */}
       {empEnhancedHistoryModal && (
@@ -3064,6 +3278,7 @@ const PettyCashManagement = () => {
                       { k: 'Enhanced Outstanding', v: fmtINR(empEnhancedHistoryModal.data?.enhancedOutstanding || 0) },
                       { k: 'Enhanced Returned', v: fmtINR(empEnhancedHistoryModal.data?.enhancedReturned || 0) },
                       { k: 'Total Penalty', v: fmtINR(empEnhancedHistoryModal.data?.totalPenalty || 0) },
+                      { k: 'Total Returnable (Incl. Penalty)', v: fmtINR(empEnhancedHistoryModal.data?.totalReturnableWithPenalty || 0) },
                     ].map((s) => (
                       <div key={s.k} className="bg-slate-50 border border-slate-200 rounded-xl p-2.5">
                         <div className="text-[10px] font-bold text-slate-500">{s.k}</div>
@@ -3125,7 +3340,14 @@ const PettyCashManagement = () => {
                               <td className="py-2 px-2">{fmtDate(r.submittedAt)}</td>
                               <td className="py-2 px-2">{fmtDate(r.accountsReceivedAt)}</td>
                               <td className="py-2 px-2">{fmtDate(r.processedAt)}</td>
-                              <td className="py-2 px-2 text-right font-extrabold">{fmtINR(r.requestedAmount)}</td>
+                              <td className="py-2 px-2 text-right font-extrabold">
+                                <div>{fmtINR(r.requestedAmount)}</div>
+                                {Number(r.penaltyAmount || 0) > 0 && (
+                                  <div className="text-[10px] font-bold text-rose-600">
+                                    Enh {fmtINR(r.enhancedPrincipal)} + Pen {fmtINR(r.penaltyAmount)}
+                                  </div>
+                                )}
+                              </td>
                               <td className="py-2 px-2 font-extrabold">{r.status}</td>
                             </tr>
                           ))}

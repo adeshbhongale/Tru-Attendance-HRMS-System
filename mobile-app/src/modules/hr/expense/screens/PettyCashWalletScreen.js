@@ -41,8 +41,8 @@ import ExpenseHeader from "../components/ExpenseHeader";
 import ZoomableImage from "../components/ZoomableImage";
 
 const fmtINR = (n) => {
-  const v = Number(n) || 0;
-  const abs = Math.abs(v).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const v = Math.round(Number(n) || 0);
+  const abs = Math.abs(v).toLocaleString("en-IN", { maximumFractionDigits: 0 });
   return `${v < 0 ? "-₹" : "₹"}${abs}`;
 };
 
@@ -405,6 +405,20 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
     : availableForReturn;
   const isNegative = Boolean(wallet?.negative || currentBalance < 0);
 
+  const getCreditUnpaidPenalty = (c) => {
+    if (!c) return 0;
+    if (c.unpaidPenalty !== undefined && c.unpaidPenalty !== null) return Number(c.unpaidPenalty || 0);
+    return Math.max(0, Number(c.totalPenalty || 0) - Number(c.penaltyPaid || 0));
+  };
+
+  const getCreditTotalReturnable = (c) => {
+    if (!c) return 0;
+    if (c.totalReturnableAmount !== undefined && c.totalReturnableAmount !== null) {
+      return Number(c.totalReturnableAmount || 0);
+    }
+    return Number(c.outstandingAmount || 0) + getCreditUnpaidPenalty(c);
+  };
+
   const openEditReturnModal = (r) => {
     setEditingReturnRequest(r);
     const linkedCredit = r.enhancedCreditId
@@ -415,7 +429,7 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
     setRetRecipientType(rType);
     const rId = r.recipientEmployee?._id || r.recipientEmployeeId || "";
     setRetRecipientId(rType === "TEAM_LEAD" ? String(rId) : (advanceProviders.length === 1 ? String(advanceProviders[0]._id) : ""));
-    setRetAmount(String(r.requestedAmount ?? ""));
+    setRetAmount(String(linkedCredit ? (getCreditTotalReturnable(linkedCredit) || r.requestedAmount || "") : (r.requestedAmount ?? "")));
     setRetRemarks(String(r.remarks || r.employeeRemarks || r.reason || ""));
     const existingProofs = (Array.isArray(r.attachments) ? r.attachments : [])
       .map((att, idx) => {
@@ -579,30 +593,45 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
     setRetProofs((prev) => prev.filter((p) => p.localId !== localId));
   };
 
-  const openEnhancedReturnModal = (credit) => {
-    const exactAmt = Number(credit?.outstandingAmount || 0);
+  const openEnhancedReturnModal = async (credit) => {
+    const applyCredit = (cObj) => {
+      const principalAmt = Number(cObj?.outstandingAmount || 0);
+      const penaltyAmt = getCreditUnpaidPenalty(cObj);
+      const exactAmt = getCreditTotalReturnable(cObj);
+      setRetEnhancedCredit(cObj);
+      setRetAmount(String(exactAmt || ""));
+      setRetRemarks(
+        penaltyAmt > 0
+          ? `Returning complete Enhanced Petty Cash (${fmtINR(principalAmt)}) + Penalty (${fmtINR(penaltyAmt)}) = ${fmtINR(exactAmt)}`
+          : `Returning complete Enhanced Petty Cash of ${fmtINR(exactAmt)}`
+      );
+    };
     setEditingReturnRequest(null);
-    setRetEnhancedCredit(credit);
     setRetConfirmVisible(false);
     setRetRecipientType("COMPANY");
     setRetRecipientId("");
-    setRetAmount(String(exactAmt || ""));
-    setRetRemarks(`Returning complete Enhanced Petty Cash of ${fmtINR(exactAmt)}`);
     setRetProofs([]);
+    applyCredit(credit);
     setRetModal(true);
+
+    // Auto-fetch latest enhanced + penalty total from server so the displayed amount is always up-to-date
+    try {
+      const freshRes = await expenseApi.getMyEnhancedPettyCash();
+      if (freshRes?.success && freshRes?.data) {
+        setEnhancedData(freshRes.data);
+        const latestCredit = (freshRes.data.credits || []).find((c) => String(c._id) === String(credit?._id));
+        if (latestCredit && latestCredit.status !== "RETURNED" && latestCredit.status !== "REVERSED") {
+          applyCredit(latestCredit);
+        }
+      }
+    } catch (_) {}
   };
 
   const handleValidateReturnAndConfirm = () => {
-    if (!retEnhancedCredit) {
+    const isCompanyEnhanced = Boolean(retEnhancedCredit) && retRecipientType === "COMPANY";
+    if (!isCompanyEnhanced) {
       if (retRecipientType === "TEAM_LEAD" && !retRecipientId) {
         notifyAlert("Team Lead Required", "Please select a Team Lead to return petty cash to.");
-        return;
-      }
-      if (currentBalance <= currentBaseLimit || effectiveAvailableForReturn <= 0) {
-        notifyAlert(
-          "Return Not Allowed",
-          `You can only return excess petty cash when your Petty Cash Balance (${fmtINR(currentBalance)}) is greater than your Base Limit (${fmtINR(currentBaseLimit)}).`
-        );
         return;
       }
     }
@@ -611,21 +640,19 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
       notifyAlert("Invalid Return Amount", "Please enter a valid return amount greater than zero.");
       return;
     }
-    if (retEnhancedCredit) {
-      const requiredAmt = Number(retEnhancedCredit.outstandingAmount || 0);
+    if (isCompanyEnhanced) {
+      const principalAmt = Number(retEnhancedCredit.outstandingAmount || 0);
+      const penaltyAmt = getCreditUnpaidPenalty(retEnhancedCredit);
+      const requiredAmt = getCreditTotalReturnable(retEnhancedCredit);
       if (Math.round(amt * 100) !== Math.round(requiredAmt * 100)) {
         notifyAlert(
           "Complete Return Required",
-          `You must return the complete outstanding enhanced amount (${fmtINR(requiredAmt)}).`
+          penaltyAmt > 0
+            ? `You must return the complete Enhanced Petty Cash (${fmtINR(principalAmt)}) + Total Penalty (${fmtINR(penaltyAmt)}) = ${fmtINR(requiredAmt)}.`
+            : `You must return the complete outstanding enhanced amount (${fmtINR(requiredAmt)}).`
         );
         return;
       }
-    } else if (amt > effectiveAvailableForReturn) {
-      notifyAlert(
-        "Exceeds Extra Amount Above Base Limit",
-        `Return amount (${fmtINR(amt)}) cannot exceed the extra amount above your Base Limit (${fmtINR(effectiveAvailableForReturn)} = ${fmtINR(currentBalance)} − ${fmtINR(currentBaseLimit)}).`
-      );
-      return;
     }
     if (!retRemarks || retRemarks.trim().length < 3) {
       notifyAlert("Remark Required", "Please enter a remark for returning petty cash (at least 3 characters).");
@@ -655,6 +682,7 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
     }
     setRetSubmitting(true);
     try {
+      const isCompanyEnhanced = Boolean(retEnhancedCredit) && retRecipientType === "COMPANY";
       const pickedTL = advanceProviders.find((p) => String(p._id) === String(retRecipientId));
       const payload = {
         amount: amt,
@@ -662,16 +690,16 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
         remarks: retRemarks.trim(),
         reason: retRemarks.trim(),
         attachments: uploadedAttachments,
-        recipientType: retEnhancedCredit ? "COMPANY" : retRecipientType,
-        ...(retEnhancedCredit ? { enhancedCreditId: retEnhancedCredit._id } : {}),
-        ...(!retEnhancedCredit && retRecipientType === "TEAM_LEAD" ? { recipientEmployeeId: retRecipientId } : {}),
+        recipientType: isCompanyEnhanced ? "COMPANY" : retRecipientType,
+        ...(isCompanyEnhanced ? { enhancedCreditId: retEnhancedCredit._id } : {}),
+        ...(!isCompanyEnhanced && retRecipientType === "TEAM_LEAD" ? { recipientEmployeeId: retRecipientId } : {}),
       };
       const isEditing = Boolean(editingReturnRequest?._id);
       const res = isEditing
         ? await expenseApi.updatePettyCashReturnRequest(editingReturnRequest._id, payload)
         : await expenseApi.createPettyCashReturnRequest(payload);
       if (res.success) {
-        const wasEnh = Boolean(retEnhancedCredit);
+        const wasEnh = isCompanyEnhanced;
         setRetConfirmVisible(false);
         setRetModal(false);
         setEditingReturnRequest(null);
@@ -789,51 +817,25 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
 
               {(() => {
                 const enhCredits = enhancedData?.credits || [];
-                const activeEnhancedForReturn =
+                const dueEnhanced =
                   enhCredits.find(
                     (c) =>
                       c.status === "RETURN_DUE" &&
-                      Number(c.outstandingAmount || 0) > 0
-                  ) ||
-                  enhCredits.find(
-                    (c) =>
-                      Number(c.outstandingAmount || 0) > 0 &&
-                      c.status !== "RETURNED" &&
-                      c.status !== "REVERSED" &&
-                      c.status !== "RETURN_REQUEST_PENDING_ACCOUNTS"
-                  ) ||
-                  null;
-                const canTriggerReturn = availableForReturn > 0 || Boolean(activeEnhancedForReturn);
+                      getCreditTotalReturnable(c) > 0
+                  ) || null;
                 return (
               <TouchableOpacity
-                style={[
-                  styles.returnActionBtn,
-                  !canTriggerReturn && styles.returnActionBtnDisabled,
-                ]}
+                style={styles.returnActionBtn}
                 onPress={() => {
-                  const dueEnhanced = enhCredits.find(
-                    (c) => c.status === "RETURN_DUE" && Number(c.outstandingAmount || 0) > 0
-                  );
                   if (dueEnhanced) {
                     openEnhancedReturnModal(dueEnhanced);
-                    return;
-                  }
-                  if (currentBalance <= currentBaseLimit || availableForReturn <= 0) {
-                    if (activeEnhancedForReturn) {
-                      openEnhancedReturnModal(activeEnhancedForReturn);
-                      return;
-                    }
-                    notifyAlert(
-                      "No Excess Above Base Limit",
-                      `You can only return excess petty cash when your Petty Cash Balance (${fmtINR(currentBalance)}) is greater than your Base Limit (${fmtINR(currentBaseLimit)}).`
-                    );
                     return;
                   }
                   setEditingReturnRequest(null);
                   setRetEnhancedCredit(null);
                   setRetRecipientType("COMPANY");
                   setRetRecipientId(advanceProviders.length === 1 ? String(advanceProviders[0]._id) : "");
-                  setRetAmount(String(availableForReturn));
+                  setRetAmount(availableForReturn > 0 ? String(Math.round(availableForReturn)) : "");
                   setRetRemarks("");
                   setRetProofs([]);
                   setRetConfirmVisible(false);
@@ -841,24 +843,11 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
                 }}
                 activeOpacity={0.85}
               >
-                <View
-                  style={[
-                    styles.returnIconCircle,
-                    !canTriggerReturn && styles.returnIconCircleDisabled,
-                  ]}
-                >
-                  <CornerUpLeft
-                    size={15}
-                    color={canTriggerReturn ? "#b91c1c" : "#e0e7ff"}
-                  />
+                <View style={styles.returnIconCircle}>
+                  <CornerUpLeft size={15} color="#b91c1c" />
                 </View>
                 <View style={styles.actionTextCol}>
-                  <Text
-                    style={[
-                      styles.returnActionBtnText,
-                      !canTriggerReturn && styles.returnActionBtnTextDisabled,
-                    ]}
-                  >
+                  <Text style={styles.returnActionBtnText}>
                     Return Request
                   </Text>
                 </View>
@@ -920,7 +909,7 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
             onPress={() => setTab("enhanced")}
           >
             <Text style={[styles.tabText, tab === "enhanced" && styles.tabTextActive]}>
-              Enhanced ({enhancedData?.credits?.length || 0})
+              Enhanced ({(enhancedData?.activeCredits || (enhancedData?.credits || []).filter((c) => c.status !== "RETURNED" && c.status !== "REVERSED")).length})
             </Text>
           </TouchableOpacity>
           <TouchableOpacity
@@ -950,30 +939,45 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
               <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
                 {[
                   { label: "Normal Limit", val: fmtINR(enhancedData?.normalAllowablePettyCash ?? currentBaseLimit), color: "#0f172a" },
-                  { label: "Current Balance", val: fmtINR(enhancedData?.currentPettyCashBalance ?? currentBalance), color: "#059669" },
+                  { label: "Current Balance", val: fmtINR(enhancedData?.currentPettyCashBalance ?? currentBalance), color: (enhancedData?.currentPettyCashBalance ?? currentBalance) < 0 ? "#dc2626" : "#059669" },
                   { label: "Enhanced Received", val: fmtINR(enhancedData?.enhancedReceived || 0), color: "#4f46e5" },
-                  { label: "Outstanding Return", val: fmtINR(enhancedData?.enhancedOutstanding || 0), color: "#d97706" },
+                  { label: "Outstanding Enhanced", val: fmtINR(enhancedData?.enhancedOutstanding || 0), color: "#d97706" },
                   { label: "Enhanced Returned", val: fmtINR(enhancedData?.enhancedReturned || 0), color: "#0d9488" },
                   { label: "Total Penalty (10%/d)", val: fmtINR(enhancedData?.totalPenalty || 0), color: (enhancedData?.totalPenalty || 0) > 0 ? "#dc2626" : "#64748b" },
+                  ...((enhancedData?.totalReturnableWithPenalty || 0) > 0
+                    ? [{
+                        label: "Total Returnable (Incl. Penalty)",
+                        val: fmtINR(enhancedData?.totalReturnableWithPenalty || 0),
+                        color: "#b91c1c",
+                        full: true,
+                      }]
+                    : []),
                 ].map((box) => (
-                  <View key={box.label} style={{ width: "48%", backgroundColor: "#f8fafc", borderRadius: 10, padding: 8, borderWidth: 1, borderColor: "#e2e8f0" }}>
-                    <Text style={{ fontSize: 10, fontWeight: "700", color: "#64748b" }}>{box.label}</Text>
+                  <View key={box.label} style={{ width: box.full ? "100%" : "48%", backgroundColor: box.full ? "#fef2f2" : "#f8fafc", borderRadius: 10, padding: 8, borderWidth: 1, borderColor: box.full ? "#fecaca" : "#e2e8f0" }}>
+                    <Text style={{ fontSize: 10, fontWeight: "700", color: box.full ? "#991b1b" : "#64748b" }}>{box.label}</Text>
                     <Text style={{ fontSize: 14, fontWeight: "900", color: box.color, marginTop: 2 }}>{box.val}</Text>
                   </View>
                 ))}
               </View>
             </View>
 
-            {(enhancedData?.credits || []).length === 0 ? (
-              <View style={styles.emptyBox}>
-                <Wallet size={30} color="#cbd5e1" />
-                <Text style={styles.emptyTitle}>No Enhanced Petty Cash Records</Text>
-                <Text style={styles.emptySub}>
-                  Enhanced petty cash credits, return deadlines, defer status, and daily penalties will appear here.
-                </Text>
-              </View>
-            ) : (
-              (enhancedData?.credits || []).map((c) => {
+            {(() => {
+              const activeEnhCredits = enhancedData?.activeCredits
+                || (enhancedData?.credits || []).filter((c) => c.status !== "RETURNED" && c.status !== "REVERSED");
+              if (activeEnhCredits.length === 0) {
+                return (
+                  <View style={styles.emptyBox}>
+                    <Wallet size={30} color="#cbd5e1" />
+                    <Text style={styles.emptyTitle}>No Active Enhanced Petty Cash</Text>
+                    <Text style={styles.emptySub}>
+                      {(enhancedData?.returnHistory || []).length > 0
+                        ? "All enhanced petty cash and penalties have been returned and cleared."
+                        : "Enhanced petty cash credits, return deadlines, defer status, and daily penalties will appear here."}
+                    </Text>
+                  </View>
+                );
+              }
+              return activeEnhCredits.map((c) => {
                 const statusMap = {
                   AWAITING_LODGING_DECISION: { label: "Decide on Next Lodging Claim", bg: "#fef3c7", color: "#b45309" },
                   RETURN_AWAITING_CLAIM_PAYMENT: { label: "Return Scheduled (Awaiting Claim Paid)", bg: "#e0e7ff", color: "#3730a3" },
@@ -984,8 +988,13 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
                   RETURNED: { label: "Fully Returned", bg: "#d1fae5", color: "#065f46" },
                 };
                 const sm = statusMap[c.status] || { label: c.status, bg: "#f1f5f9", color: "#334155" };
-                const canReturnNow = c.outstandingAmount > 0 && c.status !== "RETURNED" && c.status !== "RETURN_REQUEST_PENDING_ACCOUNTS";
+                const unpaidPenalty = getCreditUnpaidPenalty(c);
+                const totalReturnable = getCreditTotalReturnable(c);
+                const canReturnNow = totalReturnable > 0 && c.status !== "RETURNED" && c.status !== "REVERSED" && c.status !== "RETURN_REQUEST_PENDING_ACCOUNTS";
                 const isOverdue = c.status === "RETURN_DUE" && c.returnDeadlineAt && new Date(c.returnDeadlineAt).getTime() < Date.now();
+                const userChoice = c.decision?.lastChoice
+                  || (c.status === "RETURN_AWAITING_CLAIM_PAYMENT" ? "RETURN" : null)
+                  || (c.status === "DEFER_PENDING_RM" || c.status === "DEFERRED" ? "DEFER" : null);
                 return (
                   <View key={String(c._id)} style={{ backgroundColor: "#ffffff", borderRadius: 14, padding: 12, borderWidth: 1, borderColor: isOverdue ? "#fca5a5" : "#e2e8f0" }}>
                     <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
@@ -996,9 +1005,66 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
                         <Text style={{ fontSize: 10, fontWeight: "800", color: sm.color }}>{sm.label}</Text>
                       </View>
                     </View>
+
+                    {/* Clearly show what the employee chose (RETURN vs DEFER) */}
+                    {userChoice ? (
+                      <View
+                        style={{
+                          backgroundColor: userChoice === "RETURN" ? "#ecfdf5" : "#eef2ff",
+                          borderWidth: 1,
+                          borderColor: userChoice === "RETURN" ? "#a7f3d0" : "#c7d2fe",
+                          borderRadius: 10,
+                          paddingHorizontal: 9,
+                          paddingVertical: 6,
+                          marginBottom: 6,
+                        }}
+                      >
+                        <Text style={{ fontSize: 11, fontWeight: "800", color: userChoice === "RETURN" ? "#065f46" : "#3730a3" }}>
+                          Your Choice: {userChoice === "RETURN" ? "RETURN" : "DEFER"}
+                          {c.decision?.lodgingClaimNumber ? ` (Claim #${c.decision.lodgingClaimNumber})` : ""}
+                        </Text>
+                        <Text style={{ fontSize: 10.5, color: userChoice === "RETURN" ? "#047857" : "#4338ca", marginTop: 2 }}>
+                          {userChoice === "RETURN"
+                            ? "You chose to Return this enhanced amount to the company. You can submit the return anytime — even if your balance goes below Base Limit or negative."
+                            : c.status === "DEFER_PENDING_RM"
+                              ? "You chose to Defer. Waiting for Reporting Manager approval."
+                              : c.status === "DEFERRED"
+                                ? "You chose to Defer and your Reporting Manager approved it. You will be asked again on your next Lodging Claim."
+                                : c.deadlineTrigger === "DEFER_REJECTED"
+                                  ? "You chose to Defer, but your Reporting Manager rejected it — full return is now due within 2 days."
+                                  : "You chose to Defer this enhanced return."}
+                        </Text>
+                        {c.decision?.decidedAt ? (
+                          <Text style={{ fontSize: 10, color: "#64748b", marginTop: 2 }}>
+                            Decided on: {fmtDate(c.decision.decidedAt)}
+                            {c.decision?.reason ? ` • Reason: ${c.decision.reason}` : ""}
+                          </Text>
+                        ) : null}
+                      </View>
+                    ) : c.status === "AWAITING_LODGING_DECISION" ? (
+                      <View
+                        style={{
+                          backgroundColor: "#fffbeb",
+                          borderWidth: 1,
+                          borderColor: "#fde68a",
+                          borderRadius: 10,
+                          paddingHorizontal: 9,
+                          paddingVertical: 6,
+                          marginBottom: 6,
+                        }}
+                      >
+                        <Text style={{ fontSize: 11, fontWeight: "800", color: "#92400e" }}>
+                          Your Choice: Pending (Return or Defer)
+                        </Text>
+                        <Text style={{ fontSize: 10.5, color: "#b45309", marginTop: 2 }}>
+                          You will be prompted to choose Return or Defer when submitting your next Lodging Claim — or you can return it right now below.
+                        </Text>
+                      </View>
+                    ) : null}
+
                     <Text style={{ fontSize: 11, color: "#64748b" }}>Credited: {fmtDate(c.creditedAt)}</Text>
                     <Text style={{ fontSize: 11, color: "#0f172a", marginTop: 2 }}>
-                      Outstanding: <Text style={{ fontWeight: "800" }}>{fmtINR(c.outstandingAmount)}</Text> • Returned: <Text style={{ fontWeight: "800" }}>{fmtINR(c.returnedAmount)}</Text>
+                      Outstanding Enhanced: <Text style={{ fontWeight: "800" }}>{fmtINR(c.outstandingAmount)}</Text> • Returned: <Text style={{ fontWeight: "800" }}>{fmtINR(c.returnedAmount)}</Text>
                     </Text>
                     {c.returnDeadlineAt && (
                       <Text style={{ fontSize: 11, fontWeight: "700", color: isOverdue ? "#dc2626" : "#b45309", marginTop: 3 }}>
@@ -1008,7 +1074,18 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
                     {c.totalPenalty > 0 && (
                       <Text style={{ fontSize: 11, fontWeight: "800", color: "#dc2626", marginTop: 3 }}>
                         Accumulated Daily Penalty: {fmtINR(c.totalPenalty)}
+                        {Number(c.penaltyPaid || 0) > 0 ? ` (Paid: ${fmtINR(c.penaltyPaid)} • Unpaid: ${fmtINR(unpaidPenalty)})` : ""}
                       </Text>
+                    )}
+                    {unpaidPenalty > 0 && c.status !== "RETURNED" && (
+                      <View style={{ backgroundColor: "#fef2f2", borderWidth: 1, borderColor: "#fecaca", borderRadius: 8, paddingHorizontal: 8, paddingVertical: 5, marginTop: 5 }}>
+                        <Text style={{ fontSize: 11.5, fontWeight: "900", color: "#b91c1c" }}>
+                          Total Returnable to Company: {fmtINR(totalReturnable)}
+                        </Text>
+                        <Text style={{ fontSize: 10, color: "#991b1b", marginTop: 1 }}>
+                          Enhanced ({fmtINR(c.outstandingAmount)}) + Penalty ({fmtINR(unpaidPenalty)}) = {fmtINR(totalReturnable)}
+                        </Text>
+                      </View>
                     )}
                     {c.status === "RETURN_REQUEST_PENDING_ACCOUNTS" && (
                       <Text style={{ fontSize: 11, color: "#0e7490", marginTop: 3 }}>
@@ -1021,13 +1098,55 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
                         style={{ marginTop: 10, backgroundColor: "#4f46e5", borderRadius: 10, paddingVertical: 9, alignItems: "center" }}
                       >
                         <Text style={{ color: "#ffffff", fontSize: 12, fontWeight: "800" }}>
-                          Submit Complete Return ({fmtINR(c.outstandingAmount)}) to Accounts
+                          {unpaidPenalty > 0
+                            ? `Submit Complete Return (${fmtINR(totalReturnable)} — Enhanced + Penalty)`
+                            : `Submit Complete Return (${fmtINR(totalReturnable)}) to Accounts`}
                         </Text>
                       </TouchableOpacity>
                     )}
                   </View>
                 );
-              })
+              });
+            })()}
+
+            {(enhancedData?.deferRequests || []).length > 0 && (
+              <View style={{ backgroundColor: "#f5f3ff", borderRadius: 14, padding: 12, borderWidth: 1, borderColor: "#ddd6fe" }}>
+                <Text style={{ fontSize: 13, fontWeight: "800", color: "#5b21b6", marginBottom: 6 }}>
+                  Defer Request History ({enhancedData.deferRequests.length})
+                </Text>
+                {enhancedData.deferRequests.map((dr) => (
+                  <View key={String(dr._id)} style={{ borderTopWidth: 1, borderTopColor: "#ede9fe", paddingVertical: 6 }}>
+                    <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
+                      <Text style={{ fontSize: 11.5, fontWeight: "800", color: "#4c1d95" }}>
+                        Choice: DEFER • {fmtINR(dr.outstandingAtRequest)}
+                        {dr.lodgingClaimNumber ? ` (Claim #${dr.lodgingClaimNumber})` : ""}
+                      </Text>
+                      <Text
+                        style={{
+                          fontSize: 10.5,
+                          fontWeight: "800",
+                          color: dr.status === "APPROVED" ? "#059669" : dr.status === "REJECTED" ? "#dc2626" : "#7c3aed",
+                        }}
+                      >
+                        {dr.status}
+                      </Text>
+                    </View>
+                    {dr.reason ? (
+                      <Text style={{ fontSize: 10.5, color: "#5b21b6", marginTop: 2 }}>
+                        Your Reason: {dr.reason}
+                      </Text>
+                    ) : null}
+                    {dr.rmRemarks ? (
+                      <Text style={{ fontSize: 10.5, color: "#3730a3", marginTop: 2 }}>
+                        RM Remark: {dr.rmRemarks}
+                      </Text>
+                    ) : null}
+                    <Text style={{ fontSize: 10, color: "#64748b", marginTop: 2 }}>
+                      Requested: {fmtDate(dr.createdAt)}{dr.decidedAt ? ` • Decided: ${fmtDate(dr.decidedAt)}` : ""}
+                    </Text>
+                  </View>
+                ))}
+              </View>
             )}
 
             {(enhancedData?.penalties || []).length > 0 && (
@@ -1062,6 +1181,11 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
                         {rh.status}
                       </Text>
                     </View>
+                    {Number(rh.penaltyAmount || 0) > 0 && (
+                      <Text style={{ fontSize: 10.5, fontWeight: "700", color: "#b91c1c", marginTop: 1 }}>
+                        Includes Enhanced {fmtINR(rh.enhancedPrincipal)} + Penalty {fmtINR(rh.penaltyAmount)}
+                      </Text>
+                    )}
                     <Text style={{ fontSize: 10, color: "#64748b" }}>
                       Submitted: {fmtDate(rh.submittedAt)}{rh.processedAt ? ` • Confirmed: ${fmtDate(rh.processedAt)}` : ""}
                     </Text>
@@ -1512,13 +1636,12 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
                         : null;
                       const canResubmitEnh = Boolean(
                         linkedCredit
-                        && Number(linkedCredit.outstandingAmount || 0) > 0
+                        && getCreditTotalReturnable(linkedCredit) > 0
                         && linkedCredit.status !== "RETURNED"
                         && linkedCredit.status !== "REVERSED"
                         && linkedCredit.status !== "RETURN_REQUEST_PENDING_ACCOUNTS"
-                        && (linkedCredit.deadlineTrigger !== "DEFER_REJECTED" || excessAboveBase > 0)
                       );
-                      const canResubmitNormal = !r.enhancedCreditId && availableForReturn > 0;
+                      const canResubmitNormal = !r.enhancedCreditId;
                       if (!canResubmitEnh && !canResubmitNormal) return null;
                       return (
                         <View style={styles.pendingActionRow}>
@@ -1531,7 +1654,7 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
                                 return;
                               }
                               const dueDeferRej = (enhancedData?.credits || []).find(
-                                (c) => c.status === "RETURN_DUE" && c.deadlineTrigger === "DEFER_REJECTED" && Number(c.outstandingAmount || 0) > 0
+                                (c) => c.status === "RETURN_DUE" && c.deadlineTrigger === "DEFER_REJECTED" && getCreditTotalReturnable(c) > 0
                               );
                               if (dueDeferRej) {
                                 openEnhancedReturnModal(dueDeferRej);
@@ -1541,8 +1664,8 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
                               setRetEnhancedCredit(null);
                               setRetRecipientType("COMPANY");
                               setRetRecipientId("");
-                              const prefillAmt = Math.min(Number(r.requestedAmount || availableForReturn), availableForReturn);
-                              setRetAmount(String(prefillAmt > 0 ? prefillAmt : availableForReturn));
+                              const prefillAmt = Number(r.requestedAmount || 0);
+                              setRetAmount(prefillAmt > 0 ? String(prefillAmt) : "");
                               setRetRemarks(String(r.remarks || r.employeeRemarks || r.reason || ""));
                               setRetProofs([]);
                               setRetConfirmVisible(false);
@@ -1677,8 +1800,8 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
               <Text style={styles.inputLabel}>Enhancement Amount Required (₹) *</Text>
               <TextInput
                 value={reqAmount}
-                onChangeText={setReqAmount}
-                keyboardType="numeric"
+                onChangeText={(t) => setReqAmount(t.replace(/[^0-9]/g, ""))}
+                keyboardType="number-pad"
                 placeholder="e.g. 2000"
                 style={styles.input}
               />
@@ -1739,7 +1862,7 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
           <View style={styles.modalBox}>
             <View style={styles.modalHeader}>
               <Text style={styles.modalTitle}>
-                {retEnhancedCredit
+                {retEnhancedCredit && retRecipientType === "COMPANY"
                   ? "Return Enhanced Petty Cash"
                   : editingReturnRequest
                     ? "Edit Petty Cash Return Request"
@@ -1756,10 +1879,28 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
                 <X size={20} color="#64748b" />
               </TouchableOpacity>
             </View>
+            {(() => {
+              const isCompanyEnhanced = Boolean(retEnhancedCredit) && retRecipientType === "COMPANY";
+              const enhPrincipal = isCompanyEnhanced ? Number(retEnhancedCredit.outstandingAmount || 0) : 0;
+              const enhPenalty = isCompanyEnhanced ? getCreditUnpaidPenalty(retEnhancedCredit) : 0;
+              const enhTotal = isCompanyEnhanced ? getCreditTotalReturnable(retEnhancedCredit) : 0;
+              const activeOtherEnhanced = !retEnhancedCredit && retRecipientType === "COMPANY"
+                ? (enhancedData?.credits || []).find(
+                    (c) =>
+                      getCreditTotalReturnable(c) > 0 &&
+                      c.status !== "RETURNED" &&
+                      c.status !== "REVERSED" &&
+                      c.status !== "RETURN_REQUEST_PENDING_ACCOUNTS"
+                  )
+                : null;
+              return (
+                <>
             <Text style={styles.modalSub}>
-              {retEnhancedCredit
-                ? `Return your outstanding Enhanced Petty Cash (${fmtINR(retEnhancedCredit.outstandingAmount)}) to the company. Allowed even if your wallet balance is negative.`
-                : `Return the extra petty cash above your Base Limit (${fmtINR(currentBalance)} − ${fmtINR(currentBaseLimit)} = ${fmtINR(excessAboveBase)}) to the company.`}
+              {isCompanyEnhanced
+                ? enhPenalty > 0
+                  ? `Return your Enhanced Petty Cash (${fmtINR(enhPrincipal)}) + Penalty (${fmtINR(enhPenalty)}) = ${fmtINR(enhTotal)} to the company. Allowed even if your balance goes below Base Limit or negative.`
+                  : `Return your outstanding Enhanced Petty Cash (${fmtINR(enhTotal)}) to the company. Allowed even if your balance goes below Base Limit or negative.`
+                : `You can return any petty cash amount to Company (Accounts) or a Team Lead, even if your balance goes below Base Limit or becomes negative.`}
             </Text>
 
             {/* Read-only Current Base Limit, Current Petty Cash Balance & Return Amount */}
@@ -1776,22 +1917,24 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
               </View>
               <View style={styles.summaryReadOnlyBox}>
                 <Text style={styles.summaryReadOnlyLabel}>
-                  {retEnhancedCredit ? "Enhanced Return" : "Extra to Return"}
+                  {isCompanyEnhanced ? (enhPenalty > 0 ? "Total (Incl. Penalty)" : "Enhanced Return") : "After Return"}
                 </Text>
                 <Text style={[styles.summaryReadOnlyValue, { color: "#dc2626" }]}>
-                  {fmtINR(retEnhancedCredit ? Number(retEnhancedCredit.outstandingAmount || 0) : effectiveAvailableForReturn)}
+                  {isCompanyEnhanced
+                    ? fmtINR(enhTotal)
+                    : fmtINR(currentBalance - (Number.isFinite(Number(retAmount)) && Number(retAmount) > 0 ? Number(retAmount) : 0))}
                 </Text>
               </View>
             </View>
             {wallet?.reservedReturn > 0 && (
               <Text style={styles.reservedHint}>
-                Available to return after pending requests: {fmtINR(effectiveAvailableForReturn)}
+                Pending return requests total: {fmtINR(wallet.reservedReturn)}
               </Text>
             )}
 
             {!retConfirmVisible ? (
               <ScrollView style={{ maxHeight: 440 }} showsVerticalScrollIndicator={false}>
-                {!retEnhancedCredit ? (
+                {!(editingReturnRequest && retEnhancedCredit) && (
                   <>
                     <Text style={styles.inputLabel}>Return Petty Cash To *</Text>
                     <View style={styles.providerToggleRow}>
@@ -1806,8 +1949,28 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
                             style={[styles.providerToggleBtn, active && styles.providerToggleBtnActive]}
                             onPress={() => {
                               setRetRecipientType(opt.key);
-                              if (opt.key === "TEAM_LEAD" && !retRecipientId && advanceProviders.length === 1) {
-                                setRetRecipientId(String(advanceProviders[0]._id));
+                              if (opt.key === "TEAM_LEAD") {
+                                if (!retRecipientId && advanceProviders.length === 1) {
+                                  setRetRecipientId(String(advanceProviders[0]._id));
+                                }
+                                if (retEnhancedCredit) {
+                                  setRetAmount("");
+                                  if (/^Returning complete Enhanced Petty Cash/i.test(String(retRemarks || "").trim())) {
+                                    setRetRemarks("");
+                                  }
+                                }
+                              } else if (opt.key === "COMPANY" && retEnhancedCredit) {
+                                const principalAmt = Number(retEnhancedCredit.outstandingAmount || 0);
+                                const penaltyAmt = getCreditUnpaidPenalty(retEnhancedCredit);
+                                const exactAmt = getCreditTotalReturnable(retEnhancedCredit);
+                                setRetAmount(String(exactAmt || ""));
+                                if (!String(retRemarks || "").trim()) {
+                                  setRetRemarks(
+                                    penaltyAmt > 0
+                                      ? `Returning complete Enhanced Petty Cash (${fmtINR(principalAmt)}) + Penalty (${fmtINR(penaltyAmt)}) = ${fmtINR(exactAmt)}`
+                                      : `Returning complete Enhanced Petty Cash of ${fmtINR(exactAmt)}`
+                                  );
+                                }
                               }
                             }}
                             activeOpacity={0.85}
@@ -1820,18 +1983,45 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
                       })}
                     </View>
                   </>
-                ) : (
-                  <View style={{ backgroundColor: "#eef2ff", borderColor: "#c7d2fe", borderWidth: 1, borderRadius: 10, padding: 10, marginBottom: 10 }}>
-                    <Text style={{ fontSize: 11.5, fontWeight: "800", color: "#3730a3" }}>
-                      Enhanced Petty Cash Return (Company / Accounts)
-                    </Text>
-                    <Text style={{ fontSize: 11, color: "#4338ca", marginTop: 2 }}>
-                      Complete outstanding enhanced amount ({fmtINR(retEnhancedCredit.outstandingAmount)}) will be submitted to Accounts (allowed regardless of wallet balance, even if negative).
-                    </Text>
-                  </View>
                 )}
 
-                {!retEnhancedCredit && retRecipientType === "TEAM_LEAD" && (
+                {isCompanyEnhanced ? (
+                  <View style={{ backgroundColor: enhPenalty > 0 ? "#fef2f2" : "#eef2ff", borderColor: enhPenalty > 0 ? "#fecaca" : "#c7d2fe", borderWidth: 1, borderRadius: 10, padding: 10, marginBottom: 10 }}>
+                    <Text style={{ fontSize: 11.5, fontWeight: "800", color: enhPenalty > 0 ? "#991b1b" : "#3730a3" }}>
+                      Enhanced Petty Cash Return (Company / Accounts)
+                    </Text>
+                    {enhPenalty > 0 ? (
+                      <Text style={{ fontSize: 11, color: "#b91c1c", fontWeight: "700", marginTop: 3 }}>
+                        Enhanced Amount: {fmtINR(enhPrincipal)} + Total Penalty: {fmtINR(enhPenalty)} = Total Return: {fmtINR(enhTotal)}
+                      </Text>
+                    ) : null}
+                    <Text style={{ fontSize: 11, color: enhPenalty > 0 ? "#991b1b" : "#4338ca", marginTop: 2 }}>
+                      Complete return ({fmtINR(enhTotal)}) will be submitted to Accounts (allowed even if your petty cash balance goes below Base Limit or negative).
+                    </Text>
+                  </View>
+                ) : activeOtherEnhanced ? (
+                  <TouchableOpacity
+                    activeOpacity={0.85}
+                    onPress={() => openEnhancedReturnModal(activeOtherEnhanced)}
+                    style={{
+                      backgroundColor: "#eef2ff",
+                      borderColor: "#c7d2fe",
+                      borderWidth: 1,
+                      borderRadius: 10,
+                      padding: 9,
+                      marginBottom: 10,
+                    }}
+                  >
+                    <Text style={{ fontSize: 11.5, fontWeight: "800", color: "#3730a3" }}>
+                      Returning Enhanced Petty Cash ({fmtINR(getCreditTotalReturnable(activeOtherEnhanced))})?
+                    </Text>
+                    <Text style={{ fontSize: 10.5, color: "#4338ca", marginTop: 2 }}>
+                      Tap here to link this return directly to your active Enhanced Petty Cash credit (including any penalty).
+                    </Text>
+                  </TouchableOpacity>
+                ) : null}
+
+                {retRecipientType === "TEAM_LEAD" && (
                   <View style={styles.tlPickerBox}>
                     <Text style={styles.inputLabel}>Select Team Lead (Only One) *</Text>
                     {advanceProviders.length === 0 ? (
@@ -1867,24 +2057,55 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
                 )}
 
                 <Text style={styles.inputLabel}>
-                  {retEnhancedCredit
-                    ? `Exact Enhanced Return Amount (₹) *`
-                    : `Return Amount (₹) * (Max ${fmtINR(effectiveAvailableForReturn)})`}
+                  {isCompanyEnhanced
+                    ? (enhPenalty > 0 ? `Auto-Fetched Return Amount (Enhanced + Penalty) *` : `Auto-Fetched Enhanced Return Amount *`)
+                    : `Return Amount (₹) *`}
                 </Text>
-                <TextInput
-                  value={retAmount}
-                  onChangeText={retEnhancedCredit ? undefined : setRetAmount}
-                  editable={!retEnhancedCredit}
-                  keyboardType="numeric"
-                  placeholder={`Max ${fmtINR(effectiveAvailableForReturn)}`}
-                  style={[styles.input, retEnhancedCredit && { backgroundColor: "#f1f5f9", color: "#334155", fontWeight: "700" }]}
-                />
+                {isCompanyEnhanced ? (
+                  <View
+                    style={{
+                      backgroundColor: "#f8fafc",
+                      borderWidth: 1.5,
+                      borderColor: enhPenalty > 0 ? "#fca5a5" : "#c7d2fe",
+                      borderRadius: 12,
+                      paddingHorizontal: 12,
+                      paddingVertical: 10,
+                      marginBottom: 10,
+                    }}
+                  >
+                    <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
+                      <Text style={{ fontSize: 16, fontWeight: "900", color: enhPenalty > 0 ? "#b91c1c" : "#1e1b4b" }}>
+                        {fmtINR(enhTotal)}
+                      </Text>
+                      <View style={{ backgroundColor: "#e2e8f0", paddingHorizontal: 8, paddingVertical: 2, borderRadius: 999 }}>
+                        <Text style={{ fontSize: 10, fontWeight: "800", color: "#475569" }}>AUTO-FETCHED · FIXED</Text>
+                      </View>
+                    </View>
+                    {enhPenalty > 0 ? (
+                      <Text style={{ fontSize: 11, color: "#991b1b", fontWeight: "700", marginTop: 3 }}>
+                        Enhanced {fmtINR(enhPrincipal)} + Penalty {fmtINR(enhPenalty)} = {fmtINR(enhTotal)} (cannot be edited)
+                      </Text>
+                    ) : (
+                      <Text style={{ fontSize: 10.5, color: "#475569", marginTop: 2 }}>
+                        Auto-fetched full enhanced amount (cannot be edited)
+                      </Text>
+                    )}
+                  </View>
+                ) : (
+                  <TextInput
+                    value={retAmount}
+                    onChangeText={(t) => setRetAmount(t.replace(/[^0-9]/g, ""))}
+                    keyboardType="number-pad"
+                    placeholder="Enter amount to return"
+                    style={styles.input}
+                  />
+                )}
 
                 <Text style={styles.inputLabel}>Remark *</Text>
                 <TextInput
                   value={retRemarks}
                   onChangeText={setRetRemarks}
-                  placeholder="Enter remark for returning excess petty cash"
+                  placeholder="Enter remark for returning petty cash"
                   multiline
                   numberOfLines={2}
                   style={[styles.input, { height: 68, textAlignVertical: "top" }]}
@@ -1973,11 +2194,11 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
                     <Text style={styles.cancelBtnText}>Cancel</Text>
                   </TouchableOpacity>
                   <TouchableOpacity
-                    disabled={!retEnhancedCredit && retRecipientType === "TEAM_LEAD" && advanceProviders.length === 0}
+                    disabled={retRecipientType === "TEAM_LEAD" && advanceProviders.length === 0}
                     style={[
                       styles.submitBtn,
                       { backgroundColor: "#dc2626" },
-                      !retEnhancedCredit && retRecipientType === "TEAM_LEAD" && advanceProviders.length === 0 && { opacity: 0.5 },
+                      retRecipientType === "TEAM_LEAD" && advanceProviders.length === 0 && { opacity: 0.5 },
                     ]}
                     onPress={handleValidateReturnAndConfirm}
                   >
@@ -2009,8 +2230,22 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
                       : "Company (Accounts)"}
                   </Text>
                 </View>
+                {isCompanyEnhanced && enhPenalty > 0 && (
+                  <>
+                    <View style={styles.confirmDetailRow}>
+                      <Text style={styles.confirmDetailLabel}>Enhanced Amount:</Text>
+                      <Text style={styles.confirmDetailValue}>{fmtINR(enhPrincipal)}</Text>
+                    </View>
+                    <View style={styles.confirmDetailRow}>
+                      <Text style={styles.confirmDetailLabel}>Total Penalty:</Text>
+                      <Text style={[styles.confirmDetailValue, { color: "#dc2626" }]}>{fmtINR(enhPenalty)}</Text>
+                    </View>
+                  </>
+                )}
                 <View style={styles.confirmDetailRow}>
-                  <Text style={styles.confirmDetailLabel}>Return Amount:</Text>
+                  <Text style={styles.confirmDetailLabel}>
+                    {isCompanyEnhanced && enhPenalty > 0 ? "Total Return Amount:" : "Return Amount:"}
+                  </Text>
                   <Text style={[styles.confirmDetailValue, { color: "#dc2626" }]}>
                     {fmtINR(Number(retAmount || 0))}
                   </Text>
@@ -2062,6 +2297,9 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
                 </View>
               </View>
             )}
+                </>
+              );
+            })()}
           </View>
         </View>
       </Modal>
@@ -2193,6 +2431,18 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
 
                   <View style={styles.detailSection}>
                     <Text style={styles.detailSectionTitle}>Request Summary</Text>
+                    {isReturn && item.isEnhancedReturn && Number(item.penaltyAmount || 0) > 0 && (
+                      <>
+                        <View style={styles.detailRow}>
+                          <Text style={styles.detailKey}>Enhanced Principal</Text>
+                          <Text style={styles.detailVal}>{fmtINR(item.enhancedPrincipal)}</Text>
+                        </View>
+                        <View style={styles.detailRow}>
+                          <Text style={styles.detailKey}>Penalty Included</Text>
+                          <Text style={[styles.detailVal, { color: "#dc2626" }]}>{fmtINR(item.penaltyAmount)}</Text>
+                        </View>
+                      </>
+                    )}
                     <View style={styles.detailRow}>
                       <Text style={styles.detailKey}>{isReturn ? "Return To" : "Provider"}</Text>
                       <Text style={styles.detailVal}>

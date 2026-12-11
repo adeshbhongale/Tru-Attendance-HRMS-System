@@ -167,9 +167,20 @@ exports.addEmployee = async (req, res, next) => {
             });
         }
 
-        const { email, mobile, employeeId } = req.body;
+        const { email, mobile, employeeId, employeeIdCode } = req.body;
         if (!mobile || !mobile.trim()) {
             return res.status(400).json({ success: false, message: 'Mobile number is required.' });
+        }
+
+        const requestedEmpId = (employeeIdCode || employeeId || '').trim().toUpperCase();
+        if (requestedEmpId) {
+            const dupEmpId = await User.findOne({
+                companyId: targetCompanyId,
+                employeeIdCode: requestedEmpId
+            }).lean();
+            if (dupEmpId) {
+                return res.status(400).json({ success: false, message: `Employee ID "${requestedEmpId}" is already assigned to another employee.` });
+            }
         }
 
         // Check uniqueness within company
@@ -237,7 +248,7 @@ roleCode = await generateRoleCode(orgCode, levelDoc, gradeCode, deptPrefix, targ
             }
         }
 
-        const generatedEmployeeId = (employeeId || `EMP${Date.now().toString().slice(-4)}`).toUpperCase();
+        const generatedEmployeeId = requestedEmpId || `EMP${Date.now().toString().slice(-4)}`;
 
         const employeeData = {
             companyId: targetCompanyId,
@@ -382,17 +393,32 @@ exports.updateEmployee = async (req, res, next) => {
         }
 
         const allowedFields = [
-          'name', 'email', 'mobile', 'department', 'designation', 'shift', 'workingPlace', 'holidayPolicyId', 'gender', 'status', 'employmentStatus', 'payrollEnabled',
+          'name', 'email', 'mobile', 'employeeIdCode', 'department', 'designation', 'shift', 'workingPlace', 'holidayPolicyId', 'gender', 'status', 'employmentStatus', 'payrollEnabled',
           'joiningDate', 'roleLevel', 'roleGrade', 'roleCode', 'role', 'company', 'levelRef', 'gradeRef', 'reportsTo',
           'approver', 'responsibilities', 'responsibilityCodes', 'dataScope', 'address', 'dob', 'bloodGroup',
           'referenceName1', 'referenceNumber1', 'referenceName2', 'referenceNumber2', 'documents'
         ];
         const objectIdFields = ['company', 'levelRef', 'gradeRef', 'reportsTo', 'approver', 'holidayPolicyId'];
 
+        if (req.body.employeeIdCode !== undefined && String(req.body.employeeIdCode || '').trim()) {
+            const cleanEmpId = String(req.body.employeeIdCode).trim().toUpperCase();
+            const dupEmpId = await User.findOne({
+                companyId: req.tenant.companyId,
+                _id: { $ne: req.params.id },
+                employeeIdCode: cleanEmpId,
+            }).select('_id').lean();
+            if (dupEmpId) {
+                return res.status(400).json({ success: false, message: `Employee ID (${cleanEmpId}) already belongs to another staff member.` });
+            }
+        }
+
         let updateData = {};
         allowedFields.forEach(field => {
             if (req.body[field] !== undefined) {
-                if (field === 'employmentStatus') {
+                if (field === 'employeeIdCode') {
+                    const cleanEmpId = String(req.body.employeeIdCode || '').trim().toUpperCase();
+                    if (cleanEmpId) updateData.employeeIdCode = cleanEmpId;
+                } else if (field === 'employmentStatus') {
                     const normalized = normalizeEmploymentStatus(req.body.employmentStatus, null);
                     if (normalized) {
                         updateData.employmentStatus = normalized;
@@ -675,19 +701,149 @@ exports.deleteEmployee = async (req, res, next) => {
     }
 };
 
-// @desc    Bulk upload employees via Excel
+const EXCEL_PLACEHOLDERS = new Set(['na', 'n/a', 'none', 'null', '-', '—', '--', 'undefined']);
+
+function cleanExcelCell(val) {
+    if (val === undefined || val === null) return null;
+    if (val instanceof Date) return Number.isNaN(val.getTime()) ? null : val;
+    const s = String(val).trim();
+    if (!s || EXCEL_PLACEHOLDERS.has(s.toLowerCase())) return null;
+    return s;
+}
+
+function isEmptyDbValue(val) {
+    if (val === undefined || val === null) return true;
+    if (val instanceof Date) return Number.isNaN(val.getTime());
+    const s = String(val).trim();
+    return !s || EXCEL_PLACEHOLDERS.has(s.toLowerCase());
+}
+
+const EXCEL_MONTH_MAP = {
+    jan: 0, january: 0,
+    feb: 1, february: 1,
+    mar: 2, march: 2,
+    apr: 3, april: 3,
+    may: 4,
+    jun: 5, june: 5,
+    jul: 6, july: 6,
+    aug: 7, august: 7,
+    sep: 8, sept: 8, september: 8,
+    oct: 9, october: 9,
+    nov: 10, november: 10,
+    dec: 11, december: 11,
+};
+
+/** Parse Excel serial numbers, ISO strings, DD MMM YYYY, or DD/MM/YYYY into a valid UTC Date (or null). */
+function parseExcelDate(val) {
+    if (val === undefined || val === null || val === '') return null;
+    if (val instanceof Date) return Number.isNaN(val.getTime()) ? null : val;
+    if (typeof val === 'number' && Number.isFinite(val) && val > 10000 && val < 90000) {
+        // Excel serial date (epoch 1899-12-30 UTC)
+        const utcMs = Math.round((val - 25569) * 86400 * 1000);
+        const d = new Date(utcMs);
+        return Number.isNaN(d.getTime()) ? null : d;
+    }
+    const raw = cleanExcelCell(val);
+    if (!raw) return null;
+    // YYYY-MM-DD
+    const ymd = /^(\d{4})[\/\-](\d{1,2})[\/\-](\d{1,2})$/.exec(raw);
+    if (ymd) {
+        const year = Number(ymd[1]);
+        const month = Number(ymd[2]);
+        const day = Number(ymd[3]);
+        if (month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+            const d = new Date(Date.UTC(year, month - 1, day));
+            if (!Number.isNaN(d.getTime())) return d;
+        }
+    }
+    // DD/MM/YYYY or DD-MM-YYYY
+    const dmy = /^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})$/.exec(raw);
+    if (dmy) {
+        const day = Number(dmy[1]);
+        const month = Number(dmy[2]);
+        const year = Number(dmy[3]);
+        if (month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+            const d = new Date(Date.UTC(year, month - 1, day));
+            if (!Number.isNaN(d.getTime())) return d;
+        }
+    }
+    // DD MMM YYYY or DD-MMM-YYYY (e.g. "15 May 1995" from styled Excel export)
+    const dMonY = /^(\d{1,2})[\s\-]+([A-Za-z]+)[\s\-,]+(\d{4})$/.exec(raw);
+    if (dMonY) {
+        const day = Number(dMonY[1]);
+        const monIdx = EXCEL_MONTH_MAP[dMonY[2].toLowerCase()];
+        const year = Number(dMonY[3]);
+        if (monIdx !== undefined && day >= 1 && day <= 31) {
+            const d = new Date(Date.UTC(year, monIdx, day));
+            if (!Number.isNaN(d.getTime())) return d;
+        }
+    }
+    const parsed = new Date(raw);
+    return Number.isNaN(parsed.getTime()) ? null : parsed;
+}
+
+/** Parse either separate Name/Number columns or combined "Name (Number)" column. */
+function parseReferenceFields(combinedRaw, nameRaw, numberRaw) {
+    let refName = cleanExcelCell(nameRaw);
+    let refNumber = cleanExcelCell(numberRaw);
+    const combined = cleanExcelCell(combinedRaw);
+    if (combined && (!refName || !refNumber)) {
+        const match = /^(.*?)\s*\(([^)]+)\)\s*$/.exec(combined);
+        if (match) {
+            if (!refName) refName = cleanExcelCell(match[1]);
+            if (!refNumber) refNumber = cleanExcelCell(match[2]);
+        } else if (/^\+?[0-9\s-]{7,15}$/.test(combined)) {
+            if (!refNumber) refNumber = combined;
+        } else if (!refName) {
+            refName = combined;
+        }
+    }
+    return { name: refName, number: refNumber };
+}
+
+/** Extract rows from either a plain Row-1 Excel sheet or a styled banner/KPI Excel sheet (e.g. Row-6 header). */
+function extractExcelRows(xlsx, sheet) {
+    const matrix = xlsx.utils.sheet_to_json(sheet, { header: 1, defval: '' });
+    if (!Array.isArray(matrix) || matrix.length === 0) return [];
+    const headerHints = ['full name', 'name', 'email', 'contact number', 'mobile', 'emp id', 'department', 'designation'];
+    let headerIdx = 0;
+    const scanLimit = Math.min(matrix.length, 15);
+    for (let i = 0; i < scanLimit; i += 1) {
+        const rowCells = (matrix[i] || []).map((c) => String(c || '').trim().toLowerCase());
+        const matches = rowCells.filter((cell) => headerHints.some((h) => cell === h || cell.includes(h))).length;
+        if (matches >= 2) {
+            headerIdx = i;
+            break;
+        }
+    }
+    const headers = (matrix[headerIdx] || []).map((h) => String(h || '').trim());
+    const out = [];
+    for (let r = headerIdx + 1; r < matrix.length; r += 1) {
+        const line = matrix[r] || [];
+        const hasAnyValue = line.some((v) => v !== '' && v !== null && v !== undefined);
+        if (!hasAnyValue) continue;
+        const obj = {};
+        headers.forEach((h, cIdx) => {
+            if (h) obj[h] = line[cIdx];
+        });
+        out.push(obj);
+    }
+    return out;
+}
+
+// @desc    Bulk upload employees via Excel (creates new employees + safely fills missing profile fields on existing employees without overriding existing fields)
 // @route   POST /api/employees/bulk-upload
 // @access  Private/Admin
 exports.bulkUpload = async (req, res, next) => {
     try {
         // Validation: At least one Department, Designation, Shift, Working Place, Leave Type must exist
-
+        const companyId = req.tenant.companyId;
         const [deptCount, desigCount, shiftCount, locCount, leaveTypeCount] = await Promise.all([
-            Department.countDocuments({ companyId: req.tenant.companyId }),
-            Designation.countDocuments({ companyId: req.tenant.companyId }),
-            Shift.countDocuments({ companyId: req.tenant.companyId }),
-            Location.countDocuments({ companyId: req.tenant.companyId }),
-            LeaveType.countDocuments({ companyId: req.tenant.companyId })
+            Department.countDocuments({ companyId }),
+            Designation.countDocuments({ companyId }),
+            Shift.countDocuments({ companyId }),
+            Location.countDocuments({ companyId }),
+            LeaveType.countDocuments({ companyId })
         ]);
 
         if (deptCount === 0 || desigCount === 0 || shiftCount === 0 || locCount === 0 || leaveTypeCount === 0) {
@@ -702,183 +858,317 @@ exports.bulkUpload = async (req, res, next) => {
         }
 
         const xlsx = require('xlsx'); // lazy: keep out of RAM until an import runs
-        const workbook = xlsx.read(req.file.buffer, { type: 'buffer' });
+        const workbook = xlsx.read(req.file.buffer, { type: 'buffer', cellDates: false });
         const sheetName = workbook.SheetNames[0];
-        const rawData = xlsx.utils.sheet_to_json(workbook.Sheets[sheetName]);
+        const rawData = extractExcelRows(xlsx, workbook.Sheets[sheetName]);
 
-        const shifts = await Shift.find({ companyId: req.tenant.companyId });
-        const locations = await Location.find({ companyId: req.tenant.companyId });
+        const [shifts, locations, existingUsers] = await Promise.all([
+            Shift.find({ companyId }),
+            Location.find({ companyId }),
+            User.find(
+                { $or: [{ companyId }, { company: companyId }] },
+                'email mobile employeeIdCode roleCode address dob bloodGroup referenceName1 referenceNumber1 referenceName2 referenceNumber2 joiningDate employmentStatus'
+            ).lean(),
+        ]);
 
-        const formattedData = [];
+        const existingByEmail = new Map();
+        const existingByMobile = new Map();
+        const usedEmpCodes = new Set();
+        existingUsers.forEach((u) => {
+            if (u.email) existingByEmail.set(String(u.email).toLowerCase().trim(), u);
+            if (u.mobile) existingByMobile.set(String(u.mobile).trim(), u);
+            if (u.employeeIdCode) usedEmpCodes.add(String(u.employeeIdCode).toUpperCase().trim());
+        });
+
         const seenEmails = new Set();
         const seenMobiles = new Set();
-
-        // Fetch all existing emails and mobiles to check for duplicates
-        const existingUsers = await User.find({ companyId: req.tenant.companyId }, 'email mobile');
-        const existingEmails = new Set(existingUsers.map(u => u.email.toLowerCase()));
-        const existingMobiles = new Set(existingUsers.map(u => u.mobile));
+        const createdEmployees = [];
+        let updatedExistingCount = 0;
 
         for (const row of rawData) {
-            const findVal = (keys) => {
-                const foundKey = Object.keys(row).find(k => {
-                    const cleanK = k.toLowerCase().trim();
-                    return keys.some(key => cleanK === key || cleanK.includes(key));
-                });
-                const val = foundKey ? row[foundKey] : 'NA';
-                return val === undefined || val === null || val === '' ? 'NA' : val;
+            const findRaw = (exactKeys, partialKeys = []) => {
+                const rowKeys = Object.keys(row);
+                // Prefer exact header match first so "Role Code" never collides with "Role", "Reference 1 Name" never collides with "Name", etc.
+                let foundKey = rowKeys.find((k) => exactKeys.includes(k.toLowerCase().trim()));
+                if (!foundKey && partialKeys.length > 0) {
+                    foundKey = rowKeys.find((k) => {
+                        const cleanK = k.toLowerCase().trim();
+                        return partialKeys.some((key) => cleanK === key || cleanK.includes(key));
+                    });
+                }
+                return foundKey !== undefined ? row[foundKey] : undefined;
             };
+            const findClean = (exactKeys, partialKeys = []) => cleanExcelCell(findRaw(exactKeys, partialKeys));
 
-            const firstName = findVal(['first name', 'firstname']);
-            const lastName = findVal(['last name', 'lastname']);
+            const firstName = findClean(['first name', 'firstname']);
+            const lastName = findClean(['last name', 'lastname']);
             let name = '';
-            if (firstName !== 'NA' && lastName !== 'NA') {
-                name = `${firstName} ${lastName}`;
-            } else if (firstName !== 'NA') {
-                name = firstName;
-            } else if (lastName !== 'NA') {
-                name = lastName;
-            }
-            if (!name || name === 'NA') {
-                name = findVal(['name', 'full name', 'employee name', 'staff name']).toString().trim();
+            if (firstName && lastName) name = `${firstName} ${lastName}`;
+            else if (firstName) name = firstName;
+            else if (lastName) name = lastName;
+            if (!name) {
+                name = findClean(['full name', 'name', 'employee name', 'staff name']) || '';
             }
 
-            let mobile = findVal(['mobile', 'contact', 'contact number', 'phone number', 'contact no', 'number']).toString().trim();
-            let email = findVal(['email', 'email address', 'mail']).toString().toLowerCase().trim();
-            let gender = findVal(['gender', 'sex']).toString().trim();
-
-            // Normalize gender
-            if (gender !== 'NA') {
-                gender = gender.charAt(0).toUpperCase() + gender.slice(1).toLowerCase();
-                if (!['Male', 'Female'].includes(gender)) gender = 'Male';
-            } else {
-                gender = 'Male'; // Default
-            }
+            const rawMobile = findClean(['contact number', 'mobile', 'mobile number', 'phone number', 'contact no', 'contact']);
+            let mobile = rawMobile ? String(rawMobile).trim() : '';
+            const rawEmail = findClean(['email', 'email address', 'mail']);
+            let email = rawEmail ? String(rawEmail).toLowerCase().trim() : '';
 
             // Special case: "Contact" might contain email in some formats
-            if (email === 'na' || !email) {
-                const contactVal = findVal(['contact']).toString();
-                if (contactVal.includes('@')) {
-                    email = contactVal.toLowerCase().trim();
+            if (!email && rawMobile && String(rawMobile).includes('@')) {
+                email = String(rawMobile).toLowerCase().trim();
+                mobile = '';
+            }
+
+            // Parse all newly supported profile fields (NEVER reads/touches documents)
+            const rawEmpId = findClean(['emp id', 'employee id', 'employee code', 'employeeidcode', 'emp code']);
+            const empIdCode = rawEmpId ? String(rawEmpId).trim().toUpperCase() : null;
+            const rawRoleCode = findClean(['role code', 'rolecode']);
+            const roleCode = rawRoleCode ? String(rawRoleCode).trim().toUpperCase() : null;
+            const address = findClean(['address', 'residential address', 'home address']);
+            const dob = parseExcelDate(findRaw(['date of birth', 'dob', 'birth date']));
+            const bloodGroup = findClean(['blood group', 'bloodgroup', 'blood']);
+            const joiningDate = parseExcelDate(findRaw(['joining date', 'date of joining', 'doj', 'join date']));
+            const rawEmpStatus = findClean(['employment status']);
+            const employmentStatus = rawEmpStatus ? normalizeEmploymentStatus(rawEmpStatus, null) : null;
+
+            const ref1 = parseReferenceFields(
+                findRaw(['reference 1', 'ref 1']),
+                findRaw(['reference 1 name', 'ref 1 name', 'reference name 1']),
+                findRaw(['reference 1 number', 'reference 1 mobile', 'ref 1 number', 'reference number 1'])
+            );
+            const ref2 = parseReferenceFields(
+                findRaw(['reference 2', 'ref 2']),
+                findRaw(['reference 2 name', 'ref 2 name', 'reference name 2']),
+                findRaw(['reference 2 number', 'reference 2 mobile', 'ref 2 number', 'reference number 2'])
+            );
+
+            // Check if this row belongs to an EXISTING employee in the same company
+            const existing = (email && existingByEmail.get(email)) || (mobile && existingByMobile.get(mobile)) || null;
+            if (existing) {
+                // Non-destructive fill-only: populate ONLY missing/empty profile fields, NEVER override existing data, passwords, or documents!
+                const patch = {};
+                if (empIdCode && isEmptyDbValue(existing.employeeIdCode) && !usedEmpCodes.has(empIdCode)) {
+                    patch.employeeIdCode = empIdCode;
+                    usedEmpCodes.add(empIdCode);
                 }
+                if (roleCode && isEmptyDbValue(existing.roleCode)) patch.roleCode = roleCode;
+                if (address && isEmptyDbValue(existing.address)) patch.address = address;
+                if (dob && isEmptyDbValue(existing.dob)) patch.dob = dob;
+                if (bloodGroup && isEmptyDbValue(existing.bloodGroup)) patch.bloodGroup = bloodGroup;
+                if (ref1.name && isEmptyDbValue(existing.referenceName1)) patch.referenceName1 = ref1.name;
+                if (ref1.number && isEmptyDbValue(existing.referenceNumber1)) patch.referenceNumber1 = ref1.number;
+                if (ref2.name && isEmptyDbValue(existing.referenceName2)) patch.referenceName2 = ref2.name;
+                if (ref2.number && isEmptyDbValue(existing.referenceNumber2)) patch.referenceNumber2 = ref2.number;
+                if (joiningDate && isEmptyDbValue(existing.joiningDate)) patch.joiningDate = joiningDate;
+                if (employmentStatus && isEmptyDbValue(existing.employmentStatus)) patch.employmentStatus = employmentStatus;
+
+                if (Object.keys(patch).length > 0) {
+                    await User.updateOne({ _id: existing._id }, { $set: patch });
+                    Object.assign(existing, patch);
+                    updatedExistingCount += 1;
+                }
+                continue;
             }
 
-            // Fallback: If email is missing but mobile exists, generate a dummy email to allow upload
-            if ((email === 'na' || !email) && (mobile !== 'na' && mobile)) {
-                email = `${name.replace(/\s/g, '')}@gmail.com`;
-                mobile = "0000000000";
+            // Brand-new employee flow
+            if (!email && mobile) {
+                email = `${name.replace(/\s/g, '').toLowerCase()}@gmail.com`;
             }
-
-            // Skip if still missing critical data or is a duplicate
-            if (name === 'na' || !name || email === 'na' || !email || mobile === 'na' || !mobile) continue;
-            if (seenEmails.has(email) || existingEmails.has(email)) continue;
-            if (seenMobiles.has(mobile) || existingMobiles.has(mobile)) continue;
+            if (!name || !email || !mobile) continue;
+            if (seenEmails.has(email) || seenMobiles.has(mobile)) continue;
 
             seenEmails.add(email);
             seenMobiles.add(mobile);
 
-            const shiftName = findVal(['shift', 'work shift']);
-            const matchedShift = shifts.find(s => s.name.toLowerCase() === shiftName.toString().toLowerCase());
+            let gender = findClean(['gender', 'sex']) || 'Male';
+            gender = gender.charAt(0).toUpperCase() + gender.slice(1).toLowerCase();
+            if (!['Male', 'Female'].includes(gender)) gender = 'Male';
 
-            const locName = findVal(['present working place', 'working place', 'location', 'office']);
-            const matchedLoc = locations.find(l => l.name.toLowerCase() === locName.toString().toLowerCase());
+            const shiftName = findClean(['shift', 'work shift']);
+            const matchedShift = shiftName
+                ? shifts.find((s) => s.name.toLowerCase() === shiftName.toLowerCase())
+                : null;
 
-            let status = findVal(['status', 'active status']).toString().toLowerCase();
-            if (!['active', 'inactive'].includes(status)) {
-                status = 'active';
-            }
+            const locName = findClean(['present working place', 'working place', 'location', 'office']);
+            const matchedLoc = locName
+                ? locations.find((l) => l.name.toLowerCase() === locName.toLowerCase())
+                : null;
 
-            const deptDesig = findVal(['designation /department', 'designation/department']);
-            let department = findVal(['department', 'dept']);
-            let designation = findVal(['designation', 'role', 'post']);
+            let status = (findClean(['status', 'active status']) || 'active').toLowerCase();
+            if (!['active', 'inactive'].includes(status)) status = 'active';
 
-            if (deptDesig !== 'NA') {
+            const deptDesig = findClean(['designation /department', 'designation/department']);
+            let department = findClean(['department', 'dept']);
+            let designation = findClean(['designation', 'post']);
+
+            if (deptDesig) {
                 const parts = deptDesig.split('/');
                 if (parts.length >= 2) {
-                    if (designation === 'NA') designation = parts[0].trim();
-                    if (department === 'NA') department = parts[1].trim();
-                } else if (parts.length === 1) {
-                    if (designation === 'NA') designation = parts[0].trim();
+                    if (!designation) designation = parts[0].trim();
+                    if (!department) department = parts[1].trim();
+                } else if (parts.length === 1 && !designation) {
+                    designation = parts[0].trim();
                 }
             }
 
-            const passwordVal = findVal(['password']);
-            const finalPassword = (passwordVal === 'NA' || !passwordVal) ? 'password123' : String(passwordVal);
+            const passwordVal = findClean(['password']);
+            const finalPassword = passwordVal || 'password123';
 
-            formattedData.push({
-                name: name,
-                email: email,
-                mobile: mobile,
-                gender: gender,
-                department: department === 'NA' ? 'Internal' : department,
-                designation: designation === 'NA' ? 'Staff' : designation,
+            const newUserDoc = {
+                companyId,
+                company: companyId,
+                name,
+                email,
+                mobile,
+                gender,
+                department: department || 'Internal',
+                designation: designation || 'Staff',
                 shift: matchedShift ? matchedShift._id : (shifts[0]?._id),
                 workingPlace: matchedLoc ? matchedLoc._id : (locations[0]?._id),
-                status: status,
+                status,
+                employmentStatus: employmentStatus || 'Training',
                 password: finalPassword,
-                role: 'employee'
-            });
+                role: 'employee',
+            };
+
+            if (empIdCode && !usedEmpCodes.has(empIdCode)) {
+                newUserDoc.employeeIdCode = empIdCode;
+                usedEmpCodes.add(empIdCode);
+            }
+            if (roleCode) newUserDoc.roleCode = roleCode;
+            if (address) newUserDoc.address = address;
+            if (dob) newUserDoc.dob = dob;
+            if (bloodGroup) newUserDoc.bloodGroup = bloodGroup;
+            if (ref1.name) newUserDoc.referenceName1 = ref1.name;
+            if (ref1.number) newUserDoc.referenceNumber1 = ref1.number;
+            if (ref2.name) newUserDoc.referenceName2 = ref2.name;
+            if (ref2.number) newUserDoc.referenceNumber2 = ref2.number;
+            if (joiningDate) newUserDoc.joiningDate = joiningDate;
+
+            try {
+                const created = await User.create(newUserDoc);
+                createdEmployees.push(created);
+                existingByEmail.set(email, created);
+                existingByMobile.set(mobile, created);
+            } catch (createErr) {
+                console.warn('[BulkUpload] Skipped row:', email, createErr.message);
+            }
         }
 
-        if (formattedData.length === 0) {
+        if (createdEmployees.length === 0 && updatedExistingCount === 0) {
             return res.status(200).json({
                 success: true,
-                message: 'Staff list processed. No new unique records were found.',
+                message: 'Staff list processed. No new records or missing fields were found to update.',
                 count: 0,
+                updatedCount: 0,
                 data: []
             });
         }
 
-        const employees = await User.insertMany(formattedData, { ordered: false });
+        const summaryParts = [];
+        if (createdEmployees.length > 0) summaryParts.push(`${createdEmployees.length} new staff member(s) added`);
+        if (updatedExistingCount > 0) summaryParts.push(`${updatedExistingCount} existing staff updated with missing fields`);
 
         res.status(201).json({
             success: true,
-            message: `Upload complete. ${employees.length} new staff members added.`,
-            count: employees.length,
-            data: employees,
+            message: `Upload complete. ${summaryParts.join(', ')}.`,
+            count: createdEmployees.length,
+            updatedCount: updatedExistingCount,
+            data: createdEmployees,
         });
     } catch (err) {
         res.status(200).json({ success: true, message: 'Processed with some skips: ' + err.message });
     }
 };
 
-// @desc    Export all employees to Excel with credentials
+// @desc    Export all employees to styled Excel (.xlsx) matching Petty Cash Excel UI (no documents column)
 // @route   GET /api/employees/export
 // @access  Private/Admin
 exports.exportEmployees = async (req, res, next) => {
     try {
-        const employees = await User.find({ role: 'employee' }).populate('shift').populate('workingPlace').select('+password');
+        const { buildStyledTableWorkbook, formatReadableDate } = require('../utils/styledExcelBuilder');
+        const companyId = req.tenant?.companyId;
+        const empFilter = { role: 'employee' };
+        if (companyId) {
+            empFilter.$or = [{ companyId }, { company: companyId }];
+        }
+        const employees = await User.find(empFilter).populate('shift').populate('workingPlace');
 
-        const data = employees.map(emp => ({
-            'Emp ID': emp._id.toString().slice(-8),
-            'Full Name': emp.name,
-            'Email': emp.email,
-            'Contact Number': emp.mobile,
-            'Gender': emp.gender || 'Male',
-            'Role Code': emp.roleCode || 'N/A',
-            'Shift': emp.shift?.name || 'General Shift',
-            'Department': emp.department || 'N/A',
-            'Designation': emp.designation || 'N/A',
-            'Present Working Place': emp.workingPlace?.name || 'N/A',
-            'Address': emp.address || 'N/A',
-            'Date of Birth': emp.dob ? new Date(emp.dob).toLocaleDateString() : 'N/A',
-            'Blood Group': emp.bloodGroup || 'N/A',
-            'Reference 1': emp.referenceNumber1 ? `${emp.referenceName1 || ''} (${emp.referenceNumber1})`.trim() : 'N/A',
-            'Reference 2': emp.referenceNumber2 ? `${emp.referenceName2 || ''} (${emp.referenceNumber2})`.trim() : 'N/A',
-            'Documents Count': emp.documents?.length || 0,
-            'Joining Date': new Date(emp.createdAt).toLocaleDateString()
-        }));
+        const deptSet = new Set();
+        const shiftSet = new Set();
+        const rows = employees.map((emp, idx) => {
+            const dept = emp.department || '';
+            const shiftName = emp.shift?.name || 'General Shift';
+            if (dept) deptSet.add(dept);
+            if (shiftName) shiftSet.add(shiftName);
+            return {
+                srNo: idx + 1,
+                empId: emp.employeeIdCode || '',
+                name: emp.name || '',
+                email: emp.email || '',
+                mobile: emp.mobile || '',
+                gender: emp.gender || 'Male',
+                roleCode: emp.roleCode || '',
+                employmentStatus: emp.employmentStatus || 'Training',
+                shift: shiftName,
+                department: dept,
+                designation: emp.designation || '',
+                workingPlace: emp.workingPlace?.name || '',
+                address: emp.address || '',
+                dob: emp.dob ? formatReadableDate(emp.dob) : '',
+                bloodGroup: emp.bloodGroup || '',
+                ref1Name: emp.referenceName1 || '',
+                ref1Number: emp.referenceNumber1 || '',
+                ref2Name: emp.referenceName2 || '',
+                ref2Number: emp.referenceNumber2 || '',
+                joiningDate: formatReadableDate(emp.joiningDate || emp.createdAt),
+            };
+        });
 
-        const xlsx = require('xlsx'); // lazy: keep out of RAM until an export runs
-        const workbook = xlsx.utils.book_new();
-        const worksheet = xlsx.utils.json_to_sheet(data);
-        xlsx.utils.book_append_sheet(workbook, worksheet, 'Employees');
+        const columns = [
+            { header: 'Sr No', key: 'srNo', width: 8, align: 'center' },
+            { header: 'Emp ID', key: 'empId', width: 16, align: 'center', bold: true },
+            { header: 'Full Name', key: 'name', width: 26, bold: true },
+            { header: 'Email', key: 'email', width: 30 },
+            { header: 'Contact Number', key: 'mobile', width: 18, align: 'center' },
+            { header: 'Gender', key: 'gender', width: 12, align: 'center' },
+            { header: 'Role Code', key: 'roleCode', width: 15, align: 'center' },
+            { header: 'Employment Status', key: 'employmentStatus', width: 18, align: 'center' },
+            { header: 'Shift', key: 'shift', width: 20, align: 'center' },
+            { header: 'Department', key: 'department', width: 20 },
+            { header: 'Designation', key: 'designation', width: 22 },
+            { header: 'Present Working Place', key: 'workingPlace', width: 24 },
+            { header: 'Address', key: 'address', width: 36, wrapText: true },
+            { header: 'Date of Birth', key: 'dob', width: 18, align: 'center' },
+            { header: 'Blood Group', key: 'bloodGroup', width: 14, align: 'center' },
+            { header: 'Reference 1 Name', key: 'ref1Name', width: 22 },
+            { header: 'Reference 1 Number', key: 'ref1Number', width: 18, align: 'center' },
+            { header: 'Reference 2 Name', key: 'ref2Name', width: 22 },
+            { header: 'Reference 2 Number', key: 'ref2Number', width: 18, align: 'center' },
+            { header: 'Joining Date', key: 'joiningDate', width: 18, align: 'center', bold: true },
+        ];
 
-        const buffer = xlsx.write(workbook, { type: 'buffer', bookType: 'xlsx' });
+        const wb = await buildStyledTableWorkbook({
+            sheetName: 'Employees',
+            title: 'Employee Directory & Details Report',
+            subtitle: `Total Employees: ${rows.length}`,
+            kpis: [
+                { label: 'Total Employees', value: rows.length, color: 'FF0F172A' },
+                { label: 'Departments', value: deptSet.size, color: 'FF4338CA' },
+                { label: 'Active Shifts', value: shiftSet.size, color: 'FF047857' },
+            ],
+            columns,
+            rows,
+        });
 
         res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
-        res.setHeader('Content-Disposition', 'attachment; filename=Employees_Data.xlsx');
-        res.send(buffer);
+        res.setHeader('Content-Disposition', 'attachment; filename="Employees_Data.xlsx"');
+        await wb.xlsx.write(res);
+        res.end();
     } catch (err) {
+        if (res.headersSent) return res.end();
         res.status(400).json({ success: false, message: err.message });
     }
 };

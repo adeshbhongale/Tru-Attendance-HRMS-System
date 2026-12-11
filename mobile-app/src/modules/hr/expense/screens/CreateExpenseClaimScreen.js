@@ -321,8 +321,9 @@ const nightsBetween = (fromStr, toStr) => {
 };
 
 const formatINR = (n) => {
-  const v = Number(n || 0);
-  return `₹${v.toLocaleString("en-IN", { minimumFractionDigits: v % 1 ? 2 : 0, maximumFractionDigits: 2 })}`;
+  const v = Math.round(Number(n || 0));
+  if (!Number.isFinite(v)) return "₹0";
+  return `${v < 0 ? "-₹" : "₹"}${Math.abs(v).toLocaleString("en-IN", { maximumFractionDigits: 0 })}`;
 };
 
 // Local Conveyance photo proofs (uploaded instead of bills)
@@ -709,7 +710,7 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
           const prevKm = parseFloat(cur.distanceKm);
           const nextDist = wf === "KM_RATE" && !isNaN(prevKm) && prevKm > 0 ? String(prevKm) : "";
           const nextAmt = wf === "KM_RATE" && !isNaN(prevKm) && prevKm > 0 && rate
-            ? String(Math.round(prevKm * Number(rate) * 100) / 100)
+            ? String(Math.round(prevKm * Number(rate)))
             : "";
 
           copy[idx] = {
@@ -765,7 +766,7 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
             getRateForMode(rateKey, conveyanceRates);
 
           const kmNum = parseFloat(cleanVal);
-          const calcAmt = !isNaN(kmNum) && kmNum > 0 ? String(Math.round(kmNum * rate * 100) / 100) : "";
+          const calcAmt = !isNaN(kmNum) && kmNum > 0 ? String(Math.round(kmNum * rate)) : "";
           copy[idx] = {
             ...cur,
             startKm: "",
@@ -791,7 +792,7 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
           const km = parseFloat(copy[idx].distanceKm);
           let calculatedAmt = "";
           if (!isNaN(km) && km > 0) {
-            calculatedAmt = String(Math.round(km * rate * 100) / 100);
+            calculatedAmt = String(Math.round(km * rate));
           }
           copy[idx] = {
             ...copy[idx],
@@ -820,7 +821,7 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
           const km = parseFloat(cleanKm);
           let calculatedAmt = "";
           if (!isNaN(km) && km > 0) {
-            calculatedAmt = String(Math.round(km * rate * 100) / 100);
+            calculatedAmt = String(Math.round(km * rate));
           }
           copy[idx] = {
             ...copy[idx],
@@ -930,7 +931,7 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
             const vMode = copy[idx].vehicle || "twoWheeler";
             const rate = getRateForMode(vMode, conveyanceRates);
             const km = parseFloat(copy[idx].distanceKm);
-            const calculatedAmt = (!isNaN(km) && km > 0) ? String(Math.round(km * rate * 100) / 100) : "";
+            const calculatedAmt = (!isNaN(km) && km > 0) ? String(Math.round(km * rate)) : "";
             copy[idx] = {
               ...copy[idx],
               expenseType: value,
@@ -1177,11 +1178,11 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
       const fdAmt = includeFood
         ? foodEntries.reduce((sum, fe) => sum + (parseFloat(fe.requestedAmount) || 0), 0)
         : 0;
-      return Math.round((lodgAmt + fdAmt) * 100) / 100;
+      return Math.round(lodgAmt + fdAmt);
     }
     return Math.round(
-      entries.reduce((sum, e) => sum + (parseFloat(e.requestedAmount) || 0), 0) * 100
-    ) / 100;
+      entries.reduce((sum, e) => sum + (parseFloat(e.requestedAmount) || 0), 0)
+    );
   }, [isLodging, isRelativeStay, requestedAmount, includeFood, foodEntries, entries]);
 
   // Direct-to-Accounts limit (in ₹) from configured approvalLimitRules:
@@ -2181,7 +2182,7 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                     const rate = newRates[vMode] ?? (vMode === "car" ? 5.0 : vMode === "twoWheeler" ? 3.5 : vMode === "eBike" ? 1.0 : 1.75);
                     const km = parseFloat(e.distanceKm);
                     if (!isNaN(km) && km > 0) {
-                      return { ...e, requestedAmount: String(Math.round(km * rate * 100) / 100) };
+                      return { ...e, requestedAmount: String(Math.round(km * rate)) };
                     }
                   }
                   return e;
@@ -2207,6 +2208,7 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
               "HR_PENDING",
               "FULL_PAYMENT_PENDING",
               "ACCOUNTS_PENDING",
+              "ACCOUNTS_APPROVED",
               "HR_APPROVED",
               "APPROVED",
             ].includes(st);
@@ -4491,9 +4493,9 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
           createdClaimIdRef.current = res.data._id;
         }
         const decisionNote = isLodging && enhancedDecisionOverride?.action === "RETURN"
-          ? "\nEnhanced Petty Cash: Return scheduled (2-day return window starts after Accounts marks this Lodging Claim Paid)."
+          ? "\nYour Choice: RETURN — Enhanced Petty Cash return is scheduled (2-day return window starts after Accounts marks this Lodging Claim Paid. You can also return anytime from Petty Cash Wallet even if your balance goes below Base Limit or negative)."
           : isLodging && enhancedDecisionOverride?.action === "DEFER"
-            ? "\nEnhanced Petty Cash: Defer request sent to your Reporting Manager for approval."
+            ? "\nYour Choice: DEFER — Defer request sent to your Reporting Manager for approval."
             : "";
         Alert.alert(
           isEditingRejectedClaim
@@ -4501,7 +4503,7 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
             : isEditingSubmittedClaim
               ? "Claim Updated Successfully!"
               : "Claim Submitted Successfully!",
-          `Claim ID: ${res.data.claimNumber || res.data.claimId || res.data._id || ""}\nStatus: ${res.data.status || "SUBMITTED"}${res.data.pettyCashSummary?.walletBalance !== undefined ? `\nPetty Cash Balance: ${res.data.pettyCashSummary.walletBalance < 0 ? "-₹" : "₹"}${Math.abs(res.data.pettyCashSummary.walletBalance).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` : ""}${decisionNote}`,
+          `Claim ID: ${res.data.claimNumber || res.data.claimId || res.data._id || ""}\nStatus: ${res.data.status || "SUBMITTED"}${res.data.pettyCashSummary?.walletBalance !== undefined ? `\nPetty Cash Balance: ${formatINR(res.data.pettyCashSummary.walletBalance)}` : ""}${decisionNote}`,
           [
             {
               text: "Go to My Claims",
@@ -5768,12 +5770,12 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                 </Text>
                 <TextInput
                   style={[styles.textInput, { fontSize: 16, fontWeight: "800", color: "#0f172a" }]}
-                  placeholder="₹ 0.00"
+                  placeholder="₹ 0"
                   placeholderTextColor="#94a3b8"
-                  keyboardType="numeric"
+                  keyboardType="number-pad"
                   value={requestedAmount}
                   onChangeText={(t) => {
-                    setRequestedAmount(t.replace(/[^0-9.]/g, ""));
+                    setRequestedAmount(t.replace(/[^0-9]/g, ""));
                     if (previewData) setPreviewData(null);
                   }}
                 />
@@ -6066,12 +6068,12 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                         </Text>
                         <TextInput
                           style={[styles.textInput, { fontSize: 15, fontWeight: "800", color: "#0f172a", backgroundColor: "#ffffff" }]}
-                          placeholder="₹ 0.00"
+                          placeholder="₹ 0"
                           placeholderTextColor="#94a3b8"
-                          keyboardType="numeric"
+                          keyboardType="number-pad"
                           value={fEntry.requestedAmount}
                           onChangeText={(t) =>
-                            handleUpdateFoodEntry(fIdx, "requestedAmount", t.replace(/[^0-9.]/g, ""))
+                            handleUpdateFoodEntry(fIdx, "requestedAmount", t.replace(/[^0-9]/g, ""))
                           }
                         />
                       </View>
@@ -6490,7 +6492,7 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                           const appliedRate = getRateForMode(matchedMode.key, conveyanceRates);
                           const kmVal = parseFloat(entry.distanceKm);
                           const hasValidKm = !isNaN(kmVal) && kmVal > 0;
-                          const calculatedAmt = hasValidKm ? Math.round(kmVal * appliedRate * 100) / 100 : 0;
+                          const calculatedAmt = hasValidKm ? Math.round(kmVal * appliedRate) : 0;
 
                           return (
                             <View style={styles.calcResultBox}>
@@ -6509,7 +6511,7 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                                   {hasValidKm ? `${kmVal} KM × ₹${appliedRate}/km (${matchedMode.shortLabel})` : `0 KM × ₹${appliedRate}/km (${matchedMode.shortLabel})`}
                                 </Text>
                                 <Text style={styles.calcAmountBig}>
-                                  ₹{calculatedAmt.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                                  ₹{calculatedAmt.toLocaleString("en-IN", { maximumFractionDigits: 0 })}
                                 </Text>
                               </View>
 
@@ -6807,12 +6809,12 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                                 </Text>
                                 <TextInput
                                   style={[styles.textInput, { fontSize: 16, fontWeight: "800", color: "#0f172a", backgroundColor: "#ffffff" }]}
-                                  placeholder="₹ 0.00"
+                                  placeholder="₹ 0"
                                   placeholderTextColor="#94a3b8"
-                                  keyboardType="numeric"
+                                  keyboardType="number-pad"
                                   value={entry.requestedAmount}
                                   onChangeText={(t) => {
-                                    handleUpdateEntry(idx, "requestedAmount", t.replace(/[^0-9.]/g, ""));
+                                    handleUpdateEntry(idx, "requestedAmount", t.replace(/[^0-9]/g, ""));
                                   }}
                                 />
                               </View>
@@ -6859,12 +6861,12 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                         </Text>
                         <TextInput
                           style={[styles.textInput, { fontSize: 16, fontWeight: "800", color: "#0f172a" }]}
-                          placeholder="₹ 0.00"
+                          placeholder="₹ 0"
                           placeholderTextColor="#94a3b8"
-                          keyboardType="numeric"
+                          keyboardType="number-pad"
                           value={entry.requestedAmount}
                           onChangeText={(t) => {
-                            handleUpdateEntry(idx, "requestedAmount", t.replace(/[^0-9.]/g, ""));
+                            handleUpdateEntry(idx, "requestedAmount", t.replace(/[^0-9]/g, ""));
                           }}
                         />
                         {isTypePayLimitApplicable(entry.expenseType) &&
@@ -7755,23 +7757,56 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                 <Text style={{ fontSize: 11, fontWeight: "800", color: "#92400e", marginBottom: 4 }}>
                   Outstanding Enhanced Petty Cash ({pendingEnhancedCredits.length})
                 </Text>
-                {pendingEnhancedCredits.map((c) => (
-                  <View key={String(c._id)} style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", paddingVertical: 3 }}>
-                    <Text style={{ fontSize: 11, color: "#78350f", flex: 1 }}>
-                      Credited {c.creditedAt ? new Date(c.creditedAt).toLocaleDateString("en-IN", { day: "2-digit", month: "short", year: "numeric" }) : ""}
-                      {c.status === "DEFERRED" ? " (Previously Deferred)" : ""}
-                    </Text>
-                    <Text style={{ fontSize: 13, fontWeight: "800", color: "#92400e" }}>
-                      {formatINR(c.outstandingAmount)}
-                    </Text>
-                  </View>
-                ))}
-                <View style={{ borderTopWidth: 1, borderTopColor: "#fde68a", marginTop: 6, paddingTop: 6, flexDirection: "row", justifyContent: "space-between" }}>
-                  <Text style={{ fontSize: 12, fontWeight: "800", color: "#78350f" }}>Total to Decide</Text>
-                  <Text style={{ fontSize: 14, fontWeight: "900", color: "#b45309" }}>
-                    {formatINR(pendingEnhancedCredits.reduce((s, c) => s + Number(c.outstandingAmount || 0), 0))}
-                  </Text>
-                </View>
+                {(() => {
+                  const totalPrincipal = pendingEnhancedCredits.reduce((s, c) => s + Number(c.outstandingAmount || 0), 0);
+                  const totalUnpaidPenalty = pendingEnhancedCredits.reduce(
+                    (s, c) => s + Number(c.unpaidPenalty ?? Math.max(0, Number(c.totalPenalty || 0) - Number(c.penaltyPaid || 0))),
+                    0
+                  );
+                  const grandTotal = pendingEnhancedCredits.reduce(
+                    (s, c) => s + Number(c.totalReturnableAmount ?? (Number(c.outstandingAmount || 0) + Number(c.unpaidPenalty ?? Math.max(0, Number(c.totalPenalty || 0) - Number(c.penaltyPaid || 0))))),
+                    0
+                  );
+                  return (
+                    <>
+                      {pendingEnhancedCredits.map((c) => {
+                        const pen = Number(c.unpaidPenalty ?? Math.max(0, Number(c.totalPenalty || 0) - Number(c.penaltyPaid || 0)));
+                        const rowTotal = Number(c.totalReturnableAmount ?? (Number(c.outstandingAmount || 0) + pen));
+                        return (
+                          <View key={String(c._id)} style={{ paddingVertical: 3 }}>
+                            <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
+                              <Text style={{ fontSize: 11, color: "#78350f", flex: 1 }}>
+                                Credited {c.creditedAt ? new Date(c.creditedAt).toLocaleDateString("en-IN", { day: "2-digit", month: "short", year: "numeric" }) : ""}
+                                {c.status === "DEFERRED" ? " (Previously Deferred)" : ""}
+                              </Text>
+                              <Text style={{ fontSize: 13, fontWeight: "800", color: "#92400e" }}>
+                                {formatINR(rowTotal)}
+                              </Text>
+                            </View>
+                            {pen > 0 && (
+                              <Text style={{ fontSize: 10, color: "#b91c1c", fontWeight: "700", marginTop: 1 }}>
+                                Enhanced {formatINR(c.outstandingAmount)} + Penalty {formatINR(pen)}
+                              </Text>
+                            )}
+                          </View>
+                        );
+                      })}
+                      <View style={{ borderTopWidth: 1, borderTopColor: "#fde68a", marginTop: 6, paddingTop: 6, flexDirection: "row", justifyContent: "space-between" }}>
+                        <Text style={{ fontSize: 12, fontWeight: "800", color: "#78350f" }}>
+                          {totalUnpaidPenalty > 0 ? "Total Returnable (Incl. Penalty)" : "Total to Decide"}
+                        </Text>
+                        <Text style={{ fontSize: 14, fontWeight: "900", color: totalUnpaidPenalty > 0 ? "#dc2626" : "#b45309" }}>
+                          {formatINR(grandTotal)}
+                        </Text>
+                      </View>
+                      {totalUnpaidPenalty > 0 && (
+                        <Text style={{ fontSize: 10, color: "#991b1b", fontWeight: "700", marginTop: 2 }}>
+                          Includes Enhanced {formatINR(totalPrincipal)} + Total Penalty {formatINR(totalUnpaidPenalty)}.
+                        </Text>
+                      )}
+                    </>
+                  );
+                })()}
               </View>
 
               <TouchableOpacity
@@ -7786,11 +7821,18 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                   marginBottom: 10,
                 }}
               >
-                <Text style={{ fontSize: 14, fontWeight: "800", color: enhancedDecisionChoice === "RETURN" ? "#065f46" : "#0f172a" }}>
-                  1. Return
-                </Text>
+                <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
+                  <Text style={{ fontSize: 14, fontWeight: "800", color: enhancedDecisionChoice === "RETURN" ? "#065f46" : "#0f172a" }}>
+                    1. Return
+                  </Text>
+                  {enhancedDecisionChoice === "RETURN" && (
+                    <View style={{ backgroundColor: "#059669", paddingHorizontal: 8, paddingVertical: 2, borderRadius: 999 }}>
+                      <Text style={{ fontSize: 10, fontWeight: "800", color: "#ffffff" }}>✓ SELECTED</Text>
+                    </View>
+                  )}
+                </View>
                 <Text style={{ fontSize: 11, color: "#475569", marginTop: 3, lineHeight: 16 }}>
-                  Return the complete enhanced petty cash within 2 days after Accounts marks this Lodging Claim as Paid. (10% daily penalty applies if not returned after the 2-day deadline.)
+                  Return the complete enhanced petty cash (plus any overdue daily penalty, if applied) within 2 days after Accounts marks this Lodging Claim as Paid. Allowed even if your petty cash balance goes below Base Limit or negative.
                 </Text>
               </TouchableOpacity>
 
@@ -7806,9 +7848,16 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                   marginBottom: 10,
                 }}
               >
-                <Text style={{ fontSize: 14, fontWeight: "800", color: enhancedDecisionChoice === "DEFER" ? "#3730a3" : "#0f172a" }}>
-                  2. Defer
-                </Text>
+                <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
+                  <Text style={{ fontSize: 14, fontWeight: "800", color: enhancedDecisionChoice === "DEFER" ? "#3730a3" : "#0f172a" }}>
+                    2. Defer
+                  </Text>
+                  {enhancedDecisionChoice === "DEFER" && (
+                    <View style={{ backgroundColor: "#4f46e5", paddingHorizontal: 8, paddingVertical: 2, borderRadius: 999 }}>
+                      <Text style={{ fontSize: 10, fontWeight: "800", color: "#ffffff" }}>✓ SELECTED</Text>
+                    </View>
+                  )}
+                </View>
                 <Text style={{ fontSize: 11, color: "#475569", marginTop: 3, lineHeight: 16 }}>
                   Send a defer request to your Reporting Manager for approval. If rejected, you must return the full amount within 2 days.
                 </Text>
@@ -7825,6 +7874,41 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                   maxLength={500}
                 />
               )}
+
+              {enhancedDecisionChoice ? (
+                <View
+                  style={{
+                    backgroundColor: enhancedDecisionChoice === "RETURN" ? "#d1fae5" : "#e0e7ff",
+                    borderWidth: 1,
+                    borderColor: enhancedDecisionChoice === "RETURN" ? "#6ee7b7" : "#a5b4fc",
+                    borderRadius: 10,
+                    padding: 9,
+                    marginBottom: 8,
+                  }}
+                >
+                  <Text
+                    style={{
+                      fontSize: 11.5,
+                      fontWeight: "800",
+                      color: enhancedDecisionChoice === "RETURN" ? "#065f46" : "#3730a3",
+                    }}
+                  >
+                    Your Choice: {enhancedDecisionChoice === "RETURN" ? "RETURN" : "DEFER"}
+                  </Text>
+                  <Text
+                    style={{
+                      fontSize: 10.5,
+                      color: enhancedDecisionChoice === "RETURN" ? "#047857" : "#4338ca",
+                      marginTop: 2,
+                      lineHeight: 15,
+                    }}
+                  >
+                    {enhancedDecisionChoice === "RETURN"
+                      ? "You chose to Return this Enhanced Petty Cash to the company. You can submit the return from Petty Cash Wallet anytime (without Base Limit / negative balance restriction)."
+                      : "You chose to Defer this Enhanced Petty Cash return. A defer request will be sent to your Reporting Manager for approval."}
+                  </Text>
+                </View>
+              ) : null}
 
               <TouchableOpacity
                 activeOpacity={0.85}

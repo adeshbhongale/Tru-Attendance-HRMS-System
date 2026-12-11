@@ -136,8 +136,9 @@ export function recalculateRowPreview(row, patch = {}, settings = {}) {
   const flatDays = Number(row.lateCounts?.flatDays) || 0;
   const halfDays = Number(row.lateCounts?.halfDays) || 0;
 
-  // 3.2 Pay (Pay Per Day = Basic Pay / static 26 working days; Total includes Sunday working pay)
-  const sundayPayDays = Number(row.sundayPayDays) > 0 ? Number(row.sundayPayDays) : 0;
+  // 3.2 Pay (Pay Per Day = Basic Pay / static 26 working days; Total includes Sunday working pay when enabled)
+  const enableSundayWorkPay = settings?.enableSundayWorkPay !== false;
+  const sundayPayDays = enableSundayWorkPay && Number(row.sundayPayDays) > 0 ? Number(row.sundayPayDays) : 0;
   const payPerDayExact = basicPay / PAY_PER_DAY_DIVISOR;
   const payPerDay = roundUpRupee(payPerDayExact);
   const sundayWorkPay = sundayPayDays > 0 ? roundUpRupee(sundayPayDays * payPerDayExact) : 0;
@@ -193,7 +194,8 @@ export function recalculateRowPreview(row, patch = {}, settings = {}) {
   // 3.5 Other deduction, Excess Break deduction & Net pay (uses rounded displayed values; never clamped to 0)
   const rawOther = 'otherDeduction' in patch ? Number(patch.otherDeduction) : Number(row.otherDeduction);
   const otherDeduction = Number.isFinite(rawOther) && rawOther > 0 ? roundUpRupee(rawOther) : 0;
-  const breakExcessMinutes = Number(row.breakExcessMinutes) > 0 ? Number(row.breakExcessMinutes) : 0;
+  const enableBreakDeduction = settings?.enableBreakDeduction !== false;
+  const breakExcessMinutes = enableBreakDeduction && Number(row.breakExcessMinutes) > 0 ? Number(row.breakExcessMinutes) : 0;
   const breakDeduction = breakExcessMinutes > 0 && payPerDayExact > 0
     ? roundUpRupee((breakExcessMinutes / 60) * (payPerDayExact / 8.5))
     : 0;

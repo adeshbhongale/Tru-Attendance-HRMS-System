@@ -439,47 +439,55 @@ const Reports = () => {
     return filteredData.slice(start, start + itemsPerPage);
   }, [filteredData, currentPage]);
 
-  const handleExportCSV = () => {
+  const handleExportExcel = async () => {
     const exportData = filteredData.filter(row => row.status !== 'Neutral');
     if (exportData.length === 0) return toast.error('No data to download');
 
-    let headers = [];
-    let rows = [];
+    try {
+      const payloadRows = reportType === 'Present Timing Sheet'
+        ? exportData.map(row => ({
+            date: row.date,
+            name: row.name,
+            mobile: row.mobile,
+            shift: row.shift,
+            status: row.status,
+            checkIn: `${formatDate(row.timeIn)} (${row.timeInOutside ? 'Outside' : 'Inside'} - ${row.timeInLocation || 'NA'})`,
+            checkOut: `${formatDate(row.timeOut)} (${row.timeOutOutside ? 'Outside' : 'Inside'} - ${row.timeOutLocation || 'NA'})`,
+            dayWorked: formatDuration(row.totalHoursWorked),
+          }))
+        : exportData.map(row => ({
+            date: row.date,
+            name: row.name,
+            mobile: row.mobile,
+            shift: row.shift,
+            dayWorked: formatDuration(row.totalHoursWorked),
+            breaksCount: row.breaksTaken || 0,
+            totalBreakTime: formatDuration((row.totalBreakTime || 0) / 60),
+            breaksDetails: row.breaks?.map(b => `${formatDate(b.startTime)}-${formatDate(b.endTime)}`).join(' | ') || 'No breaks',
+          }));
 
-    if (reportType === 'Present Timing Sheet') {
-      headers = ["Date", "Name", "Mobile", "Shift", "Status", "Check-In (Location)", "Check-Out (Location)", "Day Worked"];
-      rows = exportData.map(row => [
-        formatFullDate(row.date),
-        row.name,
-        row.mobile,
-        row.shift,
-        row.status,
-        `${formatDate(row.timeIn)} (${row.timeInOutside ? 'Outside' : 'Inside'} - ${row.timeInLocation || 'NA'})`,
-        `${formatDate(row.timeOut)} (${row.timeOutOutside ? 'Outside' : 'Inside'} - ${row.timeOutLocation || 'NA'})`,
-        formatDuration(row.totalHoursWorked)
-      ]);
-    } else {
-      headers = ["Date", "Name", "Mobile", "Shift", "Day Worked", "Breaks Count", "Total Break Time", "Breaks Details"];
-      rows = exportData.map(row => [
-        formatFullDate(row.date), row.name, row.mobile, row.shift,
-        formatDuration(row.totalHoursWorked),
-        row.breaksTaken,
-        `${(row.totalBreakTime / 60).toFixed(2)}h`,
-        row.breaks?.map(b => `${formatDate(b.startTime)}-${formatDate(b.endTime)}`).join(' | ')
-      ]);
+      const res = await api.post(
+        '/attendance/reports/export-excel',
+        { reportType, startDate, endDate, rows: payloadRows },
+        { responseType: 'blob' }
+      );
+      const blob = new Blob([res.data], {
+        type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.setAttribute('href', url);
+      const fileName = reportType.replace(/&/g, 'and').replace(/\s+/g, '_');
+      link.setAttribute('download', `${fileName}_${startDate}_to_${endDate}.xlsx`);
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      URL.revokeObjectURL(url);
+      toast.success('Excel report exported successfully');
+    } catch (err) {
+      console.error('Failed to export attendance Excel:', err);
+      toast.error('Failed to export Excel report');
     }
-
-    const csvContent = "data:text/csv;charset=utf-8,"
-      + [headers.join(","), ...rows.map(e => e.join(","))].join("\n");
-
-    const encodedUri = encodeURI(csvContent);
-    const link = document.createElement("a");
-    link.setAttribute("href", encodedUri);
-    const fileName = reportType.replace(/&/g, 'and').replace(/\s+/g, '_');
-    link.setAttribute("download", `${fileName}_${startDate}_to_${endDate}.csv`);
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
   };
 
   const handleExportPDF = () => {
@@ -691,11 +699,11 @@ const Reports = () => {
                 className="absolute right-0 mt-2 w-56 bg-white rounded-2xl shadow-2xl border border-slate-100 py-3 z-50 overflow-hidden"
               >
                 <button
-                  onClick={() => { handleExportCSV(); setShowExportOptions(false); }}
-                  className="w-full px-5 py-3 text-left text-[11px] font-bold text-slate-600 hover:bg-slate-50 hover:text-indigo-600 transition-colors flex items-center gap-3"
+                  onClick={() => { handleExportExcel(); setShowExportOptions(false); }}
+                  className="w-full px-5 py-3 text-left text-[11px] font-bold text-slate-600 hover:bg-slate-50 hover:text-emerald-600 transition-colors flex items-center gap-3 cursor-pointer"
                 >
-                  <Download size={16} className="text-slate-400" />
-                  Export as CSV (Excel)
+                  <Download size={16} className="text-emerald-500" />
+                  Export Excel Report (.xlsx)
                 </button>
                 <button
                   onClick={() => { handleExportPDF(); setShowExportOptions(false); }}

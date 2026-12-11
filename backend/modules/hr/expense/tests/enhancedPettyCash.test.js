@@ -399,12 +399,17 @@ it('3. Option B Defer -> Reporting Manager approves in Other Approvals (stays ou
   assert.equal(penRes.penaltiesApplied, 1);
   assert.equal((await EnhancedPettyCashCredit.findById(credit._id).lean()).totalPenaltyPaise, 40000);
 
-  // Clean up by returning this credit (₹4,000) -> wallet balance goes ₹7,000 -> ₹3,000
+  // Clean up by returning this credit (₹4,000 enhanced + ₹400 penalty = ₹4,400)
+  // Note: Test 2 also returned ₹2,000 + ₹400 penalty = ₹2,400, so balance before this confirm is ₹6,600 -> ₹6,600 - ₹4,400 = ₹2,200
   await request(app)
     .post(`/api/expense/petty-cash/admin/enhanced/${credit._id}/confirm-return`)
     .set(as('accounts'))
     .send({ remarks: 'Returned after rejection' });
-  assert.equal((await walletOf(U.emp)).balancePaise, 300000);
+  assert.equal((await walletOf(U.emp)).balancePaise, 220000);
+  const closed3 = await EnhancedPettyCashCredit.findById(credit._id).lean();
+  assert.equal(closed3.status, 'RETURNED');
+  assert.equal(closed3.outstandingAmountPaise, 0);
+  assert.equal(closed3.penaltyPaidPaise, 40000);
 });
 
 it('4. CRITICAL EXCEPTION: Return request pending with Accounts > 2 days applies ZERO penalty during Accounts pending period', async () => {
@@ -568,24 +573,42 @@ it('6. Accounts rejects a pending enhanced return request -> employee can resubm
   assert.equal(new Date(afterRej2.returnDeadlineAt).getTime(), pastDeadline.getTime(), 'Deadline must NOT be pushed forward');
   assert.equal(afterRej2.totalPenaltyPaise, 22000, '10% daily penalty (₹220) MUST be charged once 2-day concession limit is crossed');
 
-  // 3) Employee can still resubmit a fresh return request immediately after rejection
-  const rRes3 = await request(app)
+  // 3) Employee submitting only principal (₹2,200) without the ₹220 penalty is rejected (422);
+  //    submitting combined enhanced + penalty (₹2,420) succeeds immediately after rejection
+  const rRes3OnlyPrincipal = await request(app)
     .post('/api/expense/petty-cash/return-requests')
     .set(as('emp2'))
     .send({
       amount: 2200,
-      remarks: 'Resubmitting valid proof (attempt 3)',
+      remarks: 'Attempt principal only without penalty',
       attachments: ['https://example.com/clear.jpg'],
       enhancedCreditId: String(openCredit._id),
     });
-  assert.equal(rRes3.status, 201, 'Employee must be able to resubmit return request after Accounts rejection');
+  assert.equal(rRes3OnlyPrincipal.status, 422, 'Principal-only return must be rejected when penalty is unpaid');
 
-  // Clean up by approving the valid resubmitted return
+  const rRes3 = await request(app)
+    .post('/api/expense/petty-cash/return-requests')
+    .set(as('emp2'))
+    .send({
+      amount: 2420,
+      remarks: 'Resubmitting valid proof for enhanced + penalty (attempt 3)',
+      attachments: ['https://example.com/clear.jpg'],
+      enhancedCreditId: String(openCredit._id),
+    });
+  assert.equal(rRes3.status, 201, 'Employee must be able to resubmit combined enhanced + penalty return request after Accounts rejection');
+  assert.equal(rRes3.body.data.enhancedPrincipal, 2200);
+  assert.equal(rRes3.body.data.penaltyAmount, 220);
+
+  // Clean up by approving the valid resubmitted return (₹2,420)
   const app3 = await request(app)
     .post(`/api/expense/petty-cash/admin/return-requests/${rRes3.body.data._id}/approve`)
     .set(as('accounts'))
-    .send({ remarks: 'Verified clear proof' });
+    .send({ approvedAmount: 2420, remarks: 'Verified clear proof' });
   assert.equal(app3.status, 200);
+  const closedOpen = await EnhancedPettyCashCredit.findById(openCredit._id).lean();
+  assert.equal(closedOpen.status, 'RETURNED');
+  assert.equal(closedOpen.outstandingAmountPaise, 0);
+  assert.equal(closedOpen.penaltyPaidPaise, 22000);
 });
 
 it('7. Company Enhancement 2-Level Approval: 1. Reporting Manager -> 2. Dept. VP -> Accounts Admin (Accounts blocked until both approve; rejection stops flow)', async () => {
@@ -1110,29 +1133,39 @@ it('13. Defer Rejected by RM: employee returns ONLY enhanced amount (NOT extra a
   assert.equal(penDoc.outstandingAmountPaise, 500000);
   assert.equal(penDoc.penaltyAmountPaise, 50000, '10% daily penalty on ₹5,000 = ₹500');
 
-  // Submitting return request with full enhanced amount (₹5,000) succeeds and pauses penalty
+  // Principal-only return (₹5,000) without the ₹500 penalty MUST be rejected (422)
+  const principalOnly = await request(app)
+    .post('/api/expense/petty-cash/return-requests')
+    .set(as('emp2'))
+    .send({ amount: 5000, remarks: 'Principal only without penalty', attachments: ['https://example.com/p2.jpg'], enhancedCreditId: String(credit._id) });
+  assert.equal(principalOnly.status, 422);
+
+  // Submitting return request with combined enhanced + penalty (₹5,000 + ₹500 = ₹5,500) succeeds and pauses penalty
   const exactRet = await request(app)
     .post('/api/expense/petty-cash/return-requests')
     .set(as('emp2'))
-    .send({ amount: 5000, remarks: 'Returning full enhanced petty cash', attachments: ['https://example.com/p3.jpg'], enhancedCreditId: String(credit._id) });
+    .send({ amount: 5500, remarks: 'Returning full enhanced petty cash + penalty', attachments: ['https://example.com/p3.jpg'], enhancedCreditId: String(credit._id) });
   assert.equal(exactRet.status, 201, JSON.stringify(exactRet.body));
-  assert.equal(exactRet.body.data.requestedAmount, 5000);
+  assert.equal(exactRet.body.data.requestedAmount, 5500);
+  assert.equal(exactRet.body.data.enhancedPrincipal, 5000);
+  assert.equal(exactRet.body.data.penaltyAmount, 500);
 
   // While pending with Accounts, next day penalty MUST be paused (0 applied)
   const overdueDay2 = new Date(overdueDay1.getTime() + 24 * 3600 * 1000);
   const pausedPen = await enhancedSvc.runDailyPenaltyCycle({ now: overdueDay2, companyId });
   assert.equal(pausedPen.penaltiesApplied, 0);
 
-  // Accounts approves the ₹5,000 return -> wallet balance = ₹6,400 - ₹5,000 = ₹1,400, credit closes as RETURNED
+  // Accounts approves the ₹5,500 combined return -> wallet balance = ₹6,400 - ₹5,500 = ₹900, credit closes as RETURNED
   const accApprove = await request(app)
     .post(`/api/expense/petty-cash/admin/return-requests/${exactRet.body.data._id}/approve`)
     .set(as('accounts'))
-    .send({ approvedAmount: 5000, remarks: 'Confirmed enhanced return' });
+    .send({ approvedAmount: 5500, remarks: 'Confirmed enhanced + penalty return' });
   assert.equal(accApprove.status, 200, JSON.stringify(accApprove.body));
-  assert.equal((await walletOf(U.emp2)).balancePaise, 140000);
+  assert.equal((await walletOf(U.emp2)).balancePaise, 90000);
   const credDone = await EnhancedPettyCashCredit.findById(credit._id).lean();
   assert.equal(credDone.status, 'RETURNED');
   assert.equal(credDone.outstandingAmountPaise, 0);
+  assert.equal(credDone.penaltyPaidPaise, 50000);
 
   // Negative petty cash balance test: employee CAN STILL return enhanced amount even when wallet balance is NEGATIVE!
   const credit2 = await grantEnhancedPettyCash('emp2', 2000, 'Negative balance enhanced return test'); // balance ₹3,400
@@ -1174,22 +1207,21 @@ it('13. Defer Rejected by RM: employee returns ONLY enhanced amount (NOT extra a
   assert.equal(cred2Done.outstandingAmountPaise, 0);
 });
 
-it('14. When Accounts 1st Approval is OFF: user CANNOT edit/delete SUBMITTED claims at Accounts, but CAN edit/delete APPROVAL_PENDING claims awaiting RM / Dept. VP', async () => {
-  // Turn OFF Accounts 1st Approval in active ExpensePolicy
+it('14. Accounts Payment Confirmation: user can edit submitted claim until RM/Dept. VP approves OR Accounts confirms; Accounts can bulk/single confirm & revert confirmation for a particular confirmed claim only', async () => {
   const policy = await ExpensePolicy.create({
     companyId,
-    name: 'Direct Pay Policy Test',
-    code: `DIRECT_PAY_${Date.now()}`,
+    name: 'Direct Pay Confirm Policy Test',
+    code: `DIRECT_PAY_CONF_${Date.now()}`,
     status: 'active',
     effectiveFrom: new Date(Date.now() - 24 * 3600 * 1000),
     claimRules: { accountsApprovalRequired: false },
   });
 
   try {
-    // 1) Claim pending at Accounts (SUBMITTED)
-    const submittedClaim = await ExpenseClaim.create({
+    // 1) Two SUBMITTED claims at Accounts (not yet confirmed)
+    const claimA = await ExpenseClaim.create({
       companyId,
-      claimNumber: `CLM-ACC-OFF-${Date.now()}`,
+      claimNumber: `CLM-CONF-A-${Date.now()}`,
       claimMode: 'NORMAL',
       claimType: 'FOOD',
       submittedBy: U.emp._id,
@@ -1203,62 +1235,137 @@ it('14. When Accounts 1st Approval is OFF: user CANNOT edit/delete SUBMITTED cla
       submittedAt: new Date(),
       calcVersion: 2,
     });
-
-    // 2) Claim awaiting Reporting Manager / Dept. VP approval (APPROVAL_PENDING)
-    const approvalPendingClaim = await ExpenseClaim.create({
+    const claimB = await ExpenseClaim.create({
       companyId,
-      claimNumber: `CLM-RM-VP-${Date.now()}`,
+      claimNumber: `CLM-CONF-B-${Date.now()}`,
       claimMode: 'NORMAL',
       claimType: 'FOOD',
       submittedBy: U.emp._id,
       submittedByName: U.emp.name,
       employeeCount: 1,
-      employeeClaims: [{ employee: { employeeId: U.emp._id, name: U.emp.name }, items: [{ expenseType: 'FOOD', requestedAmount: 500, allowedAmount: 300 }], requestedTotal: 500, allowedTotal: 300 }],
-      grandRequested: 500,
+      employeeClaims: [{ employee: { employeeId: U.emp._id, name: U.emp.name }, items: [{ expenseType: 'FOOD', requestedAmount: 300, allowedAmount: 300 }], requestedTotal: 300, allowedTotal: 300 }],
+      grandRequested: 300,
       grandAllowed: 300,
-      grandExcess: 200,
-      status: 'APPROVAL_PENDING',
+      grandExcess: 0,
+      status: 'SUBMITTED',
       submittedAt: new Date(),
-      managerApproval: { status: 'PENDING', approver: U.rm._id, approverName: U.rm.name, approverRole: 'REPORTING_MANAGER' },
       calcVersion: 2,
     });
 
-    // Verify permissions via GET /api/expense/claims/:id
-    const getSub = await request(app).get(`/api/expense/claims/${submittedClaim._id}`).set(as('emp'));
-    assert.equal(getSub.status, 200);
-    assert.equal(getSub.body.data.permissions.accountsApprovalRequired, false);
-    assert.equal(getSub.body.data.permissions.canEdit, false, 'SUBMITTED claim must NOT be editable when Accounts 1st approval is OFF');
-    assert.equal(getSub.body.data.permissions.canDelete, false, 'SUBMITTED claim must NOT be deletable when Accounts 1st approval is OFF');
+    // 2) Claim already approved by RM (first approval done) -> NEVER editable even if unconfirmed!
+    const rmApprovedClaim = await ExpenseClaim.create({
+      companyId,
+      claimNumber: `CLM-RM-APP-${Date.now()}`,
+      claimMode: 'NORMAL',
+      claimType: 'OTHER',
+      submittedBy: U.emp._id,
+      submittedByName: U.emp.name,
+      employeeCount: 1,
+      employeeClaims: [{ employee: { employeeId: U.emp._id, name: U.emp.name }, items: [{ expenseType: 'OTHER', requestedAmount: 400, allowedAmount: 400 }], requestedTotal: 400, allowedTotal: 400 }],
+      grandRequested: 400,
+      grandAllowed: 400,
+      grandExcess: 0,
+      status: 'SUBMITTED',
+      submittedAt: new Date(),
+      managerApproval: { kind: 'OTHER_EXPENSE', status: 'APPROVED', approver: U.rm._id, approverName: U.rm.name, decidedAt: new Date() },
+      calcVersion: 2,
+    });
 
-    const getAppr = await request(app).get(`/api/expense/claims/${approvalPendingClaim._id}`).set(as('emp'));
-    assert.equal(getAppr.status, 200);
-    assert.equal(getAppr.body.data.permissions.canEdit, true, 'APPROVAL_PENDING (RM/Dept. VP) claim MUST remain editable');
-    assert.equal(getAppr.body.data.permissions.canDelete, true, 'APPROVAL_PENDING (RM/Dept. VP) claim MUST remain deletable');
+    // Before Accounts confirmation: SUBMITTED claims ARE editable, but CANNOT be deleted until REJECTED
+    const getBeforeA = await request(app).get(`/api/expense/claims/${claimA._id}`).set(as('emp'));
+    assert.equal(getBeforeA.status, 200);
+    assert.equal(getBeforeA.body.data.permissions.canEdit, true, 'Submitted claim is editable before RM/VP approval or Accounts confirm');
+    assert.equal(getBeforeA.body.data.permissions.canDelete, false, 'Submitted claim cannot be deleted until rejected');
+    assert.equal(getBeforeA.body.data.permissions.isAccountsConfirmed, false);
 
-    // Enforce on PUT & DELETE endpoints directly
-    const putSub = await request(app)
-      .put(`/api/expense/claims/${submittedClaim._id}`)
-      .set(as('emp'))
-      .send({ claimMode: 'NORMAL', remarks: 'Trying to edit' });
-    assert.equal(putSub.status, 409, 'PUT on SUBMITTED claim must fail with 409 when Accounts 1st approval is OFF');
+    const delBeforeA = await request(app).delete(`/api/expense/claims/${claimA._id}`).set(as('emp'));
+    assert.equal(delBeforeA.status, 409, 'DELETE on submitted unconfirmed claim must fail until rejected');
 
-    const delSub = await request(app)
-      .delete(`/api/expense/claims/${submittedClaim._id}`)
-      .set(as('emp'));
-    assert.equal(delSub.status, 409, 'DELETE on SUBMITTED claim must fail with 409 when Accounts 1st approval is OFF');
+    // RM-approved claim is NOT editable even before Accounts confirm
+    const getRmApp = await request(app).get(`/api/expense/claims/${rmApprovedClaim._id}`).set(as('emp'));
+    assert.equal(getRmApp.status, 200);
+    assert.equal(getRmApp.body.data.permissions.canEdit, false, 'RM-approved claim cannot be edited by employee');
 
-    // APPROVAL_PENDING claim CAN be deleted by employee
-    const delAppr = await request(app)
-      .delete(`/api/expense/claims/${approvalPendingClaim._id}`)
-      .set(as('emp'));
-    assert.equal(delAppr.status, 200, 'DELETE on APPROVAL_PENDING (RM/Dept. VP) claim MUST succeed');
+    // Unconfirming an UNCONFIRMED claim strictly fails (409) — works ONLY for confirmed claims!
+    const unconfUnconfirmed = await request(app).post(`/api/expense/claims/${claimA._id}/accounts-unconfirm`).set(as('accounts'));
+    assert.equal(unconfUnconfirmed.status, 409, 'Cannot unconfirm an unconfirmed claim');
 
-    // Turn Accounts 1st Approval back ON -> SUBMITTED claim becomes editable/deletable again
-    await ExpensePolicy.updateOne({ _id: policy._id }, { $set: { 'claimRules.accountsApprovalRequired': true } });
-    const getSubOn = await request(app).get(`/api/expense/claims/${submittedClaim._id}`).set(as('emp'));
-    assert.equal(getSubOn.status, 200);
-    assert.equal(getSubOn.body.data.permissions.canEdit, true);
-    assert.equal(getSubOn.body.data.permissions.canDelete, true);
+    // Accounts Admin bulk-confirms claimA & claimB
+    const bulkRes = await request(app)
+      .post('/api/expense/claims/accounts-confirm-bulk')
+      .set(as('accounts'))
+      .send({ claimIds: [String(claimA._id), String(claimB._id)] });
+    assert.equal(bulkRes.status, 200, JSON.stringify(bulkRes.body));
+    assert.equal(bulkRes.body.confirmedCount, 2);
+
+    // Now BOTH claimA and claimB are confirmed -> employee CANNOT edit or delete either
+    const getAfterA = await request(app).get(`/api/expense/claims/${claimA._id}`).set(as('emp'));
+    assert.equal(getAfterA.body.data.accountsConfirmation.confirmed, true);
+    assert.equal(getAfterA.body.data.permissions.isAccountsConfirmed, true);
+    assert.equal(getAfterA.body.data.permissions.canEdit, false, 'Confirmed claim cannot be edited');
+    assert.equal(getAfterA.body.data.permissions.canDelete, false, 'Confirmed claim cannot be deleted');
+
+    const putA = await request(app).put(`/api/expense/claims/${claimA._id}`).set(as('emp')).send({ claimMode: 'NORMAL', remarks: 'Trying to edit confirmed claim' });
+    assert.equal(putA.status, 409, 'PUT on confirmed claim must fail with 409');
+    assert.match(putA.body.message, /confirmed for payment/i);
+
+    const delA = await request(app).delete(`/api/expense/claims/${claimA._id}`).set(as('emp'));
+    assert.equal(delA.status, 409, 'DELETE on confirmed claim must fail with 409');
+
+    // Accounts Admin removes/reverts confirmation on claimA ONLY -> claimA becomes editable again, claimB stays confirmed & locked!
+    const unconfA = await request(app).post(`/api/expense/claims/${claimA._id}/accounts-unconfirm`).set(as('accounts'));
+    assert.equal(unconfA.status, 200, JSON.stringify(unconfA.body));
+    assert.equal(unconfA.body.data.accountsConfirmation.confirmed, false);
+
+    const getRevertedA = await request(app).get(`/api/expense/claims/${claimA._id}`).set(as('emp'));
+    assert.equal(getRevertedA.body.data.permissions.isAccountsConfirmed, false);
+    assert.equal(getRevertedA.body.data.permissions.canEdit, true, 'Reverted claimA is editable by employee again');
+
+    const getStillLockedB = await request(app).get(`/api/expense/claims/${claimB._id}`).set(as('emp'));
+    assert.equal(getStillLockedB.body.data.permissions.isAccountsConfirmed, true);
+    assert.equal(getStillLockedB.body.data.permissions.canEdit, false, 'Other confirmed claimB stays locked');
+
+    // Single confirm works again on claimA after revert (still cannot delete)
+    const reConfA = await request(app).post(`/api/expense/claims/${claimA._id}/accounts-confirm`).set(as('accounts'));
+    assert.equal(reConfA.status, 200, JSON.stringify(reConfA.body));
+    assert.equal(reConfA.body.data.accountsConfirmation.confirmed, true);
+
+    // Once Accounts REJECTS claimA -> employee CAN edit AND delete it!
+    const rejA = await request(app).post(`/api/expense/claims/${claimA._id}/reject`).set(as('accounts')).send({ reason: 'Invalid receipt' });
+    assert.equal(rejA.status, 200, JSON.stringify(rejA.body));
+    const getRejA = await request(app).get(`/api/expense/claims/${claimA._id}`).set(as('emp'));
+    assert.equal(getRejA.body.data.permissions.canEdit, true, 'Rejected claim is editable');
+    assert.equal(getRejA.body.data.permissions.canDelete, true, 'Rejected claim is deletable');
+    const delRejA = await request(app).delete(`/api/expense/claims/${claimA._id}`).set(as('emp'));
+    assert.equal(delRejA.status, 200, 'Employee CAN delete a rejected claim');
+
+    // If Accounts confirms rmApprovedClaim and later reverts confirmation, employee CAN edit rmApprovedClaim again!
+    const confRm = await request(app).post(`/api/expense/claims/${rmApprovedClaim._id}/accounts-confirm`).set(as('accounts'));
+    assert.equal(confRm.status, 200);
+    const getRmConfirmed = await request(app).get(`/api/expense/claims/${rmApprovedClaim._id}`).set(as('emp'));
+    assert.equal(getRmConfirmed.body.data.permissions.canEdit, false, 'Confirmed claim cannot be edited');
+    const unconfRm = await request(app).post(`/api/expense/claims/${rmApprovedClaim._id}/accounts-unconfirm`).set(as('accounts'));
+    assert.equal(unconfRm.status, 200);
+    const getRmAfter = await request(app).get(`/api/expense/claims/${rmApprovedClaim._id}`).set(as('emp'));
+    assert.equal(getRmAfter.body.data.permissions.isAccountsConfirmationReverted, true);
+    assert.equal(getRmAfter.body.data.permissions.canEdit, true, 'Reverted confirmed claim becomes editable by employee again');
+    assert.equal(getRmAfter.body.data.permissions.canDelete, false, 'Reverted claim still cannot be deleted until rejected');
+
+    // Paid confirmed claim CANNOT be unconfirmed (409)
+    const payRes = await request(app)
+      .post(`/api/expense/claims/${claimB._id}/payment`)
+      .set(as('accounts'))
+      .send({
+        paymentDate: new Date().toISOString().slice(0, 10),
+        paidAmount: 300,
+        paymentMethod: 'Bank Transfer',
+        paymentReference: 'UTR-CONF-TEST',
+        remarks: 'Paid confirmed claim directly',
+        paymentProofs: [{ url: 'https://example.com/pay-proof.jpg', name: 'proof.jpg' }],
+      });
+    assert.equal(payRes.status, 200, JSON.stringify(payRes.body));
+    const unconfPaid = await request(app).post(`/api/expense/claims/${claimB._id}/accounts-unconfirm`).set(as('accounts'));
+    assert.equal(unconfPaid.status, 409, 'Paid claim cannot be unconfirmed');
   } finally {
     await ExpensePolicy.deleteOne({ _id: policy._id });
   }
@@ -1643,4 +1750,224 @@ it('17. Cross-VP Multi-VP Co-Approval: VP/CEO self-claims (even normal Food/Lodg
 
   // Cleanup cross-VP config
   await CompanyExecutiveConfig.deleteOne({ companyId });
+});
+
+it('18. Combined Enhanced + Penalty Return, visible user Choice (RETURN/DEFER), and unrestricted return below Base Limit / negative balance', async () => {
+  // Clean slate for U.empSame: Base Limit ₹3,000, Balance ₹1,000 (already below Base Limit!)
+  await EnhancedPettyCashCredit.deleteMany({ companyId, employeeId: U.empSame._id });
+  await EnhancedPettyCashPenalty.deleteMany({ companyId, employeeId: U.empSame._id });
+  await EnhancedPettyCashDeferRequest.deleteMany({ companyId, employeeId: U.empSame._id });
+  await PettyCashReturnRequest.deleteMany({ companyId, employeeId: U.empSame._id });
+  await PettyCashWallet.updateOne(
+    { companyId, employeeId: U.empSame._id },
+    { $set: { baseLimitPaise: 300000, balancePaise: 100000, enabled: true } }
+  );
+
+  // 1) Grant ₹2,000 enhanced -> Balance ₹3,000 (equals Base Limit ₹3,000, excess = 0)
+  const credit = await grantEnhancedPettyCash('empSame', 2000, 'Return choice + penalty combined test');
+
+  // 2) Employee submits Lodging Claim of ₹2,500 choosing RETURN -> Balance drops to ₹500 (well below Base Limit ₹3,000!)
+  const lodg = await createLegacyDraft(U.empSame, { claimMode: 'LODGING', claimType: 'LODGING', amount: 2500 });
+  const sub = await request(app)
+    .post(`/api/expense/claims/${lodg._id}/submit`)
+    .set(as('empSame'))
+    .send({ enhancedPettyCashDecision: { action: 'RETURN' } });
+  assert.equal(sub.status, 200, JSON.stringify(sub.body));
+  assert.equal((await walletOf(U.empSame)).balancePaise, 50000);
+
+  // Verify user's choice ("RETURN") and combined returnable fields are exposed in /enhanced/my
+  const myEnh1 = await request(app).get('/api/expense/petty-cash/enhanced').set(as('empSame'));
+  assert.equal(myEnh1.status, 200);
+  const cView1 = myEnh1.body.data.credits.find((c) => String(c._id) === String(credit._id));
+  assert.ok(cView1);
+  assert.equal(cView1.decision?.lastChoice, 'RETURN', 'User choice RETURN must be visible');
+  assert.equal(cView1.totalReturnableAmount, 2000);
+  assert.equal(cView1.unpaidPenalty, 0);
+
+  // 3) Immediately after choosing RETURN (before claim is even paid, and while balance ₹500 < Base Limit ₹3,000),
+  //    employee CAN return the full ₹2,000 -> wallet goes negative (-₹1,500)!
+  const immediateRet = await request(app)
+    .post('/api/expense/petty-cash/return-requests')
+    .set(as('empSame'))
+    .send({
+      amount: 2000,
+      remarks: 'Returning immediately after popup Return choice',
+      attachments: ['https://example.com/imm-ret.jpg'],
+      enhancedCreditId: String(credit._id),
+    });
+  assert.equal(immediateRet.status, 201, JSON.stringify(immediateRet.body));
+
+  const appImm = await request(app)
+    .post(`/api/expense/petty-cash/admin/return-requests/${immediateRet.body.data._id}/approve`)
+    .set(as('accounts'))
+    .send({ approvedAmount: 2000, remarks: 'Approved immediate return going negative' });
+  assert.equal(appImm.status, 200, JSON.stringify(appImm.body));
+  assert.equal((await walletOf(U.empSame)).balancePaise, -150000, 'Wallet balance can go negative (-₹1,500) on enhanced return');
+  assert.equal((await walletOf(U.empSame)).baseLimitPaise, 300000, 'Base Limit unchanged');
+
+  // 4) Second enhanced credit ₹2,000 accrues 2 days of 10% penalty (₹200 + ₹200 = ₹400) -> must return ₹2,400 combined
+  const credit2 = await grantEnhancedPettyCash('empSame', 2000, 'Multi-day penalty combined return test'); // balance ₹500
+  const lodg2 = await createLegacyDraft(U.empSame, { claimMode: 'LODGING', claimType: 'LODGING', amount: 100 });
+  await request(app)
+    .post(`/api/expense/claims/${lodg2._id}/submit`)
+    .set(as('empSame'))
+    .send({ enhancedPettyCashDecision: { action: 'RETURN' } });
+  await markClaimPaid(lodg2._id, 100); // balance stays ₹500
+
+  const due2 = await EnhancedPettyCashCredit.findById(credit2._id).lean();
+  const d1 = new Date(new Date(due2.returnDeadlineAt).getTime() + 2 * 3600 * 1000);
+  const d2 = new Date(d1.getTime() + 24 * 3600 * 1000);
+  await enhancedSvc.runDailyPenaltyCycle({ now: d1, companyId });
+  await enhancedSvc.runDailyPenaltyCycle({ now: d2, companyId });
+
+  const myEnh2 = await request(app).get('/api/expense/petty-cash/enhanced').set(as('empSame'));
+  const cView2 = myEnh2.body.data.credits.find((c) => String(c._id) === String(credit2._id));
+  assert.equal(cView2.outstandingAmount, 2000);
+  assert.equal(cView2.unpaidPenalty, 400);
+  assert.equal(cView2.totalReturnableAmount, 2400);
+  assert.equal(myEnh2.body.data.totalReturnableWithPenalty, 2400);
+
+  // Principal-only (₹2,000) is blocked; combined (₹2,400) succeeds even though balance ₹500 -> -₹1,900 (negative!)
+  const badPrincipal = await request(app)
+    .post('/api/expense/petty-cash/return-requests')
+    .set(as('empSame'))
+    .send({ amount: 2000, remarks: 'Principal only', attachments: ['https://example.com/p.jpg'], enhancedCreditId: String(credit2._id) });
+  assert.equal(badPrincipal.status, 422);
+
+  const combinedRet = await request(app)
+    .post('/api/expense/petty-cash/return-requests')
+    .set(as('empSame'))
+    .send({ amount: 2400, remarks: 'Enhanced ₹2000 + Penalty ₹400', attachments: ['https://example.com/p2.jpg'], enhancedCreditId: String(credit2._id) });
+  assert.equal(combinedRet.status, 201, JSON.stringify(combinedRet.body));
+  assert.equal(combinedRet.body.data.enhancedPrincipal, 2000);
+  assert.equal(combinedRet.body.data.penaltyAmount, 400);
+
+  const appComb = await request(app)
+    .post(`/api/expense/petty-cash/admin/return-requests/${combinedRet.body.data._id}/approve`)
+    .set(as('accounts'))
+    .send({ approvedAmount: 2400, remarks: 'Approved combined enhanced + penalty return' });
+  assert.equal(appComb.status, 200, JSON.stringify(appComb.body));
+  assert.equal((await walletOf(U.empSame)).balancePaise, -190000, 'Wallet drops from ₹500 by ₹2,400 to -₹1,900');
+
+  const done2 = await EnhancedPettyCashCredit.findById(credit2._id).lean();
+  assert.equal(done2.status, 'RETURNED');
+  assert.equal(done2.outstandingAmountPaise, 0);
+  assert.equal(done2.penaltyPaidPaise, 40000);
+
+  // No further penalty applies after combined return is approved
+  const d3 = new Date(d2.getTime() + 24 * 3600 * 1000);
+  const noMorePen = await enhancedSvc.runDailyPenaltyCycle({ now: d3, companyId });
+  assert.equal(noMorePen.penaltiesApplied, 0);
+
+  // 5) Exact ₹3,000 enhanced + 4-day penalty ₹1,200 = ₹4,200: non-editable on both employee & Accounts approval,
+  //    and once the full ₹4,200 is returned, BOTH enhanced & penalty are completely cleared/removed from active views!
+  const credit3 = await grantEnhancedPettyCash('empSame', 3000, '3000 + 4-day 1200 penalty test');
+  const lodg3 = await createLegacyDraft(U.empSame, { claimMode: 'LODGING', claimType: 'LODGING', amount: 100 });
+  await request(app)
+    .post(`/api/expense/claims/${lodg3._id}/submit`)
+    .set(as('empSame'))
+    .send({ enhancedPettyCashDecision: { action: 'RETURN' } });
+  await markClaimPaid(lodg3._id, 100);
+
+  const due3 = await EnhancedPettyCashCredit.findById(credit3._id).lean();
+  for (let day = 0; day < 4; day += 1) {
+    const dt = new Date(new Date(due3.returnDeadlineAt).getTime() + (2 + day * 24) * 3600 * 1000);
+    await enhancedSvc.runDailyPenaltyCycle({ now: dt, companyId });
+  }
+
+  const before4200 = await request(app).get('/api/expense/petty-cash/enhanced').set(as('empSame'));
+  assert.equal(before4200.status, 200);
+  assert.equal(before4200.body.data.enhancedOutstanding, 3000);
+  assert.equal(before4200.body.data.totalPenalty, 1200);
+  assert.equal(before4200.body.data.totalReturnableWithPenalty, 4200);
+  assert.equal(before4200.body.data.activeCredits.length, 1);
+  assert.equal(before4200.body.data.penalties.length, 4);
+
+  // Employee submits exact ₹4,200
+  const ret4200 = await request(app)
+    .post('/api/expense/petty-cash/return-requests')
+    .set(as('empSame'))
+    .send({ amount: 4200, remarks: 'Returning ₹3000 enhanced + ₹1200 penalty', attachments: ['https://example.com/4200.jpg'], enhancedCreditId: String(credit3._id) });
+  assert.equal(ret4200.status, 201, JSON.stringify(ret4200.body));
+
+  // Accounts Admin CANNOT edit enhanced return amount (e.g. approving ₹3,000 instead of ₹4,200 -> 422)
+  const editedAcc = await request(app)
+    .post(`/api/expense/petty-cash/admin/return-requests/${ret4200.body.data._id}/approve`)
+    .set(as('accounts'))
+    .send({ approvedAmount: 3000, remarks: 'Trying to edit enhanced return amount' });
+  assert.equal(editedAcc.status, 422);
+
+  // Accounts Admin approves full ₹4,200
+  const ok4200 = await request(app)
+    .post(`/api/expense/petty-cash/admin/return-requests/${ret4200.body.data._id}/approve`)
+    .set(as('accounts'))
+    .send({ approvedAmount: 4200, remarks: 'Approved full ₹4,200 enhanced + penalty return' });
+  assert.equal(ok4200.status, 200, JSON.stringify(ok4200.body));
+
+  // After full ₹4,200 return: BOTH enhanced & penalty are removed/cleared from employee summary!
+  const after4200 = await request(app).get('/api/expense/petty-cash/enhanced').set(as('empSame'));
+  assert.equal(after4200.status, 200);
+  assert.equal(after4200.body.data.enhancedOutstanding, 0);
+  assert.equal(after4200.body.data.totalPenalty, 0);
+  assert.equal(after4200.body.data.unpaidPenalty, 0);
+  assert.equal(after4200.body.data.totalReturnableWithPenalty, 0);
+  assert.equal(after4200.body.data.activeCredits.length, 0);
+  assert.equal(after4200.body.data.penalties.length, 0);
+
+  // 6) Daily penalty on an odd enhanced amount (₹333 at 10% = ₹33.30 -> exact whole ₹33 = 3300 paise)
+  //    must NEVER introduce floating-point decimals into penalty or wallet balance.
+  const creditOdd = await grantEnhancedPettyCash('empSame', 333, 'Odd amount whole-rupee penalty test');
+  const lodgOdd = await createLegacyDraft(U.empSame, { claimMode: 'LODGING', claimType: 'LODGING', amount: 100 });
+  await request(app)
+    .post(`/api/expense/claims/${lodgOdd._id}/submit`)
+    .set(as('empSame'))
+    .send({ enhancedPettyCashDecision: { action: 'RETURN' } });
+  await markClaimPaid(lodgOdd._id, 100);
+  const dueOdd = await EnhancedPettyCashCredit.findById(creditOdd._id).lean();
+  const runOdd = new Date(new Date(dueOdd.returnDeadlineAt).getTime() + 2 * 3600 * 1000);
+  await enhancedSvc.runDailyPenaltyCycle({ now: runOdd, companyId });
+
+  const oddCreditNow = await EnhancedPettyCashCredit.findById(creditOdd._id).lean();
+  assert.equal(oddCreditNow.totalPenaltyPaise, 3300, '10% of ₹333 rounds to whole ₹33 (3300 paise, no decimals)');
+  assert.equal(oddCreditNow.totalPenaltyPaise % 100, 0, 'Penalty paise is exact multiple of 100');
+
+  const oddSum = await request(app).get('/api/expense/petty-cash/enhanced').set(as('empSame'));
+  assert.equal(oddSum.status, 200);
+  assert.equal(oddSum.body.data.unpaidPenalty, 33);
+  assert.equal(oddSum.body.data.totalReturnableWithPenalty, 366);
+  assert.equal(Number.isInteger(oddSum.body.data.currentPettyCashBalance), true);
+
+  // 7) Enhanced + Penalty return rules apply ONLY to Company (Accounts) returns — NEVER to Team Lead returns!
+  //    While ₹333 enhanced + ₹33 penalty = ₹366 is RETURN_DUE:
+  //    - Returning an editable custom amount (₹150) to TEAM_LEAD succeeds with NO penalty/enhanced lock
+  //      (even if enhancedCreditId was sent), and leaves the Company enhanced credit untouched.
+  //    - Returning ₹150 to COMPANY is still rejected (422), requiring the full ₹366.
+  const tlRetRes = await request(app)
+    .post('/api/expense/petty-cash/return-requests')
+    .set(as('empSame'))
+    .send({
+      amount: 150,
+      remarks: 'Returning ₹150 to Team Lead while Company enhanced penalty exists',
+      attachments: ['https://example.com/tl-ret-150.jpg'],
+      recipientType: 'TEAM_LEAD',
+      recipientEmployeeId: String(U.rm._id),
+      enhancedCreditId: String(creditOdd._id), // Must be ignored for TEAM_LEAD returns
+    });
+  assert.equal(tlRetRes.status, 201, JSON.stringify(tlRetRes.body));
+  assert.equal(tlRetRes.body.data.recipientType, 'TEAM_LEAD');
+  assert.equal(tlRetRes.body.data.requestedAmount, 150);
+  assert.equal(tlRetRes.body.data.isEnhancedReturn, false);
+  assert.equal(tlRetRes.body.data.penaltyAmount, 0);
+
+  // Company enhanced credit & penalty remain untouched and still enforce ₹366 for COMPANY returns
+  const compBad = await request(app)
+    .post('/api/expense/petty-cash/return-requests')
+    .set(as('empSame'))
+    .send({
+      amount: 150,
+      remarks: 'Trying partial ₹150 return to Company while ₹366 is due',
+      attachments: ['https://example.com/comp-bad-150.jpg'],
+      recipientType: 'COMPANY',
+    });
+  assert.equal(compBad.status, 422, 'COMPANY return still enforces full ₹366 (Enhanced + Penalty)');
 });

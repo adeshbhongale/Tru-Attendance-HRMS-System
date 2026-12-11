@@ -452,10 +452,13 @@ const ExpenseDashboardScreen = ({ navigation }) => {
                 PETTY CASH WALLET {wallet?.negative ? "• NEGATIVE" : ""}
               </Text>
               <Text style={{ color: "#ffffff", fontSize: 20, fontWeight: "800", marginTop: 2 }}>
-                {`${wallet.balance < 0 ? "-₹" : "₹"}${Math.abs(Number(wallet.balance) || 0).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`}
+                {(() => {
+                  const bal = Math.round(Number(wallet.balance) || 0);
+                  return `${bal < 0 ? "-₹" : "₹"}${Math.abs(bal).toLocaleString("en-IN", { maximumFractionDigits: 0 })}`;
+                })()}
               </Text>
               <Text style={{ color: "#c7d2fe", fontSize: 11, fontWeight: "700", marginTop: 2 }}>
-                {`Base Limit: ₹${Math.abs(Number(wallet.baseLimit) || 0).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`}
+                {`Base Limit: ₹${Math.abs(Math.round(Number(wallet.baseLimit) || 0)).toLocaleString("en-IN", { maximumFractionDigits: 0 })}`}
               </Text>
             </View>
             <View style={{ backgroundColor: "rgba(255,255,255,0.18)", paddingHorizontal: 12, paddingVertical: 8, borderRadius: 10 }}>
@@ -604,13 +607,15 @@ const ExpenseDashboardScreen = ({ navigation }) => {
             const statusUpper = String(c.status || "").toUpperCase();
             const creatorId = String(c.submittedBy?._id || c.submittedBy || c.createdBy?._id || c.createdBy || "");
             const isOwner = currentUserId ? creatorId === String(currentUserId) : true;
-            const isApprovedOrPaid = [
-              "ACCOUNTS_APPROVED",
-              "APPROVED",
+            const isPaidOrDisbursed = [
               "PAID",
               "DISBURSED",
               "SETTLED",
-            ].includes(statusUpper) || ["PAID", "DISBURSED", "AWAITING_DISBURSEMENT"].includes(String(c.paymentStatus || "").toUpperCase()) || String(c.accountsApproval?.status || "").toUpperCase() === "APPROVED";
+            ].includes(statusUpper) || ["PAID", "DISBURSED"].includes(String(c.paymentStatus || "").toUpperCase());
+            const isApprovedOrPaid = isPaidOrDisbursed || [
+              "ACCOUNTS_APPROVED",
+              "APPROVED",
+            ].includes(statusUpper) || String(c.paymentStatus || "").toUpperCase() === "AWAITING_DISBURSEMENT" || String(c.accountsApproval?.status || "").toUpperCase() === "APPROVED";
             const isDraftOrRejected = [
               "DRAFT",
               "REJECTED",
@@ -632,8 +637,17 @@ const ExpenseDashboardScreen = ({ navigation }) => {
               (maStatusUpper === "APPROVED" && !isMgmtAutoSkip && (maKindUpper !== "NONE" || Boolean(c.managerApproval?.decidedAt || c.managerApproval?.approver))) ||
               c.permissions?.isFirstApprovalApproved
             );
-            const isEditable = isOwner && !isApprovedOrPaid && !isFirstApprovalDone && (c.permissions?.canEdit !== false);
-            const isDeletable = isOwner && !isApprovedOrPaid && !isFirstApprovalDone && (c.permissions?.canDelete !== false);
+            const isAccountsConfirmed = !isPaidOrDisbursed && !isDraftOrRejected && Boolean(
+              c.accountsConfirmation?.confirmed || c.permissions?.isAccountsConfirmed
+            );
+            const isConfirmationReverted = !isPaidOrDisbursed && !isDraftOrRejected && !isAccountsConfirmed && Boolean(
+              c.accountsConfirmation?.revertedAt || c.permissions?.isAccountsConfirmationReverted
+            );
+            const isRejectedStatus = ["REJECTED", "ACCOUNTS_REJECTED", "HR_REJECTED"].includes(statusUpper);
+            const isEditable = isOwner && !isPaidOrDisbursed && !isAccountsConfirmed && (
+              isConfirmationReverted || (!isApprovedOrPaid && !isFirstApprovalDone)
+            ) && (c.permissions?.canEdit !== false);
+            const isDeletable = isOwner && isRejectedStatus && !isApprovedOrPaid && (c.permissions?.canDelete !== false);
 
             const isLodgingClaim = c.claimMode === "LODGING" || claimTypeCode === "LODGING";
             const appliedDateText = c.submittedAt
@@ -663,10 +677,30 @@ const ExpenseDashboardScreen = ({ navigation }) => {
             return (
               <TouchableOpacity
                 key={String(c._id)}
-                style={styles.claimCard}
+                style={[
+                  styles.claimCard,
+                  isAccountsConfirmed && { borderColor: "#facc15", borderWidth: 1.8, backgroundColor: "#fefce8" },
+                ]}
                 activeOpacity={0.8}
                 onPress={() => navigation.navigate("ExpenseClaimDetail", { claimId: c._id })}
               >
+                {isAccountsConfirmed ? (
+                  <View
+                    style={{
+                      backgroundColor: "#fef08a",
+                      borderColor: "#facc15",
+                      borderWidth: 1,
+                      borderRadius: 8,
+                      paddingHorizontal: 8,
+                      paddingVertical: 4,
+                      marginBottom: 8,
+                    }}
+                  >
+                    <Text style={{ fontSize: 10.5, fontWeight: "800", color: "#854d0e" }}>
+                      Confirmed for payment · You cannot edit this claim
+                    </Text>
+                  </View>
+                ) : null}
                 {!isOwner ? (
                   <View style={styles.coClaimantBadge}>
                     <Users size={11} color="#4f46e5" />

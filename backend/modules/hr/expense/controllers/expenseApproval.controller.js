@@ -268,7 +268,7 @@ exports.myApprovals = async (req, res) => {
     const [claims, pendingCount, isApprover, isFinanceHead, headRec, pettyCashAdvPendingCount, pettyCashRetPendingCount, earlyPunchOutPendingCount, breakPendingCount, enhancedDeferPendingCount, enhancementApprovalPendingCount, isAdvanceProvider, hasAnyPcReq, hasAnyPcRetReq, hasAnyEpoReq, hasAnyBreakReq, hasAnyDeferReq, hasAnyEnhApproval] = await Promise.all([
       ExpenseClaim.find(filter)
         .populate(POPULATE)
-        .sort(decided ? { 'financeApproval.decidedAt': -1, 'managerApproval.decidedAt': -1, updatedAt: -1 } : { submittedAt: 1, createdAt: 1 })
+        .sort(decided ? { updatedAt: -1, submittedAt: -1, createdAt: -1 } : { submittedAt: 1, createdAt: 1 })
         .limit(decided ? 100 : 500)
         .lean(),
       ExpenseClaim.countDocuments(pendingFilter),
@@ -322,6 +322,21 @@ exports.myApprovals = async (req, res) => {
         myApprovalStage: access.isFinanceApprover(c, uid) ? 'FINANCE' : 'MANAGER',
       };
     });
+    if (decided) {
+      const toTs = (v) => {
+        if (!v) return 0;
+        const t = new Date(v).getTime();
+        return Number.isFinite(t) ? t : 0;
+      };
+      const latestClaimTs = (c) => Math.max(
+        toTs(c.financeApproval?.decidedAt),
+        toTs(c.managerApproval?.decidedAt),
+        toTs(c.managerApproval?.requestedAt),
+        toTs(c.submittedAt),
+        toTs(c.createdAt),
+      );
+      data.sort((a, b) => latestClaimTs(b) - latestClaimTs(a));
+    }
     const totalPending = pendingCount + pettyCashPendingCount + earlyPunchOutPendingCount + breakPendingCount;
     res.json({
       success: true,

@@ -322,6 +322,14 @@ async function isAccountsApprovalRequired(companyId) {
   return map.has(cid) ? map.get(cid) : true;
 }
 
+const isAccountsConfirmed = (claim) =>
+  Boolean(claim?.accountsConfirmation?.confirmed) && businessStatus(claim) === 'PENDING';
+
+const isAccountsConfirmationReverted = (claim) =>
+  !isAccountsConfirmed(claim) &&
+  businessStatus(claim) === 'PENDING' &&
+  Boolean(claim?.accountsConfirmation?.revertedAt);
+
 /** What the current user may do with this claim (enforced again in each endpoint). */
 function claimPermissions(req, claim, options = {}) {
   const uid = userId(req);
@@ -334,11 +342,10 @@ function claimPermissions(req, claim, options = {}) {
   const notSelf = !involved || superAdmin || companyAdmin;
   const awaitingApproval = isAwaitingApproval(claim);
   const accountsApproved = isAccountsApproved(claim);
+  const accountsConfirmed = isAccountsConfirmed(claim);
+  const accountsConfirmationReverted = isAccountsConfirmationReverted(claim);
   const accountsApprovalRequired = options.accountsApprovalRequired !== false;
   const firstApprovalDone = bs === 'PENDING' && isFirstApprovalApproved(claim);
-  // When Accounts 1st approval is OFF, pending claims already at Accounts (not awaiting RM/Dept. VP approval) cannot be edited or deleted by the employee.
-  // Claims still awaiting RM / Dept. VP approval (APPROVAL_PENDING, before 1st approval) remain editable and deletable.
-  const lockedAtAccountsDirectPay = !accountsApprovalRequired && bs === 'PENDING' && !awaitingApproval;
   const reachedAccounts = hasReachedAccounts(claim);
   // Accounts only acts once the claim has cleared the approval stage (Reporting Manager & CFO), OR admin override.
   const accountsStage = bs === 'PENDING' && ((reachedAccounts && !awaitingApproval) || superAdmin || companyAdmin);
@@ -347,24 +354,34 @@ function claimPermissions(req, claim, options = {}) {
   // co-approver who already approved their slot can NEVER approve a 2nd time to override other VPs.
   const approverCanDecide = awaitingApproval && companyOk && !involved && !alreadyDecidedMySlot && (isCurrentStageApprover(claim, uid) || superAdmin || companyAdmin);
   const hiddenForUser = !!claim.deletedByUser;
+  // Employees can edit submitted/draft/rejected claims until RM / Dept. VP / Accounts approves OR Accounts Admin confirms for payment.
+  // If Accounts Admin explicitly reverts payment confirmation on a confirmed claim, the employee can edit that claim again.
+  // Employees can NEVER delete any claim until the claim is REJECTED.
   const creatorCanModify = creator && !hiddenForUser && ['DRAFT', 'PENDING', 'REJECTED'].includes(bs)
-    && !isLocked(claim) && !accountsApproved && !firstApprovalDone && !lockedAtAccountsDirectPay;
+    && !isLocked(claim) && !accountsConfirmed
+    && (accountsConfirmationReverted || (!accountsApproved && !firstApprovalDone));
+  const creatorCanDelete = creator && !hiddenForUser && bs === 'REJECTED' && !isLocked(claim);
   const draftDateExpired = bs === 'DRAFT' && Boolean(options.draftDateExpired);
   const draftDateExpiredMessage = draftDateExpired ? String(options.draftDateExpiredMessage || '') : '';
   return {
     businessStatus: bs,
     awaitingApproval,
     isAccountsApproved: accountsApproved,
+    isAccountsConfirmed: accountsConfirmed,
+    isAccountsConfirmationReverted: accountsConfirmationReverted,
     accountsApprovalRequired,
     isFirstApprovalApproved: firstApprovalDone,
     draftDateExpired,
     ...(draftDateExpiredMessage ? { draftDateExpiredMessage } : {}),
     // MANAGER = 1st approval (Reporting Manager), FINANCE = 2nd approval (CFO / Finance Head)
     approvalStage: awaitingApproval ? (isFinanceStage(claim) ? 'FINANCE' : 'MANAGER') : null,
-    // Employees edit and delete while Draft, Rejected, or Pending before approval (and while awaiting RM/Dept. VP when Accounts 1st approval is OFF).
+    // Employees can only edit before approval / Accounts confirmation; delete is allowed ONLY once REJECTED.
     canEdit: creatorCanModify,
     canSubmit: creatorCanModify && !draftDateExpired,
-    canDelete: creatorCanModify || (bs === 'REJECTED' && companyAdmin && companyOk),
+    canDelete: creatorCanDelete || (bs === 'REJECTED' && companyAdmin && companyOk),
+    // Accounts Admin payment confirmation lock & revert (revert strictly works ONLY on confirmed pending claims):
+    canAccountsConfirm: isAccounts(req.user) && companyOk && accountsStage && !accountsConfirmed && notSelf,
+    canAccountsUnconfirm: isAccounts(req.user) && companyOk && accountsStage && accountsConfirmed && notSelf,
     // 2-step Accounts Admin workflow (or direct Mark Paid when Super Admin disables Accounts Approval):
     // Step 1: Accounts Admin approves or rejects the claim (SUBMITTED -> ACCOUNTS_APPROVED | REJECTED).
     // Step 2: After Accounts approval (ACCOUNTS_APPROVED) — or directly from SUBMITTED when accountsApprovalRequired is OFF —
@@ -710,6 +727,8 @@ module.exports = {
   isCurrentStageApprover,
   isAwaitingApproval,
   isAccountsApproved,
+  isAccountsConfirmed,
+  isAccountsConfirmationReverted,
   isFirstApprovalApproved,
   hasReachedAccounts,
   canViewClaim,

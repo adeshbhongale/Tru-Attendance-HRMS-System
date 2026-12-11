@@ -108,6 +108,27 @@ const CompanySettingSchema = new mongoose.Schema({
     rejectedLeaveAbsentMultiplier: {
       type: Number,
       default: 2.5
+    },
+    policyHistory: {
+      type: [{
+        effectiveFromYear: { type: Number, required: true },
+        effectiveFromMonth: { type: Number, required: true, min: 1, max: 12 },
+        lateStartTime: { type: String, default: '09:30' },
+        halfDayTime: { type: String, default: '10:30' },
+        lateFlatAmount: { type: Number, default: 300 },
+        allowedLateMarks: { type: Number, default: 2 },
+        approvedLeaveMultiplier: { type: Number, default: 1 },
+        uninformedAbsentMultiplier: { type: Number, default: 2 },
+        rejectedLeaveAbsentMultiplier: { type: Number, default: 2.5 },
+        enableSundayWorkPay: { type: Boolean, default: true },
+        enableBreakDeduction: { type: Boolean, default: true },
+        enableSameDayLeavePenalty: { type: Boolean, default: true },
+        enableHolidayPolicyFilter: { type: Boolean, default: true },
+        useLiveLeaveTypePaidFlag: { type: Boolean, default: true },
+        updatedAt: { type: Date, default: Date.now },
+        updatedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+      }],
+      default: [],
     }
   },
   updatedAt: {

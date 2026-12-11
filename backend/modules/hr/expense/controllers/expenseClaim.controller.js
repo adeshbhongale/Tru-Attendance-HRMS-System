@@ -6,7 +6,7 @@ const ExpenseEntitlement = require('../models/ExpenseEntitlement');
 const TravelMode = require('../models/TravelMode');
 const { ensureExpenseMasters } = require('../services/seedExpenseMasters');
 const { getActivePolicy, getExpenseTypes, resolveCityClass, getEntitlements, findEntitlement, getEmployeeLevelNumber, getEmployeeGradeCode } = require('../services/policyEngine');
-const { round2 } = require('../services/calculationEngine');
+const { round2, roundRupee } = require('../services/calculationEngine');
 const rules = require('../services/claimRules');
 const food = require('../services/foodEntitlementService');
 const travelPolicy = require('../services/travelPolicyService');
@@ -231,7 +231,7 @@ async function evaluateClaim(req, input, { submit, companyId, excludeClaimId, ex
       const prefix = input.entries.length > 1 ? `entries[${idx}].` : '';
       travelErrors.push(...travelPolicy.resolveTravelEntry(e, { modes: travelModes, policy, prefix }));
     });
-    input.requestedAmount = round2(input.entries.reduce((s, e) => s + (Number(e.requestedAmount) || 0), 0)) || input.requestedAmount;
+    input.requestedAmount = roundRupee(input.entries.reduce((s, e) => s + (Number(e.requestedAmount) || 0), 0)) || input.requestedAmount;
   }
 
   const resolvedIds = (input.employeeIds || []).map((id) => (id === 'self' || id === 'me' ? actor : id));
@@ -388,7 +388,7 @@ async function evaluateClaim(req, input, { submit, companyId, excludeClaimId, ex
   const isLodgingRange = input.claimMode === 'LODGING' && input.fromDate && input.toDate && input.toDate >= input.fromDate;
   const lodgingNights = isLodgingRange ? rules.nightsBetween(input.fromDate, input.toDate) : null;
   const foodDays = isLodgingRange ? rules.daysBetween(input.fromDate, input.toDate) : null;
-  const foodRequested = round2((input.foodEntries || []).reduce((s, f) => s + (Number(f.requestedAmount) || 0), 0));
+  const foodRequested = roundRupee((input.foodEntries || []).reduce((s, f) => s + (Number(f.requestedAmount) || 0), 0));
   const travelModeLabel = [...new Set(travelEntries.filter((e) => e.travel).map((e) => (e.travel.subtypeName ? `${e.travel.modeName} - ${e.travel.subtypeName}` : e.travel.modeName)))].join(', ');
   const base = {
     claimMode: input.claimMode,
@@ -505,7 +505,7 @@ async function evaluateClaim(req, input, { submit, companyId, excludeClaimId, ex
           claimedBy: actor,
           items: [],
         })),
-        grandRequested: round2((input.requestedAmount > 0 ? input.requestedAmount : 0) + (hasFood ? foodRequested : 0)),
+        grandRequested: roundRupee((input.requestedAmount > 0 ? input.requestedAmount : 0) + (hasFood ? foodRequested : 0)),
         grandAllowed: 0,
         grandExcess: 0,
         payableAmount: 0,
@@ -645,6 +645,30 @@ async function evaluateClaim(req, input, { submit, companyId, excludeClaimId, ex
     actorIsSuperAdmin: access.isSuperAdmin(req.user),
   });
 
+  const grandRequested = roundRupee(amounts.grandRequested);
+  const grandAllowed = roundRupee(amounts.grandAllowed);
+  const grandExcess = Math.max(0, grandRequested - grandAllowed);
+  const grandPolicyLimit = roundRupee(amounts.grandPolicyLimit);
+  const perDayLimit = roundRupee(amounts.perDayLimit);
+  const foodSummary = amounts.foodSummary
+    ? {
+      ...amounts.foodSummary,
+      requested: roundRupee(amounts.foodSummary.requested),
+      allowed: roundRupee(amounts.foodSummary.allowed),
+      excess: Math.max(0, roundRupee(amounts.foodSummary.requested) - roundRupee(amounts.foodSummary.allowed)),
+      policyLimit: roundRupee(amounts.foodSummary.policyLimit),
+    }
+    : amounts.foodSummary;
+  const lodgingSummary = amounts.lodgingSummary
+    ? {
+      ...amounts.lodgingSummary,
+      requested: roundRupee(amounts.lodgingSummary.requested),
+      allowed: roundRupee(amounts.lodgingSummary.allowed),
+      excess: Math.max(0, roundRupee(amounts.lodgingSummary.requested) - roundRupee(amounts.lodgingSummary.allowed)),
+      policyLimit: roundRupee(amounts.lodgingSummary.policyLimit),
+    }
+    : amounts.lodgingSummary;
+
   return {
     errors: submit ? [...businessRules.errors, ...relativeStayErrors] : [],
     // Drafts are saved even when a rule would block submission; tell the user up-front.
@@ -661,15 +685,15 @@ async function evaluateClaim(req, input, { submit, companyId, excludeClaimId, ex
       lodgingNights: amounts.lodgingNights ?? base.lodgingNights,
       foodDays: amounts.foodDays ?? base.foodDays,
       foodEntries: amounts.foodEntries || base.foodEntries,
-      foodSummary: amounts.foodSummary,
-      lodgingSummary: amounts.lodgingSummary,
+      foodSummary,
+      lodgingSummary,
       policySnapshot: { ...base.policySnapshot, travelEntitlementsConfigured: travelEntitlements.length > 0 },
-      grandRequested: amounts.grandRequested,
-      grandAllowed: amounts.grandAllowed,
-      grandExcess: amounts.grandExcess,
-      grandPolicyLimit: amounts.grandPolicyLimit,
-      perDayLimit: amounts.perDayLimit,
-      payableAmount: amounts.grandAllowed,
+      grandRequested,
+      grandAllowed,
+      grandExcess,
+      grandPolicyLimit,
+      perDayLimit,
+      payableAmount: grandAllowed,
       plainExplanation: amounts.plainExplanation || null,
       claimEligibleUntil: businessRules.claimEligibleUntil,
       outstation: businessRules.outstation,
@@ -2083,10 +2107,10 @@ exports.updateClaim = async (req, res) => {
     if (!access.claimPermissions(req, claim, { accountsApprovalRequired }).canEdit) {
       const msg = access.isLocked(claim)
         ? 'This claim is already Paid or locked and can no longer be edited.'
-        : access.isFirstApprovalApproved(claim)
-          ? 'This claim has already been approved by the 1st approver and can no longer be edited.'
-          : (!accountsApprovalRequired && access.businessStatus(claim) === 'PENDING' && !access.isAwaitingApproval(claim))
-            ? 'Pending claims at Accounts cannot be edited while Accounts 1st approval is turned OFF.'
+        : access.isAccountsConfirmed(claim)
+          ? 'Your claim is confirmed for payment, so you cannot edit the claim.'
+          : access.isFirstApprovalApproved(claim)
+            ? 'This claim has already been approved and can no longer be edited.'
             : 'This claim can no longer be edited.';
       return fail(res, access.isLocked(claim) ? 423 : 409, msg);
     }
@@ -2142,6 +2166,10 @@ exports.updateClaim = async (req, res) => {
       let submission = null;
       if (submit) {
         submission = await finalizeSubmission(req, claim, result);
+        if (claim.accountsConfirmation?.revertedAt) {
+          claim.accountsConfirmation.confirmed = false;
+          claim.accountsConfirmation.revertedAt = null;
+        }
         if (wasRejected) {
           claim.rejection = { reason: '', rejectedAt: null, rejectedBy: null, rejectedByName: '' };
           claim.accountsRemarks = '';
@@ -2175,8 +2203,8 @@ exports.updateClaim = async (req, res) => {
           timestamp: new Date(),
         });
       }
-      // Only save if nobody marked it Paid / Rejected meanwhile.
-      claim.$where = { status: loadedStatus };
+      // Only save if nobody marked it Paid / Rejected / Confirmed meanwhile.
+      claim.$where = { status: loadedStatus, 'accountsConfirmation.confirmed': { $ne: true } };
       try {
         await saveWithWallet(req, claim);
       } catch (err) {
@@ -2368,20 +2396,20 @@ exports.deleteClaim = async (req, res) => {
     if (!claim) return fail(res, 404, 'Claim not found.');
     const accountsApprovalRequired = await access.isAccountsApprovalRequired(claim.companyId);
     if (!access.claimPermissions(req, claim, { accountsApprovalRequired }).canDelete) {
+      const isOwner = access.isCreator(claim, access.userId(req));
+      if (!isOwner) {
+        return fail(res, 403, 'Not authorized to delete this claim.');
+      }
       if (access.isLocked(claim)) {
         return fail(res, 423, 'This claim is already Paid or locked and can no longer be deleted.');
       }
-      if (access.isAccountsApproved(claim) || access.isFirstApprovalApproved(claim)) {
-        return fail(res, 409, 'This claim has already been approved and can no longer be deleted.');
+      if (access.isAccountsConfirmed(claim)) {
+        return fail(res, 409, 'Your claim is confirmed for payment, so you cannot edit or delete the claim until it is rejected.');
       }
-      if (!accountsApprovalRequired && access.businessStatus(claim) === 'PENDING' && !access.isAwaitingApproval(claim)) {
-        return fail(res, 409, 'Pending claims at Accounts cannot be deleted while Accounts 1st approval is turned OFF.');
+      if (access.businessStatus(claim) !== 'REJECTED') {
+        return fail(res, 409, 'You cannot delete a claim until it is rejected.');
       }
-      const isOwner = access.isCreator(claim, access.userId(req));
-      return fail(res, !isOwner ? 403 : 400,
-        !isOwner
-          ? 'Not authorized to delete this claim.'
-          : 'This claim can no longer be deleted.');
+      return fail(res, 400, 'This claim can no longer be deleted.');
     }
     const info = { _id: claim._id, claimNumber: claim.claimNumber, companyId: claim.companyId };
     const before = access.snapshot(claim);

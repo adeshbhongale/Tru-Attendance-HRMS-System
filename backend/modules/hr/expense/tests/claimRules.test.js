@@ -1988,9 +1988,13 @@ test('PR4 rejected claims cannot be paid; only company admin can reopen; paid cl
   assert.equal(report.denyReason({ user: { role: 'company_admin' } }, admin, 'pay')[0], 409);
 });
 
-test('PR4b creator can edit and resubmit a rejected claim; paid claim cannot be edited by creator', () => {
-  const claim = { companyId: 'c1', submittedBy: EMP1, status: 'REJECTED', employeeClaims: [{ employee: { employeeId: EMP1 } }] };
+test('PR4b creator can edit and resubmit a rejected claim; creator can delete draft at any time; paid claim cannot be edited by creator', () => {
+  const draftClaim = { companyId: 'c1', submittedBy: EMP1, status: 'DRAFT', employeeClaims: [{ employee: { employeeId: EMP1 } }] };
   const creatorReq = { tenant: { companyId: 'c1' }, user: { _id: EMP1, role: 'employee' }, headers: {}, query: {} };
+  assert.equal(access.claimPermissions(creatorReq, draftClaim).canDelete, true);
+  assert.equal(access.claimPermissions(creatorReq, draftClaim, { draftDateExpired: true }).canDelete, true);
+
+  const claim = { companyId: 'c1', submittedBy: EMP1, status: 'REJECTED', employeeClaims: [{ employee: { employeeId: EMP1 } }] };
   const creatorPerms = access.claimPermissions(creatorReq, claim);
   assert.equal(creatorPerms.canEdit, true);
   assert.equal(creatorPerms.canSubmit, true);

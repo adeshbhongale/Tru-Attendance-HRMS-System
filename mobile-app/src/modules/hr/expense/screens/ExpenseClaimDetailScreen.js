@@ -268,7 +268,10 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
     if (downloadingPdf || !claim?._id) return;
     setActiveDownloadBtn(btnKey);
     try {
-      const filename = `Claim_${claim.claimNumber || claim.claimId || claim._id}.pdf`;
+      const safeRef = String(claim.claimNumber || claim.claimId || claim._id)
+        .replace(/[^\w.\-]+/g, "_")
+        .replace(/^_+|_+$/g, "") || String(claim._id);
+      const filename = `Claim_${safeRef}.pdf`;
 
       if (Platform.OS === "web" && typeof window !== "undefined" && window.document) {
         const doc = window.document;
@@ -285,31 +288,93 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
         Alert.alert("Success", "Claim PDF downloaded successfully.");
       } else {
         const { getSecureToken } = require("../../../../utils/secureStorage");
-        const FileSystem = require("expo-file-system/legacy");
         const token = await getSecureToken();
-        const baseUrl = api.defaults.baseURL || "";
-        const pdfUrl = `${baseUrl}/expense/claims/${encodeURIComponent(claim._id)}/pdf`;
-        const targetUri = `${FileSystem.cacheDirectory || ""}${filename}`;
-        const downloadRes = await FileSystem.downloadAsync(pdfUrl, targetUri, {
-          headers: token ? { Authorization: `Bearer ${token}` } : {},
-        });
-        if (downloadRes?.status && downloadRes.status !== 200) {
-          throw new Error("Unable to download claim PDF from server.");
+        const baseUrl = String(api.defaults.baseURL || "").replace(/\/+$/, "");
+        if (!baseUrl) {
+          throw new Error("Server URL is not configured.");
         }
-        if (Platform.OS === "android" && typeof FileSystem.getContentUriAsync === "function") {
+        const pdfUrl = `${baseUrl}/expense/claims/${encodeURIComponent(claim._id)}/pdf`;
+        const reqHeaders = {
+          Accept: "application/pdf",
+          "X-Client-Platform": "mobile",
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        };
+
+        let localUri = "";
+        let lastErr = null;
+        let serverHttpErr = null;
+
+        // 1. Primary (expo-file-system/legacy: 60s timeout + exact HTTP status & server error reading)
+        try {
+          const LegacyFS = require("expo-file-system/legacy");
+          const dir = LegacyFS?.cacheDirectory || LegacyFS?.documentDirectory || "";
+          if (dir && typeof LegacyFS.downloadAsync === "function") {
+            const targetUri = `${dir}${Date.now()}_${filename}`;
+            const downloadRes = await LegacyFS.downloadAsync(pdfUrl, targetUri, {
+              headers: reqHeaders,
+            });
+            if (downloadRes?.status && downloadRes.status !== 200) {
+              let serverMsg = `Unable to download claim PDF (HTTP ${downloadRes.status}).`;
+              try {
+                const errText = await LegacyFS.readAsStringAsync(downloadRes.uri);
+                const parsed = JSON.parse(errText);
+                if (parsed?.message) serverMsg = parsed.message;
+              } catch (_) {}
+              try {
+                await LegacyFS.deleteAsync(downloadRes.uri, { idempotent: true });
+              } catch (_) {}
+              serverHttpErr = new Error(serverMsg);
+            } else if (downloadRes?.uri) {
+              localUri = downloadRes.uri;
+            }
+          }
+        } catch (legacyErr) {
+          lastErr = legacyErr;
+        }
+
+        if (serverHttpErr) {
+          throw serverHttpErr;
+        }
+
+        // 2. Fallback (Expo SDK 57 modern FileSystem API when legacy native module is unavailable)
+        if (!localUri) {
           try {
-            const contentUri = await FileSystem.getContentUriAsync(downloadRes.uri);
-            await Linking.openURL(contentUri);
-            return;
-          } catch (_) {
-            // Fallback to Share sheet if no PDF viewer is installed
+            const ModernFS = require("expo-file-system");
+            const cacheDir = ModernFS?.Paths?.cache || ModernFS?.Paths?.document;
+            if (ModernFS?.File && typeof ModernFS.File.downloadFileAsync === "function" && cacheDir) {
+              const destFile = new ModernFS.File(cacheDir, `${Date.now()}_${filename}`);
+              const downloaded = await ModernFS.File.downloadFileAsync(pdfUrl, destFile, {
+                headers: reqHeaders,
+                idempotent: true,
+              });
+              if (downloaded?.uri) {
+                localUri = String(downloaded.uri).replace(/^file:\/(?!\/)/i, "file:///");
+              }
+            }
+          } catch (modernErr) {
+            lastErr = modernErr;
           }
         }
-        await Share.share({
-          url: downloadRes.uri,
-          title: filename,
-          message: filename,
-        });
+
+        if (!localUri) {
+          throw lastErr || new Error("Unable to download claim PDF from server.");
+        }
+
+        if (Platform.OS === "android") {
+          // Open immediately in the built-in PDF viewer (zoom, multi-page, Save to Downloads, Open in PDF App)
+          openPdfInModal({ url: localUri, name: filename }, filename);
+          return;
+        }
+
+        // iOS: Native share sheet supports Save to Files / AirDrop / Mail directly
+        try {
+          await Share.share({
+            url: localUri,
+            title: filename,
+          });
+        } catch (_) {
+          openPdfInModal({ url: localUri, name: filename }, filename);
+        }
       }
     } catch (err) {
       console.warn("PDF Download error:", err);
@@ -553,14 +618,15 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
     claim.accountsConfirmation?.revertedAt || claim.permissions?.isAccountsConfirmationReverted
   );
   const isRejectedStatus = ["REJECTED", "ACCOUNTS_REJECTED", "HR_REJECTED"].includes(statusUpper);
+  const isDraftStatus = ["DRAFT", "RETURNED"].includes(statusUpper);
 
   // User can edit the claim until RM / Dept. VP / Accounts approves OR Accounts confirms for payment;
   // If Accounts Admin explicitly reverts confirmation on a confirmed claim, user can edit it again.
-  // User can NEVER delete any claim until the claim is REJECTED.
+  // User can delete DRAFT claims at any time, and REJECTED claims.
   const isEditable = isOwner && !isDisbursedOrPaid && !isAccountsConfirmed && (
     isConfirmationReverted || (!isApprovedOrPaid && !isFirstApprovalDone)
   ) && (claim.permissions?.canEdit !== false);
-  const isDeletable = isOwner && isRejectedStatus && !isApprovedOrPaid && (claim.permissions?.canDelete !== false);
+  const isDeletable = isOwner && (isDraftStatus || isRejectedStatus) && !isApprovedOrPaid && (claim.permissions?.canDelete !== false);
 
   // Financial figures
   const reqAmt = claim.requestedAmount !== undefined ? claim.requestedAmount : (claim.grandRequested || claim.amount || 0);

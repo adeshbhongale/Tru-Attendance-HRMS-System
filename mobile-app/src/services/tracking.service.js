@@ -295,16 +295,63 @@ export const getLastGpsPoint = () => {
  * @returns {Promise<boolean>}
  */
 export const forceCollectPoint = async () => {
-  console.log('[LocationService] forceCollectPoint called');
   try {
-    const freshLoc = await Location.getCurrentPositionAsync({
-      accuracy: Location.Accuracy.High,
-      timeout: 4000,
-    });
+    const servicesEnabled = await Location.hasServicesEnabledAsync().catch(() => false);
+    if (!servicesEnabled) {
+      return false;
+    }
+
+    const fgPerm = await Location.getForegroundPermissionsAsync().catch(() => ({ status: 'denied' }));
+    if (fgPerm?.status !== 'granted') {
+      return false;
+    }
+
+    const withTimeout = (promise, ms) => {
+      let timerId;
+      const guarded = Promise.resolve(promise);
+      guarded.catch(() => {});
+      return Promise.race([
+        guarded,
+        new Promise((_, reject) => {
+          timerId = setTimeout(() => reject(new Error('GPS fix timeout')), ms);
+        }),
+      ]).finally(() => {
+        if (timerId) clearTimeout(timerId);
+      });
+    };
+
+    let freshLoc = null;
+
+    // 1. Fast fused fix (works indoors & outdoors without failing like High accuracy)
+    try {
+      freshLoc = await withTimeout(
+        Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced }),
+        5000
+      );
+    } catch (_) {
+      // 2. Fallback to Low accuracy network/fused fix
+      try {
+        freshLoc = await withTimeout(
+          Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Low }),
+          4000
+        );
+      } catch (_) {
+        // 3. Final fallback to recent cached OS position (<= 2 min old)
+        freshLoc = await Location.getLastKnownPositionAsync({
+          maxAge: 120000,
+          requiredAccuracy: 200,
+        }).catch(() => null);
+      }
+    }
+
+    if (!freshLoc?.coords || typeof freshLoc.coords.latitude !== 'number') {
+      return false;
+    }
+
     await collectPoint(freshLoc);
     return true;
   } catch (e) {
-    console.warn('[LocationService] forceCollectPoint failed:', e.message);
+    console.log('[LocationService] forceCollectPoint skipped:', e?.message || 'Location unavailable');
     return false;
   }
 };

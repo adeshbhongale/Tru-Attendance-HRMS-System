@@ -235,6 +235,10 @@ exports.myApprovals = async (req, res) => {
       ...(companyId && companyId !== 'ALL' ? { companyId } : {}),
       'earlyPunchOutRequest.approver': uid,
     };
+    const holidayWorkBase = {
+      ...(companyId && companyId !== 'ALL' ? { companyId } : {}),
+      'holidayWorkPayRequest.approver': uid,
+    };
     const deferBase = {
       ...(companyId && companyId !== 'ALL' ? { companyId } : {}),
       reportingManagerId: uid,
@@ -265,7 +269,7 @@ exports.myApprovals = async (req, res) => {
       ...(companyId && companyId !== 'ALL' ? { companyId } : {}),
       breaks: { $elemMatch: { approver: uid, status: { $in: ['PENDING', 'APPROVED', 'REJECTED', 'COMPLETED'] } } },
     };
-    const [claims, pendingCount, isApprover, isFinanceHead, headRec, pettyCashAdvPendingCount, pettyCashRetPendingCount, earlyPunchOutPendingCount, breakPendingCount, enhancedDeferPendingCount, enhancementApprovalPendingCount, isAdvanceProvider, hasAnyPcReq, hasAnyPcRetReq, hasAnyEpoReq, hasAnyBreakReq, hasAnyDeferReq, hasAnyEnhApproval] = await Promise.all([
+    const [claims, pendingCount, isApprover, isFinanceHead, headRec, pettyCashAdvPendingCount, pettyCashRetPendingCount, earlyPunchOutPendingCount, holidayWorkPayPendingCount, breakPendingCount, enhancedDeferPendingCount, enhancementApprovalPendingCount, isAdvanceProvider, hasAnyPcReq, hasAnyPcRetReq, hasAnyEpoReq, hasAnyHolidayWorkReq, hasAnyBreakReq, hasAnyDeferReq, hasAnyEnhApproval] = await Promise.all([
       ExpenseClaim.find(filter)
         .populate(POPULATE)
         .sort(decided ? { updatedAt: -1, submittedAt: -1, createdAt: -1 } : { submittedAt: 1, createdAt: 1 })
@@ -278,6 +282,7 @@ exports.myApprovals = async (req, res) => {
       PettyCashRequest.countDocuments({ ...pcBase, status: 'PENDING' }),
       PettyCashReturnRequest.countDocuments({ ...pcRetBase, status: 'PENDING' }),
       Attendance.countDocuments({ ...epoBase, 'earlyPunchOutRequest.status': 'PENDING' }),
+      Attendance.countDocuments({ ...holidayWorkBase, 'holidayWorkPayRequest.status': 'PENDING' }),
       Attendance.countDocuments(breakBase),
       EnhancedPettyCashDeferRequest.countDocuments({ ...deferBase, status: 'PENDING' }),
       PettyCashRequest.countDocuments(enhApprovalBase),
@@ -285,6 +290,7 @@ exports.myApprovals = async (req, res) => {
       PettyCashRequest.exists(pcBase),
       PettyCashReturnRequest.exists(pcRetBase),
       Attendance.exists({ ...epoBase, 'earlyPunchOutRequest.status': { $in: ['PENDING', 'APPROVED', 'REJECTED'] } }),
+      Attendance.exists({ ...holidayWorkBase, 'holidayWorkPayRequest.status': { $in: ['PENDING', 'APPROVED', 'REJECTED'] } }),
       Attendance.exists(breakAnyBase),
       EnhancedPettyCashDeferRequest.exists(deferBase),
       PettyCashRequest.exists(enhApprovalAny),
@@ -337,7 +343,7 @@ exports.myApprovals = async (req, res) => {
       );
       data.sort((a, b) => latestClaimTs(b) - latestClaimTs(a));
     }
-    const totalPending = pendingCount + pettyCashPendingCount + earlyPunchOutPendingCount + breakPendingCount;
+    const totalPending = pendingCount + pettyCashPendingCount + earlyPunchOutPendingCount + holidayWorkPayPendingCount + breakPendingCount;
     res.json({
       success: true,
       data,
@@ -349,8 +355,9 @@ exports.myApprovals = async (req, res) => {
       enhancedDeferPendingCount,
       enhancementApprovalPendingCount,
       earlyPunchOutPendingCount,
+      holidayWorkPayPendingCount,
       breakPendingCount,
-      isApprover: Boolean(isApprover || isFinanceHead || isAdvanceProvider || hasAnyPcReq || hasAnyPcRetReq || hasAnyEpoReq || hasAnyBreakReq || hasAnyDeferReq || hasAnyEnhApproval || totalPending > 0),
+      isApprover: Boolean(isApprover || isFinanceHead || isAdvanceProvider || hasAnyPcReq || hasAnyPcRetReq || hasAnyEpoReq || hasAnyHolidayWorkReq || hasAnyBreakReq || hasAnyDeferReq || hasAnyEnhApproval || totalPending > 0),
     });
   } catch (err) {
     res.status(err.status || 500).json({ success: false, message: err.message });

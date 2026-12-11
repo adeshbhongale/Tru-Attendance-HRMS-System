@@ -133,6 +133,7 @@ const AttendanceScreen = ({ navigation }) => {
   const [locationLoading, setLocationLoading] = useState(true);
   const [punchLoading, setPunchLoading] = useState(false);
   const [punchLoadingMessage, setPunchLoadingMessage] = useState('');
+  const [punchInSubmitting, setPunchInSubmitting] = useState(false);
 
   const [todayAttendance, setTodayAttendance] = useState(null);
   const [office, setOffice] = useState(null);
@@ -144,6 +145,7 @@ const AttendanceScreen = ({ navigation }) => {
 
   const [toast, setToast] = useState({ show: false, message: '', type: 'success' });
   const [backendShiftStatus, setBackendShiftStatus] = useState(null);
+  const [isSundayOrHoliday, setIsSundayOrHoliday] = useState(false);
   const [hasBackgroundPermission, setHasBackgroundPermission] = useState(Platform.OS !== 'android');
   const [earlyPunchOutModal, setEarlyPunchOutModal] = useState(false);
   const [earlyPunchOutReason, setEarlyPunchOutReason] = useState('');
@@ -196,6 +198,7 @@ const AttendanceScreen = ({ navigation }) => {
         setPriorMonthBreakMins(res.data.monthlyBreakSummary.priorDaysMins);
       }
       setBackendShiftStatus(res.data?.shiftStatus || null);
+      setIsSundayOrHoliday(Boolean(res.data?.isSundayOrHoliday));
       if (userData?._id) {
         try {
           socket.emit('join', userData._id);
@@ -222,6 +225,32 @@ const AttendanceScreen = ({ navigation }) => {
   };
 
   const calculateDistance = haversineDistance;
+
+  const evaluateWorkplaces = (lat, lng, officeData) => {
+    const list = Array.isArray(officeData?.workingPlaces) && officeData.workingPlaces.length > 0
+      ? officeData.workingPlaces
+      : (officeData ? [officeData] : []);
+    let best = null;
+    for (const wp of list) {
+      if (!wp || wp.geofenceEnabled === false) continue;
+      const wpLat = Number(wp.latitude);
+      const wpLng = Number(wp.longitude);
+      if (!Number.isFinite(wpLat) || !Number.isFinite(wpLng)) continue;
+      const dist = calculateDistance(lat, lng, wpLat, wpLng);
+      const radius = Number(wp.radius) > 0 ? Number(wp.radius) : 200;
+      if (dist <= radius) {
+        return { inside: true, distance: dist, radius, workplace: wp };
+      }
+      if (!best || (dist - radius) < (best.distance - best.radius)) {
+        best = { inside: false, distance: dist, radius, workplace: wp };
+      }
+    }
+    return best;
+  };
+
+  const workplaceEval = location && office
+    ? evaluateWorkplaces(location.latitude, location.longitude, office)
+    : null;
 
   const extractLocationFix = (locObj) => {
     if (!locObj?.coords || typeof locObj.coords.latitude !== 'number') return null;
@@ -796,21 +825,20 @@ const AttendanceScreen = ({ navigation }) => {
     // Background location permission verified at top of handlePunchIn
 
     setPunchLoading(true);
+    setPunchInSubmitting(true);
     setPunchLoadingMessage('Verifying & Punching in...');
     setToast({ show: true, message: 'Verifying & Punching in...', type: 'info' });
 
-    const capturedSelfiePayload = await getSelfiePayload(selfie);
-    if (!capturedSelfiePayload) {
-      setPunchLoading(false);
-      setPunchLoadingMessage('');
-      clearSelfieState();
-      setToast({ show: true, message: 'Could not read verified photo. Please reopen camera.', type: 'error' });
-      setTimeout(() => setToast(prev => ({ ...prev, show: false })), 2500);
-      return;
-    }
-    const capturedSelfieUri = getSelfieUriForPreview(selfie);
-
     try {
+      const capturedSelfiePayload = await getSelfiePayload(selfie);
+      if (!capturedSelfiePayload) {
+        clearSelfieState();
+        setToast({ show: true, message: 'Could not read verified photo. Please reopen camera.', type: 'error' });
+        setTimeout(() => setToast(prev => ({ ...prev, show: false })), 2500);
+        return;
+      }
+      const capturedSelfieUri = getSelfieUriForPreview(selfie);
+
       // 1. Record punch-in session (Sends selfie directly; backend uploads to Cloudinary asynchronously in background)
       const res = await api.post('/attendance/punch-in', {
         latitude: punchLocation.latitude,
@@ -836,6 +864,7 @@ const AttendanceScreen = ({ navigation }) => {
       setTimeout(() => setToast(prev => ({ ...prev, show: false })), 2000);
     } finally {
       setPunchLoading(false);
+      setPunchInSubmitting(false);
       setPunchLoadingMessage('');
     }
   };
@@ -863,6 +892,10 @@ const AttendanceScreen = ({ navigation }) => {
     const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
     const refDate = todayAttendance?.date ? new Date(todayAttendance.date) : new Date();
     const refIST = new Date(refDate.getTime() + IST_OFFSET_MS);
+    // On Sundays & Holidays, never prompt for an early leaving request
+    if (isSundayOrHoliday || refIST.getUTCDay() === 0) {
+      return { isEarly: false, endLabel: '' };
+    }
     const y = refIST.getUTCFullYear();
     const m = refIST.getUTCMonth();
     const d = refIST.getUTCDate();
@@ -934,11 +967,15 @@ const AttendanceScreen = ({ navigation }) => {
       }
 
       const sentForApproval = updated?.earlyPunchOutRequest?.status === 'PENDING';
+      const sentHolidayPayForVp = updated?.holidayWorkPayRequest?.status === 'PENDING';
+      const holidayPayLabel = updated?.holidayWorkPayRequest?.requestedPayType === 'HALF_DAY' ? 'Half-Day Pay' : 'Full-Day Pay';
       setToast({
         show: true,
-        message: sentForApproval
-          ? 'Punched Out! Early punch-out request sent to Reporting Manager.'
-          : 'Punched Out successfully!',
+        message: sentHolidayPayForVp
+          ? `Punched Out! ${holidayPayLabel} request sent to Dept. VP for payroll approval.`
+          : sentForApproval
+            ? 'Punched Out! Early punch-out request sent to Reporting Manager.'
+            : 'Punched Out successfully!',
         type: 'success',
       });
       setTimeout(() => {
@@ -1034,16 +1071,14 @@ const AttendanceScreen = ({ navigation }) => {
         address: prev?.address && prev.address !== 'Detecting address...' ? prev.address : liveAddress,
       }));
 
-      // Enforce workplace geo-fence radius strictly on client as well as server
-      if (office && typeof office.latitude === 'number' && typeof office.longitude === 'number') {
-        const liveDist = calculateDistance(freshFix.latitude, freshFix.longitude, office.latitude, office.longitude);
-        const allowedRadius = Number(office.radius) > 0 ? Number(office.radius) : 200;
-        setDistance(liveDist);
-        if (liveDist > allowedRadius) {
-          const outsideBy = Math.max(1, Math.round(liveDist - allowedRadius));
+      // Enforce workplace geo-fence radius strictly on client as well as server (allows any active company workplace)
+      const liveEval = office ? evaluateWorkplaces(freshFix.latitude, freshFix.longitude, office) : null;
+      if (liveEval) {
+        if (!liveEval.inside) {
+          const outsideBy = Math.max(1, Math.round(liveEval.distance - liveEval.radius));
           Alert.alert(
             'Outside Workplace Geo-Fence',
-            `You are ${outsideBy}m outside ${office.name || 'your workplace'} geo-fence area (${Math.round(liveDist)}m away; allowed radius ${allowedRadius}m).\n\nBreaks can only be ${actionLabel} inside the workplace geo-fence area.`
+            `You are ${outsideBy}m outside ${liveEval.workplace?.name || 'your workplace'} geo-fence area (${Math.round(liveEval.distance)}m away; allowed radius ${liveEval.radius}m).\n\nBreaks can only be ${actionLabel} inside the workplace geo-fence area.`
           );
           return null;
         }
@@ -1227,15 +1262,17 @@ const AttendanceScreen = ({ navigation }) => {
                 <>
                   <Text className="text-sm font-bold text-slate-800 mt-0.5">{location.address || 'Detecting address...'}</Text>
                   <View className="flex-row items-center mt-1">
-                    {office && distance <= office.radius ? (
+                    {workplaceEval?.inside ? (
                       <>
                         <CheckCircle size={12} color="#10b981" />
-                        <Text className="text-xs font-bold text-emerald-600 ml-1">In Office Range</Text>
+                        <Text className="text-xs font-bold text-emerald-600 ml-1">
+                          In Office Range{workplaceEval.workplace?.name ? ` · ${workplaceEval.workplace.name}` : ''}
+                        </Text>
                       </>
-                    ) : office ? (
+                    ) : workplaceEval ? (
                       <>
                         <X size={12} color="#f43f5e" />
-                        <Text className="text-xs font-bold text-rose-500 ml-1">Outside Office · {Math.round(distance - office.radius)}m away</Text>
+                        <Text className="text-xs font-bold text-rose-500 ml-1">Outside Office · {Math.max(1, Math.round(workplaceEval.distance - workplaceEval.radius))}m away</Text>
                       </>
                     ) : (
                       <>
@@ -1774,9 +1811,9 @@ const AttendanceScreen = ({ navigation }) => {
                       Break exceeded 1 hr — today&apos;s attendance status is marked Half Day.
                     </Text>
                   )}
-                  {office && location && distance > (Number(office.radius) > 0 ? Number(office.radius) : 200) && (
+                  {workplaceEval && !workplaceEval.inside && (
                     <Text className="text-[11px] font-bold text-rose-500 text-center mt-1.5">
-                      Outside workplace geo-fence ({Math.max(1, Math.round(distance - (Number(office.radius) > 0 ? Number(office.radius) : 200)))}m away) — breaks can only {activeBreak ? 'end' : 'start'} inside workplace
+                      Outside workplace geo-fence ({Math.max(1, Math.round(workplaceEval.distance - workplaceEval.radius))}m away) — breaks can only {activeBreak ? 'end' : 'start'} inside workplace
                     </Text>
                   )}
                   {(() => {
@@ -1982,6 +2019,23 @@ const AttendanceScreen = ({ navigation }) => {
             </View>
           </View>
         </KeyboardAvoidingView>
+      </Modal>
+
+      {/* Punch-In Full-Screen Loading Overlay (shown ONLY during punch-in submission) */}
+      <Modal visible={punchInSubmitting} transparent={true} animationType="fade" statusBarTranslucent={true} onRequestClose={() => {}}>
+        <View style={{ flex: 1, backgroundColor: 'rgba(15, 23, 42, 0.72)', justifyContent: 'center', alignItems: 'center', padding: 24 }}>
+          <View style={{ width: '100%', maxWidth: 320, backgroundColor: '#ffffff', borderRadius: 24, paddingVertical: 28, paddingHorizontal: 24, alignItems: 'center', elevation: 12 }}>
+            <View style={{ width: 64, height: 64, borderRadius: 32, backgroundColor: '#eef2ff', justifyContent: 'center', alignItems: 'center', marginBottom: 16 }}>
+              <ActivityIndicator size="large" color="#4f46e5" />
+            </View>
+            <Text style={{ fontSize: 17, fontWeight: '800', color: '#0f172a', textAlign: 'center' }}>
+              Punching In...
+            </Text>
+            <Text style={{ fontSize: 13, fontWeight: '600', color: '#475569', textAlign: 'center', marginTop: 8, lineHeight: 19 }}>
+              Please wait and do not close this screen until punch-in is complete.
+            </Text>
+          </View>
+        </View>
       </Modal>
 
       {/* Full Screen Image Preview Modal */}

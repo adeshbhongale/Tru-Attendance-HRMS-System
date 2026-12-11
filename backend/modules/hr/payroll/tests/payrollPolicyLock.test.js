@@ -222,7 +222,13 @@ before(async () => {
   app = express();
   app.use(express.json());
   app.use((req, _res, next) => {
-    req.user = { _id: hrUserId, role: 'hr_admin', companyId };
+    const roleHeader = req.headers['x-test-role'] || 'hr_admin';
+    req.user = {
+      _id: hrUserId,
+      role: roleHeader,
+      ...(roleHeader === 'superadmin' ? { scope: 'GLOBAL' } : {}),
+      companyId,
+    };
     req.tenant = { companyId };
     req.companyId = companyId;
     next();
@@ -574,5 +580,44 @@ describe('Payroll Previous-Month Policy Isolation & Verified Salary Locking', ()
     assert.equal(unverifyRes.body.data.basicPay, 28000, 'Unverifying must preserve historical basicPay (₹28,000), NOT jump to current ₹52,000');
     assert.equal(unverifyRes.body.data.employmentStatus, 'Probation', 'Unverifying must preserve historical Probation status, NOT jump to current Permanent');
     assert.ok(unverifyRes.body.data.retention > 0, 'Probation retention must remain intact after unverifying');
+  });
+
+  it('9. Previous-month payroll rules can only be changed by Super Admin or Company Admin, NOT HR Admin, and never alter current month', async () => {
+    const curBefore = await request(app).get(`/api/payroll?month=${curYM.month}&year=${curYM.year}`);
+
+    // HR Admin attempting to change previous month's rules -> 403 Forbidden
+    const hrRes = await request(app)
+      .post('/api/payroll/settings')
+      .set('x-test-role', 'hr_admin')
+      .send({ month: prevYM.month, year: prevYM.year, lateFlatAmount: 250, allowedLateMarks: 1 });
+    assert.equal(hrRes.status, 403);
+
+    // Company Admin changing previous month's Late-mark rule -> 200 OK
+    const caRes = await request(app)
+      .post('/api/payroll/settings')
+      .set('x-test-role', 'company_admin')
+      .send({ month: prevYM.month, year: prevYM.year, lateFlatAmount: 250, allowedLateMarks: 1 });
+    assert.equal(caRes.status, 200);
+    assert.equal(caRes.body.data.lateFlatAmount, 250);
+    assert.equal(caRes.body.data.allowedLateMarks, 1);
+
+    // Super Admin changing previous month's Leave rule -> 200 OK
+    const saRes = await request(app)
+      .post('/api/payroll/settings')
+      .set('x-test-role', 'superadmin')
+      .send({ month: prevYM.month, year: prevYM.year, approvedLeaveMultiplier: 1, uninformedAbsentMultiplier: 2, rejectedLeaveAbsentMultiplier: 2.5 });
+    assert.equal(saRes.status, 200);
+    assert.equal(saRes.body.data.uninformedAbsentMultiplier, 2);
+
+    const [prevAfter, curAfter] = await Promise.all([
+      request(app).get(`/api/payroll?month=${prevYM.month}&year=${prevYM.year}`),
+      request(app).get(`/api/payroll?month=${curYM.month}&year=${curYM.year}`),
+    ]);
+    assert.equal(prevAfter.body.data.settings.lateFlatAmount, 250);
+    assert.equal(prevAfter.body.data.settings.allowedLateMarks, 1);
+    assert.equal(prevAfter.body.data.settings.uninformedAbsentMultiplier, 2);
+    assert.equal(prevAfter.body.data.settings.enableSundayWorkPay, false, 'Previous-month legacy flags stay preserved');
+    assert.equal(curAfter.body.data.settings.lateFlatAmount, curBefore.body.data.settings.lateFlatAmount, 'Current month rules stay untouched');
+    assert.equal(curAfter.body.data.settings.allowedLateMarks, curBefore.body.data.settings.allowedLateMarks, 'Current month rules stay untouched');
   });
 });

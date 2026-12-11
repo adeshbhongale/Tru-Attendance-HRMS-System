@@ -182,7 +182,8 @@ const PdfPreviewModal = ({
     cleanupBlob();
 
     try {
-      const resolvedUrl = resolveProofImageUrl(url);
+      const rawResolvedUrl = resolveProofImageUrl(url);
+      const resolvedUrl = rawResolvedUrl ? rawResolvedUrl.replace(/^file:\/(?!\/)/i, "file:///") : rawResolvedUrl;
       const isLocalFile = Boolean(resolvedUrl && (resolvedUrl.startsWith("file://") || resolvedUrl.startsWith("content://")));
       const apiBase = String(api?.defaults?.baseURL || "").replace(/\/+$/, "");
 
@@ -272,9 +273,27 @@ const PdfPreviewModal = ({
       setLocalCacheUri(cachedPath);
 
       // For PDFs <= 8 MB, read as local base64 for inline zoomable canvas preview; larger PDFs use native viewer directly
-      const info = await FileSystem.getInfoAsync(cachedPath).catch(() => ({ size: 0 }));
-      if (!info.size || info.size <= 8 * 1024 * 1024) {
-        const b64 = await FileSystem.readAsStringAsync(cachedPath, { encoding: "base64" });
+      let fileSize = 0;
+      let b64 = "";
+      try {
+        const info = await FileSystem.getInfoAsync(cachedPath);
+        fileSize = info?.size || 0;
+        if (!fileSize || fileSize <= 8 * 1024 * 1024) {
+          b64 = await FileSystem.readAsStringAsync(cachedPath, { encoding: "base64" });
+        }
+      } catch (_) {
+        try {
+          const ModernFS = require("expo-file-system");
+          if (ModernFS?.File) {
+            const f = new ModernFS.File(cachedPath);
+            fileSize = f.size || 0;
+            if (!fileSize || fileSize <= 8 * 1024 * 1024) {
+              b64 = await f.base64();
+            }
+          }
+        } catch (_) {}
+      }
+      if (b64) {
         setAndroidBase64(b64);
       } else {
         setAndroidFallbackOnly(true);
@@ -356,6 +375,35 @@ const PdfPreviewModal = ({
       if (!shareUri) {
         Alert.alert("Download", "PDF is still loading.");
         return;
+      }
+      if (Platform.OS === "android") {
+        // Save real PDF bytes to user-selected Downloads/Documents folder via Android Storage Access Framework
+        const SAF = FileSystem.StorageAccessFramework;
+        if (SAF && typeof SAF.requestDirectoryPermissionsAsync === "function") {
+          const perm = await SAF.requestDirectoryPermissionsAsync();
+          if (!perm?.granted || !perm?.directoryUri) {
+            return;
+          }
+          let b64 = androidBase64;
+          if (!b64) {
+            try {
+              b64 = await FileSystem.readAsStringAsync(shareUri, { encoding: "base64" });
+            } catch (_) {
+              const ModernFS = require("expo-file-system");
+              if (ModernFS?.File) {
+                b64 = await new ModernFS.File(shareUri).base64();
+              }
+            }
+          }
+          if (!b64) {
+            throw new Error("Unable to read downloaded PDF file.");
+          }
+          const baseNameNoExt = finalFileName.replace(/\.pdf$/i, "").replace(/[^\w.\-]+/g, "_") || "Claim";
+          const destUri = await SAF.createFileAsync(perm.directoryUri, baseNameNoExt, "application/pdf");
+          await FileSystem.writeAsStringAsync(destUri, b64, { encoding: "base64" });
+          Alert.alert("Saved", `${finalFileName} saved to your selected folder.`);
+          return;
+        }
       }
       await Share.share({
         url: shareUri,
@@ -512,7 +560,7 @@ const PdfPreviewModal = ({
               <TouchableOpacity style={[styles.footerActionBtn, styles.footerPrimaryBtn]} onPress={handleDownloadOrShare} disabled={loading}>
                 {Platform.OS === "web" ? <Download size={15} color="#ffffff" /> : <Share2 size={15} color="#ffffff" />}
                 <Text style={[styles.footerActionText, { color: "#ffffff" }]}>
-                  {Platform.OS === "web" ? "Download" : "Share / Save"}
+                  {Platform.OS === "web" ? "Download" : Platform.OS === "android" ? "Save PDF" : "Share / Save"}
                 </Text>
               </TouchableOpacity>
             )}

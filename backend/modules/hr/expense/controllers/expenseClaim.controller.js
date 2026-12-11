@@ -1471,7 +1471,8 @@ exports.downloadClaimPdf = async (req, res) => {
     await attachFinanceHeadPreview(claim);
     const accountsApprovalRequired = await access.isAccountsApprovalRequired(claim.companyId);
     const computed = userShare(withComputed(req, claim, { accountsApprovalRequired }), req.user._id);
-    const filename = `Claim_${claim.claimNumber || claim.claimId || claim._id}.pdf`;
+    const safeClaimRef = String(claim.claimNumber || claim.claimId || claim._id).replace(/[^\w.\-]+/g, '_');
+    const filename = `Claim_${safeClaimRef}.pdf`;
 
     res.setHeader('Content-Type', 'application/pdf');
     res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
@@ -1479,7 +1480,11 @@ exports.downloadClaimPdf = async (req, res) => {
     await generateClaimPdf(computed, res);
   } catch (err) {
     console.error('Download claim PDF error:', err);
-    res.status(500).json({ success: false, message: 'Failed to generate claim PDF.' });
+    if (!res.headersSent) {
+      res.status(500).json({ success: false, message: 'Failed to generate claim PDF.' });
+    } else if (!res.writableEnded) {
+      res.end();
+    }
   }
 };
 
@@ -2406,8 +2411,8 @@ exports.deleteClaim = async (req, res) => {
       if (access.isAccountsConfirmed(claim)) {
         return fail(res, 409, 'Your claim is confirmed for payment, so you cannot edit or delete the claim until it is rejected.');
       }
-      if (access.businessStatus(claim) !== 'REJECTED') {
-        return fail(res, 409, 'You cannot delete a claim until it is rejected.');
+      if (!['DRAFT', 'REJECTED'].includes(access.businessStatus(claim))) {
+        return fail(res, 409, 'You cannot delete a submitted claim until it is rejected.');
       }
       return fail(res, 400, 'This claim can no longer be deleted.');
     }

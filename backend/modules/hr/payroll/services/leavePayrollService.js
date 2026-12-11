@@ -246,22 +246,41 @@ function summarizeApprovedLeavesDetailed(
       if (!attendanceByDay.has(dayKey)) {
         attendanceByDay.set(dayKey, rec);
 
-        // Sunday working pay: 5-8 hrs = 0.5 day, 8+ hrs = 1 full day (only when enabled by month's policy)
-        if (enableSundayWorkPay && isSundayIST(attIST) && rec.punchIn?.time) {
-          let workedHrs = Number(rec.workingHours) || 0;
-          if (workedHrs <= 0 && rec.punchOut?.time) {
-            const rawMs = new Date(rec.punchOut.time).getTime() - new Date(rec.punchIn.time).getTime();
-            const breakMins = Array.isArray(rec.breaks)
-              ? rec.breaks.reduce((acc, b) => acc + (b?.status === 'REJECTED' ? 0 : (Number(b?.duration) || 0)), 0)
-              : 0;
-            workedHrs = Math.max(0, rawMs / 3600000 - breakMins / 60);
-          }
-          if (workedHrs >= 8) {
-            sundayWork.fullDays += 1;
-            sundayWork.totalPayDays += 1;
-          } else if (workedHrs >= 5) {
-            sundayWork.halfDays += 1;
-            sundayWork.totalPayDays += 0.5;
+        // Sunday & Holiday working extra pay (only when enabled by month's policy and punched out inside geo-fence):
+        // - Records with holidayWorkPayRequest (Dept. VP workflow): credited ONLY when status === 'APPROVED' (0.5 or 1 day)
+        // - Legacy Sunday records without holidayWorkPayRequest & not outside geofence: 5-8 hrs = 0.5 day, 8+ hrs = 1 full day
+        const isSundayDay = isSundayIST(attIST);
+        const isHolidayDay = Boolean(holidayDayKeys && holidayDayKeys.has(dayKey));
+        if (enableSundayWorkPay && (isSundayDay || isHolidayDay) && rec.punchIn?.time && rec.punchOut?.isOutside !== true) {
+          const hwr = rec.holidayWorkPayRequest;
+          const hasVpWorkflow = Boolean(hwr && (hwr.isApplicable || (hwr.status && hwr.status !== 'NONE')));
+          if (hasVpWorkflow) {
+            if (hwr.status === 'APPROVED') {
+              const approvedDays = Number(hwr.approvedPayDays) || (hwr.approvedPayType === 'FULL_DAY' ? 1 : hwr.approvedPayType === 'HALF_DAY' ? 0.5 : 0);
+              if (approvedDays >= 1) {
+                sundayWork.fullDays += 1;
+                sundayWork.totalPayDays += 1;
+              } else if (approvedDays >= 0.5) {
+                sundayWork.halfDays += 1;
+                sundayWork.totalPayDays += 0.5;
+              }
+            }
+          } else if (isSundayDay) {
+            let workedHrs = Number(rec.workingHours) || 0;
+            if (workedHrs <= 0 && rec.punchOut?.time) {
+              const rawMs = new Date(rec.punchOut.time).getTime() - new Date(rec.punchIn.time).getTime();
+              const breakMins = Array.isArray(rec.breaks)
+                ? rec.breaks.reduce((acc, b) => acc + (b?.status === 'REJECTED' ? 0 : (Number(b?.duration) || 0)), 0)
+                : 0;
+              workedHrs = Math.max(0, rawMs / 3600000 - breakMins / 60);
+            }
+            if (workedHrs >= 8) {
+              sundayWork.fullDays += 1;
+              sundayWork.totalPayDays += 1;
+            } else if (workedHrs >= 5) {
+              sundayWork.halfDays += 1;
+              sundayWork.totalPayDays += 0.5;
+            }
           }
         }
 
@@ -439,7 +458,7 @@ async function computeLeavesForEmployees({
       user: { $in: uniqueUserIds },
       date: { $gte: queryStart, $lte: queryEnd },
     })
-      .select('user date status punchIn.time punchOut.time workingHours breaks')
+      .select('user date status punchIn.time punchOut.time punchOut.isOutside workingHours breaks holidayWorkPayRequest')
       .lean(),
     LeaveType.find({ companyId }).select('name code isPaid').lean(),
     Holiday.find({

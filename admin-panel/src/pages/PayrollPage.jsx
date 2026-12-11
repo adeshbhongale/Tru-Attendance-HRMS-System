@@ -17,6 +17,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import toast from 'react-hot-toast';
+import { useSelector } from 'react-redux';
 import api from '../api/axios';
 import PayrollTable from '../components/payroll/PayrollTable';
 import {
@@ -40,6 +41,16 @@ function getCurrentISTMonthValue() {
 }
 
 const PayrollPage = () => {
+  const { user } = useSelector((state) => state.auth);
+  const canEditPreviousMonthRules = useMemo(() => {
+    const role = (user?.role || '').trim().toLowerCase().replace(/[-\s]/g, '_');
+    const roleCode = (user?.roleCode || '').trim().toUpperCase().replace(/[-\s]/g, '_');
+    const isSuperAdmin =
+      role === 'superadmin' || role === 'super_admin' || roleCode === 'TCSA1' || user?.scope === 'GLOBAL';
+    const isCompanyAdmin =
+      role === 'company_admin' || role === 'companyadmin' || role === 'admin' || roleCode === 'TCCA1';
+    return isSuperAdmin || isCompanyAdmin;
+  }, [user]);
   const [monthValue, setMonthValue] = useState(getCurrentISTMonthValue);
   const [reloadTick, setReloadTick] = useState(0);
   const [rows, setRows] = useState([]);
@@ -473,6 +484,7 @@ const PayrollPage = () => {
       const res = await api.post('/payroll/settings', {
         lateFlatAmount: flatNum,
         allowedLateMarks: allowedNum,
+        ...(isPreviousMonth ? { month, year } : {}),
       });
       const saved = res.data?.data || {
         lateFlatAmount: flatNum,
@@ -519,6 +531,7 @@ const PayrollPage = () => {
         approvedLeaveMultiplier: appM,
         uninformedAbsentMultiplier: uninfM,
         rejectedLeaveAbsentMultiplier: rejM,
+        ...(isPreviousMonth ? { month, year } : {}),
       });
       const saved = res.data?.data || {
         approvedLeaveMultiplier: appM,
@@ -725,9 +738,9 @@ const PayrollPage = () => {
               ) : null}
             </span>
           </div>
-          {isPreviousMonth ? (
+          {isPreviousMonth && !canEditPreviousMonthRules ? (
             <span
-              title="Previous month rules are preserved. Switch to the current month to update future payroll rules."
+              title="Previous month rules can only be changed by Super Admin or Company Admin."
               className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-amber-100/80 text-amber-900 border border-amber-300/80 text-[11px] font-bold shrink-0 select-none"
             >
               <Lock size={11} />
@@ -755,9 +768,9 @@ const PayrollPage = () => {
               <strong className="font-bold">{lateSettings.rejectedLeaveAbsentMultiplier}×</strong> day pay
             </span>
           </div>
-          {isPreviousMonth ? (
+          {isPreviousMonth && !canEditPreviousMonthRules ? (
             <span
-              title="Previous month rules are preserved. Switch to the current month to update future payroll rules."
+              title="Previous month rules can only be changed by Super Admin or Company Admin."
               className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-indigo-100/80 text-indigo-900 border border-indigo-300/80 text-[11px] font-bold shrink-0 select-none"
             >
               <Lock size={11} />
@@ -997,7 +1010,9 @@ const PayrollPage = () => {
                     Edit Late-Mark Rules
                   </h2>
                   <p className="text-[11px] text-slate-500">
-                    Applies from current month onward (previous months keep previous rules)
+                    {isPreviousMonth
+                      ? `Applies to ${monthDisplayLabel} only (Super Admin / Company Admin)`
+                      : 'Applies from current month onward (previous months keep previous rules)'}
                   </p>
                 </div>
               </div>
@@ -1084,7 +1099,9 @@ const PayrollPage = () => {
                     Edit Leave &amp; Absent Rules
                   </h2>
                   <p className="text-[11px] text-slate-500">
-                    Applies from current month onward (previous months keep previous rules)
+                    {isPreviousMonth
+                      ? `Applies to ${monthDisplayLabel} only (Super Admin / Company Admin)`
+                      : 'Applies from current month onward (previous months keep previous rules)'}
                   </p>
                 </div>
               </div>

@@ -123,6 +123,7 @@ const OtherApprovalsScreen = ({ navigation }) => {
   const [pcRequests, setPcRequests] = useState([]);
   const [pcReturnRequests, setPcReturnRequests] = useState([]);
   const [earlyPunchOutRequests, setEarlyPunchOutRequests] = useState([]);
+  const [holidayWorkRequests, setHolidayWorkRequests] = useState([]);
   const [breakRequests, setBreakRequests] = useState([]);
   const [enhancedDeferRequests, setEnhancedDeferRequests] = useState([]);
   const [enhancementApprovals, setEnhancementApprovals] = useState([]);
@@ -155,6 +156,11 @@ const OtherApprovalsScreen = ({ navigation }) => {
   const [epoModal, setEpoModal] = useState(null);
   const [epoRemark, setEpoRemark] = useState("");
   const [epoBusy, setEpoBusy] = useState(false);
+
+  // Dept. VP Sunday / Holiday Work Pay modal state: { mode: 'APPROVE' | 'REJECT', rec }
+  const [hwrModal, setHwrModal] = useState(null);
+  const [hwrRemark, setHwrRemark] = useState("");
+  const [hwrBusy, setHwrBusy] = useState(false);
 
   // Reporting Manager Break Start Approval modal state: { mode: 'APPROVE' | 'REJECT', rec }
   const [breakModal, setBreakModal] = useState(null);
@@ -189,6 +195,7 @@ const OtherApprovalsScreen = ({ navigation }) => {
           setPcRequests([]);
           setPcReturnRequests([]);
           setEarlyPunchOutRequests([]);
+          setHolidayWorkRequests([]);
           setBreakRequests([]);
           setEnhancedDeferRequests([]);
           setEnhancementApprovals([]);
@@ -200,11 +207,12 @@ const OtherApprovalsScreen = ({ navigation }) => {
       }
     } catch (_) {}
 
-    const [res, pcRes, pcRetRes, epoRes, brkRes, deferRes, enhAppRes] = await Promise.all([
+    const [res, pcRes, pcRetRes, epoRes, hwrRes, brkRes, deferRes, enhAppRes] = await Promise.all([
       expenseApi.getMyApprovals(status),
       expenseApi.getTeamLeadPettyCashRequests(status),
       expenseApi.getTeamLeadPettyCashReturnRequests(status),
       expenseApi.getEarlyPunchOutApprovals(status),
+      expenseApi.getHolidayWorkApprovals(status),
       expenseApi.getBreakApprovals(status),
       expenseApi.getReportingManagerDeferRequests(status),
       expenseApi.getEnhancementApprovals(status),
@@ -216,6 +224,7 @@ const OtherApprovalsScreen = ({ navigation }) => {
         setPcRequests([]);
         setPcReturnRequests([]);
         setEarlyPunchOutRequests([]);
+        setHolidayWorkRequests([]);
         setBreakRequests([]);
         setEnhancedDeferRequests([]);
         setEnhancementApprovals([]);
@@ -226,12 +235,14 @@ const OtherApprovalsScreen = ({ navigation }) => {
         const pcList = pcRes.success && Array.isArray(pcRes.data) ? pcRes.data : [];
         const pcRetList = pcRetRes.success && Array.isArray(pcRetRes.data) ? pcRetRes.data : [];
         const epoList = epoRes.success && Array.isArray(epoRes.data) ? epoRes.data : [];
+        const hwrList = hwrRes.success && Array.isArray(hwrRes.data) ? hwrRes.data : [];
         const brkList = brkRes.success && Array.isArray(brkRes.data) ? brkRes.data : [];
         const deferList = deferRes.success && Array.isArray(deferRes.data) ? deferRes.data : [];
         const enhAppList = enhAppRes.success && Array.isArray(enhAppRes.data) ? enhAppRes.data : [];
         setPcRequests(pcList);
         setPcReturnRequests(pcRetList);
         setEarlyPunchOutRequests(epoList);
+        setHolidayWorkRequests(hwrList);
         setBreakRequests(brkList);
         setEnhancedDeferRequests(deferList);
         setEnhancementApprovals(enhAppList);
@@ -242,17 +253,19 @@ const OtherApprovalsScreen = ({ navigation }) => {
         const pcAdvPending = pcRes.success ? (pcRes.pendingCount || 0) : (res.pettyCashAdvancePendingCount || 0);
         const pcRetPending = pcRetRes.success ? (pcRetRes.pendingCount || 0) : (res.pettyCashReturnPendingCount || 0);
         const epoPending = epoRes.success ? (epoRes.pendingCount || 0) : (res.earlyPunchOutPendingCount || 0);
+        const hwrPending = hwrRes.success ? (hwrRes.pendingCount || 0) : (res.holidayWorkPayPendingCount || 0);
         const brkPending = brkRes.success ? (brkRes.pendingCount || 0) : (res.breakPendingCount || 0);
         const deferPending = deferRes.success ? (deferRes.pendingCount || 0) : (res.enhancedDeferPendingCount || 0);
         const enhAppPending = enhAppRes.success ? (enhAppRes.pendingCount || 0) : (res.enhancementApprovalPendingCount || 0);
-        setPendingCount(res.claimPendingCount !== undefined ? claimPending + pcAdvPending + pcRetPending + epoPending + brkPending + deferPending + enhAppPending : (res.pendingCount || 0));
+        setPendingCount(res.claimPendingCount !== undefined ? claimPending + pcAdvPending + pcRetPending + epoPending + hwrPending + brkPending + deferPending + enhAppPending : (res.pendingCount || 0));
       }
-    } else if (pcRes.success || pcRetRes.success || epoRes.success || brkRes.success || deferRes.success || enhAppRes.success) {
+    } else if (pcRes.success || pcRetRes.success || epoRes.success || hwrRes.success || brkRes.success || deferRes.success || enhAppRes.success) {
       setIsAccessBlocked(false);
       setItems([]);
       setPcRequests(pcRes.success && Array.isArray(pcRes.data) ? pcRes.data : []);
       setPcReturnRequests(pcRetRes.success && Array.isArray(pcRetRes.data) ? pcRetRes.data : []);
       setEarlyPunchOutRequests(epoRes.success && Array.isArray(epoRes.data) ? epoRes.data : []);
+      setHolidayWorkRequests(hwrRes.success && Array.isArray(hwrRes.data) ? hwrRes.data : []);
       setBreakRequests(brkRes.success && Array.isArray(brkRes.data) ? brkRes.data : []);
       setEnhancedDeferRequests(deferRes.success && Array.isArray(deferRes.data) ? deferRes.data : []);
       setEnhancementApprovals(enhAppRes.success && Array.isArray(enhAppRes.data) ? enhAppRes.data : []);
@@ -261,6 +274,7 @@ const OtherApprovalsScreen = ({ navigation }) => {
         (pcRes.success ? (pcRes.pendingCount || 0) : 0) +
         (pcRetRes.success ? (pcRetRes.pendingCount || 0) : 0) +
         (epoRes.success ? (epoRes.pendingCount || 0) : 0) +
+        (hwrRes.success ? (hwrRes.pendingCount || 0) : 0) +
         (brkRes.success ? (brkRes.pendingCount || 0) : 0) +
         (deferRes.success ? (deferRes.pendingCount || 0) : 0) +
         (enhAppRes.success ? (enhAppRes.pendingCount || 0) : 0)
@@ -1429,6 +1443,151 @@ const OtherApprovalsScreen = ({ navigation }) => {
     );
   };
 
+  // ── Dept. VP Sunday / Holiday Work Pay actions ──
+  const openHwrModal = (mode, rec) => {
+    setHwrModal({ mode, rec });
+    setHwrRemark("");
+  };
+
+  const closeHwrModal = () => {
+    setHwrModal(null);
+    setHwrRemark("");
+  };
+
+  const handleSubmitHwrDecision = async () => {
+    if (!hwrModal) return;
+    const { mode, rec } = hwrModal;
+    const text = hwrRemark.trim();
+    if (text.length < 3) {
+      Alert.alert(
+        mode === "APPROVE" ? "Remark Required" : "Reason Required",
+        mode === "APPROVE"
+          ? "Please enter an approval remark (at least 3 characters)."
+          : "Please enter a rejection reason (at least 3 characters)."
+      );
+      return;
+    }
+    const payType = rec.holidayWorkPayRequest?.requestedPayType || "HALF_DAY";
+    const payLabel = payType === "FULL_DAY" ? "Full-Day Pay" : "Half-Day Pay";
+    setHwrBusy(true);
+    try {
+      const res = await expenseApi.decideHolidayWorkPay(rec._id, mode, text, payType);
+      if (!res.success) {
+        Alert.alert("Failed", res.message || "Could not process Sunday/Holiday work pay decision.");
+        return;
+      }
+      closeHwrModal();
+      Alert.alert(
+        mode === "APPROVE" ? `Approved (${payLabel})` : "Rejected",
+        mode === "APPROVE"
+          ? `${rec.user?.name || "Employee"} approved for ${payLabel}. Payroll will add this automatically.`
+          : `${rec.user?.name || "Employee"}'s Sunday/Holiday work pay request was rejected.`
+      );
+      load(tab, false);
+    } finally {
+      setHwrBusy(false);
+    }
+  };
+
+  const renderHolidayWorkCard = (a) => {
+    const hwr = a.holidayWorkPayRequest || {};
+    const who = a.user?.name || "Employee";
+    const empCode = a.user?.employeeIdCode;
+    const empMeta = [a.user?.designation, a.user?.department].filter(Boolean).join(" • ");
+    const isPending = hwr.status === "PENDING";
+    const isHoliday = hwr.dayType === "HOLIDAY";
+    const dayTitle = isHoliday
+      ? (hwr.holidayName ? `Holiday • ${hwr.holidayName}` : "Holiday Work Pay")
+      : "Sunday Work Pay";
+    const payType = hwr.status === "APPROVED" ? (hwr.approvedPayType || hwr.requestedPayType) : hwr.requestedPayType;
+    const payLabel = payType === "FULL_DAY" ? "Full-Day Pay (1d)" : "Half-Day Pay (0.5d)";
+    const statusPill =
+      hwr.status === "APPROVED"
+        ? { label: `Approved • ${payLabel}`, color: "#059669", bg: "#d1fae5" }
+        : hwr.status === "REJECTED"
+          ? { label: "Rejected • No Extra Pay", color: "#dc2626", bg: "#fee2e2" }
+          : { label: `Pending • ${payLabel}`, color: "#d97706", bg: "#fef3c7" };
+
+    return (
+      <View key={`hwr_${a._id}`} style={styles.card}>
+        <View style={[styles.cardAccent, { backgroundColor: "#4f46e5" }]} />
+        <View style={styles.cardBody}>
+          <View style={styles.rowBetween}>
+            <View style={[styles.kindPill, { backgroundColor: "#eef2ff" }]}>
+              <Calendar size={12} color="#4f46e5" />
+              <Text style={[styles.kindText, { color: "#4f46e5" }]}>{dayTitle}</Text>
+            </View>
+            <View style={[styles.kindPill, { backgroundColor: statusPill.bg }]}>
+              <Text style={[styles.kindText, { color: statusPill.color }]}>{statusPill.label}</Text>
+            </View>
+          </View>
+
+          <View style={[styles.rowBetween, { marginTop: 10 }]}>
+            <View style={{ flex: 1 }}>
+              <Text style={styles.claimNo} numberOfLines={1}>{who}</Text>
+              <View style={styles.whoRow}>
+                <User size={12} color="#64748b" />
+                <Text style={styles.whoText} numberOfLines={1}>
+                  {empCode || "Employee"}{empMeta ? ` • ${empMeta}` : ""}
+                </Text>
+              </View>
+              <View style={[styles.whoRow, { marginTop: 2 }]}>
+                <Calendar size={11} color="#94a3b8" />
+                <Text style={[styles.dateText, { fontSize: 11, marginTop: 0 }]}>
+                  Date: {fmtDate(a.date || a.createdAt)} • Inside Geo-Fence
+                </Text>
+              </View>
+            </View>
+          </View>
+
+          <View style={styles.amountRow}>
+            <View style={styles.amountBox}>
+              <Text style={styles.amountLabel}>Punch In</Text>
+              <Text style={styles.amountValue}>{fmtTime(a.punchIn?.time)}</Text>
+            </View>
+            <View style={styles.amountBox}>
+              <Text style={styles.amountLabel}>Punch Out</Text>
+              <Text style={[styles.amountValue, { color: "#4f46e5" }]}>{fmtTime(a.punchOut?.time)}</Text>
+            </View>
+            <View style={[styles.amountBox, { borderRightWidth: 0 }]}>
+              <Text style={styles.amountLabel}>Shift End</Text>
+              <Text style={styles.amountValue}>
+                {hwr.shiftEndTime ? fmtTime(hwr.shiftEndTime) : (a.shiftInfo?.endTime || "—")}
+              </Text>
+            </View>
+          </View>
+
+          {hwr.remarks ? (
+            <Text style={[styles.reasonText, { marginTop: 4, color: "#475569" }]}>
+              <Text style={{ fontWeight: "800" }}>VP Remark: </Text>{hwr.remarks}
+            </Text>
+          ) : null}
+
+          {isPending && (
+            <View style={styles.actionRow}>
+              <TouchableOpacity
+                style={[styles.actionBtn, styles.rejectBtn]}
+                onPress={() => openHwrModal("REJECT", a)}
+              >
+                <XCircle size={15} color="#dc2626" />
+                <Text style={[styles.actionText, { color: "#dc2626" }]}>Reject</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[styles.actionBtn, styles.approveBtn]}
+                onPress={() => openHwrModal("APPROVE", a)}
+              >
+                <CheckCircle2 size={15} color="#fff" />
+                <Text style={[styles.actionText, { color: "#fff" }]}>
+                  Approve ({payType === "FULL_DAY" ? "Full Day" : "Half Day"})
+                </Text>
+              </TouchableOpacity>
+            </View>
+          )}
+        </View>
+      </View>
+    );
+  };
+
   const renderCard = (c) => {
     const ma = c.managerApproval || {};
     const fa = c.financeApproval || {};
@@ -1801,7 +1960,7 @@ const OtherApprovalsScreen = ({ navigation }) => {
             </View>
           ) : null}
 
-          {!error && items.length === 0 && pcRequests.length === 0 && pcReturnRequests.length === 0 && earlyPunchOutRequests.length === 0 && breakRequests.length === 0 && enhancedDeferRequests.length === 0 && enhancementApprovals.length === 0 ? (
+          {!error && items.length === 0 && pcRequests.length === 0 && pcReturnRequests.length === 0 && earlyPunchOutRequests.length === 0 && holidayWorkRequests.length === 0 && breakRequests.length === 0 && enhancedDeferRequests.length === 0 && enhancementApprovals.length === 0 ? (
             <View style={styles.empty}>
               <View style={styles.emptyIcon}>
                 <Inbox size={30} color="#6366f1" />
@@ -1841,6 +2000,10 @@ const OtherApprovalsScreen = ({ navigation }) => {
                 sortTs: maxTs(a.earlyPunchOutRequest?.requestedAt, a.earlyPunchOutRequest?.decidedAt, a.date, a.createdAt),
                 render: () => renderEarlyPunchOutCard(a),
               })),
+              ...holidayWorkRequests.map((a) => ({
+                sortTs: maxTs(a.holidayWorkPayRequest?.requestedAt, a.holidayWorkPayRequest?.decidedAt, a.date, a.createdAt),
+                render: () => renderHolidayWorkCard(a),
+              })),
               ...pcRequests.map((r) => ({
                 sortTs: maxTs(r.createdAt, r.tlSubmittedAt, r.reviewedAt),
                 render: () => renderPettyCashCard(r),
@@ -1861,6 +2024,7 @@ const OtherApprovalsScreen = ({ navigation }) => {
               {enhancedDeferRequests.map(renderEnhancedDeferCard)}
               {breakRequests.map(renderBreakRequestCard)}
               {earlyPunchOutRequests.map(renderEarlyPunchOutCard)}
+              {holidayWorkRequests.map(renderHolidayWorkCard)}
               {pcRequests.map(renderPettyCashCard)}
               {pcReturnRequests.map(renderPettyCashReturnCard)}
               {items.map(renderCard)}
@@ -2474,6 +2638,75 @@ const OtherApprovalsScreen = ({ navigation }) => {
                 ) : (
                   <Text style={[styles.actionText, { color: "#fff" }]}>
                     {epoModal?.mode === "REJECT" ? "Reject (Half Day)" : "Approve (Present)"}
+                  </Text>
+                )}
+              </TouchableOpacity>
+            </View>
+          </View>
+        </KeyboardAvoidingView>
+      </Modal>
+      {/* Dept. VP Sunday / Holiday Work Pay Approve / Reject Modal */}
+      <Modal visible={!!hwrModal} transparent animationType="fade" onRequestClose={closeHwrModal}>
+        <KeyboardAvoidingView
+          style={styles.modalBackdrop}
+          behavior={Platform.OS === "ios" ? "padding" : undefined}
+        >
+          <View style={styles.modalCard}>
+            <View
+              style={[
+                styles.modalIcon,
+                { backgroundColor: hwrModal?.mode === "REJECT" ? "#fee2e2" : "#d1fae5" },
+              ]}
+            >
+              {hwrModal?.mode === "REJECT" ? (
+                <XCircle size={26} color="#dc2626" />
+              ) : (
+                <CheckCircle2 size={26} color="#059669" />
+              )}
+            </View>
+            <Text style={styles.modalTitle}>
+              {hwrModal?.mode === "REJECT"
+                ? "Reject Sunday/Holiday Pay"
+                : `Approve ${hwrModal?.rec?.holidayWorkPayRequest?.requestedPayType === "FULL_DAY" ? "Full-Day Pay" : "Half-Day Pay"}`}
+            </Text>
+            <Text style={styles.modalSub}>
+              {hwrModal?.rec?.user?.name || "Employee"} ({fmtDate(hwrModal?.rec?.date)})
+              {hwrModal?.mode === "REJECT"
+                ? " — Rejecting will not add extra pay to payroll."
+                : ` — Approving will add ${hwrModal?.rec?.holidayWorkPayRequest?.requestedPayType === "FULL_DAY" ? "1 full day" : "0.5 half day"} pay to payroll.`}
+            </Text>
+            <TextInput
+              style={styles.modalInput}
+              placeholder={
+                hwrModal?.mode === "REJECT"
+                  ? "Reason for rejection (required)"
+                  : "Approval remark (required)"
+              }
+              placeholderTextColor="#94a3b8"
+              value={hwrRemark}
+              onChangeText={setHwrRemark}
+              multiline
+              maxLength={500}
+            />
+            <View style={styles.modalActions}>
+              <TouchableOpacity style={[styles.modalBtn, styles.modalCancel]} onPress={closeHwrModal} disabled={hwrBusy}>
+                <Text style={[styles.actionText, { color: "#475569" }]}>Cancel</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[
+                  styles.modalBtn,
+                  { backgroundColor: hwrModal?.mode === "REJECT" ? "#dc2626" : "#059669" },
+                ]}
+                onPress={handleSubmitHwrDecision}
+                disabled={hwrBusy}
+              >
+                {hwrBusy ? (
+                  <ActivityIndicator size="small" color="#fff" />
+                ) : (
+                  <Text style={[styles.actionText, { color: "#fff" }]}>
+                    {hwrModal?.mode === "REJECT"
+                      ? "Reject"
+                      : `Approve (${hwrModal?.rec?.holidayWorkPayRequest?.requestedPayType === "FULL_DAY" ? "Full Day" : "Half Day"})`}
                   </Text>
                 )}
               </TouchableOpacity>

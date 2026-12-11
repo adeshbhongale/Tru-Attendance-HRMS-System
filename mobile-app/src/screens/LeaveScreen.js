@@ -1228,29 +1228,31 @@ const LeaveScreen = ({ navigation, route }) => {
               ))}
             </View>
 
+            {/* Policy Rule Banner (full-width above Date Pickers) */}
+            {(() => {
+              const ad = Array.isArray(selectedQuota?.allowedDays) ? selectedQuota.allowedDays.filter(d => d && d !== 'All') : [];
+              const maxAdv = Number(selectedQuota?.maxAdvanceDays) || 0;
+              const parts = [];
+              if (selectedQuota?.sandwichRule) parts.push('Sandwich rule applies');
+              if (selectedQuota?.allowSameDay === false) parts.push('No same-day apply');
+              if (ad.length > 0 && ad.length < 7) parts.push(`Only on ${ad.join(', ')}`);
+              if (maxAdv > 0) parts.push(`Max ${maxAdv} days window`);
+              if (parts.length > 0) {
+                return (
+                  <View style={{ backgroundColor: '#eef2ff', borderColor: '#c7d2fe', borderWidth: 1, borderRadius: 10, paddingHorizontal: 10, paddingVertical: 5, marginBottom: 12 }}>
+                    <Text style={{ fontSize: 10, fontWeight: 'bold', color: '#4f46e5' }}>
+                      Policy Rule: {parts.join(' • ')}
+                    </Text>
+                  </View>
+                );
+              }
+              return null;
+            })()}
+
             {/* Date Pickers */}
             <View style={{ flexDirection: 'row', gap: 12, marginBottom: 20 }}>
               <View style={{ flex: 1 }}>
                 <Text style={ms.label}>{form.duration === 'Multiple Days' ? 'START DATE' : 'DATE'}</Text>
-                {(() => {
-                  const ad = Array.isArray(selectedQuota?.allowedDays) ? selectedQuota.allowedDays.filter(d => d && d !== 'All') : [];
-                  const maxAdv = Number(selectedQuota?.maxAdvanceDays) || 0;
-                  const parts = [];
-                  if (selectedQuota?.sandwichRule) parts.push('Sandwich rule applies');
-                  if (selectedQuota?.allowSameDay === false) parts.push('No same-day apply');
-                  if (ad.length > 0 && ad.length < 7) parts.push(`Only on ${ad.join(', ')}`);
-                  if (maxAdv > 0) parts.push(`Max ${maxAdv} days window`);
-                  if (parts.length > 0) {
-                    return (
-                      <View style={{ backgroundColor: '#eef2ff', borderColor: '#c7d2fe', borderWidth: 1, borderRadius: 10, paddingHorizontal: 10, paddingVertical: 5, marginBottom: 10 }}>
-                        <Text style={{ fontSize: 10, fontWeight: 'bold', color: '#4f46e5' }}>
-                          Policy Rule: {parts.join(' • ')}
-                        </Text>
-                      </View>
-                    );
-                  }
-                  return null;
-                })()}
                 <TouchableOpacity
                   onPress={() => {
                     const base = form.startDate instanceof Date && !isNaN(form.startDate) ? form.startDate : new Date();

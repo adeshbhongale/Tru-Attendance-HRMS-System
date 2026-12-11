@@ -1185,27 +1185,27 @@ const PayrollTable = ({
                   </td>
 
                   {/* 10. Sunday */}
+                  <td className="px-1.5 py-2 text-center text-slate-700 font-medium border-r border-slate-100 tabular-nums">
+                    {row.sunday}
+                  </td>
+
+                  {/* 11. Working Days */}
                   <td
-                    className="px-1.5 py-2 text-center text-slate-700 font-medium border-r border-slate-100 tabular-nums"
+                    className="px-1.5 py-2 text-center text-slate-700 font-semibold border-r border-slate-100 tabular-nums"
                     title={
                       row.sundayPayDays > 0
-                        ? `Sunday worked pay: +${row.sundayPayDays} day(s) (+₹${formatRupees(row.sundayWorkPay || 0)})`
+                        ? `Sunday/Holiday worked pay: +${row.sundayPayDays} day(s) (+₹${formatRupees(row.sundayWorkPay || 0)})`
                         : undefined
                     }
                   >
                     <div className="flex flex-col items-center gap-0.5">
-                      <span>{row.sunday}</span>
+                      <span>{row.workingDays}</span>
                       {row.sundayPayDays > 0 && (
                         <span className="px-1 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200/80 text-[9px] font-bold leading-tight whitespace-nowrap">
                           +{row.sundayPayDays}d
                         </span>
                       )}
                     </div>
-                  </td>
-
-                  {/* 11. Working Days */}
-                  <td className="px-1.5 py-2 text-center text-slate-700 font-semibold border-r border-slate-100 tabular-nums">
-                    {row.workingDays}
                   </td>
 
                   {/* 12. Pay Per Day */}

@@ -400,6 +400,12 @@ export const expenseApi = {
   decideEarlyPunchOut: (id, action, remarks) =>
     call(() => api.post(`/attendance/early-punchout-approvals/${id}/decide`, { action, remarks })),
 
+  /** Sunday & Holiday Work Pay approvals (Dept. VP in Other Approvals -> adds Half-Day or Full-Day pay in Payroll). */
+  getHolidayWorkApprovals: (status = "PENDING") =>
+    call(() => api.get("/attendance/holiday-work-approvals", { params: { status } })),
+  decideHolidayWorkPay: (id, action, remarks, payType) =>
+    call(() => api.post(`/attendance/holiday-work-approvals/${id}/decide`, { action, remarks, ...(payType ? { payType } : {}) })),
+
   /** Workplace Break start approvals (Reporting Manager in Other Approvals). */
   getBreakApprovals: (status = "PENDING") =>
     call(() => api.get("/attendance/break-approvals", { params: { status } })),

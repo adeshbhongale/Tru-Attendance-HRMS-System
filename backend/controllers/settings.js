@@ -27,8 +27,14 @@ exports.getOfficeSettings = async (req, res, next) => {
     }
 
     // Check if logged-in user is an employee and has an assigned workingPlace
-    const user = await User.findById(req.user.id).populate('workingPlace');
-    const firstLoc = await Location.findOne({ companyId }).sort({ createdAt: 1 });
+    const [user, firstLoc, allCompanyLocations] = await Promise.all([
+      User.findById(req.user.id).populate('workingPlace'),
+      Location.findOne({ companyId }).sort({ createdAt: 1 }),
+      Location.find({ companyId, geofenceEnabled: { $ne: false } })
+        .select('_id name latitude longitude address radius geofenceEnabled')
+        .sort({ createdAt: 1 })
+        .lean(),
+    ]);
     let responseData = {};
 
     if (user && user.workingPlace) {
@@ -74,6 +80,35 @@ exports.getOfficeSettings = async (req, res, next) => {
         roleGrades: office.roleGrades || [],
       };
     }
+
+    // All active company workplaces so employees assigned to one primary workplace can punch in/out & take breaks from any company workplace
+    const workingPlaces = allCompanyLocations.map((loc) => ({
+      _id: loc._id,
+      name: loc.name || 'Office Location',
+      latitude: loc.latitude,
+      longitude: loc.longitude,
+      address: loc.address || '',
+      radius: loc.radius && loc.radius > 0 ? loc.radius : 200,
+      geofenceEnabled: loc.geofenceEnabled !== false,
+    }));
+    if (
+      user?.workingPlace &&
+      user.workingPlace.geofenceEnabled !== false &&
+      typeof user.workingPlace.latitude === 'number' &&
+      typeof user.workingPlace.longitude === 'number' &&
+      !workingPlaces.some((w) => String(w._id) === String(user.workingPlace._id))
+    ) {
+      workingPlaces.unshift({
+        _id: user.workingPlace._id,
+        name: user.workingPlace.name || 'Office Main',
+        latitude: user.workingPlace.latitude,
+        longitude: user.workingPlace.longitude,
+        address: user.workingPlace.address || '',
+        radius: user.workingPlace.radius && user.workingPlace.radius > 0 ? user.workingPlace.radius : 200,
+        geofenceEnabled: true,
+      });
+    }
+    responseData.workingPlaces = workingPlaces;
 
     res.status(200).json({
       success: true,

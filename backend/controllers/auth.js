@@ -387,6 +387,27 @@ exports.getMe = async (req, res, next) => {
   // Resolve shift status for the client - allowed at any time
   let shiftStatus = { allowed: true, status: 'Active', message: 'Shift is active' };
 
+  // Flag whether the active attendance date (or today in IST) is a Sunday or an active Holiday for this user
+  let isSundayOrHoliday = false;
+  try {
+    const checkDate = attendance?.date ? new Date(attendance.date) : new Date();
+    const checkIST = getISTDateComponents(checkDate);
+    if (checkIST.dayName === 'Sunday') {
+      isSundayOrHoliday = true;
+    } else if (user?.companyId || user?.company) {
+      const Holiday = require('../models/Holiday');
+      const holidayPolicyService = require('../services/holidayPolicyService');
+      const { getStartOfDayIST, getEndOfDayIST } = require('../utils/timezone');
+      const holidayQuery = await holidayPolicyService.getHolidayQueryForUser(
+        user.companyId || user.company,
+        user,
+        { status: 'active', holiday_date: { $gte: getStartOfDayIST(checkDate), $lte: getEndOfDayIST(checkDate) } }
+      );
+      const matchedHoliday = await Holiday.findOne(holidayQuery).select('_id').lean();
+      if (matchedHoliday) isSundayOrHoliday = true;
+    }
+  } catch (_) {}
+
   let todayAttendanceMapped = null;
   if (attendance) {
     const statsService = require('../services/employeeStatsService');
@@ -423,6 +444,7 @@ exports.getMe = async (req, res, next) => {
     success: true,
     data: user,
     todayAttendance: todayAttendanceMapped,
+    isSundayOrHoliday,
     monthlyBreakSummary: {
       priorDaysMins: priorMonthBreakMins,
       dailyLimitMins: 60,

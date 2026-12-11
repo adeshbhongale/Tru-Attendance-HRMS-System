@@ -65,7 +65,7 @@ exports.punchIn = async (req, res, next) => {
       Location.findOne({ companyId: req.tenant.companyId, name: 'Office Main' }).then(loc => loc || Location.findOne({ companyId: req.tenant.companyId })),
       User.findById(userId).populate('shift').populate('workingPlace'),
       CompanySetting.findOne({ companyId: req.tenant.companyId }),
-      Location.find({ companyId: req.tenant.companyId })
+      Location.find({ companyId: req.tenant.companyId, geofenceEnabled: { $ne: false } })
     ]);
 
     if (!user) {
@@ -117,9 +117,11 @@ exports.punchIn = async (req, res, next) => {
 
     // Multi-location geofence evaluation:
     // Check assigned workingPlace first, or ANY valid active company working place
-    let matchedOffice = user?.workingPlace || officeMain;
-    let minDistance = matchedOffice ? calculateDistance(latitude, longitude, matchedOffice.latitude, matchedOffice.longitude) : Infinity;
-    let isInsideAnyLocation = matchedOffice && minDistance <= (matchedOffice.radius || 200);
+    let matchedOffice = (user?.workingPlace && user.workingPlace.geofenceEnabled !== false) ? user.workingPlace : officeMain;
+    let minDistance = matchedOffice && matchedOffice.geofenceEnabled !== false
+      ? calculateDistance(latitude, longitude, matchedOffice.latitude, matchedOffice.longitude)
+      : Infinity;
+    let isInsideAnyLocation = Boolean(matchedOffice && matchedOffice.geofenceEnabled !== false && minDistance <= (matchedOffice.radius || 200));
 
     if (!isInsideAnyLocation && allLocations && allLocations.length > 0) {
       for (const loc of allLocations) {
@@ -404,16 +406,18 @@ exports.punchOut = async (req, res, next) => {
       }).sort('-date'),
       Location.findOne({ companyId: req.tenant.companyId, name: 'Office Main' }).then(loc => loc || Location.findOne({ companyId: req.tenant.companyId })),
       User.findById(userId).populate('shift').populate('workingPlace'),
-      Location.find({ companyId: req.tenant.companyId })
+      Location.find({ companyId: req.tenant.companyId, geofenceEnabled: { $ne: false } })
     ]);
 
     if (!attendance) {
       return res.status(400).json({ success: false, message: 'No active punch-in session found' });
     }
 
-    let matchedOffice = user?.workingPlace || officeMain;
-    let minDistance = matchedOffice ? calculateDistance(latitude, longitude, matchedOffice.latitude, matchedOffice.longitude) : Infinity;
-    let isInsideAnyLocation = matchedOffice && minDistance <= (matchedOffice.radius || 200);
+    let matchedOffice = (user?.workingPlace && user.workingPlace.geofenceEnabled !== false) ? user.workingPlace : officeMain;
+    let minDistance = matchedOffice && matchedOffice.geofenceEnabled !== false
+      ? calculateDistance(latitude, longitude, matchedOffice.latitude, matchedOffice.longitude)
+      : Infinity;
+    let isInsideAnyLocation = Boolean(matchedOffice && matchedOffice.geofenceEnabled !== false && minDistance <= (matchedOffice.radius || 200));
 
     if (!isInsideAnyLocation && allLocations && allLocations.length > 0) {
       for (const loc of allLocations) {
@@ -460,9 +464,30 @@ exports.punchOut = async (req, res, next) => {
       }
     }
 
+    // Detect whether attendance date is a Sunday (IST) or an active Holiday for this employee
+    const recDate = attendance.date || punchOutTime;
+    const recIST = getISTDateComponents(new Date(recDate));
+    const isSundayPunchOut = recIST.dayName === 'Sunday';
+    let matchedHoliday = null;
+    try {
+      const holidayPolicyService = require('../services/holidayPolicyService');
+      const recDayStart = getStartOfDayIST(new Date(recDate));
+      const recDayEnd = getEndOfDayIST(new Date(recDate));
+      const holidayQuery = await holidayPolicyService.getHolidayQueryForUser(
+        req.tenant.companyId,
+        user,
+        { status: 'active', holiday_date: { $gte: recDayStart, $lte: recDayEnd } }
+      );
+      matchedHoliday = await Holiday.findOne(holidayQuery).select('holiday_name holiday_date').lean();
+    } catch (holErr) {
+      console.error('[Attendance] Holiday lookup in punchOut failed:', holErr.message);
+    }
+    const isSundayOrHoliday = isSundayPunchOut || Boolean(matchedHoliday);
+
     // Check if employee is punching out early (before shift working end time)
+    // On Sundays & Holidays: do NOT ask for an early leaving request
     const shiftWindow = statsService.getShiftWindow(attendance, user);
-    const isEarlyPunchOut = Boolean(shiftWindow?.end && punchOutTime < shiftWindow.end);
+    const isEarlyPunchOut = !isSundayOrHoliday && Boolean(shiftWindow?.end && punchOutTime < shiftWindow.end);
     const rawManagerId = user?.reportsTo || user?.approver || null;
     const reportingManagerId = (rawManagerId && String(rawManagerId) !== String(userId)) ? rawManagerId : null;
     const cleanEarlyReason = String(earlyPunchOutReason || '').trim().slice(0, 500);
@@ -495,6 +520,40 @@ exports.punchOut = async (req, res, next) => {
         status: 'NONE',
         requestedAt: punchOutTime,
       };
+    }
+
+    // Inside/Outside geo-fence pay rule applies ONLY to Sunday & Holiday punch-out (never on other days)
+    if (isSundayOrHoliday && !outOutside) {
+      try {
+        const leadershipService = require('../services/companyLeadershipService');
+        let vpApprover = await leadershipService.getDepartmentalVp(req.tenant.companyId, user.department);
+        if (vpApprover && String(vpApprover._id) === String(userId)) {
+          const leadership = await leadershipService.getCompanyLeadership(req.tenant.companyId);
+          const crossVps = leadershipService.getCrossApproversForVp(leadership, vpApprover);
+          vpApprover = crossVps[0] || (leadership.ceo && String(leadership.ceo._id) !== String(userId) ? leadership.ceo : null);
+        }
+
+        const isBeforeShiftEnd = Boolean(shiftWindow?.end && punchOutTime < shiftWindow.end);
+        const requestedPayType = isBeforeShiftEnd ? 'HALF_DAY' : 'FULL_DAY';
+        const requestedPayDays = isBeforeShiftEnd ? 0.5 : 1;
+
+        attendance.holidayWorkPayRequest = {
+          isApplicable: true,
+          dayType: matchedHoliday ? 'HOLIDAY' : 'SUNDAY',
+          holidayName: matchedHoliday?.holiday_name || '',
+          requestedPayType,
+          requestedPayDays,
+          approvedPayType: null,
+          approvedPayDays: 0,
+          shiftEndTime: shiftWindow?.end || null,
+          status: vpApprover ? 'PENDING' : 'NONE',
+          approver: vpApprover ? vpApprover._id : null,
+          approverName: vpApprover?.name || '',
+          requestedAt: punchOutTime,
+        };
+      } catch (hwrErr) {
+        console.error('[Attendance] Sunday/Holiday VP pay request check failed:', hwrErr.message);
+      }
     }
 
     // Recalculate status with 90% Rule upon Punch Out
@@ -637,6 +696,52 @@ exports.punchOut = async (req, res, next) => {
           }
         } catch (notifErr) {
           console.error('[Attendance] Early punch-out manager notification failed:', notifErr.message);
+        }
+      });
+    }
+
+    // Notify Dept. VP when a Sunday / Holiday work pay approval request is created
+    if (attendance.holidayWorkPayRequest?.status === 'PENDING' && attendance.holidayWorkPayRequest?.approver) {
+      setImmediate(async () => {
+        try {
+          const notificationService = require('../services/notificationService');
+          const Notification = require('../models/Notification');
+          const io = req.app.get('io') || null;
+          const hwr = attendance.holidayWorkPayRequest;
+          const dayLabel = hwr.dayType === 'HOLIDAY'
+            ? (hwr.holidayName ? `Holiday (${hwr.holidayName})` : 'Holiday')
+            : 'Sunday';
+          const payLabel = hwr.requestedPayType === 'HALF_DAY' ? 'Half-Day Pay (0.5 day)' : 'Full-Day Pay (1 day)';
+          const outTimeStr = new Date(attendance.punchOut.time).toLocaleTimeString('en-IN', {
+            timeZone: 'Asia/Kolkata',
+            hour: '2-digit',
+            minute: '2-digit',
+            hour12: true,
+          });
+          const n = await notificationService.createAndSendNotification({
+            title: `${dayLabel} Work Pay Approval Request`,
+            description: `${user?.name || 'An employee'} punched out inside workplace on ${dayLabel} at ${outTimeStr}. Requested: ${payLabel}. Open Other Approvals to approve or reject for payroll.`,
+            type: 'general notification',
+            autoType: null,
+            frequency: 'Instant',
+            targetType: 'Specific Employees',
+            employees: [hwr.approver],
+            companyId: req.tenant?.companyId || attendance.companyId || null,
+            isAuto: true,
+            data: {
+              screen: 'OtherApprovals',
+              attendanceId: String(attendance._id),
+              notifyKind: 'HOLIDAY_WORK_PAY_REQUEST',
+            },
+          }, io);
+          if (n?._id) {
+            await Notification.updateOne(
+              { _id: n._id },
+              { $set: { description: 'Sent automatically to the Department VP when an employee punches out inside workplace on a Sunday or Holiday.' } }
+            ).catch(() => {});
+          }
+        } catch (notifErr) {
+          console.error('[Attendance] Sunday/Holiday VP notification failed:', notifErr.message);
         }
       });
     }
@@ -872,6 +977,178 @@ exports.decideEarlyPunchOut = async (req, res) => {
       message: isApprove
         ? 'Early punch-out approved. Attendance marked as Present.'
         : 'Early punch-out rejected. Attendance marked as Half Day.',
+      data: updated,
+    });
+  } catch (err) {
+    res.status(400).json({ success: false, message: err.message });
+  }
+};
+
+// @desc    Get Sunday & Holiday work pay approval requests assigned to the logged-in Dept. VP
+// @route   GET /api/attendance/holiday-work-approvals?status=PENDING|DECIDED
+// @access  Private
+exports.getHolidayWorkApprovals = async (req, res) => {
+  try {
+    const uid = req.user._id || req.user.id;
+    const companyId = req.tenant?.companyId;
+    const decided = String(req.query.status || 'PENDING').toUpperCase() === 'DECIDED';
+    const base = {
+      ...(companyId ? { companyId } : {}),
+      'holidayWorkPayRequest.approver': uid,
+    };
+    const filter = decided
+      ? { ...base, 'holidayWorkPayRequest.status': { $in: ['APPROVED', 'REJECTED'] } }
+      : { ...base, 'holidayWorkPayRequest.status': 'PENDING' };
+
+    const [rows, pendingCount] = await Promise.all([
+      Attendance.find(filter)
+        .populate('user', 'name employeeIdCode department designation')
+        .select('companyId user date punchIn.time punchOut.time punchOut.isOutside status workingHours shiftInfo holidayWorkPayRequest createdAt updatedAt')
+        .sort(decided ? { 'holidayWorkPayRequest.decidedAt': -1, date: -1 } : { 'holidayWorkPayRequest.requestedAt': 1, date: -1 })
+        .limit(decided ? 100 : 200)
+        .lean(),
+      Attendance.countDocuments({ ...base, 'holidayWorkPayRequest.status': 'PENDING' }),
+    ]);
+
+    res.status(200).json({
+      success: true,
+      data: rows,
+      pendingCount,
+    });
+  } catch (err) {
+    res.status(400).json({ success: false, message: err.message });
+  }
+};
+
+// @desc    Approve or Reject a Sunday / Holiday work pay request (Dept. VP)
+//          Approve -> Payroll adds approved Half-Day (0.5) or Full-Day (1) pay; Reject -> 0 extra pay
+// @route   POST /api/attendance/holiday-work-approvals/:id/decide
+// @access  Private
+exports.decideHolidayWorkPay = async (req, res) => {
+  try {
+    const mongoose = require('mongoose');
+    const { id } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      return res.status(404).json({ success: false, message: 'Attendance record not found' });
+    }
+    const action = String(req.body?.action || '').trim().toUpperCase();
+    if (!['APPROVE', 'REJECT'].includes(action)) {
+      return res.status(422).json({ success: false, message: 'action must be APPROVE or REJECT' });
+    }
+    const remarks = String(req.body?.remarks || req.body?.reason || '').trim().slice(0, 500);
+    if (remarks.length < 3) {
+      return res.status(422).json({
+        success: false,
+        message: action === 'APPROVE'
+          ? 'Please enter an approval remark (at least 3 characters).'
+          : 'Please enter a rejection reason (at least 3 characters).',
+      });
+    }
+
+    const uid = req.user._id || req.user.id;
+    const companyId = req.tenant?.companyId;
+    const existing = await Attendance.findOne({ _id: id, ...(companyId ? { companyId } : {}) }).lean();
+    if (!existing || !existing.holidayWorkPayRequest?.isApplicable) {
+      return res.status(404).json({ success: false, message: 'Sunday/Holiday work pay request not found' });
+    }
+    if (String(existing.user) === String(uid)) {
+      return res.status(403).json({ success: false, message: 'You cannot approve or reject your own Sunday/Holiday pay request.' });
+    }
+    if (String(existing.holidayWorkPayRequest.approver) !== String(uid)) {
+      return res.status(403).json({ success: false, message: 'Only the assigned Department VP can decide this request.' });
+    }
+    if (existing.holidayWorkPayRequest.status !== 'PENDING') {
+      return res.status(409).json({ success: false, message: 'This Sunday/Holiday work pay request has already been decided.' });
+    }
+
+    const isApprove = action === 'APPROVE';
+    const rawPayType = String(req.body?.payType || existing.holidayWorkPayRequest.requestedPayType || 'HALF_DAY').trim().toUpperCase();
+    const finalPayType = rawPayType === 'FULL_DAY' ? 'FULL_DAY' : 'HALF_DAY';
+    const finalPayDays = finalPayType === 'FULL_DAY' ? 1 : 0.5;
+    const now = new Date();
+
+    const updated = await Attendance.findOneAndUpdate(
+      {
+        _id: existing._id,
+        ...(companyId ? { companyId } : {}),
+        'holidayWorkPayRequest.approver': uid,
+        'holidayWorkPayRequest.status': 'PENDING',
+      },
+      {
+        $set: {
+          'holidayWorkPayRequest.status': isApprove ? 'APPROVED' : 'REJECTED',
+          'holidayWorkPayRequest.approvedPayType': isApprove ? finalPayType : null,
+          'holidayWorkPayRequest.approvedPayDays': isApprove ? finalPayDays : 0,
+          'holidayWorkPayRequest.decidedAt': now,
+          'holidayWorkPayRequest.decidedBy': uid,
+          'holidayWorkPayRequest.decidedByName': req.user?.name || '',
+          'holidayWorkPayRequest.remarks': remarks,
+        },
+      },
+      { new: true }
+    ).populate('user', 'name employeeIdCode department designation');
+
+    if (!updated) {
+      return res.status(409).json({ success: false, message: 'This Sunday/Holiday work pay request has already been processed.' });
+    }
+
+    try {
+      const trackingCache = require('../services/trackingCache');
+      trackingCache.invalidateAttendance(updated.user?._id || updated.user);
+    } catch (_) { }
+
+    // Notify employee of Dept. VP's decision
+    setImmediate(async () => {
+      try {
+        const notificationService = require('../services/notificationService');
+        const Notification = require('../models/Notification');
+        const io = req.app.get('io') || null;
+        const empId = updated.user?._id || updated.user;
+        const dateStr = new Date(updated.date).toLocaleDateString('en-IN', {
+          timeZone: 'Asia/Kolkata',
+          day: '2-digit',
+          month: 'short',
+          year: 'numeric',
+        });
+        const vpName = req.user?.name || 'Department VP';
+        const dayLabel = updated.holidayWorkPayRequest?.dayType === 'HOLIDAY'
+          ? (updated.holidayWorkPayRequest?.holidayName || 'Holiday')
+          : 'Sunday';
+        const payLabel = finalPayType === 'FULL_DAY' ? 'Full-Day Pay' : 'Half-Day Pay';
+        const n = await notificationService.createAndSendNotification({
+          title: isApprove ? `${dayLabel} Work Pay Approved` : `${dayLabel} Work Pay Rejected`,
+          description: isApprove
+            ? `${vpName} approved ${payLabel} for your ${dayLabel} work on ${dateStr}. It will be added to your payroll. Remark: ${remarks}`
+            : `${vpName} rejected the ${dayLabel} work pay request for ${dateStr}. Reason: ${remarks}`,
+          type: 'general notification',
+          autoType: null,
+          frequency: 'Instant',
+          targetType: 'Specific Employees',
+          employees: [empId],
+          companyId: companyId || updated.companyId || null,
+          isAuto: true,
+          data: {
+            screen: 'Attendance',
+            attendanceId: String(updated._id),
+            notifyKind: 'HOLIDAY_WORK_PAY_DECIDED',
+          },
+        }, io);
+        if (n?._id) {
+          await Notification.updateOne(
+            { _id: n._id },
+            { $set: { description: 'Sent automatically to the employee when their Sunday/Holiday work pay request is approved or rejected.' } }
+          ).catch(() => {});
+        }
+      } catch (notifErr) {
+        console.error('[Attendance] Sunday/Holiday work pay decision notification failed:', notifErr.message);
+      }
+    });
+
+    res.status(200).json({
+      success: true,
+      message: isApprove
+        ? `Approved for ${finalPayType === 'FULL_DAY' ? 'Full-Day Pay' : 'Half-Day Pay'} in payroll.`
+        : 'Sunday/Holiday work pay request rejected.',
       data: updated,
     });
   } catch (err) {
@@ -1503,12 +1780,9 @@ exports.toggleBreak = async (req, res, next) => {
     const companyId = req.tenant.companyId;
     const { latitude, longitude, address, reason } = req.body || {};
 
-    const [attendance, user, officeMain, allLocations, companySetting] = await Promise.all([
+    const [attendance, user] = await Promise.all([
       Attendance.findOne({ companyId, user: userId, "punchOut.time": { $exists: false } }).sort('-date'),
       User.findById(userId).populate('workingPlace').populate('shift'),
-      Location.findOne({ companyId, name: 'Office Main' }).then(loc => loc || Location.findOne({ companyId })),
-      Location.find({ companyId }),
-      CompanySetting.findOne({ companyId }).select('officeLocation').lean(),
     ]);
 
     if (!attendance) {
@@ -1536,53 +1810,9 @@ exports.toggleBreak = async (req, res, next) => {
       });
     }
 
-    // Strict workplace geo-fence evaluation:
-    // 1. If employee has an assigned workingPlace, enforce that exact workplace geo-fence.
-    // 2. Otherwise enforce active company Locations (geofenceEnabled !== false).
-    // 3. Fallback to CompanySetting.officeLocation if no Location docs exist.
-    const workplaceFences = [];
-    const assignedWp = user?.workingPlace && typeof user.workingPlace === 'object' ? user.workingPlace : null;
-    if (assignedWp && Number.isFinite(Number(assignedWp.latitude)) && Number.isFinite(Number(assignedWp.longitude))) {
-      workplaceFences.push({
-        name: assignedWp.name || 'Workplace',
-        latitude: Number(assignedWp.latitude),
-        longitude: Number(assignedWp.longitude),
-        radius: Number(assignedWp.radius) > 0 ? Number(assignedWp.radius) : 200,
-      });
-    } else {
-      const candidateLocs = Array.isArray(allLocations) && allLocations.length > 0
-        ? allLocations
-        : (officeMain ? [officeMain] : []);
-      for (const loc of candidateLocs) {
-        if (
-          loc &&
-          loc.geofenceEnabled !== false &&
-          Number.isFinite(Number(loc.latitude)) &&
-          Number.isFinite(Number(loc.longitude))
-        ) {
-          workplaceFences.push({
-            name: loc.name || 'Workplace',
-            latitude: Number(loc.latitude),
-            longitude: Number(loc.longitude),
-            radius: Number(loc.radius) > 0 ? Number(loc.radius) : 200,
-          });
-        }
-      }
-      if (
-        workplaceFences.length === 0 &&
-        companySetting?.officeLocation &&
-        Number.isFinite(Number(companySetting.officeLocation.latitude)) &&
-        Number.isFinite(Number(companySetting.officeLocation.longitude))
-      ) {
-        const ol = companySetting.officeLocation;
-        workplaceFences.push({
-          name: ol.address || 'Workplace',
-          latitude: Number(ol.latitude),
-          longitude: Number(ol.longitude),
-          radius: Number(ol.radius) > 0 ? Number(ol.radius) : 200,
-        });
-      }
-    }
+    // Workplace geo-fence evaluation across assigned workplace AND all active company Locations
+    const geofenceService = require('../services/geofenceService');
+    const workplaceFences = await geofenceService.resolveUserGeofences(userId, companyId);
 
     if (workplaceFences.length === 0) {
       return res.status(400).json({

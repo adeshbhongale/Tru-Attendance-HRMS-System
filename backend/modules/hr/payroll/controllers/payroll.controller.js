@@ -11,6 +11,7 @@ const {
   getCurrentISTYearMonth,
   isPreviousMonth,
   ensurePayrollPolicyHistory,
+  resolvePayrollSettingsForMonth,
   extractRowSnapshot,
 } = require('../services/payrollService');
 const { formatDateDDMMYYYY } = require('../services/calendarService');
@@ -89,6 +90,8 @@ const timeHHMMRegex = /^([01]\d|2[0-3]):[0-5]\d$/;
 
 const payrollSettingsSchema = z
   .object({
+    month: z.number().int().min(1).max(12).optional(),
+    year: z.number().int().min(1970).max(2100).optional(),
     lateStartTime: z
       .string()
       .trim()
@@ -126,6 +129,13 @@ const payrollSettingsSchema = z
       .optional(),
   })
   .refine(
+    (data) => (data.month === undefined) === (data.year === undefined),
+    {
+      message: 'month and year must both be provided together',
+      path: ['month'],
+    }
+  )
+  .refine(
     (data) => {
       if (data.lateStartTime && data.halfDayTime) {
         return parseTime(data.halfDayTime, '10:30') >= parseTime(data.lateStartTime, '09:30');
@@ -137,6 +147,28 @@ const payrollSettingsSchema = z
       path: ['halfDayTime'],
     }
   );
+
+const normRole = (v) => String(v || '').trim().toLowerCase().replace(/[-\s]/g, '_');
+const SUPER_OR_COMPANY_ADMIN_ROLES = [
+  'superadmin',
+  'super_admin',
+  'tcsa1',
+  'admin',
+  'company_admin',
+  'companyadmin',
+  'tcca1',
+];
+
+function isSuperOrCompanyAdmin(user) {
+  if (!user) return false;
+  if (user.scope === 'GLOBAL') return true;
+  const role = normRole(user.role);
+  const roleCode = normRole(user.roleCode);
+  return (
+    SUPER_OR_COMPANY_ADMIN_ROLES.includes(role) ||
+    SUPER_OR_COMPANY_ADMIN_ROLES.includes(roleCode)
+  );
+}
 
 function resolveTenantCompany(req) {
   const cid = req.tenant?.companyId || req.companyId || null;
@@ -869,6 +901,8 @@ exports.updatePayrollSettings = async (req, res) => {
     const toOptNum = (v) => (v !== undefined && v !== null && v !== '' ? Number(v) : undefined);
 
     const parsed = payrollSettingsSchema.safeParse({
+      month: toOptNum(req.body?.month),
+      year: toOptNum(req.body?.year),
       lateStartTime: req.body?.lateStartTime,
       halfDayTime: req.body?.halfDayTime,
       lateFlatAmount: toOptNum(req.body?.lateFlatAmount),
@@ -887,6 +921,8 @@ exports.updatePayrollSettings = async (req, res) => {
     }
 
     const {
+      month: targetMonth,
+      year: targetYear,
       lateStartTime,
       halfDayTime,
       lateFlatAmount,
@@ -897,9 +933,122 @@ exports.updatePayrollSettings = async (req, res) => {
     } = parsed.data;
 
     const now = new Date();
+    const isTargetPrevMonth =
+      targetMonth !== undefined &&
+      targetYear !== undefined &&
+      isPreviousMonth(targetYear, targetMonth, now);
+
+    if (isTargetPrevMonth && !isSuperOrCompanyAdmin(req.user)) {
+      return res.status(403).json({
+        success: false,
+        message:
+          'Forbidden: Previous month payroll rules can only be changed by Super Admin or Company Admin.',
+      });
+    }
+
     const existingSetting = await CompanySetting.findOne({ companyId }).lean();
     const history = await ensurePayrollPolicyHistory(companyId, existingSetting, now);
     const nowIST = getCurrentISTYearMonth(now);
+
+    if (isTargetPrevMonth) {
+      const { settings: targetCur } = resolvePayrollSettingsForMonth(
+        history,
+        existingSetting?.payroll || {},
+        targetYear,
+        targetMonth
+      );
+      const targetPolicy = {
+        effectiveFromYear: targetYear,
+        effectiveFromMonth: targetMonth,
+        lateStartTime: lateStartTime !== undefined ? lateStartTime : (targetCur.lateStartTime || '09:30'),
+        halfDayTime: halfDayTime !== undefined ? halfDayTime : (targetCur.halfDayTime || '10:30'),
+        lateFlatAmount: lateFlatAmount !== undefined ? Math.round(lateFlatAmount) : (targetCur.lateFlatAmount ?? 300),
+        allowedLateMarks: allowedLateMarks !== undefined ? Math.floor(allowedLateMarks) : (targetCur.allowedLateMarks ?? 0),
+        approvedLeaveMultiplier:
+          approvedLeaveMultiplier !== undefined
+            ? Math.round(approvedLeaveMultiplier * 100) / 100
+            : (targetCur.approvedLeaveMultiplier ?? 1),
+        uninformedAbsentMultiplier:
+          uninformedAbsentMultiplier !== undefined
+            ? Math.round(uninformedAbsentMultiplier * 100) / 100
+            : (targetCur.uninformedAbsentMultiplier ?? 2),
+        rejectedLeaveAbsentMultiplier:
+          rejectedLeaveAbsentMultiplier !== undefined
+            ? Math.round(rejectedLeaveAbsentMultiplier * 100) / 100
+            : (targetCur.rejectedLeaveAbsentMultiplier ?? 2.5),
+        enableSundayWorkPay: Boolean(targetCur.enableSundayWorkPay),
+        enableBreakDeduction: Boolean(targetCur.enableBreakDeduction),
+        enableSameDayLeavePenalty: Boolean(targetCur.enableSameDayLeavePenalty),
+        enableHolidayPolicyFilter: Boolean(targetCur.enableHolidayPolicyFilter),
+        useLiveLeaveTypePaidFlag: Boolean(targetCur.useLiveLeaveTypePaidFlag),
+        updatedAt: now,
+        updatedBy: req.user?._id || req.user?.id || null,
+      };
+
+      const nextYM =
+        targetMonth === 12
+          ? { year: targetYear + 1, month: 1 }
+          : { year: targetYear, month: targetMonth + 1 };
+      const hasNextEntry = history.some(
+        (h) => compareYearMonth(h.effectiveFromYear, h.effectiveFromMonth, nextYM.year, nextYM.month) === 0
+      );
+
+      const nextHistory = history.filter(
+        (h) => compareYearMonth(h.effectiveFromYear, h.effectiveFromMonth, targetYear, targetMonth) !== 0
+      );
+      // Preserve the following month's existing rules so this previous-month change never spills forward
+      if (!hasNextEntry) {
+        const { settings: nextCur } = resolvePayrollSettingsForMonth(
+          history,
+          existingSetting?.payroll || {},
+          nextYM.year,
+          nextYM.month
+        );
+        nextHistory.push({
+          effectiveFromYear: nextYM.year,
+          effectiveFromMonth: nextYM.month,
+          ...nextCur,
+          updatedAt: now,
+          updatedBy: req.user?._id || req.user?.id || null,
+        });
+      }
+      nextHistory.push(targetPolicy);
+      nextHistory.sort((a, b) =>
+        compareYearMonth(a.effectiveFromYear, a.effectiveFromMonth, b.effectiveFromYear, b.effectiveFromMonth)
+      );
+
+      await CompanySetting.findOneAndUpdate(
+        { companyId },
+        {
+          $set: {
+            updatedAt: now,
+            'payroll.policyHistory': nextHistory,
+          },
+          $setOnInsert: {
+            companyId,
+          },
+        },
+        {
+          upsert: true,
+          new: true,
+          runValidators: true,
+        }
+      ).lean();
+
+      return res.status(200).json({
+        success: true,
+        data: {
+          lateStartTime: targetPolicy.lateStartTime,
+          halfDayTime: targetPolicy.halfDayTime,
+          lateFlatAmount: targetPolicy.lateFlatAmount,
+          allowedLateMarks: targetPolicy.allowedLateMarks,
+          approvedLeaveMultiplier: targetPolicy.approvedLeaveMultiplier,
+          uninformedAbsentMultiplier: targetPolicy.uninformedAbsentMultiplier,
+          rejectedLeaveAbsentMultiplier: targetPolicy.rejectedLeaveAbsentMultiplier,
+          effectiveFrom: { year: targetYear, month: targetMonth },
+        },
+      });
+    }
 
     const cur = existingSetting?.payroll || {};
     const nextPolicy = {

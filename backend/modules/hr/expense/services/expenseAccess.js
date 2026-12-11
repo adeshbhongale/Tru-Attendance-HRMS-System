@@ -356,11 +356,11 @@ function claimPermissions(req, claim, options = {}) {
   const hiddenForUser = !!claim.deletedByUser;
   // Employees can edit submitted/draft/rejected claims until RM / Dept. VP / Accounts approves OR Accounts Admin confirms for payment.
   // If Accounts Admin explicitly reverts payment confirmation on a confirmed claim, the employee can edit that claim again.
-  // Employees can NEVER delete any claim until the claim is REJECTED.
+  // Employees can delete DRAFT claims at any time, and REJECTED claims (never submitted/pending claims until rejected).
   const creatorCanModify = creator && !hiddenForUser && ['DRAFT', 'PENDING', 'REJECTED'].includes(bs)
     && !isLocked(claim) && !accountsConfirmed
     && (accountsConfirmationReverted || (!accountsApproved && !firstApprovalDone));
-  const creatorCanDelete = creator && !hiddenForUser && bs === 'REJECTED' && !isLocked(claim);
+  const creatorCanDelete = creator && !hiddenForUser && ['DRAFT', 'REJECTED'].includes(bs) && !isLocked(claim);
   const draftDateExpired = bs === 'DRAFT' && Boolean(options.draftDateExpired);
   const draftDateExpiredMessage = draftDateExpired ? String(options.draftDateExpiredMessage || '') : '';
   return {

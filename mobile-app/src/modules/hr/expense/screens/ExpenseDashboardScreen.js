@@ -644,10 +644,11 @@ const ExpenseDashboardScreen = ({ navigation }) => {
               c.accountsConfirmation?.revertedAt || c.permissions?.isAccountsConfirmationReverted
             );
             const isRejectedStatus = ["REJECTED", "ACCOUNTS_REJECTED", "HR_REJECTED"].includes(statusUpper);
+            const isDraftStatus = ["DRAFT", "RETURNED"].includes(statusUpper);
             const isEditable = isOwner && !isPaidOrDisbursed && !isAccountsConfirmed && (
               isConfirmationReverted || (!isApprovedOrPaid && !isFirstApprovalDone)
             ) && (c.permissions?.canEdit !== false);
-            const isDeletable = isOwner && isRejectedStatus && !isApprovedOrPaid && (c.permissions?.canDelete !== false);
+            const isDeletable = isOwner && (isDraftStatus || isRejectedStatus) && !isApprovedOrPaid && (c.permissions?.canDelete !== false);
 
             const isLodgingClaim = c.claimMode === "LODGING" || claimTypeCode === "LODGING";
             const appliedDateText = c.submittedAt

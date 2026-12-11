@@ -207,6 +207,40 @@ const AttendanceSchema = new mongoose.Schema({
     decidedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
     decidedByName: { type: String, default: '' },
     remarks: { type: String, default: '', maxlength: 500 },
+  },
+  holidayWorkPayRequest: {
+    isApplicable: { type: Boolean, default: false },
+    dayType: {
+      type: String,
+      enum: ['SUNDAY', 'HOLIDAY', null],
+      default: null,
+    },
+    holidayName: { type: String, default: '' },
+    requestedPayType: {
+      type: String,
+      enum: ['HALF_DAY', 'FULL_DAY', null],
+      default: null,
+    },
+    requestedPayDays: { type: Number, default: 0 },
+    approvedPayType: {
+      type: String,
+      enum: ['HALF_DAY', 'FULL_DAY', null],
+      default: null,
+    },
+    approvedPayDays: { type: Number, default: 0 },
+    shiftEndTime: { type: Date, default: null },
+    status: {
+      type: String,
+      enum: ['NONE', 'PENDING', 'APPROVED', 'REJECTED'],
+      default: 'NONE',
+    },
+    approver: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+    approverName: { type: String, default: '' },
+    requestedAt: { type: Date, default: null },
+    decidedAt: { type: Date, default: null },
+    decidedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+    decidedByName: { type: String, default: '' },
+    remarks: { type: String, default: '', maxlength: 500 },
   }
 }, {
   timestamps: true,
@@ -217,6 +251,7 @@ const AttendanceSchema = new mongoose.Schema({
 AttendanceSchema.index({ companyId: 1, user: 1, date: 1 });
 AttendanceSchema.index({ companyId: 1, date: -1 });
 AttendanceSchema.index({ companyId: 1, 'earlyPunchOutRequest.approver': 1, 'earlyPunchOutRequest.status': 1, date: -1 });
+AttendanceSchema.index({ companyId: 1, 'holidayWorkPayRequest.approver': 1, 'holidayWorkPayRequest.status': 1, date: -1 });
 AttendanceSchema.index({ companyId: 1, 'breaks.approver': 1, 'breaks.status': 1, date: -1 });
 
 module.exports = mongoose.model('Attendance', AttendanceSchema);

@@ -41,6 +41,40 @@ const AttendanceSchema = new mongoose.Schema({
     type: Boolean,
     default: false
   },
+  punchInClientEventId: {
+    type: String,
+    default: null,
+    index: true,
+  },
+  punchOutClientEventId: {
+    type: String,
+    default: null,
+    index: true,
+  },
+  syncedFromOffline: {
+    type: Boolean,
+    default: false,
+  },
+  offlineCapturedAt: {
+    type: Date,
+    default: null,
+  },
+  offlineSyncedAt: {
+    type: Date,
+    default: null,
+  },
+  punchOutSyncedFromOffline: {
+    type: Boolean,
+    default: false,
+  },
+  punchOutOfflineCapturedAt: {
+    type: Date,
+    default: null,
+  },
+  punchOutOfflineSyncedAt: {
+    type: Date,
+    default: null,
+  },
   breaks: [{
     startTime: Date,
     endTime: Date,

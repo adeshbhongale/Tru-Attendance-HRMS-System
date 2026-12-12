@@ -65,6 +65,27 @@ export const initDatabase = async () => {
         CREATE INDEX IF NOT EXISTS idx_trip_timestamp ON tracking_points(tripId, timestamp);
       `);
 
+      // Attendance-only offline queue table (independent from GPS tracking)
+      await db.execAsync(`
+        CREATE TABLE IF NOT EXISTS pending_attendance_events (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          clientEventId TEXT UNIQUE NOT NULL,
+          userId TEXT NOT NULL,
+          eventType TEXT NOT NULL,
+          latitude REAL NOT NULL,
+          longitude REAL NOT NULL,
+          address TEXT DEFAULT '',
+          selfieFileUri TEXT DEFAULT '',
+          earlyPunchOutReason TEXT DEFAULT '',
+          capturedAt TEXT NOT NULL,
+          syncStatus TEXT DEFAULT 'pending',
+          attempts INTEGER DEFAULT 0,
+          lastError TEXT DEFAULT '',
+          createdAt TEXT DEFAULT (datetime('now'))
+        );
+        CREATE INDEX IF NOT EXISTS idx_att_offline_status ON pending_attendance_events(syncStatus, capturedAt);
+      `);
+
       // Safely deduplicate historical points before creating UNIQUE index
       try {
         await db.execAsync(`
@@ -290,5 +311,91 @@ export const clearAllPoints = async () => {
     await database.runAsync(`DELETE FROM tracking_points`);
   } catch (err) {
     console.warn('[DatabaseService] Clear all points notice:', err?.message);
+  }
+};
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Attendance-Only Offline Queue Helpers
+// ─────────────────────────────────────────────────────────────────────────────
+
+export const insertPendingAttendanceEvent = async (evt) => {
+  const database = await initDatabase();
+  const result = await database.runAsync(
+    `INSERT OR REPLACE INTO pending_attendance_events
+      (clientEventId, userId, eventType, latitude, longitude, address, selfieFileUri, earlyPunchOutReason, capturedAt, syncStatus, attempts, lastError)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, '')`,
+    [
+      evt.clientEventId,
+      String(evt.userId || ''),
+      evt.eventType,
+      evt.latitude,
+      evt.longitude,
+      evt.address || '',
+      evt.selfieFileUri || '',
+      evt.earlyPunchOutReason || '',
+      evt.capturedAt,
+    ]
+  );
+  return result.lastInsertRowId;
+};
+
+export const getPendingAttendanceEvents = async (userId = null) => {
+  try {
+    const database = await initDatabase();
+    if (userId) {
+      return await database.getAllAsync(
+        `SELECT * FROM pending_attendance_events
+         WHERE syncStatus = 'pending' AND (userId = ? OR userId = '')
+         ORDER BY capturedAt ASC`,
+        [String(userId)]
+      );
+    }
+    return await database.getAllAsync(
+      `SELECT * FROM pending_attendance_events
+       WHERE syncStatus = 'pending'
+       ORDER BY capturedAt ASC`
+    );
+  } catch (err) {
+    console.warn('[DatabaseService] getPendingAttendanceEvents error:', err?.message);
+    return [];
+  }
+};
+
+export const markAttendanceEventSynced = async (clientEventId) => {
+  try {
+    const database = await initDatabase();
+    await database.runAsync(
+      `UPDATE pending_attendance_events SET syncStatus = 'synced', lastError = '' WHERE clientEventId = ?`,
+      [clientEventId]
+    );
+  } catch (err) {
+    console.warn('[DatabaseService] markAttendanceEventSynced error:', err?.message);
+  }
+};
+
+export const markAttendanceEventAttempt = async (clientEventId, errorMsg = '', permanentFailure = false) => {
+  try {
+    const database = await initDatabase();
+    await database.runAsync(
+      `UPDATE pending_attendance_events
+       SET attempts = attempts + 1,
+           lastError = ?,
+           syncStatus = ?
+       WHERE clientEventId = ?`,
+      [String(errorMsg || '').slice(0, 300), permanentFailure ? 'failed' : 'pending', clientEventId]
+    );
+  } catch (err) {
+    console.warn('[DatabaseService] markAttendanceEventAttempt error:', err?.message);
+  }
+};
+
+export const cleanupSyncedAttendanceEvents = async () => {
+  try {
+    const database = await initDatabase();
+    await database.runAsync(
+      `DELETE FROM pending_attendance_events WHERE syncStatus = 'synced'`
+    );
+  } catch (err) {
+    console.warn('[DatabaseService] cleanupSyncedAttendanceEvents error:', err?.message);
   }
 };

@@ -556,10 +556,74 @@ const Reports = () => {
   const [showExportOptions, setShowExportOptions] = useState(false);
   const exportRef = useRef(null);
 
+  // "Today" Single-Day Daily Staff Attendance Report modal state
+  const [showTodayModal, setShowTodayModal] = useState(false);
+  const [todayReportDate, setTodayReportDate] = useState(getTodayStr());
+  const [showTodayDatePicker, setShowTodayDatePicker] = useState(false);
+  const [todaySummary, setTodaySummary] = useState(null);
+  const [todayLoading, setTodayLoading] = useState(false);
+  const [todayDownloading, setTodayDownloading] = useState(false);
+  const todayDatePickerRef = useRef(null);
+
+  const fetchTodaySummary = async (dateStr) => {
+    try {
+      setTodayLoading(true);
+      const res = await api.get('/reports/daily-summary', { params: { date: dateStr } });
+      setTodaySummary(res.data?.data || null);
+    } catch (err) {
+      toast.error('Failed to load daily attendance report');
+    } finally {
+      setTodayLoading(false);
+    }
+  };
+
+  const openTodayReportModal = () => {
+    const today = getTodayStr();
+    setTodayReportDate(today);
+    setShowTodayDatePicker(false);
+    setShowTodayModal(true);
+    fetchTodaySummary(today);
+  };
+
+  const handleSelectTodayReportDate = (newDate) => {
+    setTodayReportDate(newDate);
+    setShowTodayDatePicker(false);
+    fetchTodaySummary(newDate);
+  };
+
+  const handleDownloadTodayExcel = async () => {
+    try {
+      setTodayDownloading(true);
+      const res = await api.get('/reports/daily-summary/export', {
+        params: { date: todayReportDate },
+        responseType: 'blob',
+      });
+      const blob = new Blob([res.data], {
+        type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.setAttribute('href', url);
+      link.setAttribute('download', `Daily_Staff_Attendance_Report_${todayReportDate}.xlsx`);
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      URL.revokeObjectURL(url);
+      toast.success('Daily attendance Excel downloaded');
+    } catch (err) {
+      toast.error('Failed to download daily attendance Excel');
+    } finally {
+      setTodayDownloading(false);
+    }
+  };
+
   useEffect(() => {
     const handleClickOutside = (event) => {
       if (exportRef.current && !exportRef.current.contains(event.target)) {
         setShowExportOptions(false);
+      }
+      if (todayDatePickerRef.current && !todayDatePickerRef.current.contains(event.target)) {
+        setShowTodayDatePicker(false);
       }
     };
     document.addEventListener('mousedown', handleClickOutside);
@@ -680,41 +744,51 @@ const Reports = () => {
           </div>
         </div>
 
-        <div className="relative" ref={exportRef}>
+        <div className="flex items-center gap-3">
           <button
-            onClick={() => setShowExportOptions(!showExportOptions)}
-            className="bg-indigo-600 text-white px-8 py-4 rounded-2xl text-[11px] font-bold tracking-widest  hover:bg-indigo-700 transition-all shadow-xl shadow-indigo-100 flex items-center gap-3 hover:-translate-y-0.5 active:scale-95"
+            onClick={openTodayReportModal}
+            className="bg-sky-600 text-white px-6 py-4 rounded-2xl text-[11px] font-bold tracking-widest hover:bg-sky-700 transition-all shadow-xl shadow-sky-100 flex items-center gap-2.5 hover:-translate-y-0.5 active:scale-95 cursor-pointer"
           >
-            <Download size={18} />
-            Export Report
-            <ChevronDown size={18} className={`transition-transform ${showExportOptions ? 'rotate-180' : ''}`} />
+            <Calendar size={17} />
+            Today
           </button>
 
-          <AnimatePresence>
-            {showExportOptions && (
-              <motion.div
-                initial={{ opacity: 0, y: 10 }}
-                animate={{ opacity: 1, y: 0 }}
-                exit={{ opacity: 0, y: 10 }}
-                className="absolute right-0 mt-2 w-56 bg-white rounded-2xl shadow-2xl border border-slate-100 py-3 z-50 overflow-hidden"
-              >
-                <button
-                  onClick={() => { handleExportExcel(); setShowExportOptions(false); }}
-                  className="w-full px-5 py-3 text-left text-[11px] font-bold text-slate-600 hover:bg-slate-50 hover:text-emerald-600 transition-colors flex items-center gap-3 cursor-pointer"
+          <div className="relative" ref={exportRef}>
+            <button
+              onClick={() => setShowExportOptions(!showExportOptions)}
+              className="bg-indigo-600 text-white px-8 py-4 rounded-2xl text-[11px] font-bold tracking-widest  hover:bg-indigo-700 transition-all shadow-xl shadow-indigo-100 flex items-center gap-3 hover:-translate-y-0.5 active:scale-95"
+            >
+              <Download size={18} />
+              Export Report
+              <ChevronDown size={18} className={`transition-transform ${showExportOptions ? 'rotate-180' : ''}`} />
+            </button>
+
+            <AnimatePresence>
+              {showExportOptions && (
+                <motion.div
+                  initial={{ opacity: 0, y: 10 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={{ opacity: 0, y: 10 }}
+                  className="absolute right-0 mt-2 w-56 bg-white rounded-2xl shadow-2xl border border-slate-100 py-3 z-50 overflow-hidden"
                 >
-                  <Download size={16} className="text-emerald-500" />
-                  Export Excel Report (.xlsx)
-                </button>
-                <button
-                  onClick={() => { handleExportPDF(); setShowExportOptions(false); }}
-                  className="w-full px-5 py-3 text-left text-[11px] font-bold text-slate-600 hover:bg-slate-50 hover:text-rose-600 transition-colors flex items-center gap-3"
-                >
-                  <FileText size={16} className="text-slate-400" />
-                  Export as PDF
-                </button>
-              </motion.div>
-            )}
-          </AnimatePresence>
+                  <button
+                    onClick={() => { handleExportExcel(); setShowExportOptions(false); }}
+                    className="w-full px-5 py-3 text-left text-[11px] font-bold text-slate-600 hover:bg-slate-50 hover:text-emerald-600 transition-colors flex items-center gap-3 cursor-pointer"
+                  >
+                    <Download size={16} className="text-emerald-500" />
+                    Export Excel Report (.xlsx)
+                  </button>
+                  <button
+                    onClick={() => { handleExportPDF(); setShowExportOptions(false); }}
+                    className="w-full px-5 py-3 text-left text-[11px] font-bold text-slate-600 hover:bg-slate-50 hover:text-rose-600 transition-colors flex items-center gap-3"
+                  >
+                    <FileText size={16} className="text-slate-400" />
+                    Export as PDF
+                  </button>
+                </motion.div>
+              )}
+            </AnimatePresence>
+          </div>
         </div>
       </div>
 
@@ -1066,6 +1140,154 @@ const Reports = () => {
           </div>
         )}
       </div>
+      {/* Today / Single-Day Staff Attendance Report Modal */}
+      <AnimatePresence>
+        {showTodayModal && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            onClick={() => setShowTodayModal(false)}
+            className="fixed inset-0 z-[200] bg-slate-900/70 backdrop-blur-sm flex items-center justify-center p-4"
+          >
+            <motion.div
+              initial={{ scale: 0.94, opacity: 0 }}
+              animate={{ scale: 1, opacity: 1 }}
+              exit={{ scale: 0.94, opacity: 0 }}
+              onClick={(e) => e.stopPropagation()}
+              className="relative max-w-3xl w-full bg-white rounded-3xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]"
+            >
+              {/* Modal Top Controls */}
+              <div className="px-6 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3 bg-slate-50">
+                <div className="flex items-center gap-3 flex-wrap">
+                  <h3 className="text-base font-extrabold text-slate-900">Daily Staff Attendance Report</h3>
+                  <div className="relative" ref={todayDatePickerRef}>
+                    <button
+                      onClick={() => setShowTodayDatePicker((v) => !v)}
+                      className="flex items-center gap-2 bg-white border border-slate-300 px-3.5 py-2 rounded-xl text-xs font-bold text-slate-700 hover:bg-slate-50 cursor-pointer"
+                    >
+                      <Calendar size={14} className="text-sky-600" />
+                      {formatFullDate(todayReportDate)}
+                      <ChevronDown size={14} className="text-slate-400" />
+                    </button>
+                    {showTodayDatePicker && (
+                      <div className="absolute top-full left-0 mt-2 z-[220] bg-white border border-slate-200 rounded-2xl shadow-2xl p-4">
+                        <CalendarPicker
+                          selectedDate={todayReportDate}
+                          onSelect={handleSelectTodayReportDate}
+                          onClose={() => setShowTodayDatePicker(false)}
+                        />
+                      </div>
+                    )}
+                  </div>
+                  {todayReportDate !== getTodayStr() && (
+                    <button
+                      onClick={() => handleSelectTodayReportDate(getTodayStr())}
+                      className="px-3 py-1.5 rounded-xl bg-sky-100 text-sky-700 text-xs font-bold hover:bg-sky-200 cursor-pointer"
+                    >
+                      Today
+                    </button>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    disabled={todayDownloading || todayLoading}
+                    onClick={handleDownloadTodayExcel}
+                    className="bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white px-4 py-2 rounded-xl text-xs font-bold flex items-center gap-2 shadow-sm cursor-pointer"
+                  >
+                    {todayDownloading ? <Loader2 size={14} className="animate-spin" /> : <Download size={14} />}
+                    Download Excel (.xlsx)
+                  </button>
+                  <button
+                    onClick={() => setShowTodayModal(false)}
+                    className="w-9 h-9 rounded-xl bg-white border border-slate-200 hover:bg-slate-100 flex items-center justify-center text-slate-600 cursor-pointer"
+                  >
+                    <X size={18} />
+                  </button>
+                </div>
+              </div>
+
+              {/* Exact Excel Sheet Preview */}
+              <div className="p-6 overflow-y-auto">
+                {todayLoading ? (
+                  <div className="py-16 flex flex-col items-center justify-center gap-3">
+                    <Loader2 size={32} className="animate-spin text-sky-600" />
+                    <p className="text-xs font-bold text-slate-500">Loading daily report...</p>
+                  </div>
+                ) : todaySummary ? (
+                  <div className="overflow-x-auto">
+                    <table className="w-full border-collapse text-sm text-black" style={{ border: '1px solid #000000' }}>
+                      <tbody>
+                        <tr>
+                          <td
+                            colSpan={3}
+                            className="px-3 py-2 font-bold text-left"
+                            style={{ backgroundColor: '#BDD7EE', border: '1px solid #000000' }}
+                          >
+                            {todaySummary.titleLine}
+                          </td>
+                        </tr>
+                        <tr>
+                          <td
+                            colSpan={2}
+                            className="px-3 py-2 font-bold text-left"
+                            style={{ backgroundColor: '#0070C0', border: '1px solid #000000' }}
+                          >
+                            {todaySummary.reportLabel}
+                          </td>
+                          <td
+                            className="px-3 py-2 font-bold text-left"
+                            style={{ backgroundColor: '#0070C0', border: '1px solid #000000' }}
+                          >
+                            {todaySummary.displayDate}
+                          </td>
+                        </tr>
+                        <tr>
+                          <td className="px-3 py-1.5 font-semibold bg-white w-[34%]" style={{ border: '1px solid #000000' }}>
+                            Particulars
+                          </td>
+                          <td className="px-3 py-1.5 font-semibold bg-white text-center w-[12%]" style={{ border: '1px solid #000000' }}>
+                            Count
+                          </td>
+                          <td className="px-3 py-1.5 font-semibold bg-white w-[54%]" style={{ border: '1px solid #000000' }}>
+                            Details
+                          </td>
+                        </tr>
+                        {(todaySummary.rows || []).map((row) => (
+                          <tr key={row.particulars}>
+                            <td className="px-3 py-3 bg-white align-middle" style={{ border: '1px solid #000000' }}>
+                              {row.particulars}
+                            </td>
+                            <td className="px-3 py-3 bg-white text-center align-middle" style={{ border: '1px solid #000000' }}>
+                              {row.count > 0 ? row.count : ''}
+                            </td>
+                            <td className="px-3 py-3 bg-white align-middle leading-relaxed" style={{ border: '1px solid #000000' }}>
+                              {row.details || ''}
+                            </td>
+                          </tr>
+                        ))}
+                        <tr>
+                          <td
+                            colSpan={3}
+                            className="px-3 py-2 text-left"
+                            style={{ backgroundColor: '#BDD7EE', border: '1px solid #000000' }}
+                          >
+                            {todaySummary.footerText}
+                          </td>
+                        </tr>
+                      </tbody>
+                    </table>
+                  </div>
+                ) : (
+                  <p className="text-center text-sm text-slate-500 py-10">No report data available.</p>
+                )}
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
       {/* Selfie Preview Modal */}
       <AnimatePresence>
         {selectedSelfie && (

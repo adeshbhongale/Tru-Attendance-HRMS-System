@@ -42,13 +42,53 @@ exports.trackBatch = async (req, res, next) => {
   }
 };
 
+// Resolve effective punch timestamp: for verified same-IST-day offline syncs, preserve original punch action time
+const resolveEffectivePunchTime = (offlineCapturedAt, isOfflineSync, serverNow) => {
+  if (!isOfflineSync || !offlineCapturedAt) {
+    return { effectiveTime: serverNow, usedOfflineTime: false };
+  }
+  const parsed = new Date(offlineCapturedAt);
+  if (isNaN(parsed.getTime())) {
+    return { effectiveTime: serverNow, usedOfflineTime: false };
+  }
+  const maxAllowedFutureMs = serverNow.getTime() + 2 * 60 * 1000;
+  if (parsed.getTime() > maxAllowedFutureMs) {
+    return { effectiveTime: serverNow, usedOfflineTime: false };
+  }
+  const capturedDayStart = getStartOfDayIST(parsed);
+  const serverDayStart = getStartOfDayIST(serverNow);
+  if (capturedDayStart.getTime() !== serverDayStart.getTime()) {
+    return { effectiveTime: serverNow, usedOfflineTime: false };
+  }
+  const clamped = parsed.getTime() > serverNow.getTime() ? serverNow : parsed;
+  return { effectiveTime: clamped, usedOfflineTime: true };
+};
+
 // @desc    Punch In
 // @route   POST /api/attendance/punch-in
 // @access  Private
 exports.punchIn = async (req, res, next) => {
   try {
-    const { latitude, longitude, address, selfie } = req.body;
+    const { latitude, longitude, address, selfie, clientEventId, offlineCapturedAt, isOfflineSync } = req.body;
     const userId = req.user.id;
+    const cleanClientEventId = clientEventId ? String(clientEventId).trim().slice(0, 120) : null;
+
+    // Idempotency guard for offline attendance retries
+    if (cleanClientEventId) {
+      const existingByEvent = await Attendance.findOne({
+        companyId: req.tenant.companyId,
+        user: userId,
+        punchInClientEventId: cleanClientEventId,
+      }).lean();
+      if (existingByEvent) {
+        return res.status(200).json({
+          success: true,
+          alreadySynced: true,
+          message: 'Punch-in already synced',
+          data: existingByEvent,
+        });
+      }
+    }
 
     // Auto-close any unclosed prior day attendance sessions before starting today's session
     try {
@@ -58,7 +98,8 @@ exports.punchIn = async (req, res, next) => {
       console.error('Auto-closure check in punchIn failed:', e.message);
     }
 
-    const now = new Date();
+    const serverNow = new Date();
+    const { effectiveTime: now, usedOfflineTime } = resolveEffectivePunchTime(offlineCapturedAt, Boolean(isOfflineSync), serverNow);
 
     // Parallelize time-consuming operations: DB Queries (Selfie upload moved to background)
     const [officeMain, user, settings, allLocations] = await Promise.all([
@@ -279,6 +320,10 @@ exports.punchIn = async (req, res, next) => {
       wasOutstation: isOutstation,
       outstationDistanceKm,
       outstationDetectedAt,
+      punchInClientEventId: cleanClientEventId,
+      syncedFromOffline: Boolean(isOfflineSync && usedOfflineTime),
+      offlineCapturedAt: usedOfflineTime ? now : null,
+      offlineSyncedAt: usedOfflineTime ? serverNow : null,
       shiftInfo: user.shift ? {
         name: user.shift.name,
         startTime: user.shift.startTime,
@@ -394,8 +439,25 @@ exports.punchIn = async (req, res, next) => {
 
 exports.punchOut = async (req, res, next) => {
   try {
-    const { latitude, longitude, address, selfie, earlyPunchOutReason } = req.body;
+    const { latitude, longitude, address, selfie, earlyPunchOutReason, clientEventId, offlineCapturedAt, isOfflineSync } = req.body;
     const userId = req.user.id;
+    const cleanClientEventId = clientEventId ? String(clientEventId).trim().slice(0, 120) : null;
+
+    if (cleanClientEventId) {
+      const existingOutByEvent = await Attendance.findOne({
+        companyId: req.tenant.companyId,
+        user: userId,
+        punchOutClientEventId: cleanClientEventId,
+      }).lean();
+      if (existingOutByEvent) {
+        return res.status(200).json({
+          success: true,
+          alreadySynced: true,
+          message: 'Punch-out already synced',
+          data: existingOutByEvent,
+        });
+      }
+    }
 
     // Parallelize DB lookups (Selfie upload moved to background)
     const [attendance, officeMain, user, allLocations] = await Promise.all([
@@ -436,13 +498,30 @@ exports.punchOut = async (req, res, next) => {
 
     const outOutside = !isInsideAnyLocation;
 
-    const punchOutTime = new Date();
+    const serverNow = new Date();
+    const { effectiveTime: resolvedOutTime, usedOfflineTime: usedOfflineOutTime } = resolveEffectivePunchTime(
+      offlineCapturedAt,
+      Boolean(isOfflineSync),
+      serverNow
+    );
+    const punchInMs = attendance.punchIn?.time ? new Date(attendance.punchIn.time).getTime() : 0;
+    const punchOutTime = usedOfflineOutTime && resolvedOutTime.getTime() >= punchInMs
+      ? resolvedOutTime
+      : serverNow;
     attendance.punchOut = {
       time: punchOutTime,
       location: { latitude, longitude, address },
       selfie: (selfie && typeof selfie === 'string' && selfie.startsWith('http')) ? selfie : null,
       isOutside: outOutside
     };
+    if (cleanClientEventId) {
+      attendance.punchOutClientEventId = cleanClientEventId;
+    }
+    if (usedOfflineOutTime && resolvedOutTime.getTime() >= punchInMs) {
+      attendance.punchOutSyncedFromOffline = true;
+      attendance.punchOutOfflineCapturedAt = punchOutTime;
+      attendance.punchOutOfflineSyncedAt = serverNow;
+    }
 
     attendance.isOutside = attendance.isOutside || outOutside;
 

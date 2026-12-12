@@ -35,7 +35,7 @@ const LIVENESS_HTML = `<!DOCTYPE html>
     padding: 3px 10px; border-radius: 999px; margin-bottom: 6px;
   }
   .title { font-size: 17px; font-weight: 800; color: #ffffff; line-height: 1.25; }
-  .title.verified { color: #34d399; font-size: 19px; }
+  .title.verified { color: #cbd5e1; font-size: 19px; }
   .sub { font-size: 12.5px; color: #cbd5e1; margin-top: 4px; line-height: 1.35; }
   .retry {
     display: none; margin-top: 12px; width: 100%; border: none; border-radius: 12px;
@@ -236,7 +236,7 @@ const LIVENESS_HTML = `<!DOCTYPE html>
     if (stepIndex >= steps.length) {
       verifiedAtMs = now;
       if (timeoutId) clearTimeout(timeoutId);
-      setUI("#10b981", "VERIFIED", "Verified ✓", "Capturing your photo...", true);
+      setUI("#94a3b8", "VERIFIED", "Verified ✓", "Capturing your photo...", true);
     }
   }
 

@@ -3,6 +3,7 @@ import * as FileSystem from 'expo-file-system/legacy';
 import * as Location from 'expo-location';
 import {
   Camera,
+  Check,
   CheckCircle,
   ChevronRight,
   Clock,
@@ -18,7 +19,9 @@ import { useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
+  Animated,
   AppState,
+  Easing,
   Image,
   KeyboardAvoidingView,
   Linking,
@@ -37,6 +40,14 @@ import api from '../api/axios';
 import HRModuleFooter from '../components/HRModuleFooter';
 import LivenessCameraModal from '../components/LivenessCameraModal';
 import {
+  isDeviceOnline,
+  isOfflineOrServerUnavailableError,
+  loadPendingOfflineAttendance,
+  queueOfflineAttendanceEvent,
+  subscribeAttendanceOfflineSync,
+  syncPendingAttendanceEvents,
+} from '../services/attendanceOfflineSync';
+import {
   haversineDistance,
   MOBILE_CODES,
   SELFIE_MAX_AGE_MS,
@@ -47,6 +58,8 @@ import socket from '../socket';
 import { formatWorkingHours } from '../utils/timeFormat';
 
 const LOCATION_TRACKING_TASK = 'background-location-tracking';
+const ATTENDANCE_SNAPSHOT_KEY = '@attendance_screen_snapshot_v1';
+let attendanceMemorySnapshot = null;
 
 const getISTDateString = (date) => {
   if (!date) return null;
@@ -93,22 +106,91 @@ const getSelfieUri = (s) => {
 
 const AttendanceScreen = ({ navigation }) => {
   // const { openSidebar } = useSidebar(); // SIDEBAR COMMENTED OUT
+  const lastFetchAtRef = useRef(0);
+  const initialSnap = attendanceMemorySnapshot && attendanceMemorySnapshot.dateIST === getISTDateString(new Date())
+    ? attendanceMemorySnapshot
+    : null;
+
+  const saveAttendanceSnapshot = (patch) => {
+    try {
+      const todayIST = getISTDateString(new Date());
+      const base = attendanceMemorySnapshot && attendanceMemorySnapshot.dateIST === todayIST
+        ? attendanceMemorySnapshot
+        : { dateIST: todayIST };
+      attendanceMemorySnapshot = { ...base, ...patch, dateIST: todayIST };
+      AsyncStorage.setItem(ATTENDANCE_SNAPSHOT_KEY, JSON.stringify(attendanceMemorySnapshot)).catch(() => {});
+    } catch (_) {}
+  };
 
   useEffect(() => {
+    let mounted = true;
+    const hydrateSnapshot = async () => {
+      try {
+        const [rawSnap, storedUserId] = await Promise.all([
+          AsyncStorage.getItem(ATTENDANCE_SNAPSHOT_KEY),
+          AsyncStorage.getItem('userId'),
+        ]);
+        if (!mounted || !rawSnap) return;
+        const snap = JSON.parse(rawSnap);
+        const todayIST = getISTDateString(new Date());
+        if (!snap || snap.dateIST !== todayIST) return;
+        if (storedUserId && snap.user?._id && String(snap.user._id) !== String(storedUserId)) {
+          attendanceMemorySnapshot = null;
+          AsyncStorage.removeItem(ATTENDANCE_SNAPSHOT_KEY).catch(() => {});
+          return;
+        }
+        attendanceMemorySnapshot = snap;
+        if (snap.user) setUser((prev) => prev || snap.user);
+        if (snap.todayAttendance) setTodayAttendance((prev) => prev || snap.todayAttendance);
+        if (snap.office) setOffice((prev) => prev || snap.office);
+        if (snap.location) {
+          setLocation((prev) => prev || snap.location);
+          setLocationLoading(false);
+        }
+        if (typeof snap.priorMonthBreakMins === 'number') {
+          setPriorMonthBreakMins((prev) => prev || snap.priorMonthBreakMins);
+        }
+        if (snap.backendShiftStatus) setBackendShiftStatus((prev) => prev || snap.backendShiftStatus);
+        if (typeof snap.isSundayOrHoliday === 'boolean') setIsSundayOrHoliday(snap.isSundayOrHoliday);
+        if (typeof snap.hasBackgroundPermission === 'boolean') setHasBackgroundPermission(snap.hasBackgroundPermission);
+      } catch (_) {}
+    };
+
     const fetchData = () => {
+      const now = Date.now();
+      if (now - lastFetchAtRef.current < 800) return;
+      lastFetchAtRef.current = now;
       verifyBackgroundPermission();
       getLocation(true);
       fetchUser();
       fetchOfficeSettings();
+      runOfflineAttendanceSync(false);
     };
 
+    hydrateSnapshot();
+    refreshPendingOffline();
     fetchData();
+
+    const unsubOfflineNet = subscribeAttendanceOfflineSync({
+      onSynced: ({ attendance }) => {
+        if (!mounted) return;
+        if (attendance) {
+          setTodayAttendance(attendance);
+          saveAttendanceSnapshot({ todayAttendance: attendance });
+        }
+        refreshPendingOffline();
+        fetchUser();
+        setToast({ show: true, message: 'Offline attendance synced to server!', type: 'success' });
+        setTimeout(() => setToast((prev) => ({ ...prev, show: false })), 2500);
+      },
+    });
 
     // Re-check permissions and location when app returns from Settings
     const appStateSub = AppState.addEventListener('change', (nextState) => {
       if (nextState === 'active') {
         verifyBackgroundPermission();
         getLocation(true);
+        runOfflineAttendanceSync(false);
       }
     });
 
@@ -117,43 +199,56 @@ const AttendanceScreen = ({ navigation }) => {
     });
 
     return () => {
+      mounted = false;
+      if (typeof unsubOfflineNet === 'function') unsubOfflineNet();
       appStateSub.remove();
       unsubscribe();
     };
   }, [navigation]);
 
-  const [user, setUser] = useState(null);
+  const [user, setUser] = useState(initialSnap?.user || null);
 
   const [selfie, setSelfie] = useState(null);
   const [selfieCapturedAt, setSelfieCapturedAt] = useState(null);
   const [livenessVerified, setLivenessVerified] = useState(false);
   const [livenessBusy, setLivenessBusy] = useState(false);
   const [webLivenessVisible, setWebLivenessVisible] = useState(false);
-  const [location, setLocation] = useState(null);
-  const [locationLoading, setLocationLoading] = useState(true);
+  const [location, setLocation] = useState(initialSnap?.location || null);
+  const [locationLoading, setLocationLoading] = useState(!initialSnap?.location);
   const [punchLoading, setPunchLoading] = useState(false);
   const [punchLoadingMessage, setPunchLoadingMessage] = useState('');
-  const [punchInSubmitting, setPunchInSubmitting] = useState(false);
+  const [punchInOverlay, setPunchInOverlay] = useState(null); // null | 'loading' | 'success'
+  const [punchInSuccessTime, setPunchInSuccessTime] = useState('');
+  const successScaleAnim = useRef(new Animated.Value(0)).current;
+  const successRingAnim = useRef(new Animated.Value(0)).current;
+  const successTextAnim = useRef(new Animated.Value(0)).current;
+  const successTimerRef = useRef(null);
 
-  const [todayAttendance, setTodayAttendance] = useState(null);
-  const [office, setOffice] = useState(null);
+  const [todayAttendance, setTodayAttendance] = useState(initialSnap?.todayAttendance || null);
+  const [office, setOffice] = useState(initialSnap?.office || null);
   const [distance, setDistance] = useState(0);
   const [refreshing, setRefreshing] = useState(false);
   const [mapFull, setMapFull] = useState(false);
   const [previewImage, setPreviewImage] = useState(null);
+  const [pendingOfflineEvents, setPendingOfflineEvents] = useState([]);
+  const [syncingOffline, setSyncingOffline] = useState(false);
   const [apiError, setApiError] = useState(null);
 
   const [toast, setToast] = useState({ show: false, message: '', type: 'success' });
-  const [backendShiftStatus, setBackendShiftStatus] = useState(null);
-  const [isSundayOrHoliday, setIsSundayOrHoliday] = useState(false);
-  const [hasBackgroundPermission, setHasBackgroundPermission] = useState(Platform.OS !== 'android');
+  const [backendShiftStatus, setBackendShiftStatus] = useState(initialSnap?.backendShiftStatus || null);
+  const [isSundayOrHoliday, setIsSundayOrHoliday] = useState(Boolean(initialSnap?.isSundayOrHoliday));
+  const [hasBackgroundPermission, setHasBackgroundPermission] = useState(
+    typeof initialSnap?.hasBackgroundPermission === 'boolean'
+      ? initialSnap.hasBackgroundPermission
+      : Platform.OS !== 'android'
+  );
   const [earlyPunchOutModal, setEarlyPunchOutModal] = useState(false);
   const [earlyPunchOutReason, setEarlyPunchOutReason] = useState('');
   const [earlyShiftEndLabel, setEarlyShiftEndLabel] = useState('');
   const [breakModal, setBreakModal] = useState(false);
   const [breakReason, setBreakReason] = useState('');
   const [breakNowMs, setBreakNowMs] = useState(Date.now());
-  const [priorMonthBreakMins, setPriorMonthBreakMins] = useState(0);
+  const [priorMonthBreakMins, setPriorMonthBreakMins] = useState(initialSnap?.priorMonthBreakMins || 0);
 
   const hasRunningBreak = Boolean(
     todayAttendance &&
@@ -176,6 +271,7 @@ const AttendanceScreen = ({ navigation }) => {
         const bg = await Location.getBackgroundPermissionsAsync();
         const granted = bg?.status === 'granted';
         setHasBackgroundPermission(granted);
+        saveAttendanceSnapshot({ hasBackgroundPermission: granted });
         return granted;
       } catch (_) {
         setHasBackgroundPermission(false);
@@ -192,13 +288,26 @@ const AttendanceScreen = ({ navigation }) => {
     try {
       const res = await api.get('/auth/me');
       const userData = res.data?.data;
+      const attData = res.data?.todayAttendance || null;
+      const priorMins = res.data?.monthlyBreakSummary && typeof res.data.monthlyBreakSummary.priorDaysMins === 'number'
+        ? res.data.monthlyBreakSummary.priorDaysMins
+        : null;
+      const shiftStat = res.data?.shiftStatus || null;
+      const sunOrHol = Boolean(res.data?.isSundayOrHoliday);
       setUser(userData);
-      setTodayAttendance(res.data?.todayAttendance || null);
-      if (res.data?.monthlyBreakSummary && typeof res.data.monthlyBreakSummary.priorDaysMins === 'number') {
-        setPriorMonthBreakMins(res.data.monthlyBreakSummary.priorDaysMins);
+      setTodayAttendance(attData);
+      if (priorMins !== null) {
+        setPriorMonthBreakMins(priorMins);
       }
-      setBackendShiftStatus(res.data?.shiftStatus || null);
-      setIsSundayOrHoliday(Boolean(res.data?.isSundayOrHoliday));
+      setBackendShiftStatus(shiftStat);
+      setIsSundayOrHoliday(sunOrHol);
+      saveAttendanceSnapshot({
+        user: userData,
+        todayAttendance: attData,
+        ...(priorMins !== null ? { priorMonthBreakMins: priorMins } : {}),
+        backendShiftStatus: shiftStat,
+        isSundayOrHoliday: sunOrHol,
+      });
       if (userData?._id) {
         try {
           socket.emit('join', userData._id);
@@ -215,10 +324,46 @@ const AttendanceScreen = ({ navigation }) => {
     }
   };
 
+  const refreshPendingOffline = async () => {
+    try {
+      const rows = await loadPendingOfflineAttendance(user?._id || null);
+      setPendingOfflineEvents(Array.isArray(rows) ? rows : []);
+    } catch (_) {}
+  };
+
+  const runOfflineAttendanceSync = async (manual = false) => {
+    if (manual) setSyncingOffline(true);
+    try {
+      const result = await syncPendingAttendanceEvents({
+        userId: user?._id || null,
+        onSynced: ({ attendance }) => {
+          if (attendance) {
+            setTodayAttendance(attendance);
+            saveAttendanceSnapshot({ todayAttendance: attendance });
+          }
+          fetchUser();
+        },
+      });
+      await refreshPendingOffline();
+      if (result.synced > 0) {
+        setToast({ show: true, message: 'Offline attendance synced to server!', type: 'success' });
+        setTimeout(() => setToast((prev) => ({ ...prev, show: false })), 2500);
+      } else if (manual && result.offline) {
+        setToast({ show: true, message: 'Still offline. Attendance will sync automatically when internet returns.', type: 'neutral' });
+        setTimeout(() => setToast((prev) => ({ ...prev, show: false })), 2500);
+      }
+    } catch (_) {
+    } finally {
+      if (manual) setSyncingOffline(false);
+    }
+  };
+
   const fetchOfficeSettings = async () => {
     try {
       const res = await api.get('/settings/office');
-      setOffice(res.data?.data || null);
+      const officeData = res.data?.data || null;
+      setOffice(officeData);
+      if (officeData) saveAttendanceSnapshot({ office: officeData });
     } catch (err) {
       console.warn('[AttendanceScreen] fetchOfficeSettings error:', err.message);
     }
@@ -490,7 +635,11 @@ const AttendanceScreen = ({ navigation }) => {
           const addr = await resolveActualAddress(targetLoc);
           if (addr && geocodeRef.current === geocodeId) {
             console.log('[AttendanceScreen] Reverse geocode resolved actual address:', addr);
-            setLocation(prev => prev ? ({ ...prev, address: addr }) : prev);
+            setLocation(prev => {
+              const nextLoc = prev ? ({ ...prev, address: addr }) : prev;
+              if (nextLoc) saveAttendanceSnapshot({ location: nextLoc });
+              return nextLoc;
+            });
           }
         })();
       }
@@ -541,6 +690,48 @@ const AttendanceScreen = ({ navigation }) => {
     setLivenessVerified(false);
   };
 
+  useEffect(() => {
+    return () => {
+      if (successTimerRef.current) clearTimeout(successTimerRef.current);
+    };
+  }, []);
+
+  const showPunchInSuccessScreen = (timeLabel) => {
+    if (successTimerRef.current) clearTimeout(successTimerRef.current);
+    setPunchInSuccessTime(timeLabel || '');
+    successScaleAnim.setValue(0);
+    successRingAnim.setValue(0);
+    successTextAnim.setValue(0);
+    setPunchInOverlay('success');
+
+    Animated.parallel([
+      Animated.spring(successScaleAnim, {
+        toValue: 1,
+        friction: 5,
+        tension: 70,
+        useNativeDriver: true,
+      }),
+      Animated.timing(successRingAnim, {
+        toValue: 1,
+        duration: 700,
+        easing: Easing.out(Easing.cubic),
+        useNativeDriver: true,
+      }),
+      Animated.timing(successTextAnim, {
+        toValue: 1,
+        duration: 320,
+        delay: 120,
+        easing: Easing.out(Easing.quad),
+        useNativeDriver: true,
+      }),
+    ]).start();
+
+    successTimerRef.current = setTimeout(() => {
+      setPunchInOverlay(null);
+      successTimerRef.current = null;
+    }, 1600);
+  };
+
   const applyLivenessResult = (result) => {
     if (
       !result ||
@@ -559,7 +750,7 @@ const AttendanceScreen = ({ navigation }) => {
     setSelfie(result.photo);
     setSelfieCapturedAt(result.capturedAt || Date.now());
     setLivenessVerified(true);
-    setToast({ show: true, message: 'Verified ✓ Photo captured!', type: 'success' });
+    setToast({ show: true, message: 'Verified ✓ Photo captured!', type: alreadyPunchedIn ? 'success' : 'neutral' });
     setTimeout(() => setToast(prev => ({ ...prev, show: false })), 2000);
   };
 
@@ -822,50 +1013,128 @@ const AttendanceScreen = ({ navigation }) => {
     const punchLocation = await ensureValidatedPunchLocation();
     if (!punchLocation) return;
 
+    // Preserve exact punch-in action timestamp in case offline save is needed
+    const actionCapturedAt = new Date().toISOString();
+
     // Background location permission verified at top of handlePunchIn
 
     setPunchLoading(true);
-    setPunchInSubmitting(true);
+    setPunchInOverlay('loading');
     setPunchLoadingMessage('Verifying & Punching in...');
-    setToast({ show: true, message: 'Verifying & Punching in...', type: 'info' });
+    setToast({ show: false, message: '', type: 'info' });
+
+    const punchAbortController = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    let punchTimedOut = false;
+    const punchTimeoutId = setTimeout(() => {
+      punchTimedOut = true;
+      try { punchAbortController?.abort(); } catch (_) {}
+    }, 60000);
+
+    let capturedSelfiePayload = null;
+    let capturedSelfieUri = null;
+
+    const savePunchInOfflineNow = async () => {
+      try {
+        await queueOfflineAttendanceEvent({
+          eventType: 'PUNCH_IN',
+          userId: user?._id || '',
+          latitude: punchLocation.latitude,
+          longitude: punchLocation.longitude,
+          address: punchLocation.address,
+          selfiePayload: capturedSelfiePayload,
+          selfieUri: capturedSelfieUri,
+          capturedAt: actionCapturedAt,
+        });
+        clearSelfieState();
+        await refreshPendingOffline();
+        const savedLabel = new Date(actionCapturedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+        setToast({
+          show: true,
+          message: `Saved offline (${savedLabel}). Will sync automatically when online.`,
+          type: 'neutral',
+        });
+        setTimeout(() => setToast((prev) => ({ ...prev, show: false })), 3500);
+      } catch (qErr) {
+        setToast({ show: true, message: 'Could not save offline punch-in. Please retry.', type: 'error' });
+        setTimeout(() => setToast((prev) => ({ ...prev, show: false })), 2500);
+      }
+    };
 
     try {
-      const capturedSelfiePayload = await getSelfiePayload(selfie);
+      capturedSelfiePayload = await getSelfiePayload(selfie);
       if (!capturedSelfiePayload) {
+        setPunchInOverlay(null);
         clearSelfieState();
         setToast({ show: true, message: 'Could not read verified photo. Please reopen camera.', type: 'error' });
         setTimeout(() => setToast(prev => ({ ...prev, show: false })), 2500);
         return;
       }
-      const capturedSelfieUri = getSelfieUriForPreview(selfie);
+      capturedSelfieUri = getSelfieUriForPreview(selfie);
 
-      // 1. Record punch-in session (Sends selfie directly; backend uploads to Cloudinary asynchronously in background)
-      const res = await api.post('/attendance/punch-in', {
-        latitude: punchLocation.latitude,
-        longitude: punchLocation.longitude,
-        address: punchLocation.address,
-        selfie: capturedSelfiePayload,
-      });
+      // If device is completely offline right now, save immediately to attendance offline queue
+      const onlineNow = await isDeviceOnline();
+      if (!onlineNow) {
+        clearTimeout(punchTimeoutId);
+        setPunchInOverlay(null);
+        await savePunchInOfflineNow();
+        return;
+      }
+
+      // 1. Record punch-in session (Sends selfie directly; backend saves to DB before responding)
+      const res = await api.post(
+        '/attendance/punch-in',
+        {
+          latitude: punchLocation.latitude,
+          longitude: punchLocation.longitude,
+          address: punchLocation.address,
+          selfie: capturedSelfiePayload,
+        },
+        {
+          timeout: 60000,
+          ...(punchAbortController ? { signal: punchAbortController.signal } : {}),
+        }
+      );
+      clearTimeout(punchTimeoutId);
 
       const updated = res.data?.data;
-      if (updated) {
-        if (updated.punchIn && !updated.punchIn.selfie && capturedSelfieUri) {
-          updated.punchIn.selfie = capturedSelfieUri;
-        }
-        setTodayAttendance(updated);
+      const isSavedInDb = Boolean(res.data?.success && updated?._id && updated?.punchIn?.time);
+      if (!isSavedInDb) {
+        throw new Error(res.data?.message || 'Punch-in could not be confirmed. Please try again.');
       }
+
+      if (updated.punchIn && !updated.punchIn.selfie && capturedSelfieUri) {
+        updated.punchIn.selfie = capturedSelfieUri;
+      }
+      setTodayAttendance(updated);
+      saveAttendanceSnapshot({ todayAttendance: updated });
       clearSelfieState(); // Clear selfie after punch
-      setToast({ show: true, message: 'Punched In successfully!', type: 'success' });
-      setTimeout(() => {
-        setToast(prev => ({ ...prev, show: false }));
-      }, 2000);
+
+      const punchTimeLabel = new Date(updated.punchIn.time).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+      showPunchInSuccessScreen(punchTimeLabel);
     } catch (err) {
-      setToast({ show: true, message: err.response?.data?.message || 'Could not punch in. Please try again.', type: 'error' });
-      setTimeout(() => setToast(prev => ({ ...prev, show: false })), 2000);
+      clearTimeout(punchTimeoutId);
+      setPunchInOverlay(null);
+      if (isOfflineOrServerUnavailableError(err, punchTimedOut)) {
+        Alert.alert(
+          punchTimedOut ? 'Punch-In Timed Out' : 'Network Unavailable',
+          punchTimedOut
+            ? 'Punch-in took more than 60 seconds. You can retry now or save offline (your exact punch-in time will be preserved).'
+            : 'Unable to reach server right now. Save offline to preserve your exact punch-in time and sync automatically when internet returns.',
+          [
+            { text: 'Cancel', style: 'cancel' },
+            { text: 'Save Offline', onPress: () => savePunchInOfflineNow() },
+            { text: 'Retry Punch-In', onPress: () => handlePunchIn(bypassBgCheck) },
+          ]
+        );
+      } else {
+        setToast({ show: true, message: err.response?.data?.message || err.message || 'Could not punch in. Please try again.', type: 'error' });
+        setTimeout(() => setToast(prev => ({ ...prev, show: false })), 2000);
+      }
     } finally {
+      clearTimeout(punchTimeoutId);
       setPunchLoading(false);
-      setPunchInSubmitting(false);
       setPunchLoadingMessage('');
+      setPunchInOverlay((prev) => (prev === 'loading' ? null : prev));
     }
   };
 
@@ -934,8 +1203,45 @@ const AttendanceScreen = ({ navigation }) => {
       return;
     }
     const capturedSelfieUri = getSelfieUriForPreview(selfie);
+    const outCapturedAt = new Date().toISOString();
+
+    const savePunchOutOfflineNow = async () => {
+      try {
+        await queueOfflineAttendanceEvent({
+          eventType: 'PUNCH_OUT',
+          userId: user?._id || '',
+          latitude: punchLocation.latitude,
+          longitude: punchLocation.longitude,
+          address: punchLocation.address,
+          selfiePayload: capturedSelfiePayload,
+          selfieUri: capturedSelfieUri,
+          earlyPunchOutReason: earlyReason ? earlyReason.trim() : '',
+          capturedAt: outCapturedAt,
+        });
+        setEarlyPunchOutModal(false);
+        setEarlyPunchOutReason('');
+        clearSelfieState();
+        await refreshPendingOffline();
+        const savedLabel = new Date(outCapturedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+        setToast({
+          show: true,
+          message: `Punch-out saved offline (${savedLabel}). Will sync automatically when online.`,
+          type: 'neutral',
+        });
+        setTimeout(() => setToast((prev) => ({ ...prev, show: false })), 3500);
+      } catch (_) {
+        setToast({ show: true, message: 'Could not save offline punch-out. Please retry.', type: 'error' });
+        setTimeout(() => setToast((prev) => ({ ...prev, show: false })), 2500);
+      }
+    };
 
     try {
+      const onlineNow = await isDeviceOnline();
+      if (!onlineNow) {
+        await savePunchOutOfflineNow();
+        return;
+      }
+
       const payload = {
         latitude: punchLocation.latitude,
         longitude: punchLocation.longitude,
@@ -954,6 +1260,7 @@ const AttendanceScreen = ({ navigation }) => {
           updated.punchOut.selfie = capturedSelfieUri;
         }
         setTodayAttendance(updated);
+        saveAttendanceSnapshot({ todayAttendance: updated });
       }
       setEarlyPunchOutModal(false);
       setEarlyPunchOutReason('');
@@ -985,6 +1292,15 @@ const AttendanceScreen = ({ navigation }) => {
       if (err.response?.data?.requireEarlyReason) {
         setEarlyShiftEndLabel(err.response?.data?.shiftEndLabel || '');
         setEarlyPunchOutModal(true);
+      } else if (isOfflineOrServerUnavailableError(err)) {
+        Alert.alert(
+          'Network Unavailable',
+          'Unable to reach server right now. Save punch-out offline to preserve your exact time and sync automatically when online?',
+          [
+            { text: 'Cancel', style: 'cancel' },
+            { text: 'Save Offline', onPress: () => savePunchOutOfflineNow() },
+          ]
+        );
       }
       setToast({ show: true, message: err.response?.data?.message || 'Could not punch out. Please try again.', type: 'error' });
       setTimeout(() => setToast(prev => ({ ...prev, show: false })), 2500);
@@ -1245,6 +1561,44 @@ const AttendanceScreen = ({ navigation }) => {
           </View>
         )}
 
+        {/* Pending Offline Attendance Sync Banner */}
+        {pendingOfflineEvents.length > 0 && (
+          <View className="bg-amber-50 border border-amber-200 rounded-2xl p-4 mb-4 flex-row items-center justify-between shadow-sm">
+            <View className="flex-1 mr-3">
+              <Text className="text-xs font-extrabold text-amber-900">
+                Offline Attendance Pending Sync ({pendingOfflineEvents.length})
+              </Text>
+              <Text className="text-[11px] text-amber-700 font-semibold mt-0.5">
+                {pendingOfflineEvents
+                  .map((e) => {
+                    const lbl = e.eventType === 'PUNCH_OUT' ? 'Punch-Out' : 'Punch-In';
+                    const tm = e.capturedAt
+                      ? new Date(e.capturedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+                      : '';
+                    return `${lbl}${tm ? ` (${tm})` : ''}`;
+                  })
+                  .join(', ')}{' '}
+                — original time saved, auto-syncs when online.
+              </Text>
+            </View>
+            <TouchableOpacity
+              disabled={syncingOffline}
+              onPress={() => runOfflineAttendanceSync(true)}
+              className="bg-amber-600 px-3.5 py-2 rounded-xl flex-row items-center shadow-sm"
+              activeOpacity={0.8}
+            >
+              {syncingOffline ? (
+                <ActivityIndicator size="small" color="#ffffff" />
+              ) : (
+                <>
+                  <RotateCcw size={13} color="#ffffff" />
+                  <Text className="text-xs font-bold text-white ml-1.5">Sync</Text>
+                </>
+              )}
+            </TouchableOpacity>
+          </View>
+        )}
+
         {/* Location Card */}
         <View className="bg-white rounded-3xl p-5 border border-slate-100 mb-5 shadow-sm">
           <View className="flex-row items-center">
@@ -1276,8 +1630,8 @@ const AttendanceScreen = ({ navigation }) => {
                       </>
                     ) : (
                       <>
-                        <CheckCircle size={12} color="#10b981" />
-                        <Text className="text-xs font-bold text-emerald-600 ml-1">Location Detected</Text>
+                        <CheckCircle size={12} color={alreadyPunchedIn ? '#10b981' : '#64748b'} />
+                        <Text className={`text-xs font-bold ml-1 ${alreadyPunchedIn ? 'text-emerald-600' : 'text-slate-500'}`}>Location Detected</Text>
                       </>
                     )}
                   </View>
@@ -1324,7 +1678,7 @@ const AttendanceScreen = ({ navigation }) => {
           const selfieUri = selfie?.uri || (selfie?.base64 ? (selfie.base64.startsWith('data:') ? selfie.base64 : `data:image/jpeg;base64,${selfie.base64}`) : (typeof selfie === 'string' ? selfie : null));
           return (
             <View className="mb-5 items-center">
-              <View className="w-48 h-48 rounded-3xl bg-slate-100 border-2 border-emerald-500 overflow-hidden shadow-sm relative">
+              <View className={`w-48 h-48 rounded-3xl bg-slate-100 border-2 overflow-hidden shadow-sm relative ${alreadyPunchedIn ? 'border-emerald-500' : 'border-slate-400'}`}>
                 {selfieUri ? (
                   <Image
                     source={{ uri: selfieUri }}
@@ -1355,9 +1709,9 @@ const AttendanceScreen = ({ navigation }) => {
               </View>
 
               <View className="flex-row items-center mt-2.5 gap-2">
-                <View className="flex-row items-center bg-emerald-50 border border-emerald-200 px-3 py-1.5 rounded-full">
-                  <CheckCircle size={13} color="#059669" />
-                  <Text className="text-[11px] font-extrabold text-emerald-700 ml-1.5">Liveness Verified ✓</Text>
+                <View className={`flex-row items-center px-3 py-1.5 rounded-full border ${alreadyPunchedIn ? 'bg-emerald-50 border-emerald-200' : 'bg-slate-100 border-slate-300'}`}>
+                  <CheckCircle size={13} color={alreadyPunchedIn ? '#059669' : '#64748b'} />
+                  <Text className={`text-[11px] font-extrabold ml-1.5 ${alreadyPunchedIn ? 'text-emerald-700' : 'text-slate-600'}`}>Liveness Verified ✓</Text>
                 </View>
                 <TouchableOpacity
                   onPress={takeSelfie}
@@ -2021,21 +2375,76 @@ const AttendanceScreen = ({ navigation }) => {
         </KeyboardAvoidingView>
       </Modal>
 
-      {/* Punch-In Full-Screen Loading Overlay (shown ONLY during punch-in submission) */}
-      <Modal visible={punchInSubmitting} transparent={true} animationType="fade" statusBarTranslucent={true} onRequestClose={() => {}}>
-        <View style={{ flex: 1, backgroundColor: 'rgba(15, 23, 42, 0.72)', justifyContent: 'center', alignItems: 'center', padding: 24 }}>
-          <View style={{ width: '100%', maxWidth: 320, backgroundColor: '#ffffff', borderRadius: 24, paddingVertical: 28, paddingHorizontal: 24, alignItems: 'center', elevation: 12 }}>
-            <View style={{ width: 64, height: 64, borderRadius: 32, backgroundColor: '#eef2ff', justifyContent: 'center', alignItems: 'center', marginBottom: 16 }}>
+      {/* Unified Full-Screen Punch-In Overlay (seamless 'loading' -> 'success' transition with zero modal flicker) */}
+      <Modal
+        visible={punchInOverlay !== null}
+        transparent={false}
+        animationType="fade"
+        statusBarTranslucent={true}
+        onRequestClose={() => {}}
+      >
+        {punchInOverlay === 'loading' ? (
+          <View style={{ flex: 1, backgroundColor: '#ffffff', justifyContent: 'center', alignItems: 'center', paddingHorizontal: 32 }}>
+            <View style={{ width: 88, height: 88, borderRadius: 44, backgroundColor: '#eef2ff', justifyContent: 'center', alignItems: 'center', marginBottom: 24 }}>
               <ActivityIndicator size="large" color="#4f46e5" />
             </View>
-            <Text style={{ fontSize: 17, fontWeight: '800', color: '#0f172a', textAlign: 'center' }}>
+            <Text style={{ fontSize: 22, fontWeight: '800', color: '#0f172a', textAlign: 'center' }}>
               Punching In...
             </Text>
-            <Text style={{ fontSize: 13, fontWeight: '600', color: '#475569', textAlign: 'center', marginTop: 8, lineHeight: 19 }}>
+            <Text style={{ fontSize: 14, fontWeight: '600', color: '#64748b', textAlign: 'center', marginTop: 10, lineHeight: 21 }}>
               Please wait and do not close this screen until punch-in is complete.
             </Text>
           </View>
-        </View>
+        ) : (
+          <View style={{ flex: 1, backgroundColor: '#ffffff', justifyContent: 'center', alignItems: 'center', paddingHorizontal: 28 }}>
+            <View style={{ width: 168, height: 168, justifyContent: 'center', alignItems: 'center', marginBottom: 28 }}>
+              <Animated.View
+                style={{
+                  position: 'absolute',
+                  width: 112,
+                  height: 112,
+                  borderRadius: 56,
+                  backgroundColor: '#22c55e',
+                  opacity: successRingAnim.interpolate({ inputRange: [0, 0.4, 1], outputRange: [0.35, 0.2, 0] }),
+                  transform: [{ scale: successRingAnim.interpolate({ inputRange: [0, 1], outputRange: [0.85, 1.75] }) }],
+                }}
+              />
+              <Animated.View
+                style={{
+                  width: 112,
+                  height: 112,
+                  borderRadius: 56,
+                  backgroundColor: '#16a34a',
+                  justifyContent: 'center',
+                  alignItems: 'center',
+                  elevation: 10,
+                  shadowColor: '#16a34a',
+                  shadowOpacity: 0.35,
+                  shadowRadius: 16,
+                  shadowOffset: { width: 0, height: 8 },
+                  transform: [{ scale: successScaleAnim }],
+                }}
+              >
+                <Check size={58} color="#ffffff" strokeWidth={3.5} />
+              </Animated.View>
+            </View>
+
+            <Animated.View
+              style={{
+                alignItems: 'center',
+                opacity: successTextAnim,
+                transform: [{ translateY: successTextAnim.interpolate({ inputRange: [0, 1], outputRange: [14, 0] }) }],
+              }}
+            >
+              <Text style={{ fontSize: 24, fontWeight: '800', color: '#0f172a', textAlign: 'center' }}>
+                Logged in successfully
+              </Text>
+              <Text style={{ fontSize: 14, fontWeight: '600', color: '#64748b', textAlign: 'center', marginTop: 8 }}>
+                {punchInSuccessTime ? `Punch-in recorded at ${punchInSuccessTime}` : 'Your attendance punch-in is saved'}
+              </Text>
+            </Animated.View>
+          </View>
+        )}
       </Modal>
 
       {/* Full Screen Image Preview Modal */}
@@ -2062,6 +2471,8 @@ const AttendanceScreen = ({ navigation }) => {
       {toast.show && (
         <View className={`absolute bottom-20 left-6 right-6 p-4 rounded-2xl shadow-2xl flex-row items-center border ${toast.type === 'success'
           ? 'bg-emerald-500 border-emerald-400'
+          : toast.type === 'neutral'
+            ? 'bg-slate-600 border-slate-500'
           : toast.type === 'info'
             ? 'bg-indigo-600 border-indigo-500'
             : 'bg-rose-500 border-rose-400'

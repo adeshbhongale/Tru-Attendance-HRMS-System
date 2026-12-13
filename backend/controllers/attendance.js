@@ -898,6 +898,408 @@ exports.getHistory = async (req, res, next) => {
   }
 };
 
+// Role access helper for Admin "Other Approvals" tab & decision overrides:
+// - Super Admin & Company Admin: can view ALL company requests AND Approve/Reject
+// - HR Admin: can VIEW ALL company requests ONLY (cannot Approve/Reject)
+// - Others: cannot access Admin Other Approvals tab
+const getOtherApprovalsRoleAccess = (user) => {
+  if (!user) {
+    return { isSuperAdmin: false, isCompanyAdmin: false, isHRAdmin: false, canViewAll: false, canActionAll: false };
+  }
+  const role = String(user.role || '').toLowerCase().trim();
+  const roleCode = String(user.roleCode || '').toUpperCase().trim();
+  const desig = String(user.designation || '').toLowerCase().trim();
+  const isExecHierarchy =
+    !['TCCA1', 'TCSA1', 'COMPANY_ADMIN', 'SUPER_ADMIN'].includes(roleCode) && (
+      /^[A-Z]{2,5}[A-Z]{2}\d{1,2}[A-Z]$/i.test(roleCode) ||
+      (Number.isFinite(Number(user.roleLevel)) && Number(user.roleLevel) >= 1) ||
+      desig === 'management'
+    );
+  const isSuperAdmin = role === 'superadmin' || role === 'super_admin' || roleCode === 'TCSA1' || user.scope === 'GLOBAL';
+  const isCompanyAdmin = role === 'company_admin' || role === 'companyadmin' || roleCode === 'TCCA1' || (role === 'admin' && !isExecHierarchy);
+  const isHRAdmin = role === 'hr' || role === 'hr_admin' || roleCode === 'TCSF2A' || roleCode === 'TCSFA' || roleCode === 'HR_ADMIN';
+  return {
+    isSuperAdmin,
+    isCompanyAdmin,
+    isHRAdmin,
+    canViewAll: isSuperAdmin || isCompanyAdmin || isHRAdmin,
+    canActionAll: isSuperAdmin || isCompanyAdmin,
+  };
+};
+
+// @desc    Get all company-wide Other Approvals (Break, Early Leaving, Sunday/Holiday Work, etc.)
+//          Visible ONLY to Super Admin, Company Admin, and HR Admin (HR Admin is view-only)
+// @route   GET /api/attendance/other-approvals/admin?status=PENDING|DECIDED|ALL&category=ALL
+// @access  Private (Super Admin, Company Admin, HR Admin)
+exports.getAdminOtherApprovals = async (req, res) => {
+  try {
+    const mongoose = require('mongoose');
+    const access = getOtherApprovalsRoleAccess(req.user);
+    if (!access.canViewAll) {
+      return res.status(403).json({
+        success: false,
+        message: 'Only Super Admin, Company Admin, and HR Admin can view Other Approvals.',
+      });
+    }
+
+    const reqCompHeader = String(req.headers['x-company-id'] || req.query.companyId || '').trim();
+    let companyFilter = {};
+    if (access.isSuperAdmin) {
+      if (reqCompHeader && reqCompHeader.toUpperCase() !== 'ALL' && mongoose.Types.ObjectId.isValid(reqCompHeader)) {
+        companyFilter = { companyId: new mongoose.Types.ObjectId(reqCompHeader) };
+      } else if (!reqCompHeader && req.tenant?.companyId && mongoose.Types.ObjectId.isValid(req.tenant.companyId)) {
+        companyFilter = { companyId: new mongoose.Types.ObjectId(req.tenant.companyId) };
+      }
+    } else {
+      const cid = req.tenant?.companyId || req.user?.companyId || req.user?.company;
+      if (cid && mongoose.Types.ObjectId.isValid(cid)) {
+        companyFilter = { companyId: new mongoose.Types.ObjectId(cid) };
+      }
+    }
+
+    const statusParam = String(req.query.status || 'PENDING').trim().toUpperCase();
+    const categoryParam = String(req.query.category || 'ALL').trim().toUpperCase();
+
+    const { PettyCashRequest, PettyCashReturnRequest } = require('../modules/hr/expense/models/PettyCash');
+    const [epoDocs, hwrDocs, brkDocs, tlAdvDocs, tlRetDocs] = await Promise.all([
+      Attendance.find({
+        ...companyFilter,
+        'earlyPunchOutRequest.isEarly': true,
+        'earlyPunchOutRequest.status': { $in: ['PENDING', 'APPROVED', 'REJECTED'] },
+      })
+        .populate('user', 'name employeeIdCode department designation')
+        .populate('companyId', 'name companyName')
+        .select('companyId user date punchIn.time punchOut.time status isHalfDay workingHours shiftInfo earlyPunchOutRequest createdAt updatedAt')
+        .sort({ 'earlyPunchOutRequest.requestedAt': -1, date: -1 })
+        .limit(300)
+        .lean(),
+      Attendance.find({
+        ...companyFilter,
+        'holidayWorkPayRequest.isApplicable': true,
+        'holidayWorkPayRequest.status': { $in: ['PENDING', 'APPROVED', 'REJECTED'] },
+      })
+        .populate('user', 'name employeeIdCode department designation')
+        .populate('companyId', 'name companyName')
+        .select('companyId user date punchIn.time punchOut.time punchOut.isOutside status workingHours shiftInfo holidayWorkPayRequest createdAt updatedAt')
+        .sort({ 'holidayWorkPayRequest.requestedAt': -1, date: -1 })
+        .limit(300)
+        .lean(),
+      Attendance.find({
+        ...companyFilter,
+        breaks: {
+          $elemMatch: {
+            approver: { $ne: null },
+            status: { $in: ['PENDING', 'APPROVED', 'REJECTED', 'COMPLETED'] },
+          },
+        },
+      })
+        .populate('user', 'name employeeIdCode department designation')
+        .populate('companyId', 'name companyName')
+        .select('companyId user date punchIn.time status breaks createdAt updatedAt')
+        .sort({ date: -1, updatedAt: -1 })
+        .limit(300)
+        .lean(),
+      PettyCashRequest.find({
+        ...companyFilter,
+        providerType: 'TEAM_LEAD',
+        status: { $in: ['PENDING', 'AWAITING_EMPLOYEE_ACCEPTANCE', 'FULFILLED', 'REJECTED'] },
+      })
+        .populate('employeeId', 'name employeeIdCode department designation')
+        .populate('providerEmployeeId', 'name employeeIdCode department designation')
+        .populate('companyId', 'name companyName')
+        .sort({ createdAt: -1 })
+        .limit(300)
+        .lean(),
+      PettyCashReturnRequest.find({
+        ...companyFilter,
+        recipientType: 'TEAM_LEAD',
+        status: { $in: ['PENDING', 'APPROVED', 'PROCESSED', 'REJECTED'] },
+      })
+        .populate('employeeId', 'name employeeIdCode department designation')
+        .populate('recipientEmployeeId', 'name employeeIdCode department designation')
+        .populate('companyId', 'name companyName')
+        .sort({ createdAt: -1 })
+        .limit(300)
+        .lean(),
+    ]);
+
+    // Collect any approver IDs missing approverName so we can display exact RM / Dept. VP names
+    const missingApproverIds = new Set();
+    for (const d of epoDocs) {
+      if (d.earlyPunchOutRequest?.approver && !d.earlyPunchOutRequest?.approverName) {
+        missingApproverIds.add(String(d.earlyPunchOutRequest.approver));
+      }
+    }
+    for (const d of hwrDocs) {
+      if (d.holidayWorkPayRequest?.approver && !d.holidayWorkPayRequest?.approverName) {
+        missingApproverIds.add(String(d.holidayWorkPayRequest.approver));
+      }
+    }
+    for (const d of brkDocs) {
+      for (const b of d.breaks || []) {
+        if (b?.approver && !b?.approverName) {
+          missingApproverIds.add(String(b.approver));
+        }
+      }
+    }
+    const approverNameMap = new Map();
+    if (missingApproverIds.size > 0) {
+      const approverUsers = await User.find({ _id: { $in: Array.from(missingApproverIds) } })
+        .select('_id name')
+        .lean();
+      for (const au of approverUsers) {
+        approverNameMap.set(String(au._id), au.name || '');
+      }
+    }
+
+    const resolveApproverName = (approverId, existingName) => {
+      if (existingName && String(existingName).trim()) return String(existingName).trim();
+      if (approverId && approverNameMap.has(String(approverId))) return approverNameMap.get(String(approverId));
+      return '';
+    };
+
+    const allNormalized = [];
+
+    for (const doc of epoDocs) {
+      const reqObj = doc.earlyPunchOutRequest || {};
+      const st = String(reqObj.status || 'PENDING').toUpperCase();
+      allNormalized.push({
+        id: `EPO_${doc._id}`,
+        attendanceId: String(doc._id),
+        category: 'EARLY_PUNCH_OUT',
+        categoryLabel: 'Early Leaving',
+        routedToRole: 'Reporting Manager',
+        approverId: reqObj.approver ? String(reqObj.approver) : null,
+        approverName: resolveApproverName(reqObj.approver, reqObj.approverName) || 'Reporting Manager',
+        status: st,
+        isPending: st === 'PENDING',
+        companyName: doc.companyId?.companyName || doc.companyId?.name || '',
+        employee: {
+          _id: doc.user?._id ? String(doc.user._id) : null,
+          name: doc.user?.name || 'Unknown',
+          employeeIdCode: doc.user?.employeeIdCode || '',
+          department: doc.user?.department || '',
+          designation: doc.user?.designation || '',
+        },
+        date: doc.date,
+        requestedAt: reqObj.requestedAt || doc.punchOut?.time || doc.createdAt,
+        decidedAt: reqObj.decidedAt || null,
+        decidedByName: reqObj.decidedByName || '',
+        reason: reqObj.reason || '',
+        remarks: reqObj.remarks || '',
+        meta: {
+          punchInTime: doc.punchIn?.time || null,
+          punchOutTime: doc.punchOut?.time || null,
+          shiftEndTime: reqObj.shiftEndTime || null,
+          shiftName: doc.shiftInfo?.name || '',
+          workingHours: doc.workingHours || 0,
+        },
+      });
+    }
+
+    for (const doc of hwrDocs) {
+      const reqObj = doc.holidayWorkPayRequest || {};
+      const st = String(reqObj.status || 'PENDING').toUpperCase();
+      const dayLabel = reqObj.dayType === 'HOLIDAY'
+        ? (reqObj.holidayName || 'Holiday')
+        : 'Sunday';
+      allNormalized.push({
+        id: `HWR_${doc._id}`,
+        attendanceId: String(doc._id),
+        category: 'HOLIDAY_WORK',
+        categoryLabel: `${dayLabel} Work Pay`,
+        routedToRole: 'Department VP',
+        approverId: reqObj.approver ? String(reqObj.approver) : null,
+        approverName: resolveApproverName(reqObj.approver, reqObj.approverName) || 'Department VP',
+        status: st,
+        isPending: st === 'PENDING',
+        companyName: doc.companyId?.companyName || doc.companyId?.name || '',
+        employee: {
+          _id: doc.user?._id ? String(doc.user._id) : null,
+          name: doc.user?.name || 'Unknown',
+          employeeIdCode: doc.user?.employeeIdCode || '',
+          department: doc.user?.department || '',
+          designation: doc.user?.designation || '',
+        },
+        date: doc.date,
+        requestedAt: reqObj.requestedAt || doc.punchOut?.time || doc.createdAt,
+        decidedAt: reqObj.decidedAt || null,
+        decidedByName: reqObj.decidedByName || '',
+        reason: `${dayLabel} Work (${reqObj.requestedPayType === 'FULL_DAY' ? 'Full-Day Pay' : 'Half-Day Pay'} requested)`,
+        remarks: reqObj.remarks || '',
+        meta: {
+          dayType: reqObj.dayType || 'SUNDAY',
+          holidayName: reqObj.holidayName || '',
+          requestedPayType: reqObj.requestedPayType || 'HALF_DAY',
+          approvedPayType: reqObj.approvedPayType || null,
+          approvedPayDays: reqObj.approvedPayDays || 0,
+          punchInTime: doc.punchIn?.time || null,
+          punchOutTime: doc.punchOut?.time || null,
+          workingHours: doc.workingHours || 0,
+        },
+      });
+    }
+
+    for (const doc of brkDocs) {
+      for (const br of doc.breaks || []) {
+        if (!br || !br.approver) continue;
+        const st = String(br.status || '').toUpperCase();
+        if (!['PENDING', 'APPROVED', 'REJECTED', 'COMPLETED'].includes(st)) continue;
+        allNormalized.push({
+          id: `BRK_${doc._id}_${br._id}`,
+          attendanceId: String(doc._id),
+          breakId: String(br._id),
+          category: 'BREAK',
+          categoryLabel: 'Break Approval',
+          routedToRole: 'Reporting Manager',
+          approverId: br.approver ? String(br.approver) : null,
+          approverName: resolveApproverName(br.approver, br.approverName) || 'Reporting Manager',
+          status: st,
+          isPending: st === 'PENDING',
+          companyName: doc.companyId?.companyName || doc.companyId?.name || '',
+          employee: {
+            _id: doc.user?._id ? String(doc.user._id) : null,
+            name: doc.user?.name || 'Unknown',
+            employeeIdCode: doc.user?.employeeIdCode || '',
+            department: doc.user?.department || '',
+            designation: doc.user?.designation || '',
+          },
+          date: doc.date,
+          requestedAt: br.requestedAt || br.startTime || doc.date,
+          decidedAt: br.decidedAt || null,
+          decidedByName: br.decidedByName || '',
+          reason: br.reason || '',
+          remarks: br.remarks || '',
+          meta: {
+            startTime: br.startTime || null,
+            endTime: br.endTime || null,
+            duration: br.duration || 0,
+            punchInTime: doc.punchIn?.time || null,
+          },
+        });
+      }
+    }
+
+    for (const doc of tlAdvDocs || []) {
+      const st = String(doc.status || 'PENDING').toUpperCase();
+      const compObj = doc.companyId;
+      const empObj = doc.employeeId || {};
+      const tlObj = doc.providerEmployeeId || {};
+      const requestedRupees = Math.round(((doc.requestedAmountPaise || 0) / 100) * 100) / 100;
+      const approvedRupees = doc.approvedAmountPaise != null ? Math.round((doc.approvedAmountPaise / 100) * 100) / 100 : null;
+      allNormalized.push({
+        id: `TL_ADV_${doc._id}`,
+        requestId: String(doc._id),
+        companyId: compObj?._id ? String(compObj._id) : (compObj ? String(compObj) : null),
+        category: 'TL_PETTY_CASH_ADVANCE',
+        categoryLabel: 'TL Petty Cash Advance',
+        routedToRole: 'Team Lead / RM',
+        approverId: tlObj?._id ? String(tlObj._id) : (doc.providerEmployeeId ? String(doc.providerEmployeeId) : null),
+        approverName: tlObj?.name || doc.providerEmployeeName || 'Team Lead',
+        status: st,
+        isPending: st === 'PENDING',
+        companyName: compObj?.companyName || compObj?.name || '',
+        employee: {
+          _id: empObj?._id ? String(empObj._id) : null,
+          name: empObj?.name || 'Unknown',
+          employeeIdCode: empObj?.employeeIdCode || '',
+          department: empObj?.department || '',
+          designation: empObj?.designation || '',
+        },
+        date: doc.createdAt,
+        requestedAt: doc.createdAt,
+        decidedAt: doc.reviewedAt || doc.tlSubmittedAt || null,
+        decidedByName: doc.reviewedByName || '',
+        reason: doc.reason || '',
+        remarks: doc.tlRemarks || doc.remarks || '',
+        meta: {
+          requestedAmount: requestedRupees,
+          approvedAmount: approvedRupees,
+          proofs: Array.isArray(doc.tlProofs) ? doc.tlProofs : [],
+        },
+      });
+    }
+
+    for (const doc of tlRetDocs || []) {
+      const st = String(doc.status || 'PENDING').toUpperCase();
+      const compObj = doc.companyId;
+      const empObj = doc.employeeId || {};
+      const tlObj = doc.recipientEmployeeId || {};
+      const requestedRupees = Math.round(((doc.requestedAmountPaise || 0) / 100) * 100) / 100;
+      const approvedRupees = doc.approvedAmountPaise != null ? Math.round((doc.approvedAmountPaise / 100) * 100) / 100 : null;
+      allNormalized.push({
+        id: `TL_RET_${doc._id}`,
+        requestId: String(doc._id),
+        companyId: compObj?._id ? String(compObj._id) : (compObj ? String(compObj) : null),
+        category: 'TL_PETTY_CASH_RETURN',
+        categoryLabel: 'TL Petty Cash Return',
+        routedToRole: 'Team Lead / RM',
+        approverId: tlObj?._id ? String(tlObj._id) : (doc.recipientEmployeeId ? String(doc.recipientEmployeeId) : null),
+        approverName: tlObj?.name || doc.recipientEmployeeName || 'Team Lead',
+        status: st,
+        isPending: st === 'PENDING',
+        companyName: compObj?.companyName || compObj?.name || '',
+        employee: {
+          _id: empObj?._id ? String(empObj._id) : null,
+          name: empObj?.name || 'Unknown',
+          employeeIdCode: empObj?.employeeIdCode || '',
+          department: empObj?.department || '',
+          designation: empObj?.designation || '',
+        },
+        date: doc.createdAt,
+        requestedAt: doc.createdAt,
+        decidedAt: doc.reviewedAt || doc.processedAt || null,
+        decidedByName: doc.reviewedByName || doc.processedByName || '',
+        reason: doc.reason || doc.remarks || '',
+        remarks: doc.reviewRemarks || '',
+        meta: {
+          requestedAmount: requestedRupees,
+          approvedAmount: approvedRupees,
+          attachments: Array.isArray(doc.attachments) ? doc.attachments : [],
+        },
+      });
+    }
+
+    const pendingItemsAll = allNormalized.filter((i) => i.isPending);
+    const countsByCategory = {
+      ALL: pendingItemsAll.length,
+      BREAK: pendingItemsAll.filter((i) => i.category === 'BREAK').length,
+      EARLY_PUNCH_OUT: pendingItemsAll.filter((i) => i.category === 'EARLY_PUNCH_OUT').length,
+      HOLIDAY_WORK: pendingItemsAll.filter((i) => i.category === 'HOLIDAY_WORK').length,
+      TL_PETTY_CASH_ADVANCE: pendingItemsAll.filter((i) => i.category === 'TL_PETTY_CASH_ADVANCE').length,
+      TL_PETTY_CASH_RETURN: pendingItemsAll.filter((i) => i.category === 'TL_PETTY_CASH_RETURN').length,
+    };
+
+    let filtered = allNormalized;
+    if (statusParam === 'PENDING') {
+      filtered = filtered.filter((i) => i.isPending);
+    } else if (statusParam === 'DECIDED') {
+      filtered = filtered.filter((i) => !i.isPending);
+    }
+    if (categoryParam && categoryParam !== 'ALL') {
+      filtered = filtered.filter((i) => i.category === categoryParam);
+    }
+
+    filtered.sort((a, b) => {
+      const ta = new Date((statusParam === 'DECIDED' ? a.decidedAt : a.requestedAt) || a.date || 0).getTime();
+      const tb = new Date((statusParam === 'DECIDED' ? b.decidedAt : b.requestedAt) || b.date || 0).getTime();
+      return tb - ta;
+    });
+
+    return res.status(200).json({
+      success: true,
+      data: filtered,
+      pendingCount: pendingItemsAll.length,
+      countsByCategory,
+      canAction: access.canActionAll,
+      viewOnly: !access.canActionAll,
+    });
+  } catch (err) {
+    console.error('[Attendance] getAdminOtherApprovals error:', err.message);
+    return res.status(500).json({ success: false, message: err.message || 'Failed to load Other Approvals' });
+  }
+};
+
 // @desc    Get early punch-out approval requests assigned to the logged-in Reporting Manager
 // @route   GET /api/attendance/early-punchout-approvals?status=PENDING|DECIDED
 // @access  Private
@@ -960,7 +1362,8 @@ exports.decideEarlyPunchOut = async (req, res) => {
     }
 
     const uid = req.user._id || req.user.id;
-    const companyId = req.tenant?.companyId;
+    const access = getOtherApprovalsRoleAccess(req.user);
+    const companyId = access.isSuperAdmin ? null : req.tenant?.companyId;
     const existing = await Attendance.findOne({ _id: id, ...(companyId ? { companyId } : {}) }).lean();
     if (!existing || !existing.earlyPunchOutRequest?.isEarly) {
       return res.status(404).json({ success: false, message: 'Early punch-out request not found' });
@@ -968,8 +1371,14 @@ exports.decideEarlyPunchOut = async (req, res) => {
     if (String(existing.user) === String(uid)) {
       return res.status(403).json({ success: false, message: 'You cannot approve or reject your own early punch-out request.' });
     }
-    if (String(existing.earlyPunchOutRequest.approver) !== String(uid)) {
-      return res.status(403).json({ success: false, message: 'Only the employee\'s assigned Reporting Manager can decide this request.' });
+    const isAssignedApprover = String(existing.earlyPunchOutRequest.approver) === String(uid);
+    if (!isAssignedApprover && !access.canActionAll) {
+      return res.status(403).json({
+        success: false,
+        message: access.isHRAdmin
+          ? 'HR Admin has view-only access and cannot approve or reject this request.'
+          : 'Only the employee\'s assigned Reporting Manager, Company Admin, or Super Admin can decide this request.',
+      });
     }
     if (existing.earlyPunchOutRequest.status !== 'PENDING') {
       return res.status(409).json({ success: false, message: 'This early punch-out request has already been decided.' });
@@ -981,7 +1390,7 @@ exports.decideEarlyPunchOut = async (req, res) => {
       {
         _id: existing._id,
         ...(companyId ? { companyId } : {}),
-        'earlyPunchOutRequest.approver': uid,
+        ...(!access.canActionAll ? { 'earlyPunchOutRequest.approver': uid } : {}),
         'earlyPunchOutRequest.status': 'PENDING',
       },
       {
@@ -1125,7 +1534,8 @@ exports.decideHolidayWorkPay = async (req, res) => {
     }
 
     const uid = req.user._id || req.user.id;
-    const companyId = req.tenant?.companyId;
+    const access = getOtherApprovalsRoleAccess(req.user);
+    const companyId = access.isSuperAdmin ? null : req.tenant?.companyId;
     const existing = await Attendance.findOne({ _id: id, ...(companyId ? { companyId } : {}) }).lean();
     if (!existing || !existing.holidayWorkPayRequest?.isApplicable) {
       return res.status(404).json({ success: false, message: 'Sunday/Holiday work pay request not found' });
@@ -1133,8 +1543,14 @@ exports.decideHolidayWorkPay = async (req, res) => {
     if (String(existing.user) === String(uid)) {
       return res.status(403).json({ success: false, message: 'You cannot approve or reject your own Sunday/Holiday pay request.' });
     }
-    if (String(existing.holidayWorkPayRequest.approver) !== String(uid)) {
-      return res.status(403).json({ success: false, message: 'Only the assigned Department VP can decide this request.' });
+    const isAssignedVp = String(existing.holidayWorkPayRequest.approver) === String(uid);
+    if (!isAssignedVp && !access.canActionAll) {
+      return res.status(403).json({
+        success: false,
+        message: access.isHRAdmin
+          ? 'HR Admin has view-only access and cannot approve or reject this request.'
+          : 'Only the assigned Department VP, Company Admin, or Super Admin can decide this request.',
+      });
     }
     if (existing.holidayWorkPayRequest.status !== 'PENDING') {
       return res.status(409).json({ success: false, message: 'This Sunday/Holiday work pay request has already been decided.' });
@@ -1150,7 +1566,7 @@ exports.decideHolidayWorkPay = async (req, res) => {
       {
         _id: existing._id,
         ...(companyId ? { companyId } : {}),
-        'holidayWorkPayRequest.approver': uid,
+        ...(!access.canActionAll ? { 'holidayWorkPayRequest.approver': uid } : {}),
         'holidayWorkPayRequest.status': 'PENDING',
       },
       {
@@ -2234,7 +2650,8 @@ exports.decideBreakRequest = async (req, res) => {
     }
 
     const uid = req.user._id || req.user.id;
-    const companyId = req.tenant?.companyId;
+    const access = getOtherApprovalsRoleAccess(req.user);
+    const companyId = access.isSuperAdmin ? null : req.tenant?.companyId;
     const attendance = await Attendance.findOne({ _id: attendanceId, ...(companyId ? { companyId } : {}) })
       .populate('user', 'name employeeIdCode department designation');
     if (!attendance) {
@@ -2248,8 +2665,14 @@ exports.decideBreakRequest = async (req, res) => {
     if (String(attendance.user?._id || attendance.user) === String(uid)) {
       return res.status(403).json({ success: false, message: 'You cannot approve or reject your own break request.' });
     }
-    if (String(br.approver) !== String(uid)) {
-      return res.status(403).json({ success: false, message: 'Only the assigned Reporting Manager can decide this break request.' });
+    const isAssignedApprover = String(br.approver) === String(uid);
+    if (!isAssignedApprover && !access.canActionAll) {
+      return res.status(403).json({
+        success: false,
+        message: access.isHRAdmin
+          ? 'HR Admin has view-only access and cannot approve or reject this break request.'
+          : 'Only the assigned Reporting Manager, Company Admin, or Super Admin can decide this break request.',
+      });
     }
     if (br.status !== 'PENDING') {
       return res.status(409).json({ success: false, message: 'This break request has already been decided.' });

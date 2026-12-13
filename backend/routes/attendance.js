@@ -17,6 +17,7 @@ const {
   decideHolidayWorkPay,
   getBreakApprovals,
   decideBreakRequest,
+  getAdminOtherApprovals,
   exportAttendanceReportExcel
 } = require('../controllers/attendance');
 
@@ -28,6 +29,7 @@ router.use(protect);
 
 router.post('/punch-in', punchIn);
 router.post('/punch-out', punchOut);
+router.get('/other-approvals/admin', getAdminOtherApprovals);
 router.get('/early-punchout-approvals', getEarlyPunchOutApprovals);
 router.post('/early-punchout-approvals/:id/decide', decideEarlyPunchOut);
 router.get('/holiday-work-approvals', getHolidayWorkApprovals);

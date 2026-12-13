@@ -2095,7 +2095,9 @@ async function approveTeamLeadReturnRequest({ companyId, returnRequestId, teamLe
   if (existing.recipientType !== 'TEAM_LEAD' || !existing.recipientEmployeeId) {
     throw new PettyCashError(409, 'This return request is routed to Company (Accounts), not a Team Lead.');
   }
-  if (String(existing.recipientEmployeeId) !== String(teamLeadId)) {
+  const isSelectedTl = String(existing.recipientEmployeeId) === String(teamLeadId);
+  const isAdminOverride = Boolean(req?.user && (access.isSuperAdmin(req.user) || access.isCompanyAdmin(req.user)));
+  if (!isSelectedTl && !isAdminOverride) {
     throw new PettyCashError(403, 'Only the selected Team Lead can accept this return request.');
   }
   if (existing.status === 'APPROVED' || existing.status === 'PROCESSED' || existing.transactionId) {
@@ -2123,7 +2125,8 @@ async function approveTeamLeadReturnRequest({ companyId, returnRequestId, teamLe
     User.findById(existing.recipientEmployeeId).select('name').lean(),
   ]);
   const empName = empUser?.name || 'Employee';
-  const tlName = tlUser?.name || req?.user?.name || existing.recipientEmployeeName || 'Team Lead';
+  const tlName = tlUser?.name || existing.recipientEmployeeName || 'Team Lead';
+  const reviewerName = isAdminOverride ? (req?.user?.name || 'Admin') : tlName;
 
   await ensureWallet(companyId, existing.employeeId);
   await ensureWallet(companyId, existing.recipientEmployeeId);
@@ -2138,7 +2141,7 @@ async function approveTeamLeadReturnRequest({ companyId, returnRequestId, teamLe
         _id: existing._id,
         companyId: oid(companyId),
         recipientType: 'TEAM_LEAD',
-        recipientEmployeeId: oid(teamLeadId),
+        recipientEmployeeId: existing.recipientEmployeeId,
         status: 'PENDING',
         transactionId: null,
       },
@@ -2148,11 +2151,11 @@ async function approveTeamLeadReturnRequest({ companyId, returnRequestId, teamLe
           approvedAmountPaise: amountPaise,
           processedAmountPaise: amountPaise,
           reviewedBy: oid(teamLeadId),
-          reviewedByName: tlName,
+          reviewedByName: reviewerName,
           reviewedAt: now,
           reviewRemarks: cleanRemarks.slice(0, 500),
           processedBy: oid(teamLeadId),
-          processedByName: tlName,
+          processedByName: reviewerName,
           processedAt: now,
           transactionId: debitTxnId,
           creditTxnId,
@@ -2224,7 +2227,9 @@ async function rejectTeamLeadReturnRequest({ companyId, returnRequestId, teamLea
   if (existing.recipientType !== 'TEAM_LEAD' || !existing.recipientEmployeeId) {
     throw new PettyCashError(409, 'This return request is routed to Company (Accounts), not a Team Lead.');
   }
-  if (String(existing.recipientEmployeeId) !== String(teamLeadId)) {
+  const isSelectedTl = String(existing.recipientEmployeeId) === String(teamLeadId);
+  const isAdminOverride = Boolean(req?.user && (access.isSuperAdmin(req.user) || access.isCompanyAdmin(req.user)));
+  if (!isSelectedTl && !isAdminOverride) {
     throw new PettyCashError(403, 'Only the selected Team Lead can reject this return request.');
   }
   if (existing.status === 'APPROVED' || existing.status === 'PROCESSED' || existing.transactionId) {
@@ -2238,7 +2243,7 @@ async function rejectTeamLeadReturnRequest({ companyId, returnRequestId, teamLea
     throw new PettyCashError(422, 'Please provide a reason for rejecting the return request (at least 3 characters).');
   }
   const updated = await PettyCashReturnRequest.findOneAndUpdate(
-    { _id: existing._id, status: 'PENDING', transactionId: null, recipientType: 'TEAM_LEAD', recipientEmployeeId: oid(teamLeadId) },
+    { _id: existing._id, status: 'PENDING', transactionId: null, recipientType: 'TEAM_LEAD', recipientEmployeeId: existing.recipientEmployeeId },
     {
       $set: {
         status: 'REJECTED',

@@ -46,6 +46,7 @@ import { useLocation, useSearchParams } from 'react-router-dom';
 import api from '../api/axios';
 import { getViewableProofUrl, isPdfProof, openProofDocument } from '../utils/proofUrl';
 import ExpenseClaimDetailContent from '../components/ExpenseClaimDetailContent';
+import OtherApprovalsTab from '../components/OtherApprovalsTab';
 import SearchableDropdown from '../components/SearchableDropdown';
 const normStr = (v) => String(v || '').trim().toLowerCase();
 const roundRupee = (n) => {
@@ -391,8 +392,16 @@ const PendingApprovals = () => {
   const canViewStoreTab = isSuperAdmin || isCompanyAdmin || isStoreAdmin;
   const canViewExpenseTab = isSuperAdmin || isCompanyAdmin || isAccountAdmin;
   const canViewRmPendingTab = isSuperAdmin || isCompanyAdmin;
+  const canViewOtherApprovalsTab = isSuperAdmin || isCompanyAdmin || isHRAdmin;
+  const canActionOtherApprovals = isSuperAdmin || isCompanyAdmin;
   const canViewExpenseHistoryTab = isSuperAdmin || isCompanyAdmin || isAccountAdmin;
-  const defaultTab = canViewStoreTab ? (isStoreAdmin ? 'store' : 'all') : canViewExpenseTab ? 'expense_claims' : 'all';
+  const defaultTab = canViewStoreTab
+    ? (isStoreAdmin ? 'store' : 'all')
+    : canViewExpenseTab
+      ? 'expense_claims'
+      : canViewOtherApprovalsTab
+        ? 'other_approvals'
+        : 'all';
   const [searchParams] = useSearchParams();
   const location = useLocation();
   const locationTab = location.state?.tab;
@@ -403,6 +412,9 @@ const PendingApprovals = () => {
     if (!t) return defaultTab;
     if (['rm_pending_claims', 'reporting_manager_pending', 'rm_pending'].includes(t)) {
       return canViewRmPendingTab ? 'rm_pending_claims' : defaultTab;
+    }
+    if (['other_approvals', 'other', 'otherApprovals'].includes(t)) {
+      return canViewOtherApprovalsTab ? 'other_approvals' : defaultTab;
     }
     if (['approved_claims', 'pending_payment', 'awaiting_payment'].includes(t)) {
       return canViewExpenseTab ? 'approved_claims' : 'all';
@@ -455,6 +467,27 @@ const PendingApprovals = () => {
   const [rmPendingClaims, setRmPendingClaims] = useState([]);
   const [expenseHistory, setExpenseHistory] = useState([]);
   const [closeRequests, setCloseRequests] = useState([]);
+  const [otherApprovalsPendingCount, setOtherApprovalsPendingCount] = useState(0);
+
+  // Fetch Other Approvals pending count for tab badge (Super Admin, Company Admin, HR Admin only)
+  useEffect(() => {
+    if (!canViewOtherApprovalsTab) return;
+    let cancelled = false;
+    const reqCfg = selectedCompanyId
+      ? { headers: { 'x-company-id': selectedCompanyId }, params: { status: 'PENDING', companyId: selectedCompanyId } }
+      : { params: { status: 'PENDING' } };
+    api
+      .get('/attendance/other-approvals/admin', reqCfg)
+      .then((res) => {
+        if (!cancelled && typeof res.data?.pendingCount === 'number') {
+          setOtherApprovalsPendingCount(res.data.pendingCount);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [canViewOtherApprovalsTab, selectedCompanyId]);
 
   // Server-side 15-per-page pagination & exact DB totals (keeps tab badges & Sidebar counts exact)
   const PAGE_SIZE = 15;
@@ -2980,6 +3013,16 @@ const PendingApprovals = () => {
             </button>
           )}
 
+          {canViewOtherApprovalsTab && (
+            <button
+              onClick={() => setActiveTab('other_approvals')}
+              className={`px-5 py-2.5 rounded-2xl font-bold text-xs transition-all flex items-center gap-2 whitespace-nowrap cursor-pointer ${activeTab === 'other_approvals' ? 'bg-violet-600 text-white shadow-lg shadow-violet-100' : 'bg-violet-50/80 text-violet-800 hover:bg-violet-100/80 border border-violet-200/70'}`}
+            >
+              <ShieldCheck size={15} />
+              Other Approvals ({otherApprovalsPendingCount})
+            </button>
+          )}
+
           {canViewStoreTab && (
             <button
               onClick={() => setActiveTab('store')}
@@ -3023,18 +3066,20 @@ const PendingApprovals = () => {
               className="w-full pl-11 pr-4 py-2.5 bg-slate-50 border border-slate-200 rounded-2xl text-xs font-bold text-slate-800 outline-none focus:border-indigo-500 focus:bg-white transition-all"
             />
           </div>
-          <button
-            onClick={() => setShowAdvancedFilters(!showAdvancedFilters)}
-            className={`px-3.5 py-2.5 rounded-2xl border text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer ${showAdvancedFilters || activeFiltersCount > 0 ? 'bg-indigo-50 text-indigo-700 border-indigo-300' : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'}`}
-          >
-            <ListFilter size={14} className={showAdvancedFilters ? 'text-indigo-600' : ''} />
-            <span>Filters</span>
-            {activeFiltersCount > 0 && (
-              <span className="w-5 h-5 rounded-full bg-indigo-600 text-white text-[10px] flex items-center justify-center font-extrabold ml-0.5">
-                {activeFiltersCount}
-              </span>
-            )}
-          </button>
+          {activeTab !== 'other_approvals' && (
+            <button
+              onClick={() => setShowAdvancedFilters(!showAdvancedFilters)}
+              className={`px-3.5 py-2.5 rounded-2xl border text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer ${showAdvancedFilters || activeFiltersCount > 0 ? 'bg-indigo-50 text-indigo-700 border-indigo-300' : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'}`}
+            >
+              <ListFilter size={14} className={showAdvancedFilters ? 'text-indigo-600' : ''} />
+              <span>Filters</span>
+              {activeFiltersCount > 0 && (
+                <span className="w-5 h-5 rounded-full bg-indigo-600 text-white text-[10px] flex items-center justify-center font-extrabold ml-0.5">
+                  {activeFiltersCount}
+                </span>
+              )}
+            </button>
+          )}
         </div>
       </div>
 
@@ -3042,7 +3087,7 @@ const PendingApprovals = () => {
 
       {/* Advanced Collapsible Filter Panel */}
       <AnimatePresence>
-        {showAdvancedFilters && (
+        {showAdvancedFilters && activeTab !== 'other_approvals' && (
           <motion.div
             initial={{ opacity: 0, height: 0 }}
             animate={{ opacity: 1, height: 'auto', transitionEnd: { overflow: 'visible' } }}
@@ -3260,7 +3305,15 @@ const PendingApprovals = () => {
       </AnimatePresence>
 
       {/* Approvals Table / Grid */}
-      {loading ? (
+      {activeTab === 'other_approvals' && canViewOtherApprovalsTab ? (
+        <OtherApprovalsTab
+          selectedCompanyId={selectedCompanyId}
+          canAction={canActionOtherApprovals}
+          isHRAdmin={isHRAdmin}
+          externalSearch={searchTerm}
+          onPendingCountChange={setOtherApprovalsPendingCount}
+        />
+      ) : loading ? (
         <div className="bg-white rounded-3xl p-16 text-center border border-slate-200 shadow-sm flex flex-col items-center justify-center gap-3">
           <div className="w-10 h-10 border-4 border-indigo-600 border-t-transparent rounded-full animate-spin" />
           <p className="text-sm font-bold text-slate-500">Loading pending requests queue...</p>

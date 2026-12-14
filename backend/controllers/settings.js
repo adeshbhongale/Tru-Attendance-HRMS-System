@@ -27,8 +27,14 @@ exports.getOfficeSettings = async (req, res, next) => {
     }
 
     // Check if logged-in user is an employee and has an assigned workingPlace
-    const user = await User.findById(req.user.id).populate('workingPlace');
-    const firstLoc = await Location.findOne({ companyId }).sort({ createdAt: 1 });
+    const [user, firstLoc, allCompanyLocations] = await Promise.all([
+      User.findById(req.user.id).populate('workingPlace'),
+      Location.findOne({ companyId }).sort({ createdAt: 1 }),
+      Location.find({ companyId, geofenceEnabled: { $ne: false } })
+        .select('_id name latitude longitude address radius geofenceEnabled')
+        .sort({ createdAt: 1 })
+        .lean(),
+    ]);
     let responseData = {};
 
     if (user && user.workingPlace) {
@@ -75,6 +81,35 @@ exports.getOfficeSettings = async (req, res, next) => {
       };
     }
 
+    // All active company workplaces so employees assigned to one primary workplace can punch in/out & take breaks from any company workplace
+    const workingPlaces = allCompanyLocations.map((loc) => ({
+      _id: loc._id,
+      name: loc.name || 'Office Location',
+      latitude: loc.latitude,
+      longitude: loc.longitude,
+      address: loc.address || '',
+      radius: loc.radius && loc.radius > 0 ? loc.radius : 200,
+      geofenceEnabled: loc.geofenceEnabled !== false,
+    }));
+    if (
+      user?.workingPlace &&
+      user.workingPlace.geofenceEnabled !== false &&
+      typeof user.workingPlace.latitude === 'number' &&
+      typeof user.workingPlace.longitude === 'number' &&
+      !workingPlaces.some((w) => String(w._id) === String(user.workingPlace._id))
+    ) {
+      workingPlaces.unshift({
+        _id: user.workingPlace._id,
+        name: user.workingPlace.name || 'Office Main',
+        latitude: user.workingPlace.latitude,
+        longitude: user.workingPlace.longitude,
+        address: user.workingPlace.address || '',
+        radius: user.workingPlace.radius && user.workingPlace.radius > 0 ? user.workingPlace.radius : 200,
+        geofenceEnabled: true,
+      });
+    }
+    responseData.workingPlaces = workingPlaces;
+
     res.status(200).json({
       success: true,
       data: responseData,
@@ -111,6 +146,8 @@ exports.getPublicAppVersion = async (req, res) => {
 // @access  Private/Admin
 exports.updateOfficeSettings = async (req, res, next) => {
   try {
+    const { syncOrgCodeUpdate } = require('../services/officeSetupSyncService');
+    const existingOffice = await CompanySetting.findOne({ companyId: req.tenant.companyId }).select('orgCode').lean();
     let office = await CompanySetting.findOneAndUpdate(
       { companyId: req.tenant.companyId },
       { ...req.body, companyId: req.tenant.companyId },
@@ -119,6 +156,14 @@ exports.updateOfficeSettings = async (req, res, next) => {
     // Invalidate cache — geofence/office location may have changed
     trackingCache.invalidateGeofences(req.tenant.companyId);
     trackingCache.invalidateConfig(req.tenant.companyId);
+
+    if (req.body.orgCode !== undefined) {
+      await syncOrgCodeUpdate({
+        companyId: req.tenant.companyId,
+        oldOrgCode: existingOffice?.orgCode,
+        newOrgCode: office?.orgCode,
+      });
+    }
 
     res.status(200).json({
       success: true,
@@ -218,8 +263,11 @@ exports.createLocation = async (req, res, next) => {
 // @access  Private/Admin
 exports.updateLocation = async (req, res, next) => {
   try {
+    const { syncLocationUpdate } = require('../services/officeSetupSyncService');
     let companyId = req.tenant?.companyId || req.user?.companyId || req.user?.company || req.headers['x-company-id'] || null;
     const query = companyId ? { _id: req.params.id, companyId } : { _id: req.params.id };
+
+    const existingLoc = (await Location.findOne(query).lean()) || (await Location.findById(req.params.id).lean());
 
     let location = await Location.findOneAndUpdate(query, req.body, {
       new: true,
@@ -235,7 +283,15 @@ exports.updateLocation = async (req, res, next) => {
     }
 
     if (!location) return res.status(404).json({ success: false, message: 'Location not found' });
-    if (companyId) trackingCache.invalidateGeofences(companyId);
+    const effectiveCompanyId = companyId || location.companyId || existingLoc?.companyId || null;
+    if (effectiveCompanyId) {
+      trackingCache.invalidateGeofences(effectiveCompanyId);
+      await syncLocationUpdate({
+        companyId: effectiveCompanyId,
+        oldName: existingLoc?.name,
+        newName: location.name,
+      });
+    }
     res.status(200).json({ success: true, data: location });
   } catch (err) {
     if (err.code === 11000) {

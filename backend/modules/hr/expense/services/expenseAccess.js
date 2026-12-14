@@ -1,4 +1,6 @@
+const mongoose = require('mongoose');
 const ExpenseAuditLog = require('../models/ExpenseAuditLog');
+const ExpensePolicy = require('../models/ExpensePolicy');
 
 /**
  * Shared access helpers for the expense module: role checks, trusted company
@@ -17,8 +19,8 @@ function isRole(user, targets) {
 
 const SUPER_ADMIN_ROLES = ['superadmin', 'super_admin', 'tcsa1'];
 const COMPANY_ADMIN_ROLES = [
-  'admin', 'company_admin', 'companyadmin', 'tcca1',
-  'dept:management_admin', 'management_admin', 'director', 'ceo'
+  'company_admin', 'companyadmin', 'tcca1',
+  'dept:management_admin', 'management_admin'
 ];
 const HR_ROLES = ['hr', 'hr_admin', 'dept:hr_admin', 'tcsf2a', 'tcsfa'];
 const ACCOUNTS_ROLES = [
@@ -26,35 +28,62 @@ const ACCOUNTS_ROLES = [
   'dept:finance_admin', 'tcacc1', 'tcacc2', 'accountant'
 ];
 
+// Executive / hierarchy employees (VP, CEO, BOD, etc.) are stored with `role: "admin"`
+// alongside an employee `roleLevel` / structured `roleCode` (e.g. TCSS3A, TCAC3A, TCDR2A).
+// They must NEVER be treated as Company Admin (which grants Admin Override & self-approval).
+const isExecutiveOrHierarchyEmployee = (u) => {
+  if (!u) return false;
+  const rc = String(u.roleCode || '').trim().toUpperCase();
+  if (['TCCA1', 'TCSA1', 'COMPANY_ADMIN', 'COMPANYADMIN', 'SUPER_ADMIN', 'SUPERADMIN', 'APEXCA1'].includes(rc)) {
+    return false;
+  }
+  if (/^[A-Z]{2,5}[A-Z]{2}\d{1,2}[A-Z]$/i.test(rc)) return true;
+  if (Number.isFinite(Number(u.roleLevel)) && Number(u.roleLevel) >= 1) return true;
+  if (u.levelRef) return true;
+  if (isManagementUser(u)) return true;
+  const desig = norm(u.designation);
+  if (desig === 'management' || /\b(director|bod|board of directors)\b/i.test(desig)) return true;
+  return false;
+};
+
 const isSuperAdmin = (u) => !!u && (u.scope === 'GLOBAL' || isRole(u, SUPER_ADMIN_ROLES));
 const isCompanyAdmin = (u) => isSuperAdmin(u) || isRole(u, COMPANY_ADMIN_ROLES) ||
+  (norm(u?.role) === 'admin' && !isExecutiveOrHierarchyEmployee(u)) ||
   (norm(u?.role) === 'department_admin' && ['management', ''].includes(norm(u?.departmentAdminType || u?.adminType)));
 const isHR = (u) => isCompanyAdmin(u) || isRole(u, HR_ROLES) ||
   (norm(u?.role) === 'department_admin' && ['hr'].includes(norm(u?.departmentAdminType || u?.adminType)));
 const isAccounts = (u) => isCompanyAdmin(u) || isRole(u, ACCOUNTS_ROLES) ||
   (norm(u?.role) === 'department_admin' && ['accounts', 'finance'].includes(norm(u?.departmentAdminType || u?.adminType)));
 const isStaff = (u) => isHR(u) || isAccounts(u);
-// Full-payment approvers (same definition used across the codebase for "Management")
-const MANAGEMENT_ROLES = ['management', 'company_admin', 'companyadmin', 'admin', 'super_admin', 'superadmin', 'tcca1', 'tcsa1', 'tcmgt', 'tcdr1a', 'tcdr2a', 'vp', 'avp', 'general_manager', 'director', 'ceo'];
+// Approval-bypass executive check: ONLY CEO and Departmental VP / Vice President
+// (strictly NEVER AVP / Assistant VP, GM, Director, Admin, or any other role).
 const isManagementUser = (u) => {
   if (!u) return false;
-  if (isRole(u, MANAGEMENT_ROLES)) return true;
   const role = norm(u?.role);
   const roleCode = String(u?.roleCode || '').trim().toUpperCase();
   const desig = norm(u?.designation);
-  const dept = norm(u?.department);
-  const cat = String(u?.levelRef?.category || u?.effectiveCategory || '').trim().toUpperCase();
-  const deptAdminType = norm(u?.departmentAdminType || u?.adminType);
-  if (cat === 'MANAGEMENT') return true;
-  if (['management', 'general_manager', 'vp', 'avp', 'ceo', 'director'].includes(role)) return true;
-  if (/^(TC(MN)|MANAGEMENT|TCMGT|VP|AVP|GM|CEO|TCCA|TCSA|TCDR|TCDI)/i.test(roleCode)) return true;
-  if (deptAdminType === 'management') return true;
-  if (/^(management|executive|director|directors|board of directors|bod)$/i.test(dept) || /management/i.test(dept)) return true;
-  if (/(ceo|vp|vice president|general manager|president|chairman|director|^management$)/i.test(desig)) return true;
-  const resp = Array.isArray(u?.responsibilityCodes)
-    ? u.responsibilityCodes
-    : (u?.responsibilityCodes ? [String(u.responsibilityCodes)] : []);
-  if (resp.some((r) => String(r).toUpperCase().trim() === 'MANAGEMENT_APPROVER')) return true;
+  const levelName = norm(u?.levelRef?.name || u?.levelName);
+  const levelCode = String(u?.levelRef?.code || u?.levelCode || '').trim().toUpperCase();
+
+  // Strictly exclude AVP / Assistant VP / Associate VP (below VP)
+  const isAvp =
+    role === 'avp' ||
+    /^AVP\b/i.test(roleCode) ||
+    /(^|[\s_\-/])(avp|assistant[\s_\-]*vice[\s_\-]*president|associate[\s_\-]*vice[\s_\-]*president|asst\.?[\s_\-]*vp|asst\.?[\s_\-]*vice[\s_\-]*president)($|[\s_\-/])/i.test(desig) ||
+    /(^|[\s_\-/])(avp|assistant[\s_\-]*vice[\s_\-]*president|associate[\s_\-]*vice[\s_\-]*president)($|[\s_\-/])/i.test(levelName) ||
+    /^AVP\b/i.test(levelCode);
+  if (isAvp) return false;
+
+  // CEO
+  if (role === 'ceo' || roleCode === 'CEO' || /^CEO[\s_\-\d]/i.test(roleCode)) return true;
+  if (/(^|[\s_\-/])(ceo|chief[\s_\-]*executive[\s_\-]*officer)($|[\s_\-/])/i.test(desig)) return true;
+  if (/(^|[\s_\-/])ceo($|[\s_\-/])/i.test(levelName) || levelCode === 'CEO') return true;
+
+  // VP / Vice President (Departmental VP)
+  if (role === 'vp' || role === 'vice_president' || roleCode === 'VP' || /^VP[\s_\-\d]/i.test(roleCode)) return true;
+  if (/(^|[\s_\-/])(vp|vice[\s_\-]*president)($|[\s_\-/])/i.test(desig)) return true;
+  if (/(^|[\s_\-/])(vp|vice[\s_\-]*president)($|[\s_\-/])/i.test(levelName) || levelCode === 'VP') return true;
+
   return false;
 };
 // Expense masters / policy configuration
@@ -99,8 +128,40 @@ const isCreator = (claim, uid) => {
 };
 
 const isAssignedApprover = (claim, uid) => {
+  if (!uid) return false;
+  const uidStr = String(uid);
   const a = claim?.managerApproval?.approver;
-  return !!a && !!uid && String(a._id || a) === String(uid);
+  if (a && String(a._id || a) === uidStr) return true;
+  const slots = claim?.managerApproval?.approvers;
+  if (Array.isArray(slots) && slots.some((s) => s?.approver && String(s.approver._id || s.approver) === uidStr)) {
+    return true;
+  }
+  return false;
+};
+
+const isPendingManagerApprover = (claim, uid) => {
+  if (!uid) return false;
+  const uidStr = String(uid);
+  const slots = claim?.managerApproval?.approvers;
+  if (Array.isArray(slots) && slots.length > 0) {
+    return slots.some(
+      (s) => s?.approver && String(s.approver._id || s.approver) === uidStr && String(s.status || 'PENDING').toUpperCase() === 'PENDING'
+    );
+  }
+  const a = claim?.managerApproval?.approver;
+  return !!a && String(a._id || a) === uidStr && String(claim?.managerApproval?.status || '').toUpperCase() === 'PENDING';
+};
+
+const isDecidedManagerApprover = (claim, uid) => {
+  if (!uid) return false;
+  const uidStr = String(uid);
+  const slots = claim?.managerApproval?.approvers;
+  if (Array.isArray(slots) && slots.length > 0) {
+    const mySlots = slots.filter((s) => s?.approver && String(s.approver._id || s.approver) === uidStr);
+    if (mySlots.length === 0) return false;
+    return mySlots.every((s) => String(s.status || 'PENDING').toUpperCase() !== 'PENDING');
+  }
+  return false;
 };
 
 // CFO / Finance Head assigned for the 2nd approval (Full Payment / Stock Purchase).
@@ -115,7 +176,7 @@ const isFinanceStage = (claim) =>
   && String(claim?.financeApproval?.status || '').toUpperCase() === 'PENDING';
 
 // The approver who decides the claim at its current approval stage.
-const isCurrentStageApprover = (claim, uid) => (isFinanceStage(claim) ? isFinanceApprover(claim, uid) : isAssignedApprover(claim, uid));
+const isCurrentStageApprover = (claim, uid) => (isFinanceStage(claim) ? isFinanceApprover(claim, uid) : isPendingManagerApprover(claim, uid));
 
 // ─── Business status: DRAFT | PENDING | PAID | REJECTED ─────────────────────
 // New claims only use DRAFT / APPROVAL_PENDING / SUBMITTED / PAID / REJECTED. Legacy statuses from the
@@ -160,12 +221,19 @@ const isAccountsApproved = (claim) =>
 function isFirstApprovalApproved(claim) {
   if (!claim) return false;
   if (isAccountsApproved(claim)) return true;
+  if (String(claim?.status || '').toUpperCase() === 'APPROVED') return true;
   if (String(claim?.accountsApproval?.status || '').toUpperCase() === 'APPROVED') return true;
   const faStatus = String(claim?.financeApproval?.status || '').toUpperCase();
   if (faStatus === 'PENDING' || faStatus === 'APPROVED') return true;
   const maStatus = String(claim?.managerApproval?.status || '').toUpperCase();
   const maKind = String(claim?.managerApproval?.kind || 'NONE').toUpperCase();
-  if (maStatus === 'APPROVED' && (maKind !== 'NONE' || !!claim?.managerApproval?.decidedAt || !!claim?.managerApproval?.approver)) {
+  const isMgmtAutoSkip =
+    maKind === 'NONE' &&
+    String(claim?.managerApproval?.remarks || '').toLowerCase().includes('not applicable for management');
+  if (maStatus === 'APPROVED' && !isMgmtAutoSkip && (maKind !== 'NONE' || !!claim?.managerApproval?.decidedAt || !!claim?.managerApproval?.approver)) {
+    return true;
+  }
+  if (Array.isArray(claim?.managerApproval?.approvers) && claim.managerApproval.approvers.some((s) => String(s?.status || '').toUpperCase() === 'APPROVED')) {
     return true;
   }
   if (String(claim?.fullPayment?.status || '').toUpperCase() === 'APPROVED' && !isManagementUser(claim?.submittedBy)) {
@@ -189,6 +257,9 @@ function hasReachedAccounts(claim) {
 function canViewClaim(req, claim) {
   if (!sameCompany(claim, resolveCompanyId(req, { allowAll: true }))) return false;
   const uid = userId(req);
+  if (claim.deletedByUser && !isStaff(req.user) && !isAssignedApprover(claim, uid) && !isFinanceApprover(claim, uid)) {
+    return false;
+  }
   if (isCreator(claim, uid)) return true;
   if (businessStatus(claim) === 'DRAFT') return false;
   if (isOnClaim(claim, uid)) return true;
@@ -202,8 +273,65 @@ function canViewClaim(req, claim) {
 
 const isLocked = (claim) => !!claim.lockedAt || businessStatus(claim) === 'PAID';
 
+/**
+ * Resolve per-company `claimRules.accountsApprovalRequired` flag (default true).
+ * Accepts an array of claims or companyId values and executes at most one DB query.
+ */
+async function getAccountsApprovalRequiredMap(items = []) {
+  const map = new Map();
+  const ids = [...new Set(
+    (Array.isArray(items) ? items : [items])
+      .map((it) => {
+        if (!it) return null;
+        if (typeof it === 'string') return it;
+        const cid = it.companyId?._id || it.companyId || it.company?._id || it.company || it._id || it;
+        return cid ? String(cid) : null;
+      })
+      .filter((id) => id && id !== 'ALL' && /^[0-9a-fA-F]{24}$/.test(id))
+  )];
+  if (!ids.length) return map;
+  try {
+    const policies = await ExpensePolicy.find({ companyId: { $in: ids } })
+      .select('companyId status effectiveFrom createdAt claimRules.accountsApprovalRequired')
+      .sort({ status: 1, effectiveFrom: -1, createdAt: -1 })
+      .lean();
+    // Prefer active policy per company; fallback to latest policy
+    for (const p of policies) {
+      const cid = String(p.companyId);
+      const isActive = p.status === 'active';
+      if (!map.has(cid) || isActive) {
+        if (map.has(cid) && map.get(cid).active && !isActive) continue;
+        map.set(cid, {
+          active: isActive,
+          required: p.claimRules?.accountsApprovalRequired !== false,
+        });
+      }
+    }
+    const out = new Map();
+    for (const [cid, v] of map.entries()) out.set(cid, v.required);
+    return out;
+  } catch {
+    return new Map();
+  }
+}
+
+async function isAccountsApprovalRequired(companyId) {
+  if (!companyId || String(companyId) === 'ALL') return true;
+  const map = await getAccountsApprovalRequiredMap([companyId]);
+  const cid = String(companyId?._id || companyId);
+  return map.has(cid) ? map.get(cid) : true;
+}
+
+const isAccountsConfirmed = (claim) =>
+  Boolean(claim?.accountsConfirmation?.confirmed) && businessStatus(claim) === 'PENDING';
+
+const isAccountsConfirmationReverted = (claim) =>
+  !isAccountsConfirmed(claim) &&
+  businessStatus(claim) === 'PENDING' &&
+  Boolean(claim?.accountsConfirmation?.revertedAt);
+
 /** What the current user may do with this claim (enforced again in each endpoint). */
-function claimPermissions(req, claim) {
+function claimPermissions(req, claim, options = {}) {
   const uid = userId(req);
   const creator = isCreator(claim, uid);
   const involved = creator || isOnClaim(claim, uid);
@@ -214,28 +342,53 @@ function claimPermissions(req, claim) {
   const notSelf = !involved || superAdmin || companyAdmin;
   const awaitingApproval = isAwaitingApproval(claim);
   const accountsApproved = isAccountsApproved(claim);
+  const accountsConfirmed = isAccountsConfirmed(claim);
+  const accountsConfirmationReverted = isAccountsConfirmationReverted(claim);
+  const accountsApprovalRequired = options.accountsApprovalRequired !== false;
   const firstApprovalDone = bs === 'PENDING' && isFirstApprovalApproved(claim);
   const reachedAccounts = hasReachedAccounts(claim);
   // Accounts only acts once the claim has cleared the approval stage (Reporting Manager & CFO), OR admin override.
   const accountsStage = bs === 'PENDING' && ((reachedAccounts && !awaitingApproval) || superAdmin || companyAdmin);
-  const approverCanDecide = awaitingApproval && companyOk && (isCurrentStageApprover(claim, uid) || superAdmin || companyAdmin) && notSelf;
+  const alreadyDecidedMySlot = !isFinanceStage(claim) && isDecidedManagerApprover(claim, uid);
+  // Strict approval guard: creator / tagged employees can NEVER self-approve, and an assigned
+  // co-approver who already approved their slot can NEVER approve a 2nd time to override other VPs.
+  const approverCanDecide = awaitingApproval && companyOk && !involved && !alreadyDecidedMySlot && (isCurrentStageApprover(claim, uid) || superAdmin || companyAdmin);
+  const hiddenForUser = !!claim.deletedByUser;
+  // Employees can edit submitted/draft/rejected claims until RM / Dept. VP / Accounts approves OR Accounts Admin confirms for payment.
+  // If Accounts Admin explicitly reverts payment confirmation on a confirmed claim, the employee can edit that claim again.
+  // Employees can delete DRAFT claims at any time, and REJECTED claims (never submitted/pending claims until rejected).
+  const creatorCanModify = creator && !hiddenForUser && ['DRAFT', 'PENDING', 'REJECTED'].includes(bs)
+    && !isLocked(claim) && !accountsConfirmed
+    && (accountsConfirmationReverted || (!accountsApproved && !firstApprovalDone));
+  const creatorCanDelete = creator && !hiddenForUser && ['DRAFT', 'REJECTED'].includes(bs) && !isLocked(claim);
+  const draftDateExpired = bs === 'DRAFT' && Boolean(options.draftDateExpired);
+  const draftDateExpiredMessage = draftDateExpired ? String(options.draftDateExpiredMessage || '') : '';
   return {
     businessStatus: bs,
     awaitingApproval,
     isAccountsApproved: accountsApproved,
+    isAccountsConfirmed: accountsConfirmed,
+    isAccountsConfirmationReverted: accountsConfirmationReverted,
+    accountsApprovalRequired,
     isFirstApprovalApproved: firstApprovalDone,
+    draftDateExpired,
+    ...(draftDateExpiredMessage ? { draftDateExpiredMessage } : {}),
     // MANAGER = 1st approval (Reporting Manager), FINANCE = 2nd approval (CFO / Finance Head)
     approvalStage: awaitingApproval ? (isFinanceStage(claim) ? 'FINANCE' : 'MANAGER') : null,
-    // Employees edit while Draft, Rejected, or Pending before the 1st applicable approval is completed.
-    canEdit: creator && ['DRAFT', 'PENDING', 'REJECTED'].includes(bs) && !isLocked(claim) && !accountsApproved && !firstApprovalDone,
-    canSubmit: creator && ['DRAFT', 'PENDING', 'REJECTED'].includes(bs) && !isLocked(claim) && !accountsApproved && !firstApprovalDone,
-    canDelete: (bs === 'DRAFT' && creator) || (bs === 'REJECTED' && (creator || (companyAdmin && companyOk))),
-    // 2-step Accounts Admin workflow:
+    // Employees can only edit before approval / Accounts confirmation; delete is allowed ONLY once REJECTED.
+    canEdit: creatorCanModify,
+    canSubmit: creatorCanModify && !draftDateExpired,
+    canDelete: creatorCanDelete || (bs === 'REJECTED' && companyAdmin && companyOk),
+    // Accounts Admin payment confirmation lock & revert (revert strictly works ONLY on confirmed pending claims):
+    canAccountsConfirm: isAccounts(req.user) && companyOk && accountsStage && !accountsConfirmed && notSelf,
+    canAccountsUnconfirm: isAccounts(req.user) && companyOk && accountsStage && accountsConfirmed && notSelf,
+    // 2-step Accounts Admin workflow (or direct Mark Paid when Super Admin disables Accounts Approval):
     // Step 1: Accounts Admin approves or rejects the claim (SUBMITTED -> ACCOUNTS_APPROVED | REJECTED).
-    // Step 2: After Accounts approval (ACCOUNTS_APPROVED), Accounts Admin marks Paid with payment date.
+    // Step 2: After Accounts approval (ACCOUNTS_APPROVED) — or directly from SUBMITTED when accountsApprovalRequired is OFF —
+    //         Accounts Admin marks Paid with payment date.
     //         After Accounts approval, Reject is ONLY allowed for Super Admin (never Accounts Admin or Company Admin).
-    canAccountsApprove: isAccounts(req.user) && companyOk && accountsStage && !accountsApproved && notSelf,
-    canMarkPaid: isAccounts(req.user) && companyOk && accountsStage && accountsApproved && notSelf,
+    canAccountsApprove: accountsApprovalRequired && isAccounts(req.user) && companyOk && accountsStage && !accountsApproved && notSelf,
+    canMarkPaid: isAccounts(req.user) && companyOk && accountsStage && (accountsApproved || !accountsApprovalRequired) && notSelf,
     canReject: companyOk && accountsStage && notSelf && (accountsApproved ? superAdmin : (isAccounts(req.user) || isHR(req.user))),
     // Approval stage: only the employee-selected approver decides (Super Admin and Company Admin can also decide).
     canApprove: approverCanDecide,
@@ -273,7 +426,7 @@ function reportScope(req) {
   } else {
     const uid = new (require('mongoose').Types.ObjectId)(userId(req));
     // In reports, do not show tagged claims for tagged employees: only claims they submitted
-    conditions.push({ submittedBy: uid });
+    conditions.push({ submittedBy: uid, deletedByUser: { $ne: true } });
   }
   return { conditions };
 }
@@ -333,6 +486,225 @@ async function audit({ req, action, claim, description, before, after, metadata,
   } catch (err) { /* audit must never break the flow */ }
 }
 
+const escapeRegex = (s) => String(s || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+function parseFilterDateRange(dateFrom, dateTo) {
+  const parseYmd = (raw, endOfDay = false) => {
+    const s = String(raw || '').trim();
+    const m = s.match(/^(\d{4})-(\d{2})-(\d{2})/);
+    if (!m) return null;
+    const y = Number(m[1]);
+    const mo = Number(m[2]) - 1;
+    const d = Number(m[3]);
+    return endOfDay
+      ? new Date(Date.UTC(y, mo, d, 23, 59, 59, 999))
+      : new Date(Date.UTC(y, mo, d, 0, 0, 0, 0));
+  };
+  return { fromD: parseYmd(dateFrom, false), toDEnd: parseYmd(dateTo, true) };
+}
+
+/**
+ * Shared MongoDB filter builder for Pending Approvals tabs (All, Expense Claims,
+ * Approved • Payment Pending, Reporting Manager Pending, Expense History).
+ * Guarantees every filtered query returns a full 15-item page directly from MongoDB.
+ */
+async function buildPendingClaimFilters(
+  query = {},
+  { companyId = null, includeDate = true, includeStatusFilter = true, includeRmSearch = false } = {}
+) {
+  const conditions = [];
+  const UserModel = mongoose.models.User || require('../../../../models/User');
+  const hasCompany = Boolean(companyId && companyId !== 'ALL' && mongoose.Types.ObjectId.isValid(String(companyId)));
+
+  const empStr = String(query.employee || '').trim();
+  const searchStr = String(query.search || '').trim();
+
+  const findUserIds = async (text) => {
+    if (!text) return [];
+    const rx = new RegExp(escapeRegex(text), 'i');
+    const uFilter = { $or: [{ name: rx }, { fullName: rx }, { employeeIdCode: rx }] };
+    if (hasCompany) uFilter.companyId = companyId;
+    const rows = await UserModel.find(uFilter).select('_id').limit(200).lean();
+    return rows.map((u) => u._id);
+  };
+
+  const [empUserIds, searchUserIds] = await Promise.all([
+    empStr && empStr.toUpperCase() !== 'ALL' ? findUserIds(empStr) : Promise.resolve([]),
+    searchStr ? findUserIds(searchStr) : Promise.resolve([]),
+  ]);
+
+  if (empStr && empStr.toUpperCase() !== 'ALL') {
+    const rx = { $regex: escapeRegex(empStr), $options: 'i' };
+    conditions.push({
+      $or: [
+        { submittedByName: rx },
+        { 'employeeClaims.employee.name': rx },
+        ...(empUserIds.length > 0
+          ? [{ submittedBy: { $in: empUserIds } }, { 'employeeClaims.employee.employeeId': { $in: empUserIds } }]
+          : []),
+      ],
+    });
+  }
+
+  const cityStr = String(query.city || '').trim();
+  if (cityStr) {
+    const rx = { $regex: escapeRegex(cityStr), $options: 'i' };
+    conditions.push({
+      $or: [
+        { 'trip.destination': rx },
+        { destinationCity: rx },
+        { destination: rx },
+        { city: rx },
+        { location: rx },
+      ],
+    });
+  }
+
+  const expType = String(query.expenseType || '').trim().toUpperCase();
+  if (expType && expType !== 'ALL') {
+    const combineOr = [
+      { claimType: { $in: ['COMBINE', 'COMBINED'] } },
+      { 'entries.1': { $exists: true } },
+      { 'employeeClaims.0.items.1': { $exists: true } },
+      { claimMode: 'LODGING', includeFood: true },
+      { claimMode: 'LODGING', 'foodEntries.0': { $exists: true } },
+    ];
+    if (expType === 'COMBINE' || expType === 'COMBINED') {
+      conditions.push({ $or: combineOr });
+    } else {
+      conditions.push({
+        'entries.1': { $exists: false },
+        'employeeClaims.0.items.1': { $exists: false },
+        claimType: { $nin: ['COMBINE', 'COMBINED'] },
+        $nor: [
+          { claimMode: 'LODGING', includeFood: true },
+          { claimMode: 'LODGING', 'foodEntries.0': { $exists: true } },
+        ],
+      });
+      const matchTypes = (vals) => ({
+        $or: [
+          { claimType: { $in: vals } },
+          { 'entries.0.expenseType': { $in: vals } },
+          { 'employeeClaims.0.items.0.expenseType': { $in: vals } },
+        ],
+      });
+      if (expType === 'LODGING') {
+        conditions.push({
+          $or: [
+            { claimMode: 'LODGING' },
+            { claimType: { $in: ['LODGING', 'LODGING_EXPENSE'] } },
+            { 'entries.0.expenseType': { $in: ['LODGING', 'LODGING_EXPENSE'] } },
+            { 'employeeClaims.0.items.0.expenseType': { $in: ['LODGING', 'LODGING_EXPENSE'] } },
+          ],
+        });
+      } else if (expType === 'FOOD') {
+        conditions.push(matchTypes(['FOOD', 'FOOD_DA', 'FOOD_EXPENSE']));
+      } else if (expType === 'TRAVEL') {
+        conditions.push(matchTypes(['TRAVEL', 'TRAVEL_EXPENSE']));
+      } else if (expType === 'CONVEYANCE') {
+        conditions.push(matchTypes(['CONVEYANCE', 'LOCAL_CONVEYANCE', 'LOCAL_TRAVEL', 'LOCAL']));
+      } else if (expType === 'STOCK_PURCHASE') {
+        conditions.push({
+          $or: [
+            { claimType: 'STOCK_PURCHASE' },
+            { 'entries.0.expenseType': 'STOCK_PURCHASE' },
+            { 'employeeClaims.0.items.0.expenseType': 'STOCK_PURCHASE' },
+            { otherSubType: { $in: ['PURCHASE', 'STOCK_PURCHASE'] } },
+            { 'entries.0.otherSubType': { $in: ['PURCHASE', 'STOCK_PURCHASE'] } },
+            { 'entries.0.subType': { $in: ['PURCHASE', 'STOCK_PURCHASE'] } },
+          ],
+        });
+      } else if (expType === 'OTHER') {
+        conditions.push({
+          ...matchTypes(['OTHER', 'OTHER_EXPENSE']),
+          otherSubType: { $nin: ['PURCHASE', 'STOCK_PURCHASE'] },
+          'entries.0.otherSubType': { $nin: ['PURCHASE', 'STOCK_PURCHASE'] },
+          'entries.0.subType': { $nin: ['PURCHASE', 'STOCK_PURCHASE'] },
+        });
+      } else {
+        conditions.push(matchTypes([expType]));
+      }
+    }
+  }
+
+  const visitType = String(query.visitType || '').trim().toUpperCase();
+  if (visitType === 'VISIT' || visitType === 'NO_VISIT') {
+    conditions.push({
+      claimMode: { $ne: 'LODGING' },
+      claimType: { $nin: ['LODGING', 'LODGING_EXPENSE'] },
+    });
+    const visitOr = [
+      { isVisit: true },
+      { visitType: /^VISIT$/i },
+      { 'serviceReports.0': { $exists: true } },
+      { 'entries.isVisit': true },
+      { 'entries.visitType': /^VISIT$/i },
+      { 'employeeClaims.items.isVisit': true },
+      { 'employeeClaims.items.visitType': /^VISIT$/i },
+    ];
+    conditions.push(visitType === 'VISIT' ? { $or: visitOr } : { $nor: visitOr });
+  }
+
+  if (includeStatusFilter) {
+    const stFilter = String(query.statusFilter || '').trim().toUpperCase();
+    if (stFilter === 'PENDING_APPROVAL') {
+      conditions.push({ status: { $in: ACCOUNTS_APPROVAL_PENDING_STATUSES } });
+    } else if (stFilter === 'ACCOUNTS_APPROVED') {
+      conditions.push({ status: { $in: ACCOUNTS_APPROVED_STATUSES } });
+    } else if (stFilter === 'FULL_PAYMENT') {
+      conditions.push({ $or: [{ 'fullPayment.requested': true }, { fullPaymentRequested: true }] });
+    }
+  }
+
+  if (includeDate && (query.dateFrom || query.dateTo)) {
+    const { fromD, toDEnd } = parseFilterDateRange(query.dateFrom, query.dateTo);
+    if (fromD || toDEnd) {
+      const range = {};
+      if (fromD) range.$gte = fromD;
+      if (toDEnd) range.$lte = toDEnd;
+      conditions.push({
+        $or: [
+          { claimDate: range },
+          { claimDate: null, fromDate: range },
+          { claimDate: null, fromDate: null, 'trip.fromDate': range },
+          { claimDate: null, fromDate: null, 'trip.fromDate': null, submittedAt: range },
+          { claimDate: null, fromDate: null, 'trip.fromDate': null, submittedAt: null, createdAt: range },
+        ],
+      });
+    }
+  }
+
+  if (searchStr) {
+    const rx = { $regex: escapeRegex(searchStr), $options: 'i' };
+    conditions.push({
+      $or: [
+        { claimNumber: rx },
+        { submittedByName: rx },
+        { 'employeeClaims.employee.name': rx },
+        { 'employeeClaims.employee.employeeIdCode': rx },
+        { 'trip.customerName': rx },
+        { 'trip.destination': rx },
+        { destinationCity: rx },
+        { 'trip.purpose': rx },
+        { purpose: rx },
+        { claimType: rx },
+        { accountsRemarks: rx },
+        { decisionRemarks: rx },
+        { 'managerApproval.approverName': rx },
+        ...(searchUserIds.length > 0
+          ? [
+              { submittedBy: { $in: searchUserIds } },
+              { 'employeeClaims.employee.employeeId': { $in: searchUserIds } },
+              ...(includeRmSearch ? [{ 'managerApproval.approver': { $in: searchUserIds } }] : []),
+            ]
+          : []),
+      ],
+    });
+  }
+
+  return { conditions, hasFilters: conditions.length > 0 };
+}
+
 module.exports = {
   isRole,
   isSuperAdmin,
@@ -348,15 +720,21 @@ module.exports = {
   isOnClaim,
   isCreator,
   isAssignedApprover,
+  isPendingManagerApprover,
+  isDecidedManagerApprover,
   isFinanceApprover,
   isFinanceStage,
   isCurrentStageApprover,
   isAwaitingApproval,
   isAccountsApproved,
+  isAccountsConfirmed,
+  isAccountsConfirmationReverted,
   isFirstApprovalApproved,
   hasReachedAccounts,
   canViewClaim,
   claimPermissions,
+  getAccountsApprovalRequiredMap,
+  isAccountsApprovalRequired,
   isLocked,
   businessStatus,
   reportScope,
@@ -370,4 +748,5 @@ module.exports = {
   REJECTED_STATUSES,
   snapshot,
   audit,
+  buildPendingClaimFilters,
 };

@@ -520,7 +520,7 @@ test('Full Payment for Management User in PDF: not in pending status, shows not 
     paymentStatus: 'UNPAID',
     claimType: 'FOOD',
     claimMode: 'NORMAL',
-    submittedBy: { name: 'Adesh Bhongale', employeeIdCode: 'MGT101', department: 'Management', designation: 'Director' },
+    submittedBy: { name: 'Adesh Bhongale', employeeIdCode: 'MGT101', department: 'Management', designation: 'Vice President' },
     fullPayment: { requested: true, reason: 'High-level client board dinner' },
     grandRequested: 2500,
     grandAllowed: 1000,

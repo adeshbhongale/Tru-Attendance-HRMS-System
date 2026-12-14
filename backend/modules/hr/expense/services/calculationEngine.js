@@ -4,6 +4,7 @@ const {
   getEmployeeLevelNumber,
   getEmployeeGradeCode,
 } = require('./policyEngine');
+const travelPolicy = require('./travelPolicyService');
 
 function round2(n) {
   return Math.round((Number(n) || 0) * 100) / 100;
@@ -36,6 +37,9 @@ async function calculateItem({
   itemDate = '',
   // Part of priorAllowedOnDate already consumed by OTHER claims (shared food entitlement)
   priorOtherClaims = 0,
+  // Daily KM consumption already used on this date (shared across CONVEYANCE + TRAVEL KM_RATE)
+  priorKmOnDate = 0,
+  priorOtherClaimsKm = 0,
 }) {
   const expenseTypeCode = (item.expenseType || 'OTHER').toUpperCase();
   const requested = round2(item.requestedAmount ?? item.amount ?? 0);
@@ -256,34 +260,77 @@ async function calculateItem({
     }
 
     case 'CONVEYANCE': {
-      const vehicle = (item.vehicle || 'car').toLowerCase();
-      const vClean = String(vehicle || 'car').toLowerCase().replace(/[\s_-]/g, '');
-      const rateMap = {
-        twowheeler: policyRates.twoWheeler,
-        two_wheeler: policyRates.twoWheeler,
-        'two-wheeler': policyRates.twoWheeler,
-        bike: policyRates.twoWheeler,
-        two: policyRates.twoWheeler,
-        car: policyRates.car,
-        fourwheeler: policyRates.car,
-        four_wheeler: policyRates.car,
-        'four-wheeler': policyRates.car,
-        ebike: policyRates.eBike,
-        e_bike: policyRates.eBike,
-        'e-bike': policyRates.eBike,
-        ecar: policyRates.eCar,
-        e_car: policyRates.eCar,
-        'e-car': policyRates.eCar,
-      };
-      const rate = rateMap[vClean] ?? rateMap[vehicle] ?? policyRates.car ?? 5;
+      const vehicleRaw = String(item.vehicle || 'car').trim();
+      const vehicle = vehicleRaw.toLowerCase();
+      const matchedOpt = travelPolicy.findConveyanceOption(policy, vehicleRaw);
+      const rate = travelPolicy.resolveConveyanceRate(policy, vehicleRaw);
+      const maxKmPerDay = travelPolicy.resolveConveyanceDailyKmLimit(policy, vehicleRaw);
 
-      // Local Conveyance: Directly show all payment is allowed - no combined limit values
-      allowed = requested;
-      ruleCode = 'CONVEYANCE_FULLY_ALLOWED';
-      formula = (rate && distance > 0) ? `${distance}km x ₹${rate}/km` : 'Actuals (Fully Allowed)';
-      breakdown.rule = ruleCode;
-      breakdown.sourceValues = { vehicle, rate, distanceKm: distance, requestedAmount: requested };
-      breakdown.steps.push(distance > 0 ? `${distance}km x ₹${rate}/km = ₹${requested} -> all payment allowed` : `Local conveyance expense ₹${requested} is fully allowed`);
+      if (maxKmPerDay > 0 && distance > 0) {
+        const vKey = travelPolicy.normalizeConveyanceVehicleKey(vehicleRaw);
+        const vehicleLabel = matchedOpt?.label || (vKey === 'eBike' ? 'E-Bike' : vKey === 'twoWheeler' ? '2-Wheeler / Bike' : vKey === 'eCar' ? 'E-Car' : (vKey === 'car' ? 'Car' : vehicleRaw));
+        const kmCap = travelPolicy.applyDailyKmCap({
+          distanceKm: distance,
+          ratePerKm: rate,
+          requestedAmount: requested,
+          maxKmPerDay,
+          priorKmOnDate,
+          priorOtherClaimsKm,
+          label: vehicleLabel,
+        });
+        const exceededDailyCap = kmCap.excessKm > 0 || kmCap.excess > 0;
+        if (exceededDailyCap) {
+          allowed = kmCap.allowed;
+          ruleCode = 'CONVEYANCE_DAILY_KM_CAP';
+          formula = `${distance} km × ₹${rate}/km (Allowed limit: ${maxKmPerDay} km/day -> ${kmCap.allowedKm} km allowed, ${kmCap.excessKm} km excess)`;
+          breakdown.rule = ruleCode;
+          breakdown.sourceValues = {
+            vehicle,
+            rate,
+            distanceKm: distance,
+            requestedAmount: requested,
+            maxKmPerDay,
+            priorKmOnDate,
+            priorOtherClaimsKm,
+            remainingKmBefore: kmCap.remainingKmBefore,
+            allowedKm: kmCap.allowedKm,
+            excessKm: kmCap.excessKm,
+            policyLimit: kmCap.policyLimit,
+          };
+          breakdown.steps.push(`Allowed ${vehicleLabel} limit: ${maxKmPerDay} km/day (₹${kmCap.policyLimit} at ₹${rate}/km)`);
+          if (priorKmOnDate > 0) {
+            breakdown.steps.push(`Previously claimed on this date: ${priorKmOnDate} km -> Remaining daily limit: ${kmCap.remainingKmBefore} km`);
+          }
+          breakdown.steps.push(`Claimed ${distance} km × ₹${rate}/km = ₹${requested} -> Allowed ${kmCap.allowedKm} km (₹${allowed}), Excess ${kmCap.excessKm} km (₹${kmCap.excess})`);
+          breakdown._kmCap = kmCap;
+        } else {
+          // Within daily cap: do not reveal allowed limit in breakdown/explanation
+          allowed = requested;
+          ruleCode = 'CONVEYANCE_FULLY_ALLOWED';
+          formula = (rate && distance > 0) ? `${distance} km × ₹${rate}/km` : 'Actuals (Fully Allowed)';
+          breakdown.rule = ruleCode;
+          breakdown.sourceValues = {
+            vehicle,
+            rate,
+            distanceKm: distance,
+            requestedAmount: requested,
+            maxKmPerDay,
+            priorKmOnDate,
+            priorOtherClaimsKm,
+            allowedKm: kmCap.allowedKm,
+            excessKm: 0,
+          };
+          breakdown.steps.push(`${distance} km × ₹${rate}/km = ₹${requested} -> fully allowed`);
+        }
+      } else {
+        // Local Conveyance without daily km cap: all payment is allowed
+        allowed = requested;
+        ruleCode = 'CONVEYANCE_FULLY_ALLOWED';
+        formula = (rate && distance > 0) ? `${distance} km × ₹${rate}/km` : 'Actuals (Fully Allowed)';
+        breakdown.rule = ruleCode;
+        breakdown.sourceValues = { vehicle, rate, distanceKm: distance, requestedAmount: requested };
+        breakdown.steps.push(distance > 0 ? `${distance} km × ₹${rate}/km = ₹${requested} -> fully allowed` : `Local conveyance expense ₹${requested} is fully allowed`);
+      }
       break;
     }
 
@@ -388,11 +435,19 @@ async function calculateItem({
     }
   } else if (expenseTypeCode === 'CONVEYANCE') {
     const rate = breakdown.sourceValues?.rate;
-    policyLimit = requested;
-    limitText = (rate && distance > 0) ? `${distance} km × ₹${rate}/km` : `Actuals (Fully Allowed)`;
-    plainExplanation = (rate && distance > 0)
-      ? `Local conveyance of ₹${requested} (${distance} km at ₹${rate}/km) is fully allowed.`
-      : `Local conveyance expense of ₹${requested} is fully allowed.`;
+    const kmCap = breakdown._kmCap;
+    if (kmCap && kmCap.capped) {
+      policyLimit = kmCap.policyLimit;
+      limitText = kmCap.limitText;
+      plainExplanation = kmCap.plainExplanation;
+      delete breakdown._kmCap;
+    } else {
+      policyLimit = requested;
+      limitText = (rate && distance > 0) ? `${distance} km × ₹${rate}/km` : `Actuals (Fully Allowed)`;
+      plainExplanation = (rate && distance > 0)
+        ? `Local conveyance of ₹${requested} (${distance} km at ₹${rate}/km) is fully allowed.`
+        : `Local conveyance expense of ₹${requested} is fully allowed.`;
+    }
   } else if (expenseTypeCode === 'STOCK_PURCHASE') {
     policyLimit = requested;
     limitText = `Actuals (Fully Allowed)`;

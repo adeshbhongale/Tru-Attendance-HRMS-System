@@ -170,6 +170,12 @@ const UserSchema = new mongoose.Schema({
     type: mongoose.Schema.ObjectId,
     ref: 'Location',
   },
+  holidayPolicyId: {
+    type: mongoose.Schema.ObjectId,
+    ref: 'HolidayPolicy',
+    default: null,
+    index: true,
+  },
   gender: {
     type: String,
     enum: ['Male', 'Female'],

@@ -51,21 +51,28 @@ const CONVEYANCE_RATES = {
   eCar: 1.75,
 };
 
+const CONVEYANCE_DAILY_KM_LIMITS = {
+  twoWheeler: 150,
+  car: null,
+  eBike: 150,
+  eCar: null,
+};
+
 // Initial travel configuration (Admin may change everything later — nothing here is enforced by code).
 const sub = (code, name, order, extra = {}) => ({ code, name, order, workflow: 'STANDARD', photosRequired: false, status: 'active', ...extra });
-const buildVehicleSubtypes = (conveyanceRateKey) => [
+const buildVehicleSubtypes = (conveyanceRateKey, maxKmPerDay = null) => [
   sub('COMPANY_VEHICLE', 'Company Vehicle', 1),
-  sub('OWN_VEHICLE', 'Own Vehicle', 2, { workflow: 'KM_RATE', photosRequired: true, conveyanceRateKey }),
+  sub('OWN_VEHICLE', 'Own Vehicle', 2, { workflow: 'KM_RATE', photosRequired: true, conveyanceRateKey, maxKmPerDay }),
 ];
 const DEFAULT_TRAVEL_MODES = [
   { code: 'TRAIN', name: 'Train', order: 1, subtypes: [sub('TRAIN_1AC', 'Train Ind AC Class', 1), sub('TRAIN_2AC', 'Train IInd AC Class', 2), sub('TRAIN_2ND', 'Train IInd Class', 3)] },
   { code: 'BUS', name: 'Bus', order: 2, subtypes: [sub('AC_LUXURY_BUS', 'AC Luxury Bus', 1)] },
   { code: 'FLIGHT', name: 'Flight', order: 3, subtypes: [sub('FLIGHT_ECONOMY', 'Flight Economy', 1)] },
   { code: 'TAXI_AUTO', name: 'Taxi/Auto', order: 4, subtypes: [] },
-  { code: 'TWO_WHEELER_PETROL', name: '2-Wheeler Petrol', order: 5, conveyanceRateKey: 'twoWheeler', subtypes: buildVehicleSubtypes('twoWheeler') },
-  { code: 'TWO_WHEELER_EV', name: '2-Wheeler EV', order: 6, conveyanceRateKey: 'eBike', subtypes: buildVehicleSubtypes('eBike') },
-  { code: 'FOUR_WHEELER_PETROL', name: '4-Wheeler Petrol', order: 7, conveyanceRateKey: 'car', subtypes: buildVehicleSubtypes('car') },
-  { code: 'FOUR_WHEELER_EV', name: '4-Wheeler EV', order: 8, conveyanceRateKey: 'eCar', subtypes: buildVehicleSubtypes('eCar') },
+  { code: 'TWO_WHEELER_PETROL', name: '2-Wheeler Petrol', order: 5, conveyanceRateKey: 'twoWheeler', maxKmPerDay: 150, subtypes: buildVehicleSubtypes('twoWheeler', 150) },
+  { code: 'TWO_WHEELER_EV', name: '2-Wheeler EV', order: 6, conveyanceRateKey: 'eBike', maxKmPerDay: 150, subtypes: buildVehicleSubtypes('eBike', 150) },
+  { code: 'FOUR_WHEELER_PETROL', name: '4-Wheeler Petrol', order: 7, conveyanceRateKey: 'car', maxKmPerDay: null, subtypes: buildVehicleSubtypes('car', null) },
+  { code: 'FOUR_WHEELER_EV', name: '4-Wheeler EV', order: 8, conveyanceRateKey: 'eCar', maxKmPerDay: null, subtypes: buildVehicleSubtypes('eCar', null) },
 ];
 
 const VEHICLE_SPLIT_MODE_DEFS = DEFAULT_TRAVEL_MODES.slice(4);
@@ -475,6 +482,39 @@ async function ensureExpenseMasters(companyId) {
     { $set: { relativeStayPercent: ExpensePolicy.schema.path('relativeStayPercent').defaultValue } }
   );
 
+  // Idempotent initialisation of daily KM limits for policies & 2-wheeler travel modes created before it existed
+  await ExpensePolicy.updateMany(
+    { companyId, conveyanceDailyKmLimits: { $exists: false } },
+    { $set: { conveyanceDailyKmLimits: CONVEYANCE_DAILY_KM_LIMITS } }
+  );
+  const twoWheelerModesToBackfill = await TravelMode.find({
+    companyId,
+    code: { $in: ['TWO_WHEELER_PETROL', 'TWO_WHEELER_EV'] },
+    $or: [
+      { maxKmPerDay: { $exists: false } },
+      { 'subtypes.maxKmPerDay': { $exists: false } },
+    ],
+  });
+  for (const mDoc of twoWheelerModesToBackfill) {
+    let changed = false;
+    if (mDoc.maxKmPerDay === undefined) {
+      mDoc.maxKmPerDay = 150;
+      changed = true;
+    }
+    if (Array.isArray(mDoc.subtypes)) {
+      mDoc.subtypes.forEach((s) => {
+        if ((s.workflow === 'KM_RATE' || String(s.code || '').toUpperCase() === 'OWN_VEHICLE') && s.maxKmPerDay === undefined) {
+          s.maxKmPerDay = mDoc.maxKmPerDay ?? 150;
+          changed = true;
+        }
+      });
+    }
+    if (changed) {
+      // eslint-disable-next-line no-await-in-loop
+      await mDoc.save().catch(() => {});
+    }
+  }
+
   let policyDoc = await ExpensePolicy.findOne({ companyId, status: 'active' }).sort({ createdAt: -1 });
 
   // Seed a default active policy + master data
@@ -528,6 +568,7 @@ async function ensureExpenseMasters(companyId) {
           fourPlusEmployees: { ruleType: 'SPLIT_IN_PAIRS_75', percent: 75, description: 'Split allowance in 2s (75% combined per pair)' },
         },
         conveyanceRates: CONVEYANCE_RATES,
+        conveyanceDailyKmLimits: CONVEYANCE_DAILY_KM_LIMITS,
         localTravelFoodAllowed: false,
         deadlineRules: [],
         sharedLodgingConfig: {
@@ -602,4 +643,4 @@ async function ensureExpenseMasters(companyId) {
   return policyDoc;
 }
 
-module.exports = { ensureExpenseMasters, upgradeTravelModes, ensureEntitlementIndexes, deduplicateEntitlements, migrateOtherPurchaseClaims, SOURCE_ENTITLEMENT_ROWS, CITY_CLASSES, CONVEYANCE_RATES, DEFAULT_TRAVEL_MODES };
+module.exports = { ensureExpenseMasters, upgradeTravelModes, ensureEntitlementIndexes, deduplicateEntitlements, migrateOtherPurchaseClaims, SOURCE_ENTITLEMENT_ROWS, CITY_CLASSES, CONVEYANCE_RATES, CONVEYANCE_DAILY_KM_LIMITS, DEFAULT_TRAVEL_MODES };

@@ -1,6 +1,8 @@
 const express = require('express');
 const {
   getDailyReport,
+  getDailySummaryReport,
+  exportDailySummaryExcel,
   getMonthlyReport,
   getStats,
   getEmployeeStats,
@@ -33,6 +35,8 @@ router.get('/my-stats', getEmployeeStats);
 
 // Admin only routes
 router.get('/daily',                authorize('admin'), getDailyReport);
+router.get('/daily-summary',        authorize('admin'), getDailySummaryReport);
+router.get('/daily-summary/export', authorize('admin'), exportDailySummaryExcel);
 router.get('/monthly',              authorize('admin'), getMonthlyReport);
 router.get('/stats',                authorize('admin'), getStats);
 router.get('/tracking',             authorize('admin'), getTrackingStats);

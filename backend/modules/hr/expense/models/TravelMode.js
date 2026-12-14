@@ -17,6 +17,8 @@ const travelSubtypeSchema = new mongoose.Schema({
   photosRequired: { type: Boolean, default: false },
   conveyanceRateKey: { type: String, enum: ['', 'twoWheeler', 'car', 'eBike', 'eCar'], default: '' },
   ratePerKm: { type: Number, default: null },
+  // Daily distance cap (km/day; null = no cap). Distance above cap is marked as excess.
+  maxKmPerDay: { type: Number, default: null },
   status: { type: String, enum: ['active', 'inactive'], default: 'active' },
   order: { type: Number, default: 0 },
 }, { _id: true });
@@ -33,6 +35,8 @@ const travelModeSchema = new mongoose.Schema({
   subtypes: { type: [travelSubtypeSchema], default: undefined },
   // Company-decided per-km rate for Own Vehicle in Travel (independent of Local Conveyance)
   ratePerKm: { type: Number, default: null },
+  // Daily distance cap (km/day; null = no cap). Distance above cap is marked as excess.
+  maxKmPerDay: { type: Number, default: null },
   // Optional fallback key if ratePerKm is not explicitly set
   conveyanceRateKey: { type: String, enum: ['', 'twoWheeler', 'car', 'eBike', 'eCar'], default: '' },
 }, {

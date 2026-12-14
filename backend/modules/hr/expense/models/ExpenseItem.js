@@ -2,6 +2,7 @@ const mongoose = require('mongoose');
 
 // Metadata only — binaries live in Cloudinary / local upload storage.
 const attachmentSchema = new mongoose.Schema({
+  documentId: { type: mongoose.Schema.Types.ObjectId, ref: 'ExpenseDocument', default: null },
   name: String,
   url: String,
   publicId: { type: String, default: '' }, // storage key

@@ -6,7 +6,7 @@ const ExpenseEntitlement = require('../models/ExpenseEntitlement');
 const TravelMode = require('../models/TravelMode');
 const { ensureExpenseMasters } = require('../services/seedExpenseMasters');
 const { getActivePolicy, getExpenseTypes, resolveCityClass, getEntitlements, findEntitlement, getEmployeeLevelNumber, getEmployeeGradeCode } = require('../services/policyEngine');
-const { round2 } = require('../services/calculationEngine');
+const { round2, roundRupee } = require('../services/calculationEngine');
 const rules = require('../services/claimRules');
 const food = require('../services/foodEntitlementService');
 const travelPolicy = require('../services/travelPolicyService');
@@ -38,6 +38,51 @@ const { generateClaimPdf } = require('../services/claimPdfGenerator');
 const LEGACY_MESSAGE = 'This app version uses the old expense form. Please update the app to submit expense claims.';
 const CLAIMS_DISABLED_MESSAGE = 'Expense claim applications are currently turned off by Super Admin. Please try again later.';
 
+/** Check whether a saved Normal or Day Allowance DRAFT claim's date has already passed the company's normalClaimMaxPastDays limit. */
+async function checkDraftPastDateExpiry(claim, user, companyId) {
+  if (!claim || access.businessStatus(claim) !== 'DRAFT') {
+    return { expired: false, message: '' };
+  }
+  const mode = String(claim.claimMode || (claim.fromDate && claim.toDate ? 'LODGING' : 'NORMAL')).toUpperCase();
+  const isDayAllowanceDraft = mode === 'LODGING' && String(claim.lodgingType || '').toUpperCase() === 'DAY_ALLOWANCE';
+  if (mode !== 'NORMAL' && !isDayAllowanceDraft) return { expired: false, message: '' };
+
+  const cid = companyId || String(claim.companyId?._id || claim.companyId || '');
+  if (!cid) return { expired: false, message: '' };
+  const activePolicy = await getActivePolicy(cid);
+  const cfg = rules.resolvePolicyConfig(activePolicy);
+  const maxPastDays = cfg.claimRules.normalClaimMaxPastDays;
+  if (!Number.isInteger(maxPastDays) || maxPastDays < 0) return { expired: false, message: '' };
+
+  let actor = user;
+  const uid = user?._id || user?.id;
+  if (uid && mongoose.Types.ObjectId.isValid(String(uid)) && (!user?.levelRef || typeof user.levelRef !== 'object')) {
+    const [empDoc] = await rules.loadEmployees(cid, [String(uid)]).catch(() => []);
+    if (empDoc) actor = { ...user, ...empDoc, levelRef: empDoc.levelRef || user.levelRef };
+  }
+  if (rules.isUserExemptFromNormalPastDays(actor, cfg.claimRules)) {
+    return { expired: false, message: '' };
+  }
+
+  const rawDate = (isDayAllowanceDraft ? claim.fromDate : claim.claimDate)
+    || claim.employeeClaims?.[0]?.items?.[0]?.expenseDate
+    || claim.createdAt
+    || null;
+  const parsed = rawDate ? rules.parseDateOnly(rawDate) : null;
+  if (!parsed) return { expired: false, message: '' };
+
+  const today = rules.todayDateOnly();
+  const minAllowed = rules.addDays(today, -maxPastDays);
+  if (parsed < minAllowed) {
+    const label = isDayAllowanceDraft ? 'Day Allowance claim' : 'normal claim';
+    const msg = maxPastDays === 0
+      ? `Cannot submit this draft: for a ${label}, you can only submit claims for today's date.`
+      : `Cannot submit this draft: ${label} date (${rules.formatDate(parsed)}) is beyond the allowed ${maxPastDays}-day expense apply limit.`;
+    return { expired: true, message: msg, maxPastDays };
+  }
+  return { expired: false, message: '' };
+}
+
 async function assertClaimsEnabled(companyId) {
   if (!companyId) return null;
   const active = await getActivePolicy(companyId);
@@ -62,6 +107,7 @@ async function companyFor(req) {
 }
 
 const pettyCash = require('../services/pettyCashService');
+const enhancedPettyCash = require('../services/enhancedPettyCashService');
 
 /**
  * Save the claim and bring the submitter's petty cash wallet in line with it in ONE
@@ -74,6 +120,9 @@ async function saveWithWallet(req, claim) {
     const res = await pettyCash.syncClaimDebit(claim, { session, req });
     if (res?.wallet) claim._walletBalancePaise = res.wallet.balancePaise;
   });
+  require('./expenseUpload.controller')
+    .linkDocumentsToClaim({ companyId: claim.companyId, claimId: claim._id, claim })
+    .catch(() => {});
 }
 
 const firstMessage = (errors) => (errors[0]?.hint ? `${errors[0].message} ${errors[0].hint}` : errors[0]?.message) || 'Validation failed';
@@ -182,10 +231,9 @@ async function evaluateClaim(req, input, { submit, companyId, excludeClaimId, ex
       const prefix = input.entries.length > 1 ? `entries[${idx}].` : '';
       travelErrors.push(...travelPolicy.resolveTravelEntry(e, { modes: travelModes, policy, prefix }));
     });
-    input.requestedAmount = round2(input.entries.reduce((s, e) => s + (Number(e.requestedAmount) || 0), 0)) || input.requestedAmount;
+    input.requestedAmount = roundRupee(input.entries.reduce((s, e) => s + (Number(e.requestedAmount) || 0), 0)) || input.requestedAmount;
   }
 
-  const isMgmt = access.isManagementUser(req.user);
   const resolvedIds = (input.employeeIds || []).map((id) => (id === 'self' || id === 'me' ? actor : id));
   const validIds = resolvedIds.filter((id) => mongoose.Types.ObjectId.isValid(id));
   const employees = await rules.loadEmployees(companyId, validIds);
@@ -193,42 +241,78 @@ async function evaluateClaim(req, input, { submit, companyId, excludeClaimId, ex
   const effectiveActorUser = actorEmp
     ? { ...req.user, ...actorEmp, levelRef: actorEmp.levelRef || req.user?.levelRef }
     : req.user;
+  const isMgmt = await approvers.shouldBypassApprovalForUser(effectiveActorUser, companyId);
+  const selfCrossVpRes = !isMgmt
+    ? await approvers.resolveSelfCrossVpApprovers(effectiveActorUser, companyId, resolvedIds)
+    : null;
   const limitParticipants = employees.length > 0
     ? [effectiveActorUser, ...employees]
     : [effectiveActorUser];
   const directAccountLimit = approvers.resolveDirectAccountLimit(limitParticipants, policy?.approvalLimitRules || []);
-  const approvalKind = isMgmt ? 'NONE' : rules.approvalKindFor(input, { policy, policyConfig, types, user: effectiveActorUser, directLimit: directAccountLimit });
+  const baseApprovalAuthority = isMgmt
+    ? { kind: 'NONE', firstApproverType: 'NONE', requiresCfo: false, claimCodes: [], isVpOnlyFullPayment: false }
+    : rules.resolveApprovalAuthority(input, { policy, policyConfig, types, user: effectiveActorUser, directLimit: directAccountLimit });
+  // When a VP/CEO has Cross-VP approvers configured, EVERY claim they submit (normal, lodging, day allowance,
+  // other, stock purchase, full payment) MUST be approved by ALL their selected Cross-VPs before reaching Accounts!
+  const approvalAuthority = selfCrossVpRes?.approver?._id
+    ? {
+        ...baseApprovalAuthority,
+        kind: baseApprovalAuthority.kind !== 'NONE'
+          ? baseApprovalAuthority.kind
+          : (input.fullPayment?.requested ? 'FULL_PAYMENT' : 'OTHER_EXPENSE'),
+        firstApproverType: 'DEPARTMENTAL_VP',
+      }
+    : baseApprovalAuthority;
+  const approvalKind = approvalAuthority.kind;
 
-  // Auto-resolve Reporting Manager from employee's department hierarchy & dynamic payment limit rules
-  // Applies to both OTHER_EXPENSE and FULL_PAYMENT requests, and escalates
-  // automatically to the above Reporting Manager if a tagged employee on the claim is the direct Reporting Manager.
+  // Auto-resolve 1st Approver based on the Expense Approving Authority matrix:
+  // - Cross-VP Self Claim -> ALL configured Cross-VPs (never self)
+  // - Accommodation/Lodging Full Payment, Food/Travel/Conveyance Full Payment, Combined Full Payment,
+  //   and Stock Item Purchase -> Departmental VP (fallback: Default VP -> CEO; if VP is tagged -> Cross-VPs / CEO).
+  // - Other Claims beyond direct payment limit -> Reporting Manager (or above if RM is tagged).
   const hasActiveLimitRules = Array.isArray(policy?.approvalLimitRules) &&
     policy.approvalLimitRules.some((r) => r && r.status !== 'inactive' && String(r.roleName || '').trim());
   const isSuppliedApproverOnClaim = Boolean(
     input.approverId &&
     (String(input.approverId) === String(actor) || resolvedIds.map(String).includes(String(input.approverId)))
   );
-  if (
+  let resolvedApproverRole = '';
+  let resolvedVpApprovers = [];
+  if (selfCrossVpRes?.approver?._id) {
+    input.approverId = String(selfCrossVpRes.approver._id);
+    resolvedApproverRole = 'DEPARTMENTAL_VP';
+    resolvedVpApprovers = selfCrossVpRes.approvers;
+  } else if (!isMgmt && approvalAuthority.firstApproverType === 'DEPARTMENTAL_VP') {
+    const vpRes = await approvers.resolveDepartmentalVpApprover(effectiveActorUser, companyId, resolvedIds, {
+      approvalLimitRules: policy?.approvalLimitRules || [],
+    });
+    if (vpRes?.approver?._id) {
+      input.approverId = String(vpRes.approver._id);
+      resolvedApproverRole = vpRes.approverRole || 'DEPARTMENTAL_VP';
+      resolvedVpApprovers = Array.isArray(vpRes.approvers) && vpRes.approvers.length > 0
+        ? vpRes.approvers
+        : [vpRes.approver];
+    }
+  } else if (
     !isMgmt &&
-    (approvalKind === 'OTHER_EXPENSE' || approvalKind === 'FULL_PAYMENT') &&
-    (!input.approverId || hasActiveLimitRules || approvalKind === 'FULL_PAYMENT' || isSuppliedApproverOnClaim)
+    approvalAuthority.firstApproverType === 'REPORTING_MANAGER' &&
+    (!input.approverId || hasActiveLimitRules || isSuppliedApproverOnClaim)
   ) {
     const payLimitTypes = new Set((policyConfig?.payLimitConfig?.applicableClaimTypes || ['OTHER']).map((t) => String(t).toUpperCase()));
     const cfoTypes = new Set((policyConfig?.cfoApprovalConfig?.applicableClaimTypes || ['STOCK_PURCHASE']).map((t) => String(t).toUpperCase()));
     const relevantEntries = (input.entries || []).filter(
       (e) => e && (payLimitTypes.has(String(e.expenseType).toUpperCase()) || cfoTypes.has(String(e.expenseType).toUpperCase()))
     );
-    const targetAmount = approvalKind === 'FULL_PAYMENT'
-      ? (Number(input.requestedAmount) || 0)
-      : (relevantEntries.length
-        ? Math.max(...relevantEntries.map((e) => Number(e.requestedAmount) || 0))
-        : (Number(input.requestedAmount) || 0));
+    const targetAmount = relevantEntries.length
+      ? Math.max(...relevantEntries.map((e) => Number(e.requestedAmount) || 0))
+      : (Number(input.requestedAmount) || 0);
     const autoMgr = await approvers.resolveEmployeeReportingManager(effectiveActorUser, companyId, resolvedIds, {
       amount: targetAmount,
       approvalLimitRules: policy?.approvalLimitRules || [],
     });
     if (autoMgr && autoMgr._id) {
       input.approverId = String(autoMgr._id);
+      resolvedApproverRole = 'REPORTING_MANAGER';
     }
   }
 
@@ -236,11 +320,17 @@ async function evaluateClaim(req, input, { submit, companyId, excludeClaimId, ex
   const currentActiveConfig = rules.resolvePolicyConfig(currentActivePolicy || policy);
   const configuredMaxPastDaysNormal = currentActiveConfig.claimRules.normalClaimMaxPastDays;
   const parsedExistingDate = existingClaimDate ? rules.parseDateOnly(existingClaimDate) : null;
-  const skipNormalPastLimit = Boolean(
-    parsedExistingDate &&
-    input.claimDate &&
-    input.claimDate.getTime() === parsedExistingDate.getTime()
-  );
+  const isExemptFromNormalPastLimit = rules.isUserExemptFromNormalPastDays(effectiveActorUser, currentActiveConfig.claimRules);
+  const activeInputDate = input.claimMode === 'LODGING' && input.lodgingType === 'DAY_ALLOWANCE'
+    ? input.fromDate
+    : input.claimDate;
+  const skipNormalPastLimit =
+    isExemptFromNormalPastLimit ||
+    Boolean(
+      parsedExistingDate &&
+      activeInputDate &&
+      activeInputDate.getTime() === parsedExistingDate.getTime()
+    );
   const errors = rules.validateClaimInput(input, {
     policyConfig,
     typeConfig,
@@ -271,7 +361,9 @@ async function evaluateClaim(req, input, { submit, companyId, excludeClaimId, ex
   // Approver (Management for full payment, Reporting Manager for OTHER expense)
   // For Management users, approval is not applicable; claims route directly to Accounts.
   let approver = null;
-  if (!isMgmt && approvalKind !== 'NONE' && input.approverId) {
+  if (selfCrossVpRes?.approver?._id) {
+    approver = selfCrossVpRes.approver;
+  } else if (!isMgmt && approvalKind !== 'NONE' && input.approverId) {
     approver = await approvers.findEligibleApprover({ companyId, kind: approvalKind, approverId: input.approverId });
     const approverId = approver ? String(approver._id) : '';
     let problem = null;
@@ -296,10 +388,11 @@ async function evaluateClaim(req, input, { submit, companyId, excludeClaimId, ex
   const isLodgingRange = input.claimMode === 'LODGING' && input.fromDate && input.toDate && input.toDate >= input.fromDate;
   const lodgingNights = isLodgingRange ? rules.nightsBetween(input.fromDate, input.toDate) : null;
   const foodDays = isLodgingRange ? rules.daysBetween(input.fromDate, input.toDate) : null;
-  const foodRequested = round2((input.foodEntries || []).reduce((s, f) => s + (Number(f.requestedAmount) || 0), 0));
+  const foodRequested = roundRupee((input.foodEntries || []).reduce((s, f) => s + (Number(f.requestedAmount) || 0), 0));
   const travelModeLabel = [...new Set(travelEntries.filter((e) => e.travel).map((e) => (e.travel.subtypeName ? `${e.travel.modeName} - ${e.travel.subtypeName}` : e.travel.modeName)))].join(', ');
   const base = {
     claimMode: input.claimMode,
+    lodgingType: input.claimMode === 'LODGING' ? (input.lodgingType || 'LODGING') : undefined,
     visitType: input.visitType === 'VISIT' || input.isVisit ? 'VISIT' : 'NO_VISIT',
     isVisit: Boolean(input.isVisit || input.visitType === 'VISIT'),
     claimType: typeConfig ? typeConfig.code : input.expenseType,
@@ -338,7 +431,10 @@ async function evaluateClaim(req, input, { submit, companyId, excludeClaimId, ex
       sharedLodgingRule: policy.sharedLodgingRule,
       sharedLodgingPercent: policy.sharedLodgingPercent,
       relativeStayPercent: policy.relativeStayPercent,
+      dayAllowancePercent: rules.resolveDayAllowancePercent(policy),
       conveyanceRates: policy.conveyanceRates,
+      conveyanceDailyKmLimits: policy.conveyanceDailyKmLimits,
+      conveyanceOptions: travelPolicy.getEffectiveConveyanceOptions(policy),
       effectiveFrom: policy.effectiveFrom,
       claimRules: policyConfig.claimRules,
       receiptRules: policyConfig.receiptRules,
@@ -364,8 +460,25 @@ async function evaluateClaim(req, input, { submit, companyId, excludeClaimId, ex
     managerApproval: {
       kind: approvalKind,
       approver: approver ? approver._id : null,
-      approverName: approver ? approver.name || '' : '',
-      approverRole: approvalKind === 'FULL_PAYMENT' ? 'MANAGEMENT' : (approvalKind === 'OTHER_EXPENSE' ? 'REPORTING_MANAGER' : ''),
+      approverName: resolvedVpApprovers.length > 1
+        ? resolvedVpApprovers.map((u) => u.name || '').filter(Boolean).join(', ')
+        : (approver ? approver.name || '' : ''),
+      approverRole: approvalKind !== 'NONE'
+        ? (resolvedApproverRole || (approvalAuthority.firstApproverType === 'DEPARTMENTAL_VP' ? 'DEPARTMENTAL_VP' : 'REPORTING_MANAGER'))
+        : '',
+      approvers: approvalKind !== 'NONE' && resolvedVpApprovers.length > 1
+        ? resolvedVpApprovers.map((u, idx) => ({
+            approver: u._id,
+            approverName: u.name || '',
+            approverRole: resolvedApproverRole || 'DEPARTMENTAL_VP',
+            isPrimary: idx === 0,
+            status: 'PENDING',
+            decidedBy: null,
+            decidedByName: '',
+            decidedAt: null,
+            remarks: '',
+          }))
+        : [],
       status: 'NOT_REQUIRED',
       requestedAt: null,
       decidedAt: null,
@@ -392,7 +505,7 @@ async function evaluateClaim(req, input, { submit, companyId, excludeClaimId, ex
           claimedBy: actor,
           items: [],
         })),
-        grandRequested: round2((input.requestedAmount > 0 ? input.requestedAmount : 0) + (hasFood ? foodRequested : 0)),
+        grandRequested: roundRupee((input.requestedAmount > 0 ? input.requestedAmount : 0) + (hasFood ? foodRequested : 0)),
         grandAllowed: 0,
         grandExcess: 0,
         payableAmount: 0,
@@ -421,8 +534,27 @@ async function evaluateClaim(req, input, { submit, companyId, excludeClaimId, ex
   }
   const travelEntitlements = travelEntries.length ? await loadTravelEntitlements(companyId, policy._id) : [];
 
+  // Shared daily KM consumption (across CONVEYANCE + TRAVEL KM_RATE on the same date)
+  const kmContext = { normalPrior: {} };
+  const hasKmEntries = input.claimMode === 'NORMAL' && input.claimDate && (input.entries || []).some((e) => {
+    const et = String(e.expenseType || '').toUpperCase();
+    return et === 'CONVEYANCE' || (et === 'TRAVEL' && (e.travel?.workflow === 'KM_RATE' || e.travelWorkflow === 'KM_RATE'));
+  });
+  if (hasKmEntries) {
+    const usedKm = await travelPolicy.getDailyKmConsumption({
+      companyId,
+      employeeIds: employees.map((e) => e._id),
+      date: input.claimDate,
+      excludeClaimId,
+    });
+    employees.forEach((e) => {
+      const m = usedKm.get(String(e._id));
+      kmContext.normalPrior[String(e._id)] = m ? Object.fromEntries(m.entries()) : {};
+    });
+  }
+
   const amounts = await rules.calculateAmounts({
-    input, typeConfig, employees, policy, entitlements, destinationClass, actor, allTypes: types, foodContext, travelEntitlements,
+    input, typeConfig, employees, policy, entitlements, destinationClass, actor, allTypes: types, foodContext, travelEntitlements, kmContext,
   });
   // Full payment is only applicable when the claim has an excess amount (> 0)
   if ((amounts.grandExcess || 0) <= 0 && base.fullPayment?.requested) {
@@ -435,15 +567,59 @@ async function evaluateClaim(req, input, { submit, companyId, excludeClaimId, ex
     };
     input.fullPayment = { requested: false, reason: '' };
     if (!isMgmt && base.managerApproval?.kind === 'FULL_PAYMENT') {
-      const fallbackKind = rules.approvalKindFor(
+      const rawFallbackAuthority = rules.resolveApprovalAuthority(
         { ...input, fullPayment: { requested: false, reason: '' } },
         { policy, policyConfig, types, user: effectiveActorUser, directLimit: directAccountLimit }
       );
+      const fallbackAuthority = selfCrossVpRes?.approver?._id
+        ? {
+            ...rawFallbackAuthority,
+            kind: rawFallbackAuthority.kind !== 'NONE' ? rawFallbackAuthority.kind : 'OTHER_EXPENSE',
+            firstApproverType: 'DEPARTMENTAL_VP',
+          }
+        : rawFallbackAuthority;
+      let fallbackApprover = null;
+      let fallbackVpApprovers = [];
+      let fallbackRole = '';
+      if (selfCrossVpRes?.approver?._id) {
+        fallbackApprover = selfCrossVpRes.approver;
+        fallbackRole = 'DEPARTMENTAL_VP';
+        fallbackVpApprovers = selfCrossVpRes.approvers;
+      } else if (fallbackAuthority.firstApproverType === 'DEPARTMENTAL_VP') {
+        const vpRes = await approvers.resolveDepartmentalVpApprover(effectiveActorUser, companyId, resolvedIds, {
+          approvalLimitRules: policy?.approvalLimitRules || [],
+        });
+        fallbackApprover = vpRes?.approver || approver || null;
+        fallbackRole = vpRes?.approverRole || 'DEPARTMENTAL_VP';
+        fallbackVpApprovers = Array.isArray(vpRes?.approvers) && vpRes.approvers.length > 0
+          ? vpRes.approvers
+          : (fallbackApprover ? [fallbackApprover] : []);
+      } else if (fallbackAuthority.firstApproverType === 'REPORTING_MANAGER') {
+        fallbackApprover = await approvers.resolveEmployeeReportingManager(effectiveActorUser, companyId, resolvedIds, {
+          approvalLimitRules: policy?.approvalLimitRules || [],
+        });
+        fallbackRole = 'REPORTING_MANAGER';
+      }
       base.managerApproval = {
-        kind: fallbackKind,
-        approver: fallbackKind !== 'NONE' && approver ? approver._id : null,
-        approverName: fallbackKind !== 'NONE' && approver ? approver.name || '' : '',
-        approverRole: fallbackKind === 'OTHER_EXPENSE' ? 'REPORTING_MANAGER' : '',
+        kind: fallbackAuthority.kind,
+        approver: fallbackAuthority.kind !== 'NONE' && fallbackApprover ? fallbackApprover._id : null,
+        approverName: fallbackAuthority.kind !== 'NONE' && fallbackVpApprovers.length > 1
+          ? fallbackVpApprovers.map((u) => u.name || '').filter(Boolean).join(', ')
+          : (fallbackAuthority.kind !== 'NONE' && fallbackApprover ? fallbackApprover.name || '' : ''),
+        approverRole: fallbackAuthority.kind !== 'NONE' ? fallbackRole : '',
+        approvers: fallbackAuthority.kind !== 'NONE' && fallbackVpApprovers.length > 1
+          ? fallbackVpApprovers.map((u, idx) => ({
+              approver: u._id,
+              approverName: u.name || '',
+              approverRole: fallbackRole || 'DEPARTMENTAL_VP',
+              isPrimary: idx === 0,
+              status: 'PENDING',
+              decidedBy: null,
+              decidedByName: '',
+              decidedAt: null,
+              remarks: '',
+            }))
+          : [],
         status: 'NOT_REQUIRED',
         requestedAt: null,
         decidedAt: null,
@@ -451,8 +627,8 @@ async function evaluateClaim(req, input, { submit, companyId, excludeClaimId, ex
       };
     }
   }
-  // Stay with relative: the claimed lodging amount is the calculated entitlement
-  const isRelativeStay = input.claimMode === 'LODGING' && input.stayType === 'WITH_RELATIVE';
+  // Stay with relative: the claimed lodging amount is the calculated entitlement (standard Lodging only)
+  const isRelativeStay = input.claimMode === 'LODGING' && input.lodgingType !== 'DAY_ALLOWANCE' && input.stayType === 'WITH_RELATIVE';
   const lodgingRequested = amounts.lodgingSummary ? amounts.lodgingSummary.requested : amounts.grandRequested;
   if (isRelativeStay && base.entries) base.entries.forEach((e) => { e.requestedAmount = lodgingRequested; });
   const relativeStayErrors = isRelativeStay && lodgingNights > 0 && !(lodgingRequested > 0)
@@ -468,6 +644,30 @@ async function evaluateClaim(req, input, { submit, companyId, excludeClaimId, ex
     actor,
     actorIsSuperAdmin: access.isSuperAdmin(req.user),
   });
+
+  const grandRequested = roundRupee(amounts.grandRequested);
+  const grandAllowed = roundRupee(amounts.grandAllowed);
+  const grandExcess = Math.max(0, grandRequested - grandAllowed);
+  const grandPolicyLimit = roundRupee(amounts.grandPolicyLimit);
+  const perDayLimit = roundRupee(amounts.perDayLimit);
+  const foodSummary = amounts.foodSummary
+    ? {
+      ...amounts.foodSummary,
+      requested: roundRupee(amounts.foodSummary.requested),
+      allowed: roundRupee(amounts.foodSummary.allowed),
+      excess: Math.max(0, roundRupee(amounts.foodSummary.requested) - roundRupee(amounts.foodSummary.allowed)),
+      policyLimit: roundRupee(amounts.foodSummary.policyLimit),
+    }
+    : amounts.foodSummary;
+  const lodgingSummary = amounts.lodgingSummary
+    ? {
+      ...amounts.lodgingSummary,
+      requested: roundRupee(amounts.lodgingSummary.requested),
+      allowed: roundRupee(amounts.lodgingSummary.allowed),
+      excess: Math.max(0, roundRupee(amounts.lodgingSummary.requested) - roundRupee(amounts.lodgingSummary.allowed)),
+      policyLimit: roundRupee(amounts.lodgingSummary.policyLimit),
+    }
+    : amounts.lodgingSummary;
 
   return {
     errors: submit ? [...businessRules.errors, ...relativeStayErrors] : [],
@@ -485,15 +685,15 @@ async function evaluateClaim(req, input, { submit, companyId, excludeClaimId, ex
       lodgingNights: amounts.lodgingNights ?? base.lodgingNights,
       foodDays: amounts.foodDays ?? base.foodDays,
       foodEntries: amounts.foodEntries || base.foodEntries,
-      foodSummary: amounts.foodSummary,
-      lodgingSummary: amounts.lodgingSummary,
+      foodSummary,
+      lodgingSummary,
       policySnapshot: { ...base.policySnapshot, travelEntitlementsConfigured: travelEntitlements.length > 0 },
-      grandRequested: amounts.grandRequested,
-      grandAllowed: amounts.grandAllowed,
-      grandExcess: amounts.grandExcess,
-      grandPolicyLimit: amounts.grandPolicyLimit,
-      perDayLimit: amounts.perDayLimit,
-      payableAmount: amounts.grandAllowed,
+      grandRequested,
+      grandAllowed,
+      grandExcess,
+      grandPolicyLimit,
+      perDayLimit,
+      payableAmount: grandAllowed,
       plainExplanation: amounts.plainExplanation || null,
       claimEligibleUntil: businessRules.claimEligibleUntil,
       outstation: businessRules.outstation,
@@ -511,16 +711,18 @@ function applyData(claim, data) {
 }
 
 async function finalizeSubmission(req, claim, { deadlineOverridden }) {
-  const isMgmt = access.isManagementUser(req.user);
-  rules.routeSubmission(claim, { user: req.user, isManagement: isMgmt });
+  const companyId = claim.companyId?._id || claim.companyId || access.resolveCompanyId(req);
+  const isMgmt = await approvers.shouldBypassApprovalForUser(req.user, companyId);
+  rules.routeSubmission(claim, { user: req.user, isManagement: isMgmt, bypassManagement: isMgmt });
   claim.accountsApproval = { status: 'PENDING', approvedBy: null, approvedByName: '', approvedAt: null, remarks: '' };
   const ma = claim.managerApproval || {};
   const awaiting = claim.status === 'APPROVAL_PENDING';
-  const approverLabel = ma.approverRole === 'MANAGEMENT' ? 'Management' : 'Reporting Manager';
+  const approverLabel = approvers.getApproverRoleLabel(ma.approverRole);
+  const needsCfo = awaiting && finance.needsFinanceApproval(claim);
   claim.timeline.push({
     action: 'SUBMITTED',
     description: awaiting
-      ? `Claim submitted. Awaiting approval from ${ma.approverName || approverLabel} (${approverLabel}).`
+      ? `Claim submitted. Awaiting approval from ${ma.approverName || approverLabel} (${approverLabel})${needsCfo ? ' followed by CFO' : ''}.`
       : (isMgmt ? 'Claim submitted by Management user (approval not applicable). Sent directly to Accounts.' : 'Claim submitted. Pending payment decision.'),
     user: req.user._id,
     timestamp: new Date(),
@@ -530,7 +732,7 @@ async function finalizeSubmission(req, claim, { deadlineOverridden }) {
       action: 'FULL_PAYMENT_REQUESTED',
       description: isMgmt
         ? `Full payment of ${rules.formatINR(claim.grandRequested)} submitted by Management user (approval not applicable) and routed directly to Accounts.`
-        : `Full payment of ${rules.formatINR(claim.grandRequested)} requested (policy allows ${rules.formatINR(claim.grandAllowed)}). Subject to Management approval.`,
+        : `Full payment of ${rules.formatINR(claim.grandRequested)} requested (policy allows ${rules.formatINR(claim.grandAllowed)}). Subject to ${approverLabel}${needsCfo ? ' & CFO' : ''} approval.`,
       user: req.user._id,
       timestamp: new Date(),
     });
@@ -577,7 +779,7 @@ async function auditSubmission(req, claim, { deadlineOverridden }) {
   }
 }
 
-function withComputed(req, claim) {
+function withComputed(req, claim, permOpts = {}) {
   const c = claim.toObject ? claim.toObject() : claim;
   if (String(c.claimMode || '').toUpperCase() === 'LOGGING' || String(c.claimType || '').toUpperCase() === 'LODGING') {
     c.claimMode = 'LODGING';
@@ -612,19 +814,21 @@ function withComputed(req, claim) {
     creditedAmount: isPaid ? pettyCash.fromPaise(pc.creditedPaise || 0) : 0,
     ...(claim._walletBalancePaise !== undefined ? { walletBalance: pettyCash.fromPaise(claim._walletBalancePaise) } : {}),
   };
-  return { ...c, pettyCashSummary, permissions: access.claimPermissions(req, c) };
+  return { ...c, pettyCashSummary, permissions: access.claimPermissions(req, c, permOpts) };
 }
 
 async function attachFinanceHeadPreview(claim) {
   if (!claim || claim.status === 'DRAFT') return claim;
   const sub = claim.submittedBy && typeof claim.submittedBy === 'object' ? claim.submittedBy : null;
-  if (sub && access.isManagementUser(sub)) return claim;
   const companyId = claim.companyId?._id || claim.companyId;
+  const bypassMgmt = sub ? await approvers.shouldBypassApprovalForUser(sub, companyId).catch(() => false) : false;
+  if (bypassMgmt) return claim;
   const headRec = companyId ? await finance.getFinanceHeadRecord(companyId).catch(() => null) : null;
   const needsCfo = finance.needsFinanceApproval(claim, { financeHead: headRec });
   const mgr = claim.managerApproval || {};
   const fp = claim.fullPayment || {};
-  const computedKind = rules.approvalKindFor(claim, { financeHead: headRec });
+  const authority = rules.resolveApprovalAuthority(claim, { financeHead: headRec });
+  const computedKind = authority.kind;
   const isExplicitlyNotRequired = mgr.status === 'NOT_REQUIRED' && (!mgr.kind || mgr.kind === 'NONE') && !mgr.decidedAt && !mgr.remarks;
   const needsMgrApproval = Boolean(
     claim.requestFullPayment ||
@@ -637,7 +841,17 @@ async function attachFinanceHeadPreview(claim) {
     (!isExplicitlyNotRequired && computedKind !== 'NONE')
   );
   if (needsMgrApproval && !mgr.approver && !mgr.approverName) {
-    if (sub?.reportsTo && typeof sub.reportsTo === 'object' && sub.reportsTo.name) {
+    if (authority.firstApproverType === 'DEPARTMENTAL_VP' && sub && companyId) {
+      const vpRes = await approvers.resolveDepartmentalVpApprover(sub, companyId, [sub._id]).catch(() => null);
+      if (vpRes?.approver?.name) {
+        claim.managerApproval = {
+          ...mgr,
+          approver: vpRes.approver,
+          approverName: vpRes.approver.name || '',
+          approverRole: mgr.approverRole || vpRes.approverRole || 'DEPARTMENTAL_VP',
+        };
+      }
+    } else if (sub?.reportsTo && typeof sub.reportsTo === 'object' && sub.reportsTo.name) {
       claim.managerApproval = {
         ...mgr,
         approver: sub.reportsTo,
@@ -657,17 +871,31 @@ async function attachFinanceHeadPreview(claim) {
   if (!needsCfo) return claim;
   const fin = claim.financeApproval || {};
   if (fin.approver || fin.approverName) return claim;
+  const stUpper = String(claim.status || '').toUpperCase();
+  const finStUpper = String(fin.status || 'NOT_REQUIRED').toUpperCase();
+  // Once a claim has already moved past APPROVAL_PENDING without entering financeApproval
+  // (e.g. CFO already approved in Step 1 Cross-VP), do not attach a misleading "Pending" CFO preview.
+  if (stUpper !== 'APPROVAL_PENDING' && finStUpper === 'NOT_REQUIRED') return claim;
   if (!companyId) return claim;
   const head = headRec?.employee && !rules.ACTIVE_USER_EXCLUDED.includes(headRec.employee.status)
     ? headRec.employee
     : await finance.getFinanceHead(companyId).catch(() => null);
   if (head) {
-    claim.financeApproval = {
-      ...fin,
-      status: fin.status || 'NOT_REQUIRED',
-      approver: head,
-      approverName: head.name || '',
-    };
+    const headId = String(head._id);
+    const mgrSlots = Array.isArray(claim.managerApproval?.approvers) ? claim.managerApproval.approvers : [];
+    const allMgrIds = new Set([
+      String(claim.managerApproval?.approver?._id || claim.managerApproval?.approver || ''),
+      ...mgrSlots.map((s) => String(s?.approver?._id || s?.approver || '')),
+    ].filter(Boolean));
+    const headOnClaim = access.isCreator(claim, headId) || access.isOnClaim(claim, headId);
+    if (!headOnClaim && !allMgrIds.has(headId)) {
+      claim.financeApproval = {
+        ...fin,
+        status: fin.status || 'NOT_REQUIRED',
+        approver: head,
+        approverName: head.name || '',
+      };
+    }
   }
   return claim;
 }
@@ -684,6 +912,13 @@ const escapeRegex = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 function statusCondition(status) {
   if (!status || status === 'ALL') return null;
   const key = String(status).toUpperCase();
+  if (key === 'HISTORY') {
+    return {
+      status: { $in: [...access.PAID_STATUSES, ...access.REJECTED_STATUSES] },
+      'managerApproval.status': { $nin: ['PENDING', 'REJECTED'] },
+      'financeApproval.status': { $nin: ['PENDING', 'REJECTED'] },
+    };
+  }
   if (key === 'LOCKED') return { $or: [{ lockedAt: { $ne: null } }, { status: { $in: access.PAID_STATUSES } }] };
   if (STATUS_GROUPS[key]) return { status: { $in: STATUS_GROUPS[key] } };
   const list = key.split(',').map((s) => s.trim()).filter(Boolean);
@@ -727,7 +962,7 @@ function buildFilters(q) {
     const rx = { $regex: escapeRegex(q.search), $options: 'i' };
     and.push({ $or: [{ claimNumber: rx }, { submittedByName: rx }, { 'employeeClaims.employee.name': rx }, { 'employeeClaims.employee.employeeIdCode': rx }, { 'trip.customerName': rx }] });
   }
-  // Rule-date range: claimDate (NORMAL) or overlapping fromDate/toDate (LODGING)
+  // Rule-date range: claimDate (NORMAL), overlapping fromDate/toDate (LODGING), or submittedAt/createdAt fallback for legacy claims
   const from = rules.parseDateOnly(q.dateFrom);
   const to = rules.parseDateOnly(q.dateTo);
   if (from || to) {
@@ -737,7 +972,17 @@ function buildFilters(q) {
     const lodging = { claimMode: 'LODGING' };
     if (to) lodging.fromDate = { $lte: to };
     if (from) lodging.toDate = { $gte: from };
-    and.push({ $or: [{ claimDate }, lodging] });
+    const fallbackRange = {};
+    if (from) fallbackRange.$gte = from;
+    if (to) fallbackRange.$lte = new Date(to.getTime() + 24 * 60 * 60 * 1000 - 1);
+    and.push({
+      $or: [
+        { claimDate },
+        lodging,
+        { claimDate: null, fromDate: null, submittedAt: fallbackRange },
+        { claimDate: null, fromDate: null, submittedAt: null, createdAt: fallbackRange },
+      ],
+    });
   }
   // Legacy: created-at window (used by the mobile reports screen)
   if (q.startDate || q.endDate) {
@@ -749,7 +994,7 @@ function buildFilters(q) {
   return and;
 }
 
-function userShare(c, uid, req) {
+function userShare(c, uid, req, permOpts = {}) {
   const isApplicant = String(c.submittedBy?._id || c.submittedBy) === String(uid);
   const actualRequested = c.requestedAmount !== undefined ? c.requestedAmount : (c.grandRequested || c.amount || 0);
   const actualAllowed = c.allowedAmount !== undefined ? c.allowedAmount : (c.grandAllowed !== undefined ? c.grandAllowed : actualRequested);
@@ -759,7 +1004,7 @@ function userShare(c, uid, req) {
   const userAllowed = actualAllowed;
   const userExcess = actualExcess;
   const isLodgingCoveredByOther = false;
-  const permissions = c.permissions || (req ? access.claimPermissions(req, c) : undefined);
+  const permissions = c.permissions || (req ? access.claimPermissions(req, c, permOpts) : undefined);
   return { ...c, isApplicant, userRequested, userAllowed, userExcess, isLodgingCoveredByOther, ...(permissions ? { permissions } : {}) };
 }
 
@@ -771,6 +1016,7 @@ const LIST_POPULATE = [
   },
   { path: 'employeeClaims.employee.employeeId', select: 'name employeeIdCode department designation mobile email phone' },
   { path: 'managerApproval.approver', select: 'name employeeIdCode department designation mobile email phone role roleCode' },
+  { path: 'managerApproval.approvers.approver', select: 'name employeeIdCode department designation mobile email phone role roleCode' },
   { path: 'financeApproval.approver', select: 'name employeeIdCode department designation mobile email phone role roleCode' },
   { path: 'accountsApproval.approvedBy', select: 'name employeeIdCode department designation mobile email phone role roleCode' },
   { path: 'fullPayment.decidedBy', select: 'name employeeIdCode department designation mobile email phone' },
@@ -789,11 +1035,16 @@ exports.listClaims = async (req, res) => {
     const page = Math.max(1, parseInt(req.query.page, 10) || 1);
     const limit = Math.min(5000, Math.max(1, parseInt(req.query.limit, 10) || 20));
     const uid = req.user._id;
-    const and = buildFilters(req.query);
+    const isLite = req.query.lite === 'true';
+    const baseQueryForFilters = isLite
+      ? { ...req.query, expenseType: undefined, search: undefined }
+      : req.query;
+    const and = buildFilters(baseQueryForFilters);
     if (companyId && companyId !== 'ALL') and.push({ companyId });
 
     const isMyScope = req.query.scope === 'my' || !access.isStaff(req.user);
     if (isMyScope) {
+      and.push({ deletedByUser: { $ne: true } });
       if (req.query.excludeTagged === 'true') {
         and.push({ submittedBy: uid });
       } else {
@@ -822,44 +1073,341 @@ exports.listClaims = async (req, res) => {
         ],
       });
     }
+    const isHistoryQuery = String(req.query.status || req.query.group || '').toUpperCase() === 'HISTORY'
+      || req.query.historyOnly === 'true';
+    if (req.query.historyOnly === 'true') {
+      and.push({
+        status: { $in: [...access.PAID_STATUSES, ...access.REJECTED_STATUSES] },
+        'managerApproval.status': { $nin: ['PENDING', 'REJECTED'] },
+        'financeApproval.status': { $nin: ['PENDING', 'REJECTED'] },
+      });
+    }
+    if (isLite) {
+      const { conditions: extraConditions } = await access.buildPendingClaimFilters(req.query, {
+        companyId,
+        includeDate: false,
+        includeStatusFilter: false,
+      });
+      if (extraConditions.length) and.push(...extraConditions);
+    }
     const filter = and.length ? { $and: and } : {};
+    const hasOffset = req.query.offset !== undefined && req.query.offset !== '';
+    const skip = hasOffset ? Math.max(0, parseInt(req.query.offset, 10) || 0) : (page - 1) * limit;
+    const skipCounts = req.query.skipCounts === 'true';
+    const hasSingleCompany = Boolean(companyId && companyId !== 'ALL');
 
-    const [claims, total] = await Promise.all([
+    if (isLite) {
+      const UserModel = mongoose.models.User || require('../../../../models/User');
+      const [rawClaims, total, preloadedCompany, preloadedAccReqMap] = await Promise.all([
+        ExpenseClaim.find(filter)
+          .select('-timeline')
+          .sort(isHistoryQuery ? { submittedAt: -1, createdAt: -1 } : { createdAt: -1 })
+          .skip(skip)
+          .limit(skipCounts ? limit + 1 : limit)
+          .lean(),
+        skipCounts ? Promise.resolve(null) : ExpenseClaim.countDocuments(filter),
+        hasSingleCompany ? Company.findById(companyId).select('name code').lean() : Promise.resolve(null),
+        hasSingleCompany ? access.getAccountsApprovalRequiredMap([companyId]) : Promise.resolve(null),
+      ]);
+
+      const hasMore = skipCounts ? rawClaims.length > limit : skip + rawClaims.length < total;
+      const claims = skipCounts && rawClaims.length > limit ? rawClaims.slice(0, limit) : rawClaims;
+
+      const userIds = new Set();
+      const compIds = new Set();
+      const extractId = (v) => (v && typeof v === 'object' ? (v._id || v) : v);
+      const addU = (v) => {
+        const id = extractId(v);
+        if (id) userIds.add(String(id));
+      };
+      for (const c of claims) {
+        addU(c.submittedBy);
+        addU(c.managerApproval?.approver);
+        addU(c.financeApproval?.approver);
+        addU(c.accountsApproval?.approvedBy);
+        addU(c.fullPayment?.decidedBy);
+        addU(c.disbursement?.recordedBy);
+        addU(c.rejection?.rejectedBy);
+        if (Array.isArray(c.managerApproval?.approvers)) {
+          for (const slot of c.managerApproval.approvers) addU(slot?.approver);
+        }
+        if (Array.isArray(c.employeeClaims)) {
+          for (const ec of c.employeeClaims) addU(ec?.employee?.employeeId);
+        }
+        if (!preloadedCompany && c.companyId && !c.companyId.name) {
+          const cid = extractId(c.companyId);
+          if (cid) compIds.add(String(cid));
+        }
+      }
+
+      const [users, companies, accReqMap] = await Promise.all([
+        userIds.size > 0
+          ? UserModel.find({ _id: { $in: Array.from(userIds) } }).select('name employeeIdCode department designation role roleCode').lean()
+          : Promise.resolve([]),
+        !preloadedCompany && compIds.size > 0
+          ? Company.find({ _id: { $in: Array.from(compIds) } }).select('name code').lean()
+          : Promise.resolve([]),
+        preloadedAccReqMap ? Promise.resolve(preloadedAccReqMap) : access.getAccountsApprovalRequiredMap(claims),
+      ]);
+      const uMap = new Map(users.map((u) => [String(u._id), u]));
+      const cMap = new Map(companies.map((co) => [String(co._id), co]));
+      if (preloadedCompany?._id) cMap.set(String(preloadedCompany._id), preloadedCompany);
+      const pickU = (v) => {
+        if (!v) return v;
+        const id = extractId(v);
+        return id ? (uMap.get(String(id)) || v) : v;
+      };
+      for (const c of claims) {
+        if (c.submittedBy) c.submittedBy = pickU(c.submittedBy);
+        if (c.companyId) {
+          const cid = extractId(c.companyId);
+          if (cid && cMap.has(String(cid))) c.companyId = cMap.get(String(cid));
+        }
+        if (c.managerApproval?.approver) c.managerApproval.approver = pickU(c.managerApproval.approver);
+        if (Array.isArray(c.managerApproval?.approvers)) {
+          for (const slot of c.managerApproval.approvers) {
+            if (slot?.approver) slot.approver = pickU(slot.approver);
+          }
+        }
+        if (c.financeApproval?.approver) c.financeApproval.approver = pickU(c.financeApproval.approver);
+        if (c.accountsApproval?.approvedBy) c.accountsApproval.approvedBy = pickU(c.accountsApproval.approvedBy);
+        if (c.fullPayment?.decidedBy) c.fullPayment.decidedBy = pickU(c.fullPayment.decidedBy);
+        if (c.disbursement?.recordedBy) c.disbursement.recordedBy = pickU(c.disbursement.recordedBy);
+        if (c.rejection?.rejectedBy) c.rejection.rejectedBy = pickU(c.rejection.rejectedBy);
+        if (Array.isArray(c.employeeClaims)) {
+          for (const ec of c.employeeClaims) {
+            if (ec?.employee?.employeeId) ec.employee.employeeId = pickU(ec.employee.employeeId);
+          }
+        }
+      }
+
+      return res.json({
+        success: true,
+        data: claims.map((c) => {
+          const cid = String(c?.companyId?._id || c?.companyId || c?.company?._id || c?.company || '');
+          const accountsApprovalRequired = accReqMap.has(cid) ? accReqMap.get(cid) : true;
+          return userShare(c, uid, req, { accountsApprovalRequired });
+        }),
+        ...(skipCounts ? {} : { total, pages: Math.ceil(total / limit) }),
+        page,
+        limit,
+        hasMore,
+      });
+    }
+
+    const [rawClaims, total] = await Promise.all([
       ExpenseClaim.find(filter)
         .populate(LIST_POPULATE)
-        .sort({ createdAt: -1 })
-        .skip((page - 1) * limit)
-        .limit(limit)
+        .sort(isHistoryQuery ? { submittedAt: -1, createdAt: -1 } : { createdAt: -1 })
+        .skip(skip)
+        .limit(skipCounts ? limit + 1 : limit)
         .lean(),
-      ExpenseClaim.countDocuments(filter),
+      skipCounts ? Promise.resolve(null) : ExpenseClaim.countDocuments(filter),
     ]);
+    const hasMore = skipCounts ? rawClaims.length > limit : skip + rawClaims.length < total;
+    const claims = skipCounts && rawClaims.length > limit ? rawClaims.slice(0, limit) : rawClaims;
 
+    const accReqMap = await access.getAccountsApprovalRequiredMap(claims);
     res.json({
       success: true,
-      data: claims.map((c) => userShare(c, uid, req)),
-      total,
+      data: claims.map((c) => {
+        const cid = String(c?.companyId?._id || c?.companyId || c?.company?._id || c?.company || '');
+        const accountsApprovalRequired = accReqMap.has(cid) ? accReqMap.get(cid) : true;
+        return userShare(c, uid, req, { accountsApprovalRequired });
+      }),
+      ...(skipCounts ? {} : { total, pages: Math.ceil(total / limit) }),
       page,
-      pages: Math.ceil(total / limit),
+      limit,
+      hasMore,
     });
   } catch (err) {
     res.status(err.status || 500).json({ success: false, message: err.message });
   }
 };
 
-/** GET /api/expense/claims/my?status=ALL|PENDING|SUBMITTED|APPROVED|REJECTED|PAID|LOCKED&claimMode= */
+const classifyMyClaimType = (claim) => {
+  if (!claim) return 'OTHER';
+  const rawEntries = Array.isArray(claim.entries) ? claim.entries : [];
+  const firstEcItems = Array.isArray(claim.employeeClaims?.[0]?.items) ? claim.employeeClaims[0].items : [];
+  const cMode = String(claim.claimMode || '').toUpperCase().trim();
+  const hasLodgingWithFood =
+    cMode === 'LODGING' &&
+    Boolean(claim.includeFood || (Array.isArray(claim.foodEntries) && claim.foodEntries.length > 0));
+  const rawClaimType = String(claim.claimType || claim.expenseType || '').toUpperCase().trim();
+
+  if (
+    rawEntries.length > 1 ||
+    firstEcItems.length > 1 ||
+    hasLodgingWithFood ||
+    rawClaimType === 'COMBINE' ||
+    rawClaimType === 'COMBINED'
+  ) {
+    return 'COMBINE';
+  }
+
+  const firstEntry = rawEntries[0] || firstEcItems[0] || {};
+  const code = String(
+    firstEntry.expenseType ||
+    firstEntry.claimType ||
+    rawClaimType ||
+    (cMode === 'LODGING' ? 'LODGING' : (claim.trip?.travelMode ? 'TRAVEL' : 'OTHER'))
+  ).toUpperCase().trim();
+
+  const subType = String(firstEntry.otherSubType || firstEntry.subType || claim.otherSubType || '').toUpperCase().trim();
+  if (
+    code === 'STOCK_PURCHASE' ||
+    ((code === 'OTHER' || code === 'OTHER_EXPENSE') && (subType === 'PURCHASE' || subType === 'STOCK_PURCHASE'))
+  ) {
+    return 'STOCK_PURCHASE';
+  }
+
+  switch (code) {
+    case 'LODGING':
+    case 'LODGING_EXPENSE':
+      return 'LODGING';
+    case 'CONVEYANCE':
+    case 'LOCAL_CONVEYANCE':
+    case 'LOCAL_TRAVEL':
+    case 'LOCAL':
+      return 'CONVEYANCE';
+    case 'FOOD':
+    case 'FOOD_DA':
+    case 'FOOD_EXPENSE':
+      return 'FOOD';
+    case 'TRAVEL':
+    case 'TRAVEL_EXPENSE':
+      return 'TRAVEL';
+    case 'STOCK_PURCHASE':
+      return 'STOCK_PURCHASE';
+    case 'OTHER':
+    case 'OTHER_EXPENSE':
+    default:
+      return code || 'OTHER';
+  }
+};
+
+/** GET /api/expense/claims/my?status=ALL|PENDING|SUBMITTED|APPROVED|REJECTED|PAID|LOCKED&claimMode=&claimType=&page=1&limit=10 */
 exports.myClaims = async (req, res) => {
   try {
     const companyId = await companyFor(req);
     const uid = req.user._id;
-    const and = buildFilters({ status: req.query.status, claimMode: req.query.claimMode, expenseType: req.query.expenseType, search: req.query.search });
-    and.push({ $or: [{ submittedBy: uid }, { 'employeeClaims.employee.employeeId': uid, status: { $ne: 'DRAFT' } }] });
-    if (companyId) and.push({ companyId });
-    const claims = await ExpenseClaim.find({ $and: and })
-      .populate(LIST_POPULATE)
-      .sort({ createdAt: -1 })
-      .limit(Math.min(500, parseInt(req.query.limit, 10) || 200))
-      .lean();
-    res.json({ success: true, data: claims.map((c) => userShare(c, uid, req)) });
+    const uidStr = String(uid);
+
+    const baseAnd = [
+      { deletedByUser: { $ne: true } },
+      { $or: [{ submittedBy: uid }, { 'employeeClaims.employee.employeeId': uid, status: { $ne: 'DRAFT' } }] },
+    ];
+    if (companyId) baseAnd.push({ companyId });
+
+    const extraAnd = buildFilters({
+      status: req.query.status,
+      claimMode: req.query.claimMode,
+      expenseType: req.query.expenseType,
+      search: req.query.search,
+    });
+    const fullFilter = { $and: [...baseAnd, ...extraAnd] };
+    const baseFilter = { $and: baseAnd };
+
+    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const limit = Math.min(500, Math.max(1, parseInt(req.query.limit, 10) || 200));
+    const skip = (page - 1) * limit;
+    const claimTypeFilter = String(req.query.claimType || 'ALL').toUpperCase().trim();
+    const useTypeFilter = claimTypeFilter && claimTypeFilter !== 'ALL';
+    const includeSummary = req.query.includeSummary !== 'false';
+
+    // 1. Lightweight KPI status summary across ALL of this user's claims (no heavy populates)
+    let summary = null;
+    if (includeSummary) {
+      const allMeta = await ExpenseClaim.find(baseFilter)
+        .select('_id status paymentStatus submittedBy createdBy')
+        .lean();
+      let draft = 0;
+      let pending = 0;
+      let disbursed = 0;
+      let rejected = 0;
+      for (const c of allMeta) {
+        const creatorId = String(c.submittedBy || c.createdBy || '');
+        const st = String(c.status || '').toUpperCase();
+        const ps = String(c.paymentStatus || '').toUpperCase();
+        const isPaid = ['PAID', 'DISBURSED'].includes(ps) || ['PAID', 'DISBURSED', 'SETTLED', 'FULLY_PAID'].includes(st);
+        const isRejected = ['REJECTED', 'HR_REJECTED', 'ACCOUNTS_REJECTED', 'CANCELLED'].includes(st) || ps === 'REJECTED';
+        const isDraft = st === 'DRAFT' || st === 'RETURNED';
+        if (isDraft) {
+          if (creatorId === uidStr) draft += 1;
+        } else if (isPaid) {
+          disbursed += 1;
+        } else if (isRejected) {
+          rejected += 1;
+        } else {
+          pending += 1;
+        }
+      }
+      summary = {
+        total: allMeta.length,
+        draft,
+        pending,
+        disbursed,
+        paid: disbursed,
+        rejected,
+      };
+    }
+
+    // 2. Paginated claims fetch (populate ONLY the current page of claims for fast loading)
+    let claims = [];
+    let filteredTotal = 0;
+
+    if (useTypeFilter) {
+      const lightDocs = await ExpenseClaim.find(fullFilter)
+        .select('_id createdAt claimMode includeFood claimType expenseType otherSubType entries.expenseType entries.claimType entries.otherSubType entries.subType employeeClaims.items.expenseType employeeClaims.items.claimType employeeClaims.items.otherSubType employeeClaims.items.subType foodEntries._id trip.travelMode')
+        .sort({ createdAt: -1 })
+        .lean();
+      const matchedIds = lightDocs
+        .filter((doc) => classifyMyClaimType(doc) === claimTypeFilter)
+        .map((doc) => doc._id);
+      filteredTotal = matchedIds.length;
+      const pageIds = matchedIds.slice(skip, skip + limit);
+      if (pageIds.length > 0) {
+        const fetched = await ExpenseClaim.find({ _id: { $in: pageIds } })
+          .populate(LIST_POPULATE)
+          .lean();
+        const byId = new Map(fetched.map((doc) => [String(doc._id), doc]));
+        claims = pageIds.map((id) => byId.get(String(id))).filter(Boolean);
+      }
+    } else {
+      const [pageClaims, count] = await Promise.all([
+        ExpenseClaim.find(fullFilter)
+          .populate(LIST_POPULATE)
+          .sort({ createdAt: -1 })
+          .skip(skip)
+          .limit(limit)
+          .lean(),
+        extraAnd.length === 0 && summary
+          ? Promise.resolve(summary.total)
+          : ExpenseClaim.countDocuments(fullFilter),
+      ]);
+      claims = pageClaims;
+      filteredTotal = count;
+    }
+
+    const accReqMap = await access.getAccountsApprovalRequiredMap(claims);
+    const totalPages = Math.max(1, Math.ceil(filteredTotal / limit));
+
+    res.json({
+      success: true,
+      data: claims.map((c) => {
+        const cid = String(c?.companyId?._id || c?.companyId || c?.company?._id || c?.company || '');
+        const accountsApprovalRequired = accReqMap.has(cid) ? accReqMap.get(cid) : true;
+        return userShare(c, uid, req, { accountsApprovalRequired });
+      }),
+      pagination: {
+        page,
+        limit,
+        total: filteredTotal,
+        totalPages,
+        hasMore: skip + claims.length < filteredTotal,
+      },
+      ...(summary ? { summary } : {}),
+    });
   } catch (err) {
     res.status(err.status || 500).json({ success: false, message: err.message });
   }
@@ -882,7 +1430,21 @@ exports.getClaim = async (req, res) => {
         : 'You are not authorized to view this expense claim.');
     }
     await attachFinanceHeadPreview(claim);
-    res.json({ success: true, data: userShare(withComputed(req, claim), req.user._id) });
+    const [accountsApprovalRequired, draftExpiry] = await Promise.all([
+      access.isAccountsApprovalRequired(claim.companyId),
+      checkDraftPastDateExpiry(claim, req.user, String(claim.companyId?._id || claim.companyId || '')),
+    ]);
+    res.json({
+      success: true,
+      data: userShare(
+        withComputed(req, claim, {
+          accountsApprovalRequired,
+          draftDateExpired: draftExpiry.expired,
+          draftDateExpiredMessage: draftExpiry.message,
+        }),
+        req.user._id
+      ),
+    });
   } catch (err) {
     res.status(err.status || 500).json({ success: false, message: err.message });
   }
@@ -907,8 +1469,10 @@ exports.downloadClaimPdf = async (req, res) => {
     }
 
     await attachFinanceHeadPreview(claim);
-    const computed = userShare(withComputed(req, claim), req.user._id);
-    const filename = `Claim_${claim.claimNumber || claim.claimId || claim._id}.pdf`;
+    const accountsApprovalRequired = await access.isAccountsApprovalRequired(claim.companyId);
+    const computed = userShare(withComputed(req, claim, { accountsApprovalRequired }), req.user._id);
+    const safeClaimRef = String(claim.claimNumber || claim.claimId || claim._id).replace(/[^\w.\-]+/g, '_');
+    const filename = `Claim_${safeClaimRef}.pdf`;
 
     res.setHeader('Content-Type', 'application/pdf');
     res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
@@ -916,7 +1480,11 @@ exports.downloadClaimPdf = async (req, res) => {
     await generateClaimPdf(computed, res);
   } catch (err) {
     console.error('Download claim PDF error:', err);
-    res.status(500).json({ success: false, message: 'Failed to generate claim PDF.' });
+    if (!res.headersSent) {
+      res.status(500).json({ success: false, message: 'Failed to generate claim PDF.' });
+    } else if (!res.writableEnded) {
+      res.end();
+    }
   }
 };
 
@@ -926,7 +1494,8 @@ exports.getClaimByRequestId = async (req, res) => {
     const companyId = await companyFor(req);
     const claim = await ExpenseClaim.findOne({ companyId, submittedBy: req.user._id, clientRequestId: String(req.params.requestId) }).lean();
     if (!claim) return fail(res, 404, 'No claim found for this request.');
-    res.json({ success: true, data: withComputed(req, claim) });
+    const accountsApprovalRequired = await access.isAccountsApprovalRequired(claim.companyId);
+    res.json({ success: true, data: withComputed(req, claim, { accountsApprovalRequired }) });
   } catch (err) {
     res.status(err.status || 500).json({ success: false, message: err.message });
   }
@@ -944,7 +1513,9 @@ exports.getClaimConfig = async (req, res) => {
     await ensureExpenseMasters(companyId);
     const mode = String(req.query.mode || 'NORMAL').toUpperCase() === 'LODGING' ? 'LODGING' : 'NORMAL';
     const policy = await rules.getPolicyForDate(companyId, rules.todayDateOnly());
+    const currentActivePolicy = await getActivePolicy(companyId);
     const policyConfig = rules.resolvePolicyConfig(policy);
+    const activeClaimRules = rules.resolvePolicyConfig(currentActivePolicy || policy).claimRules;
     const types = (await getExpenseTypes(companyId))
       .map(rules.resolveTypeConfig)
       .filter((t) => t.claimMode === mode)
@@ -960,6 +1531,15 @@ exports.getClaimConfig = async (req, res) => {
       ? { ...req.user, ...actorEmp, levelRef: actorEmp.levelRef || req.user?.levelRef }
       : req.user;
     const directAccountLimit = approvers.resolveDirectAccountLimit(effectiveActor, policyConfig.approvalLimitRules || []);
+    const [leadership, bypassApproval] = await Promise.all([
+      approvers.getCompanyLeadership(companyId).catch(() => null),
+      approvers.shouldBypassApprovalForUser(effectiveActor, companyId).catch(() => access.isManagementUser(effectiveActor)),
+    ]);
+    const deptVpRes = await approvers.resolveDepartmentalVpApprover(effectiveActor, companyId, [effectiveActor?._id]).catch(() => null);
+    const isExemptPastDays = rules.isUserExemptFromNormalPastDays(effectiveActor, activeClaimRules);
+    const effectiveClaimRules = isExemptPastDays
+      ? { ...activeClaimRules, normalClaimMaxPastDays: null, normalClaimPastDaysExempt: true }
+      : activeClaimRules;
     res.json({
       success: true,
       data: {
@@ -970,18 +1550,21 @@ exports.getClaimConfig = async (req, res) => {
           name: policy.name,
           version: policy.version,
           conveyanceRates: policy.conveyanceRates,
+          conveyanceDailyKmLimits: policy.conveyanceDailyKmLimits,
           approvalLimitRules: policyConfig.approvalLimitRules,
           payLimitConfig: policyConfig.payLimitConfig,
           cfoApprovalConfig: policyConfig.cfoApprovalConfig,
           directAccountLimit,
         } : null,
         conveyanceRates: policy?.conveyanceRates || null,
+        conveyanceDailyKmLimits: policy?.conveyanceDailyKmLimits || null,
+        conveyanceOptions: policy ? travelPolicy.getEffectiveConveyanceOptions(policy) : null,
         types,
         // NORMAL form: active travel modes + subtypes (visibility is never limited by entitlement)
         travelModes,
         // LODGING form: Food section proof rule
         foodProofRequired: foodType ? foodType.proofRequired === true : false,
-        claimRules: policyConfig.claimRules,
+        claimRules: effectiveClaimRules,
         receiptRules: policyConfig.receiptRules,
         fullPaymentRules: policyConfig.fullPaymentRules,
         deadlineRules: policyConfig.deadlineRules,
@@ -989,6 +1572,18 @@ exports.getClaimConfig = async (req, res) => {
         payLimitConfig: policyConfig.payLimitConfig,
         cfoApprovalConfig: policyConfig.cfoApprovalConfig,
         directAccountLimit,
+        shouldBypassApproval: Boolean(bypassApproval),
+        leadership: leadership ? {
+          ceo: leadership.ceo || null,
+          cfo: leadership.cfo || null,
+          defaultVp: leadership.defaultVp || null,
+          departmentalVp: deptVpRes?.approver || null,
+          departmentalVpRole: deptVpRes?.approverRole || '',
+          departmentalVpSource: deptVpRes?.source || '',
+          crossVpApprovers: deptVpRes?.source === 'CROSS_VP_SELF_CLAIM' && Array.isArray(deptVpRes?.approvers)
+            ? deptVpRes.approvers
+            : [],
+        } : null,
         canSelectAnyEmployee: access.isStaff(req.user),
         today: rules.todayDateOnly().toISOString().slice(0, 10),
       },
@@ -1041,6 +1636,8 @@ exports.getTravelConfig = async (req, res) => {
         employee: emp ? { _id: emp._id, name: emp.name, levelNumber, levelName: emp.levelRef?.name || '', gradeCode } : null,
         travelEntitlementsConfigured: rows.length > 0,
         conveyanceRates: policy?.conveyanceRates || null,
+        conveyanceDailyKmLimits: policy?.conveyanceDailyKmLimits || null,
+        conveyanceOptions: policy ? travelPolicy.getEffectiveConveyanceOptions(policy) : null,
       },
     });
   } catch (err) {
@@ -1121,8 +1718,17 @@ exports.previewClaim = async (req, res) => {
     const excludeClaimId = mongoose.Types.ObjectId.isValid(req.body.claimId) ? req.body.claimId : undefined;
     let existingClaimDate = null;
     if (excludeClaimId) {
-      const existingDoc = await ExpenseClaim.findById(excludeClaimId).select('claimDate').lean();
-      if (existingDoc?.claimDate) existingClaimDate = existingDoc.claimDate;
+      const existingDoc = await ExpenseClaim.findById(excludeClaimId).select('claimDate fromDate lodgingType status submittedAt paymentStatus').lean();
+      const existingBs = existingDoc ? access.businessStatus(existingDoc) : 'DRAFT';
+      // NEVER exempt a saved DRAFT from normalClaimMaxPastDays — only already-submitted PENDING or REJECTED claims keep their original date.
+      const existingHadBeenSubmitted = Boolean(
+        existingDoc && existingBs !== 'DRAFT' && (existingBs === 'PENDING' || existingBs === 'REJECTED')
+      );
+      if (existingHadBeenSubmitted) {
+        existingClaimDate = existingDoc?.lodgingType === 'DAY_ALLOWANCE'
+          ? (existingDoc.fromDate || existingDoc.claimDate || null)
+          : (existingDoc?.claimDate || null);
+      }
     }
 
     // First calculate amounts & policy entitlements with submit: false so draft claims and claims with pending receipts can preview calculation
@@ -1147,7 +1753,7 @@ exports.previewClaim = async (req, res) => {
       : (d.employeeClaims?.[0]?.items?.[0]?.policyLimit && d.employeeClaims[0].items[0].policyLimit > 0
           ? d.employeeClaims[0].items[0].policyLimit
           : stdAllowed);
-    const days = input.claimMode === 'LODGING' ? (d.numberOfNights || 1) : 1;
+    const days = input.claimMode === 'LODGING' ? (d.lodgingType === 'DAY_ALLOWANCE' ? 1 : (d.numberOfNights || 1)) : 1;
     const perDayLimit = d.perDayLimit ?? (d.employeeClaims?.[0]?.items?.[0]?.perDayLimit || (days > 0 ? round2(polLimit / days) : polLimit));
 
     let standardExplanation = d.plainExplanation || d.employeeClaims?.[0]?.items?.[0]?.plainExplanation || null;
@@ -1159,11 +1765,15 @@ exports.previewClaim = async (req, res) => {
       }
     }
 
-    const isMgmt = access.isManagementUser(req.user);
+    const isMgmt = await approvers.shouldBypassApprovalForUser(req.user, companyId);
+    const previewAuthority = isMgmt
+      ? { kind: 'NONE', firstApproverType: 'NONE', requiresCfo: false, claimCodes: [], isVpOnlyFullPayment: false }
+      : rules.resolveApprovalAuthority(d.claimMode ? d : input, { policy: calcResult.policy || submitResult.policy, policyConfig: calcResult.policyConfig || submitResult.policyConfig });
+    const previewRoleLabel = approvers.getApproverRoleLabel(d.managerApproval?.approverRole || (previewAuthority.firstApproverType === 'DEPARTMENTAL_VP' ? 'DEPARTMENTAL_VP' : 'REPORTING_MANAGER'));
     const fullPaymentExplanation = isFull
       ? (isMgmt
           ? `Because you requested for full payment, as a Management user approval is not applicable and all ${rules.formatINR(d.grandRequested || input.requestedAmount || 0)} is routed directly to Accounts with no excess.`
-          : `Because you requested for full payment, you are allowed all ${rules.formatINR(d.grandRequested || input.requestedAmount || 0)} with no excess (subject to Management approval).`)
+          : `Because you requested for full payment, you are allowed all ${rules.formatINR(d.grandRequested || input.requestedAmount || 0)} with no excess (subject to ${previewRoleLabel}${previewAuthority.requiresCfo ? ' & CFO' : ''} approval).`)
       : null;
 
     res.json({
@@ -1172,6 +1782,16 @@ exports.previewClaim = async (req, res) => {
         valid: errors.length === 0,
         errors,
         warnings,
+        approvalAuthority: {
+          kind: previewAuthority.kind,
+          firstApproverType: previewAuthority.firstApproverType,
+          approverRole: d.managerApproval?.approverRole || '',
+          approverRoleLabel: previewRoleLabel,
+          approverId: d.managerApproval?.approver || null,
+          approverName: d.managerApproval?.approverName || '',
+          requiresCfo: previewAuthority.requiresCfo,
+          isVpOnlyFullPayment: previewAuthority.isVpOnlyFullPayment,
+        },
         policyLimit: polLimit,
         grandPolicyLimit: polLimit,
         perDayLimit,
@@ -1210,6 +1830,10 @@ exports.previewClaim = async (req, res) => {
         limitText: d.employeeClaims?.[0]?.items?.[0]?.limitText || null,
         ruleCode: d.employeeClaims?.[0]?.items?.[0]?.ruleCode || null,
         stayType: d.stayType || null,
+        lodgingType: d.lodgingType || (input.claimMode === 'LODGING' ? (input.lodgingType || 'LODGING') : null),
+        dayAllowancePercent: (d.lodgingType || input.lodgingType) === 'DAY_ALLOWANCE'
+          ? (d.lodgingSummary?.dayAllowancePercent ?? d.policySnapshot?.dayAllowancePercent ?? rules.DAY_ALLOWANCE_PERCENT)
+          : null,
         relativeStayPercent: d.employeeClaims?.[0]?.items?.[0]?.calculationBreakdown?.relativeStayPercent ?? null,
         breakdown: (d.employeeClaims || []).map((ec) => ({
           employee: ec.employee?.name,
@@ -1268,6 +1892,70 @@ exports.previewClaim = async (req, res) => {
   }
 };
 
+// In-flight guard so two rapid/concurrent POST /claims from the same user never race past duplicate checks
+const inFlightCreateClaims = new Map();
+async function withSubmissionLock(lockKey, fn) {
+  const prev = inFlightCreateClaims.get(lockKey);
+  let release;
+  const current = new Promise((resolve) => { release = resolve; });
+  const tail = prev ? prev.then(() => current) : current;
+  inFlightCreateClaims.set(lockKey, tail);
+  try {
+    if (prev) await prev;
+    return await fn();
+  } finally {
+    release();
+    if (inFlightCreateClaims.get(lockKey) === tail) {
+      inFlightCreateClaims.delete(lockKey);
+    }
+  }
+}
+
+/** Find an identical active claim just submitted by the same user (burst double-click protection). */
+async function findRecentExactDuplicate({ companyId, userId, input, windowMs = 15000 }) {
+  const since = new Date(Date.now() - windowMs);
+  const query = {
+    companyId,
+    submittedBy: userId,
+    claimMode: input.claimMode,
+    status: { $nin: ['DRAFT', 'REJECTED', 'HR_REJECTED', 'ACCOUNTS_REJECTED', 'CANCELLED'] },
+    createdAt: { $gte: since },
+  };
+  if (input.claimMode === 'NORMAL' && input.claimDate) {
+    query.claimDate = input.claimDate;
+  } else if (input.claimMode === 'LODGING' && input.fromDate && input.toDate) {
+    query.fromDate = input.fromDate;
+    query.toDate = input.toDate;
+  }
+  const candidates = await ExpenseClaim.find(query).sort({ createdAt: -1 }).limit(5);
+  if (!candidates.length) return null;
+
+  const targetReq = Number(input.requestedAmount || 0);
+  const targetRemark = String(input.remark || '').trim();
+  const targetCustomer = String(input.customerName || '').trim();
+  const targetDest = String(input.destinationCity || '').trim();
+  const targetEntrySig = (input.entries || [])
+    .map((e) => `${String(e?.expenseType || '').toUpperCase()}:${Number(e?.requestedAmount || 0)}:${String(e?.remark || '').trim()}`)
+    .join('|');
+
+  for (const cand of candidates) {
+    const candEntrySig = (cand.entries || [])
+      .map((e) => `${String(e?.expenseType || '').toUpperCase()}:${Number(e?.requestedAmount || 0)}:${String(e?.remark || '').trim()}`)
+      .join('|');
+    const sameAmounts = targetReq > 0
+      ? Math.abs(Number(cand.grandRequested || 0) - targetReq) < 0.01
+      : true;
+    const sameMeta =
+      String(cand.trip?.customerName || '').trim() === targetCustomer &&
+      String(cand.trip?.destination || '').trim() === targetDest &&
+      String(cand.trip?.purpose || '').trim() === targetRemark;
+    if (sameAmounts && sameMeta && (!targetEntrySig || !candEntrySig || candEntrySig === targetEntrySig)) {
+      return cand;
+    }
+  }
+  return null;
+}
+
 /** POST /api/expense/claims — create a draft or (submit: true) create + submit in one request. */
 exports.createClaim = async (req, res) => {
   try {
@@ -1279,57 +1967,112 @@ exports.createClaim = async (req, res) => {
     const input = rules.normalizeInput(req.body);
     const submit = req.body.submit === true || req.body.submit === 'true';
 
-    // Idempotency: the same request id always returns the same claim (no duplicate claims on retry).
-    if (input.clientRequestId) {
-      const existing = await ExpenseClaim.findOne({ companyId, submittedBy: req.user._id, clientRequestId: input.clientRequestId });
-      if (existing) return res.status(200).json({ success: true, duplicate: true, data: withComputed(req, existing) });
-    }
-
-    // Evaluate + save inside the per-employee food lock: the shared food entitlement is
-    // re-read and recalculated immediately before the claim is committed.
-    const outcome = await withFoodLock(req, companyId, input, submit, async () => {
-      // Re-check idempotency inside the lock (a concurrent retry may have just committed)
+    // Serialize concurrent create/submit requests per user so double-taps can never race
+    const userLockKey = `${companyId}:${req.user._id}`;
+    const outcome = await withSubmissionLock(userLockKey, async () => {
+      // Idempotency: the same clientRequestId/requestId always returns the same claim (no duplicate claims on retry/double-tap).
+      let existingDraftForKey = null;
       if (input.clientRequestId) {
-        const dup = await ExpenseClaim.findOne({ companyId, submittedBy: req.user._id, clientRequestId: input.clientRequestId });
-        if (dup) return { duplicate: dup };
-      }
-      const result = await evaluateClaim(req, input, { submit, companyId });
-      if (result.errors.length) return { result };
-
-      const claim = new ExpenseClaim({
-        companyId,
-        company: companyId,
-        submittedBy: req.user._id,
-        submittedByName: req.user.name || '',
-        clientRequestId: input.clientRequestId || undefined,
-        status: 'DRAFT',
-        paymentStatus: 'PENDING',
-        timeline: [{
-          action: 'CREATED',
-          description: `${input.claimMode === 'LODGING' ? 'Lodging' : 'Expense'} claim created by ${req.user.name || 'employee'}.`,
-          user: req.user._id,
-          timestamp: new Date(),
-        }],
-      });
-      applyData(claim, result.data);
-      let submission = null;
-      if (submit) submission = await finalizeSubmission(req, claim, result);
-
-      try {
-        await saveWithWallet(req, claim);
-      } catch (err) {
-        if (err && err.code === 11000 && input.clientRequestId) {
-          const existing = await ExpenseClaim.findOne({ companyId, submittedBy: req.user._id, clientRequestId: input.clientRequestId });
-          if (existing) return { duplicate: existing };
+        const existing = await ExpenseClaim.findOne({ companyId, submittedBy: req.user._id, clientRequestId: input.clientRequestId });
+        if (existing) {
+          if (!submit || existing.status !== 'DRAFT') return { duplicate: existing };
+          existingDraftForKey = existing;
         }
-        throw err;
       }
-      return { result, claim, submission };
+
+      // Burst double-submission guard: same user submitting identical active claim within 15s
+      if (submit) {
+        const recentDup = await findRecentExactDuplicate({ companyId, userId: req.user._id, input });
+        if (recentDup) return { duplicate: recentDup };
+      }
+
+      // Evaluate + save inside the per-employee food lock: the shared food entitlement is
+      // re-read and recalculated immediately before the claim is committed.
+      return withFoodLock(req, companyId, input, submit, async () => {
+        // Re-check idempotency inside the lock (a concurrent retry may have just committed)
+        if (input.clientRequestId) {
+          const dup = await ExpenseClaim.findOne({ companyId, submittedBy: req.user._id, clientRequestId: input.clientRequestId });
+          if (dup) {
+            if (!submit || dup.status !== 'DRAFT') return { duplicate: dup };
+            existingDraftForKey = dup;
+          }
+        }
+        const result = await evaluateClaim(req, input, {
+          submit,
+          companyId,
+          excludeClaimId: existingDraftForKey ? existingDraftForKey._id : undefined,
+        });
+        if (result.errors.length) return { result };
+
+        // Mandatory Enhanced Petty Cash Return/Defer decision ONLY for Lodging Claim submission (never Normal Claim)
+        let enhancedDecisionValidation = { required: false, valid: true, credits: [] };
+        if (submit && input.claimMode === 'LODGING') {
+          enhancedDecisionValidation = await enhancedPettyCash.validateLodgingDecision({
+            companyId,
+            employee: req.user,
+            claimMode: input.claimMode,
+            submit,
+            decisionPayload: req.body?.enhancedPettyCashDecision || req.body?.enhancedPettyCashDecisions || null,
+          });
+          if (!enhancedDecisionValidation.valid) {
+            return { result: { ...result, errors: [enhancedDecisionValidation.error] }, enhancedDecisionValidation };
+          }
+        }
+
+        const claim = existingDraftForKey || new ExpenseClaim({
+          companyId,
+          company: companyId,
+          submittedBy: req.user._id,
+          submittedByName: req.user.name || '',
+          clientRequestId: input.clientRequestId || undefined,
+          status: 'DRAFT',
+          paymentStatus: 'PENDING',
+          timeline: [{
+            action: 'CREATED',
+            description: `${input.claimMode === 'LODGING' ? 'Lodging' : 'Expense'} claim created by ${req.user.name || 'employee'}.`,
+            user: req.user._id,
+            timestamp: new Date(),
+          }],
+        });
+        applyData(claim, result.data);
+        let submission = null;
+        if (submit) submission = await finalizeSubmission(req, claim, result);
+
+        try {
+          await saveWithWallet(req, claim);
+        } catch (err) {
+          if (err && err.code === 11000 && input.clientRequestId) {
+            const existing = await ExpenseClaim.findOne({ companyId, submittedBy: req.user._id, clientRequestId: input.clientRequestId });
+            if (existing) return { duplicate: existing };
+          }
+          throw err;
+        }
+        return { result, claim, submission, enhancedDecisionValidation };
+      });
     });
 
-    if (outcome.duplicate) return res.status(200).json({ success: true, duplicate: true, data: withComputed(req, outcome.duplicate) });
-    const { result, claim, submission } = outcome;
-    if (result.errors.length) return fail(res, 422, firstMessage(result.errors), result.errors);
+    if (outcome.duplicate) {
+      const accReqDup = await access.isAccountsApprovalRequired(outcome.duplicate.companyId);
+      return res.status(200).json({ success: true, duplicate: true, data: withComputed(req, outcome.duplicate, { accountsApprovalRequired: accReqDup }) });
+    }
+    const { result, claim, submission, enhancedDecisionValidation } = outcome;
+    if (result.errors.length) {
+      const extra = enhancedDecisionValidation?.error?.pendingEnhancedCredits
+        ? { code: enhancedDecisionValidation.error.code, pendingEnhancedCredits: enhancedDecisionValidation.error.pendingEnhancedCredits }
+        : {};
+      return fail(res, 422, firstMessage(result.errors), result.errors, extra);
+    }
+
+    let enhancedPettyCashDecisions = [];
+    if (submit && claim.claimMode === 'LODGING' && enhancedDecisionValidation?.required) {
+      enhancedPettyCashDecisions = await enhancedPettyCash.applyLodgingDecision({
+        companyId,
+        employee: req.user,
+        claim,
+        validation: enhancedDecisionValidation,
+        req,
+      });
+    }
 
     await access.audit({
       req,
@@ -1341,7 +2084,8 @@ exports.createClaim = async (req, res) => {
     });
     if (submission) await auditSubmission(req, claim, submission);
 
-    res.status(201).json({ success: true, data: withComputed(req, claim), warnings: result.warnings || [] });
+    const accountsApprovalRequired = await access.isAccountsApprovalRequired(claim.companyId);
+    res.status(201).json({ success: true, data: withComputed(req, claim, { accountsApprovalRequired }), warnings: result.warnings || [], enhancedPettyCashDecisions });
   } catch (err) {
     res.status(err.status || 500).json({ success: false, message: err.message });
   }
@@ -1364,12 +2108,15 @@ exports.updateClaim = async (req, res) => {
     if (isLegacyPayload(req.body)) return fail(res, 426, LEGACY_MESSAGE);
     const claim = await loadOwnEditableClaim(req, res);
     if (!claim) return;
-    if (!access.claimPermissions(req, claim).canEdit) {
+    const accountsApprovalRequired = await access.isAccountsApprovalRequired(claim.companyId);
+    if (!access.claimPermissions(req, claim, { accountsApprovalRequired }).canEdit) {
       const msg = access.isLocked(claim)
         ? 'This claim is already Paid or locked and can no longer be edited.'
-        : access.isFirstApprovalApproved(claim)
-          ? 'This claim has already been approved by the 1st approver and can no longer be edited.'
-          : 'This claim can no longer be edited.';
+        : access.isAccountsConfirmed(claim)
+          ? 'Your claim is confirmed for payment, so you cannot edit the claim.'
+          : access.isFirstApprovalApproved(claim)
+            ? 'This claim has already been approved and can no longer be edited.'
+            : 'This claim can no longer be edited.';
       return fail(res, access.isLocked(claim) ? 423 : 409, msg);
     }
 
@@ -1377,20 +2124,57 @@ exports.updateClaim = async (req, res) => {
     const claimsDisabledMsg = await assertClaimsEnabled(companyId);
     if (claimsDisabledMsg) return fail(res, 403, claimsDisabledMsg, [{ field: 'claimsEnabled', code: 'CLAIMS_DISABLED', message: claimsDisabledMsg }]);
     const input = rules.normalizeInput(req.body);
-    const wasAlreadySubmitted = access.businessStatus(claim) === 'PENDING';
-    const wasRejected = access.businessStatus(claim) === 'REJECTED';
+    const currentBs = access.businessStatus(claim);
+    const wasAlreadySubmitted = currentBs === 'PENDING';
+    const wasRejected = currentBs === 'REJECTED';
+    // NEVER exempt a saved DRAFT from normalClaimMaxPastDays, even if submittedAt was previously populated.
+    const hadBeenSubmitted = currentBs !== 'DRAFT' && (wasAlreadySubmitted || wasRejected);
     const submit = req.body.submit === true || req.body.submit === 'true' || wasAlreadySubmitted;
     const outcome = await withFoodLock(req, companyId, input, submit, async () => {
-      const result = await evaluateClaim(req, input, { submit, companyId, excludeClaimId: claim._id, existingClaimDate: claim.claimDate || null });
+      // Only exempt an already-submitted/rejected claim's original date — NEVER a saved draft
+      const origSubmittedDate = claim.lodgingType === 'DAY_ALLOWANCE'
+        ? (claim.fromDate || claim.claimDate || null)
+        : (claim.claimDate || null);
+      const result = await evaluateClaim(req, input, {
+        submit,
+        companyId,
+        excludeClaimId: claim._id,
+        existingClaimDate: hadBeenSubmitted ? origSubmittedDate : null,
+      });
       if (result.errors.length) return { result };
+
+      // Mandatory Enhanced Petty Cash Return/Defer decision ONLY when submitting a Lodging Claim (never Normal Claim)
+      let enhancedDecisionValidation = { required: false, valid: true, credits: [] };
+      if (submit && input.claimMode === 'LODGING' && !wasAlreadySubmitted) {
+        enhancedDecisionValidation = await enhancedPettyCash.validateLodgingDecision({
+          companyId,
+          employee: req.user,
+          claimMode: input.claimMode,
+          submit,
+          decisionPayload: req.body?.enhancedPettyCashDecision || req.body?.enhancedPettyCashDecisions || null,
+        });
+        if (!enhancedDecisionValidation.valid) {
+          return { result: { ...result, errors: [enhancedDecisionValidation.error] }, enhancedDecisionValidation };
+        }
+      }
 
       const before = access.snapshot(claim);
       const loadedStatus = claim.status;
       applyData(claim, result.data);
 
+      // Keep original Applied Date (submittedAt) fixed; record edits/resubmissions in editedAt.
+      if (hadBeenSubmitted) {
+        if (!claim.submittedAt) claim.submittedAt = claim.createdAt || new Date();
+        claim.editedAt = new Date();
+      }
+
       let submission = null;
       if (submit) {
         submission = await finalizeSubmission(req, claim, result);
+        if (claim.accountsConfirmation?.revertedAt) {
+          claim.accountsConfirmation.confirmed = false;
+          claim.accountsConfirmation.revertedAt = null;
+        }
         if (wasRejected) {
           claim.rejection = { reason: '', rejectedAt: null, rejectedBy: null, rejectedByName: '' };
           claim.accountsRemarks = '';
@@ -1412,6 +2196,7 @@ exports.updateClaim = async (req, res) => {
       } else {
         claim.status = 'DRAFT';
         claim.paymentStatus = 'PENDING';
+        claim.submittedAt = null;
         if (wasRejected) {
           claim.rejection = { reason: '', rejectedAt: null, rejectedBy: null, rejectedByName: '' };
           claim.accountsRemarks = '';
@@ -1423,19 +2208,34 @@ exports.updateClaim = async (req, res) => {
           timestamp: new Date(),
         });
       }
-      // Only save if nobody marked it Paid / Rejected meanwhile.
-      claim.$where = { status: loadedStatus };
+      // Only save if nobody marked it Paid / Rejected / Confirmed meanwhile.
+      claim.$where = { status: loadedStatus, 'accountsConfirmation.confirmed': { $ne: true } };
       try {
         await saveWithWallet(req, claim);
       } catch (err) {
         if (err.name === 'DocumentNotFoundError') return { conflict: true };
         throw err;
       }
-      return { result, before, submission };
+      return { result, before, submission, enhancedDecisionValidation };
     });
     if (outcome.conflict) return fail(res, 409, 'This claim was just processed by Accounts and can no longer be edited.');
-    const { result, before, submission } = outcome;
-    if (result.errors.length) return fail(res, 422, firstMessage(result.errors), result.errors);
+    const { result, before, submission, enhancedDecisionValidation } = outcome;
+    if (result.errors.length) {
+      const extra = enhancedDecisionValidation?.error?.pendingEnhancedCredits
+        ? { code: enhancedDecisionValidation.error.code, pendingEnhancedCredits: enhancedDecisionValidation.error.pendingEnhancedCredits }
+        : {};
+      return fail(res, 422, firstMessage(result.errors), result.errors, extra);
+    }
+
+    if (submit && claim.claimMode === 'LODGING' && enhancedDecisionValidation?.required) {
+      await enhancedPettyCash.applyLodgingDecision({
+        companyId,
+        employee: req.user,
+        claim,
+        validation: enhancedDecisionValidation,
+        req,
+      });
+    }
 
     await access.audit({
       req,
@@ -1447,7 +2247,7 @@ exports.updateClaim = async (req, res) => {
     });
     if (submission) await auditSubmission(req, claim, submission);
 
-    res.json({ success: true, data: withComputed(req, claim), warnings: result.warnings || [] });
+    res.json({ success: true, data: withComputed(req, claim, { accountsApprovalRequired }), warnings: result.warnings || [] });
   } catch (err) {
     res.status(err.status || 500).json({ success: false, message: err.message });
   }
@@ -1462,7 +2262,10 @@ exports.submitClaim = async (req, res) => {
     const claim = await loadOwnEditableClaim(req, res);
     if (!claim) return;
     const bs = access.businessStatus(claim);
-    if (bs === 'PENDING') return res.json({ success: true, duplicate: true, data: withComputed(req, claim) });
+    if (bs === 'PENDING') {
+      const accReqDup = await access.isAccountsApprovalRequired(claim.companyId);
+      return res.json({ success: true, duplicate: true, data: withComputed(req, claim, { accountsApprovalRequired: accReqDup }) });
+    }
     if (bs !== 'DRAFT' && bs !== 'REJECTED') return fail(res, 409, `Claim is already ${bs === 'PAID' ? 'Paid' : 'Processed'}.`);
     const claimsDisabledMsg = await assertClaimsEnabled(String(claim.companyId));
     if (claimsDisabledMsg) return fail(res, 403, claimsDisabledMsg, [{ field: 'claimsEnabled', code: 'CLAIMS_DISABLED', message: claimsDisabledMsg }]);
@@ -1470,7 +2273,16 @@ exports.submitClaim = async (req, res) => {
     const wasRejected = bs === 'REJECTED';
     const isLegacyClaim = !claim.claimDate && !claim.fromDate && Number(claim.calcVersion || 1) < 2;
     if (isLegacyClaim) {
-      // Claims created by the old multi-step form keep their stored calculation.
+      // Claims created by the old multi-step form keep their stored calculation,
+      // but saved drafts still MUST obey the company's normalClaimMaxPastDays limit on submit.
+      if (!wasRejected) {
+        const legacyExpiry = await checkDraftPastDateExpiry(claim, req.user, String(claim.companyId));
+        if (legacyExpiry.expired) {
+          return fail(res, 422, legacyExpiry.message, [
+            { field: 'claimDate', code: 'PAST_DATE_LIMIT_EXCEEDED', message: legacyExpiry.message },
+          ]);
+        }
+      }
       const itemCount = (claim.employeeClaims || []).reduce((s, ec) => s + (ec.items?.length || 0), 0);
       if (!itemCount || !(claim.grandRequested > 0)) {
         return fail(res, 422, 'Claim must contain at least one expense with an amount greater than zero.');
@@ -1480,11 +2292,67 @@ exports.submitClaim = async (req, res) => {
     const outcome = await withFoodLock(req, String(claim.companyId), input || {}, !isLegacyClaim, async () => {
       let result = { deadlineOverridden: false, warnings: [] };
       if (!isLegacyClaim) {
-        result = await evaluateClaim(req, input, { submit: true, companyId: String(claim.companyId), excludeClaimId: claim._id });
+        result = await evaluateClaim(req, input, {
+          submit: true,
+          companyId: String(claim.companyId),
+          excludeClaimId: claim._id,
+          existingClaimDate: wasRejected
+            ? (claim.lodgingType === 'DAY_ALLOWANCE' ? (claim.fromDate || claim.claimDate || null) : (claim.claimDate || null))
+            : null,
+        });
         if (result.errors.length) return { result };
         applyData(claim, result.data);
+      } else {
+        // Legacy drafts submitted by a VP/CEO with Cross-VP approvers still MUST route through their Cross-VPs
+        const taggedIds = (claim.employeeClaims || [])
+          .map((ec) => ec?.employee?.employeeId)
+          .filter(Boolean);
+        const legacyCrossVp = await approvers.resolveSelfCrossVpApprovers(req.user, String(claim.companyId), taggedIds);
+        if (legacyCrossVp?.approver?._id) {
+          const list = legacyCrossVp.approvers;
+          claim.managerApproval = {
+            kind: claim.fullPayment?.requested ? 'FULL_PAYMENT' : 'OTHER_EXPENSE',
+            approver: legacyCrossVp.approver._id,
+            approverName: list.length > 1 ? list.map((u) => u.name || '').filter(Boolean).join(', ') : (legacyCrossVp.approver.name || ''),
+            approverRole: 'DEPARTMENTAL_VP',
+            approvers: list.length > 1
+              ? list.map((u, idx) => ({
+                  approver: u._id,
+                  approverName: u.name || '',
+                  approverRole: 'DEPARTMENTAL_VP',
+                  isPrimary: idx === 0,
+                  status: 'PENDING',
+                  decidedBy: null,
+                  decidedByName: '',
+                  decidedAt: null,
+                  remarks: '',
+                }))
+              : [],
+            status: 'NOT_REQUIRED',
+            requestedAt: null,
+            decidedAt: null,
+            remarks: '',
+          };
+        }
+      }
+      let enhancedDecisionValidation = { required: false, valid: true, credits: [] };
+      if (String(claim.claimMode || '').toUpperCase() === 'LODGING') {
+        enhancedDecisionValidation = await enhancedPettyCash.validateLodgingDecision({
+          companyId: String(claim.companyId),
+          employee: req.user,
+          claimMode: claim.claimMode,
+          submit: true,
+          decisionPayload: req.body?.enhancedPettyCashDecision || req.body?.enhancedPettyCashDecisions || null,
+        });
+        if (!enhancedDecisionValidation.valid) {
+          return { result: { ...result, errors: [enhancedDecisionValidation.error] }, enhancedDecisionValidation };
+        }
       }
       const loadedStatus = claim.status;
+      if (wasRejected) {
+        if (!claim.submittedAt) claim.submittedAt = claim.createdAt || new Date();
+        claim.editedAt = new Date();
+      }
       const submission = await finalizeSubmission(req, claim, result);
       if (wasRejected) {
         claim.rejection = { reason: '', rejectedAt: null, rejectedBy: null, rejectedByName: '' };
@@ -1499,40 +2367,125 @@ exports.submitClaim = async (req, res) => {
       }
       claim.$where = { status: loadedStatus };
       await saveWithWallet(req, claim);
-      return { result, submission };
+      return { result, submission, enhancedDecisionValidation };
     });
-    const { result, submission } = outcome;
-    if (result.errors && result.errors.length) return fail(res, 422, firstMessage(result.errors), result.errors);
+    const { result, submission, enhancedDecisionValidation } = outcome;
+    if (result.errors && result.errors.length) {
+      const extra = enhancedDecisionValidation?.error?.pendingEnhancedCredits
+        ? { code: enhancedDecisionValidation.error.code, pendingEnhancedCredits: enhancedDecisionValidation.error.pendingEnhancedCredits }
+        : {};
+      return fail(res, 422, firstMessage(result.errors), result.errors, extra);
+    }
+    if (String(claim.claimMode || '').toUpperCase() === 'LODGING' && enhancedDecisionValidation?.required) {
+      await enhancedPettyCash.applyLodgingDecision({
+        companyId: String(claim.companyId),
+        employee: req.user,
+        claim,
+        validation: enhancedDecisionValidation,
+        req,
+      });
+    }
     await auditSubmission(req, claim, submission);
-    res.json({ success: true, data: withComputed(req, claim), warnings: result.warnings || [] });
+    const accountsApprovalRequired = await access.isAccountsApprovalRequired(claim.companyId);
+    res.json({ success: true, data: withComputed(req, claim, { accountsApprovalRequired }), warnings: result.warnings || [] });
   } catch (err) {
     res.status(err.status || 500).json({ success: false, message: err.message });
   }
 };
 
-/** DELETE /api/expense/claims/:id — delete a draft / rejected claim. */
+/** DELETE /api/expense/claims/:id — delete a draft / rejected / unapproved pending claim. */
 exports.deleteClaim = async (req, res) => {
   try {
     if (!mongoose.Types.ObjectId.isValid(req.params.id)) return fail(res, 404, 'Claim not found.');
     const claim = await ExpenseClaim.findById(req.params.id);
     if (!claim) return fail(res, 404, 'Claim not found.');
-    if (!access.claimPermissions(req, claim).canDelete) {
-      const deletable = ['DRAFT', 'REJECTED'].includes(access.businessStatus(claim));
-      return fail(res, deletable ? 403 : 400,
-        deletable
-          ? 'Not authorized to delete this claim.'
-          : 'Only draft or rejected claims can be deleted.');
+    const accountsApprovalRequired = await access.isAccountsApprovalRequired(claim.companyId);
+    if (!access.claimPermissions(req, claim, { accountsApprovalRequired }).canDelete) {
+      const isOwner = access.isCreator(claim, access.userId(req));
+      if (!isOwner) {
+        return fail(res, 403, 'Not authorized to delete this claim.');
+      }
+      if (access.isLocked(claim)) {
+        return fail(res, 423, 'This claim is already Paid or locked and can no longer be deleted.');
+      }
+      if (access.isAccountsConfirmed(claim)) {
+        return fail(res, 409, 'Your claim is confirmed for payment, so you cannot edit or delete the claim until it is rejected.');
+      }
+      if (!['DRAFT', 'REJECTED'].includes(access.businessStatus(claim))) {
+        return fail(res, 409, 'You cannot delete a submitted claim until it is rejected.');
+      }
+      return fail(res, 400, 'This claim can no longer be deleted.');
     }
     const info = { _id: claim._id, claimNumber: claim.claimNumber, companyId: claim.companyId };
     const before = access.snapshot(claim);
+    const bs = access.businessStatus(claim);
+    const isRejectedCreatorDelete = bs === 'REJECTED' && access.isCreator(claim, access.userId(req));
+
+    if (isRejectedCreatorDelete) {
+      // Soft-delete for employee only: stays in DB so Accounts History retains full rejected record,
+      // while hidden from the employee's mobile app / My Claims views.
+      const now = new Date();
+      claim.deletedByUser = true;
+      claim.deletedByUserAt = now;
+      claim.timeline.push({
+        action: 'DELETED_BY_USER',
+        description: `Rejected claim removed from employee list by ${req.user.name || 'employee'} (retained in Accounts history).`,
+        user: req.user._id,
+        timestamp: now,
+      });
+      if ((claim.pettyCash?.debitedPaise || 0) > 0) {
+        await pettyCash.runAtomic(async (session) => {
+          await pettyCash.syncClaimDebit(claim, { session, req, deleted: true });
+          await claim.save({ session: session || undefined });
+        });
+      } else {
+        await claim.save();
+      }
+      await access.audit({
+        req,
+        action: 'CLAIM_DELETED',
+        claim: info,
+        description: `Rejected claim ${info.claimNumber} removed by ${req.user.name || req.user._id} (kept in Accounts history).`,
+        before,
+        after: access.snapshot(claim),
+        metadata: { softDeletedByUser: true },
+      });
+      return res.json({ success: true, message: 'Claim deleted successfully.' });
+    }
+
+    // Atomic guard so a claim approved/paid concurrently cannot be deleted.
+    const deleteFilter = { _id: claim._id, status: claim.status, lockedAt: null };
+    if (bs === 'PENDING') {
+      deleteFilter['accountsApproval.status'] = { $ne: 'APPROVED' };
+      deleteFilter['financeApproval.status'] = { $nin: ['PENDING', 'APPROVED'] };
+      if (String(claim.managerApproval?.status || '').toUpperCase() !== 'APPROVED') {
+        deleteFilter['managerApproval.status'] = { $ne: 'APPROVED' };
+      }
+    }
+
     if ((claim.pettyCash?.debitedPaise || 0) > 0) {
       // Reverse any remaining petty cash debit together with the delete.
-      await pettyCash.runAtomic(async (session) => {
-        await pettyCash.syncClaimDebit(claim, { session, req, deleted: true });
-        await ExpenseClaim.deleteOne({ _id: claim._id }, { session: session || undefined });
-      });
+      const conflictErr = new Error('CONFLICT_ALREADY_APPROVED');
+      try {
+        await pettyCash.runAtomic(async (session) => {
+          const delRes = await ExpenseClaim.deleteOne(deleteFilter, { session: session || undefined });
+          if (!delRes.deletedCount) throw conflictErr;
+          await pettyCash.syncClaimDebit(claim, { session, req, deleted: true });
+        });
+      } catch (err) {
+        if (err === conflictErr) {
+          return fail(res, 409, 'This claim has already been approved or processed and can no longer be deleted.');
+        }
+        throw err;
+      }
     } else {
-      await claim.deleteOne();
+      const delRes = await ExpenseClaim.deleteOne(deleteFilter);
+      if (!delRes.deletedCount) {
+        return fail(res, 409, 'This claim has already been approved or processed and can no longer be deleted.');
+      }
+    }
+    if (String(claim.claimMode || '').toUpperCase() === 'LODGING') {
+      await enhancedPettyCash.onLodgingClaimRejectedOrDeleted(claim, { actorId: req.user?._id, actorName: req.user?.name || '' }).catch(() => {});
     }
     await access.audit({ req, action: 'CLAIM_DELETED', claim: info, description: `Claim ${info.claimNumber} deleted by ${req.user.name || req.user._id}.`, before });
     res.json({ success: true, message: 'Claim deleted successfully.' });

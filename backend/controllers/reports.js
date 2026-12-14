@@ -420,9 +420,13 @@ exports.getStats = async (req, res) => {
 
     // Count as absent today if they haven't checked in, aren't on leave, and it's not a holiday/weekly off
     const Holiday = require('../models/Holiday');
+    const { resolveDefaultPolicyId, matchesHolidayForUser } = require('../services/holidayPolicyService');
     const targetDateStart = new Date(targetDate); targetDateStart.setUTCHours(0, 0, 0, 0);
     const targetDateEnd = new Date(targetDate); targetDateEnd.setUTCHours(23, 59, 59, 999);
-    const isHoliday = await Holiday.findOne({ ...(req.tenant?.companyId ? { companyId: req.tenant.companyId } : {}), holiday_date: { $gte: targetDateStart, $lte: targetDateEnd }, status: 'active' });
+    const [holidaysOnTarget, defaultHolidayPolicyId1] = await Promise.all([
+      Holiday.find({ ...(req.tenant?.companyId ? { companyId: req.tenant.companyId } : {}), holiday_date: { $gte: targetDateStart, $lte: targetDateEnd }, status: 'active' }).select('holidayPolicyId').lean(),
+      resolveDefaultPolicyId(req.tenant?.companyId),
+    ]);
 
     let presentToday = 0;
     let onLeaveToday = 0;
@@ -490,7 +494,8 @@ exports.getStats = async (req, res) => {
         // Check if we should count them as Absent or skip them
         const dayName = targetDate.toLocaleDateString('en-US', { weekday: 'long', timeZone: 'UTC' });
         const isWeekOff = (settings?.weeklyOffs || ['Sunday']).includes(dayName);
-        if (isWeekOff || isHoliday) {
+        const isUserHoliday = holidaysOnTarget.some((h) => matchesHolidayForUser(h, user.holidayPolicyId, defaultHolidayPolicyId1));
+        if (isWeekOff || isUserHoliday) {
           // Sunday or Holiday -> skip, not counted in any stats
         } else {
           // Check if day is ended
@@ -798,9 +803,13 @@ exports.getTrackingStats = async (req, res) => {
     const onLeaveUserIdsSet = new Set((onLeaveUsers || []).map(id => id ? id.toString() : '').filter(Boolean));
 
     const Holiday = require('../models/Holiday');
+    const { resolveDefaultPolicyId, matchesHolidayForUser } = require('../services/holidayPolicyService');
     const targetDateStart = new Date(targetDate); targetDateStart.setUTCHours(0, 0, 0, 0);
     const targetDateEnd = new Date(targetDate); targetDateEnd.setUTCHours(23, 59, 59, 999);
-    const isHoliday = await Holiday.findOne({ ...companyFilter, holiday_date: { $gte: targetDateStart, $lte: targetDateEnd }, status: 'active' }).select('_id').lean();
+    const [holidaysOnTarget2, defaultHolidayPolicyId2] = await Promise.all([
+      Holiday.find({ ...companyFilter, holiday_date: { $gte: targetDateStart, $lte: targetDateEnd }, status: 'active' }).select('_id holidayPolicyId').lean(),
+      resolveDefaultPolicyId(companyFilter.companyId || req.tenant?.companyId),
+    ]);
 
     let presentCount = 0;
     let onLeaveCount = 0;
@@ -829,7 +838,8 @@ exports.getTrackingStats = async (req, res) => {
         const isWeekOff = (settings?.weeklyOffs || ['Sunday']).includes(dayName);
 
         let isNeutral = false;
-        if (isWeekOff || isHoliday) {
+        const isUserHoliday = holidaysOnTarget2.some((h) => matchesHolidayForUser(h, user.holidayPolicyId, defaultHolidayPolicyId2));
+        if (isWeekOff || isUserHoliday) {
           isNeutral = true;
         } else if (userCreated.getTime() === targetDate.getTime()) {
           isNeutral = true;
@@ -1269,10 +1279,17 @@ exports.getAttendanceDashboard = async (req, res) => {
     }
 
     const Holiday = require('../models/Holiday');
-    const holidays = await Holiday.find({ ...companyFilter, status: 'active' });
-    const holidayDatesSet = new Set(
-      holidays.map(h => new Date(h.holiday_date).toISOString().split('T')[0])
-    );
+    const { resolveDefaultPolicyId, matchesHolidayForUser } = require('../services/holidayPolicyService');
+    const [holidays, defaultHolidayPolicyId3] = await Promise.all([
+      Holiday.find({ ...companyFilter, status: 'active' }).select('holiday_date holidayPolicyId').lean(),
+      resolveDefaultPolicyId(companyFilter.companyId || req.tenant?.companyId),
+    ]);
+    const holidaysByDate = new Map();
+    for (const h of holidays) {
+      const ds = new Date(h.holiday_date).toISOString().split('T')[0];
+      if (!holidaysByDate.has(ds)) holidaysByDate.set(ds, []);
+      holidaysByDate.get(ds).push(h);
+    }
 
     const sDate = startDate ? parseUTCDate(startDate) : (date ? parseUTCDate(date) : todayUTC());
     const eDate = endDate ? parseUTCDate(endDate) : sDate;
@@ -1344,7 +1361,7 @@ exports.getAttendanceDashboard = async (req, res) => {
       const dateStr = tempDate.toISOString().split('T')[0];
       const dayName = tempDate.toLocaleDateString('en-US', { weekday: 'long', timeZone: 'UTC' });
       const isSunday = (settings?.weeklyOffs || ['Sunday']).includes(dayName);
-      const isHoliday = holidayDatesSet.has(dateStr);
+      const dayHolidaysList = holidaysByDate.get(dateStr) || [];
 
       const dayMidnight = new Date(tempDate);
       dayMidnight.setUTCHours(23, 59, 59, 999);
@@ -1410,7 +1427,8 @@ exports.getAttendanceDashboard = async (req, res) => {
           userCreated.setUTCHours(0, 0, 0, 0);
 
           let isUpcoming = false;
-          if (isSunday || isHoliday) {
+          const isUserHoliday = dayHolidaysList.some((h) => matchesHolidayForUser(h, user.holidayPolicyId, defaultHolidayPolicyId3));
+          if (isSunday || isUserHoliday) {
             isUpcoming = true;
           } else if (userCreated.getTime() === dayStart.getTime()) {
             isUpcoming = true;
@@ -1727,10 +1745,15 @@ exports.getEmployeePersonalDetails = async (req, res) => {
 
     const getApprovedLeaveOnDate = (dateStr) => {
       return leaves.find(l => {
+        if (Array.isArray(l.revertedDateKeys) && l.revertedDateKeys.includes(dateStr)) return false;
         const start = getISTDateString(l.startDate);
         const end = getISTDateString(l.endDate);
         return dateStr >= start && dateStr <= end;
       });
+    };
+
+    const getSandwichedLeaveOnDate = (dateStr) => {
+      return leaves.find(l => Array.isArray(l.sandwichedDates) && l.sandwichedDates.includes(dateStr));
     };
 
     const start = new Date(startDate);
@@ -1739,22 +1762,21 @@ exports.getEmployeePersonalDetails = async (req, res) => {
     const todayStr = getISTDateString(now);
 
     const Holiday = require('../models/Holiday');
-    const holidays = await Holiday.find({
-      companyId: req.tenant.companyId,
+    const { getHolidayQueryForUser } = require('../services/holidayPolicyService');
+    const empHolidayQuery = await getHolidayQueryForUser(req.tenant.companyId, user, {
       holiday_date: { $gte: start, $lte: end },
-      status: 'active'
-    }).lean();
+      status: 'active',
+    });
+    const holidays = await Holiday.find(empHolidayQuery).lean();
 
     const isHolidayOnDate = (dateStr) => {
       return holidays.some(h => getISTDateString(h.holiday_date) === dateStr);
     };
 
+    const weeklyOffList = settings?.weeklyOffs?.length ? settings.weeklyOffs : ['Sunday'];
+    const { getISTDateComponents } = require('../utils/timezone');
     const dateList = [];
     for (let d = new Date(start); d <= end; d.setDate(d.getDate() + 1)) {
-      const dateStr = getISTDateString(d);
-      const dayName = d.toLocaleDateString('en-US', { weekday: 'long' });
-      if ((settings?.weeklyOffs || ['Sunday']).includes(dayName)) continue;
-
       const userCreated = new Date(user.createdAt || user.joiningDate || Date.now());
       userCreated.setHours(0, 0, 0, 0);
       const checkD = new Date(d);
@@ -1766,26 +1788,53 @@ exports.getEmployeePersonalDetails = async (req, res) => {
 
     const attendanceDetails = dateList.map(d => {
       const dateStr = getISTDateString(d);
+      const dayName = getISTDateComponents(d).dayName;
+      const isWeekOff = weeklyOffList.includes(dayName);
+      const isSunday = dayName === 'Sunday';
       const record = recordsRaw.find(r => getISTDateString(r.date) === dateStr);
 
-      // An unpunched 'Absent' placeholder on a holiday is shown as Holiday, never Absent
-      if (record && (record.punchIn?.time || record.isManualOverride || record.status !== 'Absent' || !isHolidayOnDate(dateStr))) {
+      // An unpunched 'Absent' placeholder on a holiday or weekly off is shown as Holiday / Week Off, never Absent
+      const hasRealRecord = record && (
+        record.punchIn?.time ||
+        record.isManualOverride ||
+        (record.status !== 'Absent' && !isHolidayOnDate(dateStr) && !isWeekOff)
+      );
+
+      if (hasRealRecord) {
         const recordObj = record.toObject();
         const hrs = statsService.calculateWorkingHours(recordObj);
         const dist = parseFloat((recordObj.distance || recordObj.totalDistance || 0).toFixed(2));
         const breakMins = statsService.calculateBreakMinutes(recordObj);
 
-        let status = (recordObj.isManualOverride && recordObj.status)
-          ? recordObj.status
-          : statsService.resolveStatus(recordObj, user);
+        let status;
+        if (recordObj.isManualOverride && recordObj.status) {
+          status = recordObj.status;
+        } else if (isWeekOff && recordObj.punchIn?.time) {
+          // Sunday / Weekly Off working status: 8+ hrs = Present (Full Day), 5-8 hrs = Half Day, <5 hrs (punched out) = Week Off
+          if (hrs >= 8) {
+            status = 'Present';
+          } else if (hrs >= 5) {
+            status = 'Half Day';
+          } else if (!recordObj.punchOut?.time && dateStr === todayStr) {
+            status = 'Present';
+          } else {
+            status = 'Week Off';
+          }
+        } else {
+          status = statsService.resolveStatus(recordObj, user);
+        }
+
         const leaveObj = getApprovedLeaveOnDate(dateStr);
-        if (leaveObj) {
+        if (!isWeekOff && leaveObj && !recordObj.overrideLeave) {
           status = leaveObj.duration === 'Half Day' ? 'Leave(Half)' : 'Leave';
         }
 
         return {
           id: recordObj._id,
           date: recordObj.date,
+          dayName,
+          isSunday,
+          isWeekOff,
           status,
           isManualOverride: Boolean(recordObj.isManualOverride),
           punchIn: recordObj.punchIn,
@@ -1799,10 +1848,13 @@ exports.getEmployeePersonalDetails = async (req, res) => {
         };
       } else {
         const leaveObj = getApprovedLeaveOnDate(dateStr);
+        const sandwichedLeave = getSandwichedLeaveOnDate(dateStr);
         let status = 'Absent';
 
         if (isHolidayOnDate(dateStr)) {
           status = 'Holiday';
+        } else if (isWeekOff) {
+          status = sandwichedLeave ? 'Leave' : 'Week Off';
         } else if (leaveObj) {
           status = leaveObj.duration === 'Half Day' ? 'Leave(Half)' : 'Leave';
         } else {
@@ -1839,6 +1891,9 @@ exports.getEmployeePersonalDetails = async (req, res) => {
         return {
           id: `synthetic-${dateStr}`,
           date: new Date(d),
+          dayName,
+          isSunday,
+          isWeekOff,
           status,
           punchIn: null,
           punchOut: null,
@@ -2760,6 +2815,379 @@ exports.getTripDetails = async (req, res) => {
     });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+// ─────────────────────────────────────────────────────────────
+// Single-Day Daily Staff Attendance Summary (JSON + Excel)
+// GET /api/reports/daily-summary?date=YYYY-MM-DD
+// GET /api/reports/daily-summary/export?date=YYYY-MM-DD
+// ─────────────────────────────────────────────────────────────
+const formatISTDateKey = (dateObj) => {
+  const ist = getISTDateComponents(new Date(dateObj));
+  return `${ist.year}-${String(ist.month + 1).padStart(2, '0')}-${String(ist.date).padStart(2, '0')}`;
+};
+
+const formatDisplayReportDate = (utcDate) => {
+  const months = [
+    'January', 'February', 'March', 'April', 'May', 'June',
+    'July', 'August', 'September', 'October', 'November', 'December'
+  ];
+  const d = utcDate.getUTCDate();
+  const m = months[utcDate.getUTCMonth()];
+  const y = utcDate.getUTCFullYear();
+  return `${d} ${m} ${y}`;
+};
+
+const buildDailySummaryData = async (companyId, rawDateStr) => {
+  const Company = require('../models/Company');
+  const Holiday = require('../models/Holiday');
+  const LeaveType = require('../models/LeaveType');
+  const { resolveDefaultPolicyId, matchesHolidayForUser } = require('../services/holidayPolicyService');
+
+  const targetDate = rawDateStr ? (parseUTCDate(rawDateStr) || todayUTC()) : todayUTC();
+  const prevDate = new Date(targetDate.getTime() - 24 * 60 * 60 * 1000);
+
+  const y = targetDate.getUTCFullYear();
+  const m = targetDate.getUTCMonth();
+  const d = targetDate.getUTCDate();
+  const targetDateKey = `${y}-${String(m + 1).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+  const prevDateKey = `${prevDate.getUTCFullYear()}-${String(prevDate.getUTCMonth() + 1).padStart(2, '0')}-${String(prevDate.getUTCDate()).padStart(2, '0')}`;
+  const dayNames = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+  const targetDayName = dayNames[targetDate.getUTCDay()];
+
+  const targetDayStartIST = createDateFromIST(y, m, d, 0, 0, 0, 0);
+  const targetDayEndIST = createDateFromIST(y, m, d, 23, 59, 59, 999);
+
+  const companyFilter = companyId ? { companyId } : {};
+
+  const [
+    companyDoc,
+    companySetting,
+    allUsersRaw,
+    dayAttendances,
+    prevDayAttendances,
+    overlappingLeaves,
+    leaveTypes,
+    activeHolidays,
+    defaultHolidayPolicyId,
+  ] = await Promise.all([
+    companyId ? Company.findById(companyId).select('name companyName legalName').lean() : Promise.resolve(null),
+    CompanySetting.findOne(companyFilter).select('weeklyOffs').lean(),
+    User.find(companyFilter).populate('shift').lean(),
+    Attendance.find({ ...companyFilter, date: getSingleDateRangeQuery(targetDate) }).lean(),
+    Attendance.find({ ...companyFilter, date: getSingleDateRangeQuery(prevDate) }).lean(),
+    Leave.find({
+      ...companyFilter,
+      status: 'Approved',
+      startDate: { $lte: targetDayEndIST },
+      endDate: { $gte: targetDayStartIST },
+    }).lean(),
+    LeaveType.find(companyFilter).select('_id name code isPaid').lean(),
+    Holiday.find({
+      ...companyFilter,
+      status: 'active',
+      holiday_date: { $gte: targetDayStartIST, $lte: targetDayEndIST },
+    }).select('holiday_date holidayPolicyId').lean(),
+    companyId ? resolveDefaultPolicyId(companyId) : Promise.resolve(null),
+  ]);
+
+  const weeklyOffs = Array.isArray(companySetting?.weeklyOffs) && companySetting.weeklyOffs.length > 0
+    ? companySetting.weeklyOffs
+    : ['Sunday'];
+  const isWeeklyOff = weeklyOffs.includes(targetDayName);
+
+  const leaveTypeById = new Map();
+  const leaveTypeByName = new Map();
+  for (const lt of leaveTypes || []) {
+    if (lt._id) leaveTypeById.set(String(lt._id), lt);
+    if (lt.name) leaveTypeByName.set(String(lt.name).trim().toLowerCase(), lt);
+    if (lt.code) leaveTypeByName.set(String(lt.code).trim().toLowerCase(), lt);
+  }
+
+  // Active non-admin employees eligible for attendance
+  const employees = (allUsersRaw || [])
+    .filter((u) => u && !isCompanyAdminUser(u) && isUserActive(u) && !isUserAttendanceBlocked(u))
+    .sort((a, b) => String(a.name || '').localeCompare(String(b.name || '')));
+
+  const employeeById = new Map(employees.map((u) => [String(u._id), u]));
+
+  // Map today's attendance per user (strictly matching targetDateKey in IST; prefer record with punchIn.time)
+  const attByUser = new Map();
+  for (const att of dayAttendances || []) {
+    if (att.date && formatISTDateKey(att.date) !== targetDateKey) continue;
+    const uid = att.user ? String(att.user) : null;
+    if (!uid || !employeeById.has(uid)) continue;
+    const prev = attByUser.get(uid);
+    if (!prev || (!prev.punchIn?.time && att.punchIn?.time)) {
+      attByUser.set(uid, att);
+    }
+  }
+
+  // Map approved leaves covering targetDateKey per user (excluding reverted dates)
+  const leavesByUser = new Map();
+  for (const lv of overlappingLeaves || []) {
+    const uid = lv.user ? String(lv.user) : null;
+    if (!uid || !employeeById.has(uid)) continue;
+    if (Array.isArray(lv.revertedDateKeys) && lv.revertedDateKeys.includes(targetDateKey)) continue;
+    const startKey = formatISTDateKey(lv.startDate);
+    const endKey = formatISTDateKey(lv.endDate || lv.startDate);
+    if (targetDateKey < startKey || targetDateKey > endKey) continue;
+    if (!leavesByUser.has(uid)) leavesByUser.set(uid, []);
+    leavesByUser.get(uid).push(lv);
+  }
+
+  const isLeaveUnpaid = (lv) => {
+    if (lv.isPaid === false) return true;
+    if (lv.isPaid === true) return false;
+    const ltDoc = (lv.leaveTypeRef && leaveTypeById.get(String(lv.leaveTypeRef)))
+      || (lv.leaveType && leaveTypeByName.get(String(lv.leaveType).trim().toLowerCase()));
+    if (ltDoc && typeof ltDoc.isPaid === 'boolean') return !ltDoc.isPaid;
+    return /unpaid|lwp|loss\s*of\s*pay|without\s*pay/i.test(String(lv.leaveType || ''));
+  };
+
+  const buckets = {
+    casualLeaves: new Map(),
+    unpaidLeaves: new Map(),
+    leaveWithoutApproval: new Map(),
+    latemarks: new Map(),
+    outOfFencedArea: new Map(),
+    halfDayTaken: new Map(),
+    notLogoutPrevDay: new Map(),
+  };
+
+  const addToBucket = (bucket, user) => {
+    const uid = String(user._id);
+    if (!bucket.has(uid)) {
+      bucket.set(uid, String(user.name || user.fullName || 'Unknown').trim());
+    }
+  };
+
+  for (const emp of employees) {
+    const uid = String(emp._id);
+    const att = attByUser.get(uid) || null;
+    const empLeaves = leavesByUser.get(uid) || [];
+    const hasPunchedIn = Boolean(att?.punchIn?.time);
+
+    const hasHolidayForEmp = (activeHolidays || []).some((h) =>
+      matchesHolidayForUser(h, emp, defaultHolidayPolicyId)
+    );
+
+    const fullDayLeave = empLeaves.find((lv) => lv.duration !== 'Half Day') || null;
+    const halfDayLeave = empLeaves.find((lv) => lv.duration === 'Half Day') || null;
+
+    if (halfDayLeave) {
+      addToBucket(buckets.halfDayTaken, emp);
+    }
+
+    if (hasPunchedIn) {
+      const resolvedStatus = statsService.resolveStatus(att, emp);
+      if (resolvedStatus === 'Late' || att.isLate === true) {
+        addToBucket(buckets.latemarks, emp);
+      }
+      if (att.punchIn?.isOutside === true) {
+        addToBucket(buckets.outOfFencedArea, emp);
+      }
+      if (
+        resolvedStatus === 'Half Day' ||
+        resolvedStatus === 'Leave(Half)' ||
+        att.isHalfDay === true
+      ) {
+        addToBucket(buckets.halfDayTaken, emp);
+      }
+    } else if (fullDayLeave) {
+      if (isLeaveUnpaid(fullDayLeave)) {
+        addToBucket(buckets.unpaidLeaves, emp);
+      } else {
+        addToBucket(buckets.casualLeaves, emp);
+      }
+    } else if (!halfDayLeave && !isWeeklyOff && !hasHolidayForEmp) {
+      // No punch-in (status is Absent or Neutral) and no approved leave -> Leave without approval
+      const rawStatus = att?.status || 'Neutral';
+      if (rawStatus !== 'Holiday' && rawStatus !== 'Week Off') {
+        addToBucket(buckets.leaveWithoutApproval, emp);
+      }
+    }
+  }
+
+  // Previous day non-logged-out employees (strictly matching prevDateKey in IST)
+  for (const prevAtt of prevDayAttendances || []) {
+    if (prevAtt.date && formatISTDateKey(prevAtt.date) !== prevDateKey) continue;
+    const uid = prevAtt.user ? String(prevAtt.user) : null;
+    if (!uid || !employeeById.has(uid)) continue;
+    if (!prevAtt.punchIn?.time) continue;
+    const didNotLogout =
+      !prevAtt.punchOut?.time ||
+      prevAtt.isAutoPunchOut === true ||
+      prevAtt.punchOut?.isAutoPunchOut === true;
+    if (didNotLogout) {
+      addToBucket(buckets.notLogoutPrevDay, employeeById.get(uid));
+    }
+  }
+
+  const rawCompanyName = (companyDoc?.legalName || companyDoc?.companyName || companyDoc?.name || 'TRUCODE CODING SYSTEMS LIMITED').trim().toUpperCase();
+  const titleLine = rawCompanyName.endsWith(String(y)) ? rawCompanyName : `${rawCompanyName} ${y}`;
+
+  const toRow = (label, map) => {
+    const names = Array.from(map.values()).sort((a, b) => a.localeCompare(b));
+    return {
+      particulars: label,
+      count: names.length,
+      names,
+      details: names.join(', '),
+    };
+  };
+
+  const rows = [
+    toRow('Casual Leaves', buckets.casualLeaves),
+    toRow('Unpaid Leaves', buckets.unpaidLeaves),
+    toRow('Leave without approval', buckets.leaveWithoutApproval),
+    toRow('Latemarks', buckets.latemarks),
+    toRow('Out of Fenced Area', buckets.outOfFencedArea),
+    toRow('Half day taken', buckets.halfDayTaken),
+    toRow('Not Logout (Previous Day)', buckets.notLogoutPrevDay),
+  ];
+
+  return {
+    titleLine,
+    reportLabel: 'Daily Staff Attendance Report:',
+    dateKey: targetDateKey,
+    displayDate: formatDisplayReportDate(targetDate),
+    footerText: 'Regards - HR Department.',
+    rows,
+  };
+};
+
+exports.getDailySummaryReport = async (req, res) => {
+  try {
+    const companyId = req.tenant?.companyId || req.user?.companyId || req.user?.company || null;
+    const summary = await buildDailySummaryData(companyId, req.query.date);
+    res.status(200).json({ success: true, data: summary });
+  } catch (err) {
+    console.error('[Reports] getDailySummaryReport error:', err.message);
+    res.status(500).json({ success: false, message: err.message || 'Failed to generate daily summary report' });
+  }
+};
+
+exports.exportDailySummaryExcel = async (req, res) => {
+  try {
+    const ExcelJS = require('exceljs');
+    const companyId = req.tenant?.companyId || req.user?.companyId || req.user?.company || null;
+    const summary = await buildDailySummaryData(companyId, req.query.date);
+
+    const workbook = new ExcelJS.Workbook();
+    workbook.creator = 'HR Department';
+    workbook.created = new Date();
+
+    const sheet = workbook.addWorksheet('Daily Attendance Report', {
+      views: [{ showGridLines: true }],
+    });
+
+    sheet.columns = [
+      { key: 'particulars', width: 32 },
+      { key: 'count', width: 13 },
+      { key: 'details', width: 58 },
+    ];
+
+    const thinBorder = {
+      top: { style: 'thin', color: { argb: 'FF000000' } },
+      left: { style: 'thin', color: { argb: 'FF000000' } },
+      bottom: { style: 'thin', color: { argb: 'FF000000' } },
+      right: { style: 'thin', color: { argb: 'FF000000' } },
+    };
+
+    // Row 1: Company Title Banner (Light Sky Blue #BDD7EE, merged A1:C1)
+    sheet.mergeCells('A1:C1');
+    const r1 = sheet.getRow(1);
+    r1.height = 26;
+    const c1 = sheet.getCell('A1');
+    c1.value = summary.titleLine;
+    c1.font = { name: 'Calibri', size: 12, bold: true, color: { argb: 'FF000000' } };
+    c1.alignment = { vertical: 'middle', horizontal: 'left' };
+    ['A1', 'B1', 'C1'].forEach((addr) => {
+      const cell = sheet.getCell(addr);
+      cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFBDD7EE' } };
+      cell.border = thinBorder;
+    });
+
+    // Row 2: Daily Staff Attendance Report: | Date (Royal Blue #0070C0)
+    sheet.mergeCells('A2:B2');
+    const r2 = sheet.getRow(2);
+    r2.height = 24;
+    sheet.getCell('A2').value = summary.reportLabel;
+    sheet.getCell('C2').value = summary.displayDate;
+    ['A2', 'B2', 'C2'].forEach((addr) => {
+      const cell = sheet.getCell(addr);
+      cell.font = { name: 'Calibri', size: 11, bold: true, color: { argb: 'FF000000' } };
+      cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF0070C0' } };
+      cell.alignment = { vertical: 'middle', horizontal: 'left' };
+      cell.border = thinBorder;
+    });
+
+    // Row 3: Table Headers (Particulars | Count | Details)
+    const r3 = sheet.getRow(3);
+    r3.height = 22;
+    sheet.getCell('A3').value = 'Particulars';
+    sheet.getCell('B3').value = 'Count';
+    sheet.getCell('C3').value = 'Details';
+    ['A3', 'B3', 'C3'].forEach((addr) => {
+      const cell = sheet.getCell(addr);
+      cell.font = { name: 'Calibri', size: 11, bold: true, color: { argb: 'FF000000' } };
+      cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFFFFFF' } };
+      cell.alignment = { vertical: 'middle', horizontal: addr === 'B3' ? 'center' : 'left' };
+      cell.border = thinBorder;
+    });
+
+    // Data Rows (exact 7 rows; excludes Without Dresscode & Present But Not Marked Attendance)
+    summary.rows.forEach((item, idx) => {
+      const rowNum = 4 + idx;
+      const row = sheet.getRow(rowNum);
+      const cellA = sheet.getCell(`A${rowNum}`);
+      const cellB = sheet.getCell(`B${rowNum}`);
+      const cellC = sheet.getCell(`C${rowNum}`);
+
+      cellA.value = item.particulars;
+      cellB.value = item.count > 0 ? item.count : '';
+      cellC.value = item.details || '';
+
+      cellA.font = { name: 'Calibri', size: 11, color: { argb: 'FF000000' } };
+      cellB.font = { name: 'Calibri', size: 11, color: { argb: 'FF000000' } };
+      cellC.font = { name: 'Calibri', size: 11, color: { argb: 'FF000000' } };
+
+      cellA.alignment = { vertical: 'middle', horizontal: 'left', wrapText: true };
+      cellB.alignment = { vertical: 'middle', horizontal: 'center' };
+      cellC.alignment = { vertical: 'middle', horizontal: 'left', wrapText: true };
+
+      [cellA, cellB, cellC].forEach((cell) => {
+        cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFFFFFF' } };
+        cell.border = thinBorder;
+      });
+
+      const estimatedLines = item.details ? Math.ceil(item.details.length / 48) : 1;
+      row.height = Math.max(42, estimatedLines * 18 + 14);
+    });
+
+    // Footer Row (Light Sky Blue #BDD7EE, merged A..C)
+    const footerRowNum = 4 + summary.rows.length;
+    sheet.mergeCells(`A${footerRowNum}:C${footerRowNum}`);
+    const rFooter = sheet.getRow(footerRowNum);
+    rFooter.height = 24;
+    sheet.getCell(`A${footerRowNum}`).value = summary.footerText;
+    [`A${footerRowNum}`, `B${footerRowNum}`, `C${footerRowNum}`].forEach((addr) => {
+      const cell = sheet.getCell(addr);
+      cell.font = { name: 'Calibri', size: 11, color: { argb: 'FF000000' } };
+      cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFBDD7EE' } };
+      cell.alignment = { vertical: 'middle', horizontal: 'left' };
+      cell.border = thinBorder;
+    });
+
+    const buffer = await workbook.xlsx.writeBuffer();
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', `attachment; filename="Daily_Staff_Attendance_Report_${summary.dateKey}.xlsx"`);
+    res.send(Buffer.from(buffer));
+  } catch (err) {
+    console.error('[Reports] exportDailySummaryExcel error:', err.message);
+    res.status(500).json({ success: false, message: err.message || 'Failed to export daily summary Excel' });
   }
 };
 

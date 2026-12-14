@@ -54,9 +54,16 @@ router.put('/claim-control', master.updateClaimControl);
 // Travel modes + subtypes with the employee's Level Entitlement for each (all modes visible to all)
 router.get('/travel-config', claim.getTravelConfig);
 
-// Proof document uploads
+// Proof document uploads, metadata, signed preview URLs, download & deletion
 router.post('/uploads', upload.uploadMiddleware, upload.uploadProofFile);
 router.post('/uploads/base64', upload.uploadProofBase64);
+router.get('/uploads/view', upload.viewProofDocument);
+router.get('/uploads/documents/:id', upload.getDocument);
+router.get('/uploads/documents/:id/preview-url', upload.generatePreviewUrl);
+router.post('/uploads/documents/:id/preview-url', upload.generatePreviewUrl);
+router.get('/uploads/documents/:id/stream', upload.streamSignedDocument);
+router.get('/uploads/documents/:id/download', upload.downloadDocument);
+router.delete('/uploads/documents/:id', upload.deleteDocument);
 
 // Claims
 router.get('/claims', claim.listClaims);
@@ -86,6 +93,9 @@ router.put('/finance-head', financeHead.setFinanceHead);
 
 // Decisions: an approved / Pending claim is marked Paid or Rejected by Accounts
 router.get('/accounts/pending', workflow.pendingQueue);
+router.post('/claims/accounts-confirm-bulk', workflow.bulkConfirmClaims);
+router.post('/claims/:id/accounts-confirm', workflow.confirmClaim);
+router.post('/claims/:id/accounts-unconfirm', workflow.unconfirmClaim);
 router.post('/claims/:id/accounts-approve', workflow.accountsApproveClaim);
 router.post('/claims/:id/payment', workflow.markPaid);
 router.post('/claims/:id/reject', workflow.rejectClaim);
@@ -96,6 +106,7 @@ router.get('/reports', workflow.getExpenseReports);
 router.get('/reports/summary', workflow.getExpenseReportsSummary);
 router.get('/reports/filter-options', workflow.getReportFilterOptions);
 router.get('/reports/export', workflow.exportExpenseReportsCSV);
+router.get('/reports/export-excel', workflow.exportExpenseReportsExcel);
 router.get('/audit', workflow.auditLogs);
 router.get('/dashboard-analytics', workflow.getExpenseDashboardAnalytics);
 
@@ -105,9 +116,13 @@ router.get('/petty-cash/transactions', petty.myTransactions);
 router.get('/petty-cash/advance-providers', petty.advanceProviders);
 router.get('/petty-cash/requests', petty.myRequests);
 router.post('/petty-cash/requests', petty.createRequest);
+router.put('/petty-cash/requests/:id', petty.updateRequest);
+router.delete('/petty-cash/requests/:id', petty.deleteRequest);
 router.post('/petty-cash/requests/:id/accept', petty.acceptRequest);
 router.get('/petty-cash/return-requests', petty.myReturnRequests);
 router.post('/petty-cash/return-requests', petty.createReturnRequest);
+router.put('/petty-cash/return-requests/:id', petty.updateReturnRequest);
+router.delete('/petty-cash/return-requests/:id', petty.deleteReturnRequest);
 
 // Petty cash wallet: Team Lead advance & return approvals (mobile Other Approvals)
 router.get('/petty-cash/team-lead/requests', petty.teamLeadRequests);
@@ -117,9 +132,13 @@ router.get('/petty-cash/team-lead/return-requests', petty.teamLeadReturnRequests
 router.post('/petty-cash/team-lead/return-requests/:id/approve', petty.approveTeamLeadReturnRequest);
 router.post('/petty-cash/team-lead/return-requests/:id/reject', petty.rejectTeamLeadReturnRequest);
 
-// Petty cash wallet: Accounts Admin (role checked in every handler)
+// Petty cash wallet: Accounts Admin (role checked in every handler; HR Admin read-only on GET/export)
 router.get('/petty-cash/admin/summary', petty.adminSummary);
+router.get('/petty-cash/admin/settings', petty.getPettyCashSettings);
+router.put('/petty-cash/admin/settings', petty.updatePettyCashSettings);
 router.get('/petty-cash/admin/wallets', petty.adminWallets);
+router.get('/petty-cash/admin/wallets/export-excel', petty.exportDashboardExcel);
+router.get('/petty-cash/admin/ledgers/export-excel', petty.exportEmployeeLedgersExcel);
 router.get('/petty-cash/admin/wallets/:employeeId', petty.adminWalletDetail);
 router.post('/petty-cash/admin/wallets/:employeeId/enable', petty.setEnabled);
 router.post('/petty-cash/admin/wallets/:employeeId/advance-provider', petty.setAdvanceProvider);
@@ -138,5 +157,20 @@ router.post('/petty-cash/admin/return-requests/:id/approve', petty.approveReturn
 router.post('/petty-cash/admin/return-requests/:id/reject', petty.rejectReturnRequest);
 router.get('/petty-cash/admin/reports', petty.reports);
 router.get('/petty-cash/admin/reports/export', petty.exportReport);
+
+// Enhanced Petty Cash Return, Defer Approvals & Daily Penalty
+router.get('/petty-cash/enhanced', petty.myEnhancedSummary);
+router.get('/petty-cash/defer-requests/approvals', petty.reportingManagerDeferRequests);
+router.post('/petty-cash/defer-requests/:id/approve', petty.approveDeferRequest);
+router.post('/petty-cash/defer-requests/:id/reject', petty.rejectDeferRequest);
+router.get('/petty-cash/admin/enhanced', petty.adminEnhancedOverview);
+router.get('/petty-cash/admin/enhanced/:employeeId/history', petty.adminEmployeeEnhancedHistory);
+router.post('/petty-cash/admin/enhanced/:creditId/confirm-return', petty.adminConfirmEnhancedReturn);
+router.post('/petty-cash/admin/enhanced/run-penalties', petty.adminRunPenalties);
+
+// Company Enhancement Request 2-level approvals (1. Reporting Manager -> 2. Departmental VP -> Accounts Admin)
+router.get('/petty-cash/enhancement-approvals', petty.enhancementApprovals);
+router.post('/petty-cash/enhancement-approvals/:id/approve', petty.approveEnhancementStep);
+router.post('/petty-cash/enhancement-approvals/:id/reject', petty.rejectEnhancementStep);
 
 module.exports = router;

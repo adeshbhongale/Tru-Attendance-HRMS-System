@@ -75,6 +75,31 @@ const resolveStatus = (attendance, user) => {
     return attendance.status;
   }
 
+  // If total break time in a single day exceeds 60 minutes (1 hour) — including an unstopped
+  // break whose timer started at request time regardless of approval — status is Half Day.
+  if (Array.isArray(attendance.breaks) && attendance.breaks.length > 0) {
+    const refEndMs = attendance.punchOut?.time
+      ? new Date(attendance.punchOut.time).getTime()
+      : Date.now();
+    const totalBreakMins = attendance.breaks.reduce((acc, b) => {
+      if (!b || b.status === 'REJECTED') return acc;
+      if (b.endTime) {
+        return acc + (Number(b.duration) || 0);
+      }
+      const startRef = b.startTime || b.requestedAt;
+      if (startRef) {
+        const sMs = new Date(startRef).getTime();
+        if (!isNaN(sMs) && refEndMs > sMs) {
+          return acc + Math.max(0, (refEndMs - sMs) / 60000);
+        }
+      }
+      return acc;
+    }, 0);
+    if (totalBreakMins > 60) {
+      return 'Half Day';
+    }
+  }
+
   // Early punch-out manager decision overrides automatic early-exit half-day status
   const epoStatus = attendance.earlyPunchOutRequest?.status;
   if (epoStatus === 'APPROVED') {
@@ -498,11 +523,21 @@ const getAggregatedStats = (records, user, approvedLeaves = [], customStart = nu
   let absentDays = 0;
   let curr = new Date(actualStart);
 
+  const overriddenNonLeaveDates = new Set(
+    filteredRecords
+      .filter((r) => r.overrideLeave && r.status && r.status !== 'Leave' && r.status !== 'Leave(Half)')
+      .map((r) => {
+        const dIST = getISTDateComponents(new Date(r.date));
+        return `${dIST.year}-${String(dIST.month + 1).padStart(2, '0')}-${String(dIST.date).padStart(2, '0')}`;
+      })
+  );
+
   // Separate loop for Leave days - count only Full Day leave days in the provided range
   let leaveCheck = new Date(actualStart);
   while (leaveCheck <= rangeEnd) {
     const checkIST = getISTDateComponents(leaveCheck);
-    if (!weeklyOffs.includes(checkIST.dayName) && isFullLeave(leaveCheck)) {
+    const checkDateStr = `${checkIST.year}-${String(checkIST.month + 1).padStart(2, '0')}-${String(checkIST.date).padStart(2, '0')}`;
+    if (!weeklyOffs.includes(checkIST.dayName) && isFullLeave(leaveCheck) && !overriddenNonLeaveDates.has(checkDateStr)) {
       leaveDaysCount++;
     }
     leaveCheck.setTime(leaveCheck.getTime() + 24 * 60 * 60 * 1000);

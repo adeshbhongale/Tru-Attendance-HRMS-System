@@ -1,6 +1,7 @@
 const mongoose = require('mongoose');
 const Department = require('../models/Department');
 const User = require('../models/User');
+const { syncDepartmentUpdate } = require('../services/officeSetupSyncService');
 
 // @desc    Get all departments
 // @route   GET /api/departments
@@ -79,11 +80,25 @@ exports.createDepartment = async (req, res, next) => {
 // @access  Private/Admin
 exports.updateDepartment = async (req, res, next) => {
   try {
-    const department = await Department.findOneAndUpdate({ _id: req.params.id, companyId: req.tenant.companyId }, req.body, {
+    const companyId = req.tenant.companyId;
+    const existing = await Department.findOne({ _id: req.params.id, companyId }).lean();
+    if (!existing) return res.status(404).json({ success: false, message: 'Department not found' });
+
+    const department = await Department.findOneAndUpdate({ _id: req.params.id, companyId }, req.body, {
       new: true,
       runValidators: true,
     });
     if (!department) return res.status(404).json({ success: false, message: 'Department not found' });
+
+    await syncDepartmentUpdate({
+      companyId,
+      departmentId: department._id,
+      oldName: existing.name,
+      newName: department.name,
+      oldPrefix: existing.prefix,
+      newPrefix: department.prefix,
+    });
+
     res.status(200).json({ success: true, data: department });
   } catch (err) {
     res.status(400).json({ success: false, message: err.message });

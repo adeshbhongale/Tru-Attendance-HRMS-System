@@ -1,5 +1,6 @@
 const mongoose = require('mongoose');
 const User = require('../../../../models/User');
+const leadershipService = require('../../../../services/companyLeadershipService');
 const { ACTIVE_USER_EXCLUDED } = require('./claimRules');
 
 /**
@@ -375,11 +376,19 @@ async function listApprovers({ companyId, kind, excludeIds = [], search = '' }) 
   const cond = await kindCondition(companyId, kind);
   if (!cond) return [];
   const cCond = companyCond(companyId);
-  const and = [cond, { status: { $nin: ACTIVE_USER_EXCLUDED } }];
+  const exclude = excludeIds.filter((id) => mongoose.Types.ObjectId.isValid(String(id)));
+  const excludeSet = new Set(exclude.map(String));
+  const leadershipIds = await leadershipService.getAllLeadershipUserIds(companyId).catch(() => []);
+  const leadershipOids = leadershipIds
+    .filter((id) => !excludeSet.has(id) && mongoose.Types.ObjectId.isValid(id))
+    .map((id) => new mongoose.Types.ObjectId(id));
+  const leadershipIdSet = new Set(leadershipIds);
+
+  const matchCond = leadershipOids.length ? { $or: [cond, { _id: { $in: leadershipOids } }] } : cond;
+  const and = [matchCond, { status: { $nin: ACTIVE_USER_EXCLUDED } }];
   if (Object.keys(cCond).length > 0) {
     and.push(cCond);
   }
-  const exclude = excludeIds.filter((id) => mongoose.Types.ObjectId.isValid(String(id)));
   if (exclude.length) and.push({ _id: { $nin: exclude } });
   if (search) {
     const rx = new RegExp(String(search).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
@@ -395,9 +404,9 @@ async function listApprovers({ companyId, kind, excludeIds = [], search = '' }) 
 
   let filtered = [];
   if (kind === 'FULL_PAYMENT') {
-    filtered = users.filter((u) => isManagementUser(u));
+    filtered = users.filter((u) => leadershipIdSet.has(String(u._id)) || isManagementUser(u));
   } else if (kind === 'OTHER_EXPENSE') {
-    filtered = users.filter((u) => isReportingManagerUser(u, mgrIds));
+    filtered = users.filter((u) => leadershipIdSet.has(String(u._id)) || isReportingManagerUser(u, mgrIds));
   }
 
   // Safe fallback if company has no specialized management users returned:
@@ -432,11 +441,24 @@ async function listApprovers({ companyId, kind, excludeIds = [], search = '' }) 
 /** The approver if eligible for this kind, otherwise null. */
 async function findEligibleApprover({ companyId, kind, approverId }) {
   if (!mongoose.Types.ObjectId.isValid(String(approverId || ''))) return null;
-  // Both FULL_PAYMENT and OTHER_EXPENSE route to the employee's Reporting Manager (or higher hierarchy manager)
+  const cCond = companyCond(companyId);
+
+  // Any active same-company user configured as CEO, CFO, Default VP, or Departmental VP
+  // in Office Setup is always an eligible approver.
+  const leadershipIds = await leadershipService.getAllLeadershipUserIds(companyId).catch(() => []);
+  if (leadershipIds.includes(String(approverId))) {
+    const leaderUser = await User.findOne({
+      _id: approverId,
+      ...cCond,
+      status: { $nin: ACTIVE_USER_EXCLUDED },
+    }).select(SELECT).populate('levelRef', 'name code category levelNumber canManageTeam canApprove').lean();
+    if (leaderUser) return leaderUser;
+  }
+
+  // Both FULL_PAYMENT and OTHER_EXPENSE route to the employee's Departmental VP / CEO or Reporting Manager
   const effectiveKind = (kind === 'FULL_PAYMENT' || kind === 'OTHER_EXPENSE') ? 'OTHER_EXPENSE' : kind;
   const cond = await kindCondition(companyId, effectiveKind);
   if (!cond) return null;
-  const cCond = companyCond(companyId);
   const and = [{ _id: approverId }, cond, { status: { $nin: ACTIVE_USER_EXCLUDED } }];
   if (Object.keys(cCond).length > 0) {
     and.push(cCond);
@@ -470,6 +492,8 @@ async function findEligibleApprover({ companyId, kind, approverId }) {
 /** Can this user ever be an approver? (drives the mobile "Other Approvals" tile) */
 async function isPotentialApprover(user, companyId) {
   if (!user) return false;
+  const leadershipIds = await leadershipService.getAllLeadershipUserIds(companyId).catch(() => []);
+  if (leadershipIds.includes(String(user._id))) return true;
   if (isCeoUser(user)) return true;
   if (isManagementUser(user)) return true;
   const mgrIds = await reportingManagerIds(companyId);
@@ -903,12 +927,234 @@ async function resolveEmployeeReportingManager(userOrId, companyId, excludeIds =
   return res.approver || null;
 }
 
+/**
+ * Resolve 1st approver when the approving authority is Departmental VP
+ * (Accommodation/Lodging Full Payment, Food/Travel/Local Conveyance Full Payment,
+ * Combined Full Payment, and Stock Item Purchase):
+ * 1. Employee's Departmental VP (from Office Setup -> VP / CFO / CEO)
+ *    - If that Departmental VP is the submitter or tagged on the claim -> escalate to CEO.
+ * 2. If no Departmental VP is configured for the employee's department -> Default VP
+ *    - If Default VP is the submitter or tagged on the claim -> escalate to CEO.
+ * 3. If neither Departmental VP nor Default VP is configured -> CEO.
+ * 4. If no VP or CEO is configured in Office Setup at all -> graceful fallback to Reporting Manager.
+ */
+/**
+ * Return a VP/CEO user's configured Cross-VP approvers (excluding self and any excluded IDs).
+ * Returns null if no Cross-VP approvers are configured for this user.
+ */
+async function resolveSelfCrossVpApprovers(userOrId, companyId, excludeIds = []) {
+  try {
+    const uid = userOrId && typeof userOrId === 'object' ? (userOrId._id || userOrId.id) : userOrId;
+    if (!uid || !companyId) return null;
+    const excludeSet = new Set([
+      String(uid),
+      ...(excludeIds || []).map((x) => (x && typeof x === 'object' ? String(x._id || x.id || '') : String(x || ''))).filter(Boolean),
+    ]);
+    const leadership = await leadershipService.getCompanyLeadership(companyId).catch(() => null);
+    if (!leadership || !leadershipService.getCrossApproversForVp) return null;
+    const list = leadershipService
+      .getCrossApproversForVp(leadership, uid)
+      .filter((u) => u?._id && !excludeSet.has(String(u._id)));
+    if (!list.length) return null;
+    return {
+      approver: list[0],
+      approvers: list,
+      approverRole: 'DEPARTMENTAL_VP',
+      source: 'CROSS_VP_SELF_CLAIM',
+      escalatedToCeo: false,
+    };
+  } catch (_) {
+    return null;
+  }
+}
+
+/**
+ * Resolve the Departmental VP approver for an employee based on Admin Console -> VP / CFO / CEO.
+ * - If the submitter itself has Cross-VP approvers configured, routes ONLY to those other VPs (never self).
+ * - For a regular employee: routes to their single Departmental VP (or Default VP).
+ * - If that Departmental VP is excluded (e.g. tagged on a group claim), falls back to their Cross-VP approvers, else CEO.
+ */
+async function resolveDepartmentalVpApprover(userOrId, companyId, excludeIds = [], options = {}) {
+  try {
+    const uid = userOrId && typeof userOrId === 'object' ? (userOrId._id || userOrId.id) : userOrId;
+    const excludeSet = new Set([
+      ...(uid ? [String(uid)] : []),
+      ...(excludeIds || []).map((x) => (x && typeof x === 'object' ? String(x._id || x.id || '') : String(x || ''))).filter(Boolean),
+    ]);
+
+    let emp = userOrId && typeof userOrId === 'object' && userOrId.department !== undefined ? userOrId : null;
+    if (!emp && uid && mongoose.Types.ObjectId.isValid(String(uid))) {
+      emp = await User.findById(uid).select('name department departmentId designation role roleCode').lean();
+    }
+
+    const leadership = await leadershipService.getCompanyLeadership(companyId).catch(() => null);
+    const ceo = leadership?.ceo || null;
+    const ceoEligible = ceo && !excludeSet.has(String(ceo._id)) ? ceo : null;
+
+    const resolveVpOrCrossFallback = (primaryVp) => {
+      if (!primaryVp?._id) return [];
+      const primaryIdStr = String(primaryVp._id);
+      // Normal employee claim: primary Departmental VP is eligible -> ONLY that VP approves (not other depts' VPs)
+      if (!excludeSet.has(primaryIdStr)) {
+        return [primaryVp];
+      }
+      // Primary VP is on the claim (self-claim or tagged on a group claim) -> route to their configured Cross-VPs (never self)
+      const crossList = leadershipService.getCrossApproversForVp
+        ? leadershipService.getCrossApproversForVp(leadership, primaryVp._id)
+        : [];
+      const seen = new Set();
+      return crossList.filter((u) => {
+        if (!u?._id) return false;
+        const idStr = String(u._id);
+        if (seen.has(idStr) || excludeSet.has(idStr)) return false;
+        seen.add(idStr);
+        return true;
+      });
+    };
+
+    if (leadership) {
+      // If the submitter has Cross-VP approvers configured, route directly to those other VPs (never self!)
+      const selfCrossList = uid && leadershipService.getCrossApproversForVp
+        ? leadershipService.getCrossApproversForVp(leadership, uid).filter((u) => u?._id && !excludeSet.has(String(u._id)))
+        : [];
+      if (selfCrossList.length > 0) {
+        return {
+          approver: selfCrossList[0],
+          approvers: selfCrossList,
+          approverRole: 'DEPARTMENTAL_VP',
+          source: 'CROSS_VP_SELF_CLAIM',
+          escalatedToCeo: false,
+        };
+      }
+
+      const deptKey = String(emp?.department || '').trim().toLowerCase();
+      const deptIdStr = emp?.departmentId ? String(emp.departmentId?._id || emp.departmentId) : '';
+      let matchedDeptVp = null;
+      if ((deptKey || deptIdStr) && Array.isArray(leadership.departmentalVps) && leadership.departmentalVps.length > 0) {
+        const entry = leadership.departmentalVps.find(
+          (d) => (deptIdStr && d.departmentId && String(d.departmentId) === deptIdStr)
+            || (deptKey && String(d.departmentName || '').trim().toLowerCase() === deptKey)
+        );
+        if (entry?.vp) matchedDeptVp = entry.vp;
+      }
+
+      if (matchedDeptVp) {
+        const vpList = resolveVpOrCrossFallback(matchedDeptVp);
+        if (vpList.length > 0) {
+          return {
+            approver: vpList[0],
+            approvers: vpList,
+            approverRole: 'DEPARTMENTAL_VP',
+            source: 'DEPARTMENTAL_VP',
+            escalatedToCeo: false,
+          };
+        }
+        // Departmental VP (and any cross VPs) are on the claim -> escalate to CEO
+        if (ceoEligible) {
+          return {
+            approver: ceoEligible,
+            approvers: [ceoEligible],
+            approverRole: 'CEO',
+            source: 'CEO_ESCALATED',
+            escalatedToCeo: true,
+          };
+        }
+      } else if (leadership.defaultVp) {
+        const vpList = resolveVpOrCrossFallback(leadership.defaultVp);
+        if (vpList.length > 0) {
+          return {
+            approver: vpList[0],
+            approvers: vpList,
+            approverRole: 'DEPARTMENTAL_VP',
+            source: 'DEFAULT_VP',
+            escalatedToCeo: false,
+          };
+        }
+        // Default VP (and any cross VPs) are on the claim -> escalate to CEO
+        if (ceoEligible) {
+          return {
+            approver: ceoEligible,
+            approvers: [ceoEligible],
+            approverRole: 'CEO',
+            source: 'CEO_ESCALATED',
+            escalatedToCeo: true,
+          };
+        }
+      } else if (ceoEligible) {
+        // Neither Departmental VP nor Default VP configured -> fallback to CEO
+        return {
+          approver: ceoEligible,
+          approvers: [ceoEligible],
+          approverRole: 'CEO',
+          source: 'CEO_FALLBACK',
+          escalatedToCeo: false,
+        };
+      }
+    }
+
+    // Graceful fallback only when no VP / CEO is configured in Office Setup yet
+    const rmRes = await resolveEmployeeReportingManagerWithMeta(userOrId, companyId, excludeIds, options);
+    return {
+      approver: rmRes.approver || null,
+      approvers: rmRes.approver ? [rmRes.approver] : [],
+      approverRole: rmRes.approver ? 'REPORTING_MANAGER' : '',
+      source: 'REPORTING_MANAGER_FALLBACK',
+      escalatedToCeo: false,
+    };
+  } catch (_) {
+    return { approver: null, approverRole: '', source: 'ERROR', escalatedToCeo: false };
+  }
+}
+
+/**
+ * Determine whether a submitter should bypass pre-Accounts approvals.
+ * STRICT RULE: ONLY CEO and Departmental VP (configured in Office Setup or explicit CEO / VP role,
+ * strictly NEVER AVP / Assistant VP or any other role) can bypass approvals.
+ */
+async function shouldBypassApprovalForUser(user, companyId) {
+  if (!user) return false;
+
+  const uid = String(user._id || user.id || '');
+  if (uid && companyId) {
+    const leadership = await leadershipService.getCompanyLeadership(companyId).catch(() => null);
+    if (leadership) {
+      // If Cross-VP approvers are explicitly configured for this user (VP or CEO),
+      // they MUST NOT bypass approval on their own claims!
+      const crossVps = leadershipService.getCrossApproversForVp
+        ? leadershipService.getCrossApproversForVp(leadership, uid).filter((u) => u?._id && String(u._id) !== uid)
+        : [];
+      if (crossVps.length > 0) return false;
+      if (leadership.ceo && String(leadership.ceo._id) === uid) return true;
+      if (leadership.defaultVp && String(leadership.defaultVp._id) === uid) return true;
+      if ((leadership.departmentalVps || []).some((d) => d.vp && String(d.vp._id) === uid)) return true;
+    }
+  }
+
+  if (isCeoUser(user)) return true;
+  const access = require('./expenseAccess');
+  return access.isManagementUser(user);
+}
+
+function getApproverRoleLabel(approverRole) {
+  switch (String(approverRole || '').toUpperCase()) {
+    case 'DEPARTMENTAL_VP': return 'Departmental VP';
+    case 'CEO': return 'CEO';
+    case 'MANAGEMENT': return 'Management';
+    case 'REPORTING_MANAGER': return 'Reporting Manager';
+    default: return 'Reporting Manager';
+  }
+}
+
 module.exports = {
   listApprovers,
   findEligibleApprover,
   isPotentialApprover,
   resolveEmployeeReportingManager,
   resolveEmployeeReportingManagerWithMeta,
+  resolveDepartmentalVpApprover,
+  resolveSelfCrossVpApprovers,
+  shouldBypassApprovalForUser,
+  getApproverRoleLabel,
   resolveDirectAccountLimit,
   doesUserMatchRuleRole,
   getUserEffectiveLevel,
@@ -919,5 +1165,9 @@ module.exports = {
   isExcludedAdmin,
   isCeoUser,
   isDirectorRoleUser,
+  getCompanyLeadership: leadershipService.getCompanyLeadership,
+  getCompanyCeo: leadershipService.getCompanyCeo,
+  getCompanyCfo: leadershipService.getCompanyCfo,
+  getDepartmentalVp: leadershipService.getDepartmentalVp,
 };
 

@@ -1,4 +1,4 @@
-import { AlertCircle, Info, Loader2, RotateCcw } from 'lucide-react';
+import { AlertCircle, Info, Loader2, Lock, RotateCcw, Unlock } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import {
   PAYROLL_COLUMNS,
@@ -15,7 +15,7 @@ const DEBOUNCE_MS = 500;
  * Editable UAN input cell (strictly 12 numeric digits; Permanent employees only).
  * Training / Probation employees display '-' and cannot enter UAN until Permanent.
  */
-const UanCell = ({ row, savedUan, disabled = false, disabledTitle = '', onPreview, onCommit }) => {
+const UanCell = ({ row, savedUan, disabled = false, disabledTitle = '', locked = false, onLockedClick, onPreview, onCommit }) => {
   const [focused, setFocused] = useState(false);
   const [draft, setDraft] = useState(row.uan || '');
   const [errorMsg, setErrorMsg] = useState('');
@@ -35,6 +35,26 @@ const UanCell = ({ row, savedUan, disabled = false, disabledTitle = '', onPrevie
         className="w-full px-2 py-1.5 text-xs font-semibold text-center text-slate-400 bg-slate-100/80 border border-slate-200/70 rounded-lg select-none cursor-not-allowed"
       >
         -
+      </div>
+    );
+  }
+
+  if (locked) {
+    return (
+      <div
+        role="button"
+        tabIndex={0}
+        onClick={() => onLockedClick?.()}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            onLockedClick?.();
+          }
+        }}
+        title="Verified & locked for previous month — click to confirm edit"
+        className="w-full px-2 py-1.5 text-xs font-semibold text-slate-700 bg-emerald-50/60 hover:bg-amber-50 border border-emerald-300/70 hover:border-amber-400 rounded-lg tabular-nums cursor-pointer select-none truncate"
+      >
+        {row.uan || '-'}
       </div>
     );
   }
@@ -99,11 +119,10 @@ const UanCell = ({ row, savedUan, disabled = false, disabledTitle = '', onPrevie
         }}
         onChange={handleChange}
         onKeyDown={handleKeyDown}
-        className={`w-full px-2 py-1.5 text-xs font-semibold placeholder:text-slate-400 rounded-lg outline-none transition-all tabular-nums border ${
-          isInvalid
+        className={`w-full px-2 py-1.5 text-xs font-semibold placeholder:text-slate-400 rounded-lg outline-none transition-all tabular-nums border ${isInvalid
             ? 'text-rose-700 bg-rose-50/60 border-rose-400 focus:border-rose-500 focus:ring-2 focus:ring-rose-400/20'
             : 'text-slate-800 bg-slate-50/80 hover:bg-white focus:bg-white border-slate-200 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20'
-        }`}
+          }`}
       />
       {isInvalid && (
         <span className="text-[9.5px] font-bold text-rose-600 leading-tight px-0.5">
@@ -118,7 +137,7 @@ const UanCell = ({ row, savedUan, disabled = false, disabledTitle = '', onPrevie
  * Editable Basic Pay input cell (integer >= 0).
  * Missing/zero basic pay shows placeholder '0' when empty; never saves if unchanged.
  */
-const BasicPayCell = ({ row, savedBasicPay, onPreview, onCommit }) => {
+const BasicPayCell = ({ row, savedBasicPay, locked = false, onLockedClick, onPreview, onCommit }) => {
   const toDisplay = (n) => (Number(n) > 0 ? String(Math.round(Number(n))) : '');
   const [focused, setFocused] = useState(false);
   const [draft, setDraft] = useState(() => toDisplay(row.basicPay));
@@ -171,6 +190,26 @@ const BasicPayCell = ({ row, savedBasicPay, onPreview, onCommit }) => {
     }
   };
 
+  if (locked) {
+    return (
+      <div
+        role="button"
+        tabIndex={0}
+        onClick={() => onLockedClick?.()}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            onLockedClick?.();
+          }
+        }}
+        title="Verified & locked for previous month — click to confirm edit"
+        className="w-full px-2.5 py-1.5 text-xs font-semibold text-right text-slate-800 bg-emerald-50/60 hover:bg-amber-50 border border-emerald-300/70 hover:border-amber-400 rounded-lg tabular-nums cursor-pointer select-none"
+      >
+        {Number(row.basicPay) > 0 ? formatRupees(row.basicPay) : '0'}
+      </div>
+    );
+  }
+
   const isMissingBasic = !(Number(row.basicPay) > 0);
   const shownValue = focused
     ? draft
@@ -194,11 +233,10 @@ const BasicPayCell = ({ row, savedBasicPay, onPreview, onCommit }) => {
       }}
       onChange={handleChange}
       onKeyDown={handleKeyDown}
-      className={`w-full px-2.5 py-1.5 text-xs font-semibold text-right rounded-lg outline-none transition-all tabular-nums border ${
-        isMissingBasic && !focused
+      className={`w-full px-2.5 py-1.5 text-xs font-semibold text-right rounded-lg outline-none transition-all tabular-nums border ${isMissingBasic && !focused
           ? 'text-rose-700 placeholder:text-rose-400 bg-white border-rose-300 hover:border-rose-400 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20'
           : 'text-slate-800 placeholder:text-slate-400 bg-slate-50/80 hover:bg-white focus:bg-white border-slate-200 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20'
-      }`}
+        }`}
     />
   );
 };
@@ -207,7 +245,7 @@ const BasicPayCell = ({ row, savedBasicPay, onPreview, onCommit }) => {
  * Editable Leaves cell: strictly non-negative integers (0, 1, 2, 3, ...).
  * Shows integer leaves computed from backend by default; allows manual HR override and reset.
  */
-const LeavesCell = ({ row, payrollSettings, savedLeaves, savedOverridden, onPreview, onCommit }) => {
+const LeavesCell = ({ row, payrollSettings, savedLeaves, savedOverridden, locked = false, onLockedClick, onPreview, onCommit }) => {
   const formatLeaves = (v) => {
     const n = Number(v);
     return Number.isFinite(n) && n > 0 ? String(Math.floor(n)) : '0';
@@ -318,38 +356,60 @@ const LeavesCell = ({ row, payrollSettings, savedLeaves, savedOverridden, onPrev
   return (
     <div className="flex flex-col gap-1" title={tooltip}>
       <div className="flex items-center justify-center gap-1">
-        <input
-          type="text"
-          inputMode="numeric"
-          value={shownValue}
-          placeholder="0"
-          aria-label={`Leaves for ${row.name}`}
-          onFocus={() => {
-            setDraft(formatLeaves(row.leaves));
-            setDirty(false);
-            setFocused(true);
-          }}
-          onBlur={() => {
-            setFocused(false);
-            flush(draft, dirty);
-          }}
-          onChange={handleChange}
-          onKeyDown={handleKeyDown}
-          className={`w-full px-2 py-1.5 text-xs font-semibold text-center rounded-lg outline-none transition-all tabular-nums border ${
-            row.leavesOverridden
-              ? 'bg-amber-50 border-amber-400 text-amber-950 focus:border-amber-500 focus:ring-2 focus:ring-amber-400/30'
-              : 'bg-slate-50/80 hover:bg-white focus:bg-white border-slate-200 text-slate-800 placeholder:text-slate-400 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20'
-          }`}
-        />
-        {row.leavesOverridden && (
-          <button
-            type="button"
-            onClick={handleReset}
-            title={`Reset override (restore backend leaves: ${computedLeaves})`}
-            className="p-1 rounded-md bg-amber-100 hover:bg-amber-200 text-amber-800 transition-colors shrink-0 cursor-pointer"
+        {locked ? (
+          <div
+            role="button"
+            tabIndex={0}
+            onClick={() => onLockedClick?.()}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                onLockedClick?.();
+              }
+            }}
+            title={`Verified & locked — click to confirm edit. ${tooltip}`}
+            className={`w-full px-2 py-1.5 text-xs font-semibold text-center rounded-lg tabular-nums cursor-pointer select-none border ${row.leavesOverridden
+              ? 'bg-amber-50/80 border-amber-400 text-amber-950'
+              : 'bg-emerald-50/60 hover:bg-amber-50 border-emerald-300/70 hover:border-amber-400 text-slate-800'
+            }`}
           >
-            <RotateCcw size={13} />
-          </button>
+            {formatLeaves(row.leaves)}
+          </div>
+        ) : (
+          <>
+            <input
+              type="text"
+              inputMode="numeric"
+              value={shownValue}
+              placeholder="0"
+              aria-label={`Leaves for ${row.name}`}
+              onFocus={() => {
+                setDraft(formatLeaves(row.leaves));
+                setDirty(false);
+                setFocused(true);
+              }}
+              onBlur={() => {
+                setFocused(false);
+                flush(draft, dirty);
+              }}
+              onChange={handleChange}
+              onKeyDown={handleKeyDown}
+              className={`w-full px-2 py-1.5 text-xs font-semibold text-center rounded-lg outline-none transition-all tabular-nums border ${row.leavesOverridden
+                  ? 'bg-amber-50 border-amber-400 text-amber-950 focus:border-amber-500 focus:ring-2 focus:ring-amber-400/30'
+                  : 'bg-slate-50/80 hover:bg-white focus:bg-white border-slate-200 text-slate-800 placeholder:text-slate-400 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20'
+                }`}
+            />
+            {row.leavesOverridden && (
+              <button
+                type="button"
+                onClick={handleReset}
+                title={`Reset override (restore backend leaves: ${computedLeaves})`}
+                className="p-1 rounded-md bg-amber-100 hover:bg-amber-200 text-amber-800 transition-colors shrink-0 cursor-pointer"
+              >
+                <RotateCcw size={13} />
+              </button>
+            )}
+          </>
         )}
       </div>
       {(paidDays > 0 || paidHalfDays > 0 || appDays > 0 || uninfDays > 0 || rejDays > 0) && (
@@ -393,6 +453,8 @@ const LateMarksCell = ({
   lateSettings,
   savedLateDeduction,
   savedOverridden,
+  locked = false,
+  onLockedClick,
   onPreview,
   onCommit,
 }) => {
@@ -477,6 +539,33 @@ const LateMarksCell = ({
   const tooltip = buildLateTooltip(row, lateSettings);
   const shownValue = focused ? draft : formatRupees(row.lateDeduction);
 
+  if (locked) {
+    return (
+      <div className="flex items-center justify-end gap-1" title={`Verified & locked — click to confirm edit. ${tooltip}`}>
+        <div
+          role="button"
+          tabIndex={0}
+          onClick={() => onLockedClick?.()}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              onLockedClick?.();
+            }
+          }}
+          className={`flex-1 min-w-[78px] px-2 py-1.5 text-xs font-semibold text-right rounded-lg tabular-nums cursor-pointer select-none border ${row.lateDeductionOverridden
+            ? 'bg-amber-50/80 border-amber-400 text-amber-950'
+            : 'bg-emerald-50/60 hover:bg-amber-50 border-emerald-300/70 hover:border-amber-400 text-slate-800'
+          }`}
+        >
+          {formatRupees(row.lateDeduction)}
+        </div>
+        <span title={tooltip} className="p-1 text-slate-400 shrink-0 cursor-help">
+          <Info size={13} />
+        </span>
+      </div>
+    );
+  }
+
   return (
     <div className="flex items-center justify-end gap-1" title={tooltip}>
       <div className="relative flex-1 min-w-[78px]">
@@ -497,11 +586,10 @@ const LateMarksCell = ({
           }}
           onChange={handleChange}
           onKeyDown={handleKeyDown}
-          className={`w-full px-2 py-1.5 text-xs font-semibold text-right rounded-lg outline-none transition-all tabular-nums border ${
-            row.lateDeductionOverridden
+          className={`w-full px-2 py-1.5 text-xs font-semibold text-right rounded-lg outline-none transition-all tabular-nums border ${row.lateDeductionOverridden
               ? 'bg-amber-50 border-amber-400 text-amber-950 focus:border-amber-500 focus:ring-2 focus:ring-amber-400/30'
               : 'bg-slate-50/80 hover:bg-white focus:bg-white border-slate-200 text-slate-800 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20'
-          }`}
+            }`}
         />
       </div>
 
@@ -529,7 +617,7 @@ const LateMarksCell = ({
 /**
  * Generic editable integer rupee cell (PF, ESIC, PT, Advance, Loan).
  */
-const EditableAmountCell = ({ value, savedValue, field, ariaLabel, disabled = false, disabledTitle = '', onPreview, onCommit }) => {
+const EditableAmountCell = ({ value, savedValue, field, ariaLabel, disabled = false, disabledTitle = '', locked = false, onLockedClick, onPreview, onCommit }) => {
   const toDisplay = (n) => (Number(n) > 0 ? String(Math.round(Number(n))) : '');
   const [focused, setFocused] = useState(false);
   const [draft, setDraft] = useState(() => toDisplay(value));
@@ -595,6 +683,26 @@ const EditableAmountCell = ({ value, savedValue, field, ariaLabel, disabled = fa
     );
   }
 
+  if (locked) {
+    return (
+      <div
+        role="button"
+        tabIndex={0}
+        onClick={() => onLockedClick?.()}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            onLockedClick?.();
+          }
+        }}
+        title="Verified & locked for previous month — click to confirm edit"
+        className="w-full px-2 py-1.5 text-xs font-semibold text-right text-slate-800 bg-emerald-50/60 hover:bg-amber-50 border border-emerald-300/70 hover:border-amber-400 rounded-lg tabular-nums cursor-pointer select-none"
+      >
+        {Number(value) > 0 ? formatRupees(value) : '0'}
+      </div>
+    );
+  }
+
   return (
     <input
       type="text"
@@ -633,6 +741,8 @@ const OverridableAmountCell = ({
   tooltip,
   disabled = false,
   disabledTitle = '',
+  locked = false,
+  onLockedClick,
   onPreview,
   onCommit,
 }) => {
@@ -721,6 +831,29 @@ const OverridableAmountCell = ({
     );
   }
 
+  if (locked) {
+    return (
+      <div
+        role="button"
+        tabIndex={0}
+        onClick={() => onLockedClick?.()}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            onLockedClick?.();
+          }
+        }}
+        title={`Verified & locked — click to confirm edit. ${tooltip || ''}`}
+        className={`w-full px-2 py-1.5 text-xs font-semibold text-right rounded-lg tabular-nums cursor-pointer select-none border ${overridden
+          ? 'bg-amber-50/80 border-amber-400 text-amber-950'
+          : 'bg-emerald-50/60 hover:bg-amber-50 border-emerald-300/70 hover:border-amber-400 text-slate-800'
+        }`}
+      >
+        {formatRupees(value)}
+      </div>
+    );
+  }
+
   return (
     <div className="flex items-center justify-end gap-1" title={tooltip}>
       <input
@@ -740,11 +873,10 @@ const OverridableAmountCell = ({
         }}
         onChange={handleChange}
         onKeyDown={handleKeyDown}
-        className={`w-full px-2 py-1.5 text-xs font-semibold text-right rounded-lg outline-none transition-all tabular-nums border ${
-          overridden
+        className={`w-full px-2 py-1.5 text-xs font-semibold text-right rounded-lg outline-none transition-all tabular-nums border ${overridden
             ? 'bg-amber-50 border-amber-400 text-amber-950 focus:border-amber-500 focus:ring-2 focus:ring-amber-400/30'
             : 'bg-slate-50/80 hover:bg-white focus:bg-white border-slate-200 text-slate-800 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20'
-        }`}
+          }`}
       />
       {overridden && (
         <button
@@ -766,6 +898,9 @@ const PayrollTable = ({
   savedRowsMap,
   rowStates,
   revertCounters,
+  unlockedRowIds,
+  onRequestUnlockRow,
+  onRelockRow,
   onPreviewChange,
   onCommitPatch,
 }) => {
@@ -793,16 +928,15 @@ const PayrollTable = ({
                   col.align === 'right'
                     ? 'text-right'
                     : col.align === 'center'
-                    ? 'text-center'
-                    : 'text-left';
+                      ? 'text-center'
+                      : 'text-left';
                 return (
                   <th
                     key={col.key}
                     rowSpan={2}
                     style={isSticky ? { left: `${col.stickyLeft}px` } : undefined}
-                    className={`px-2 py-2.5 font-bold uppercase tracking-wide text-xs leading-tight border-b border-r border-slate-200 bg-slate-100 ${col.widthClass} ${alignCls} ${
-                      isSticky ? 'sticky z-40' : ''
-                    } ${col.lastSticky ? 'shadow-[4px_0_8px_-2px_rgba(15,23,42,0.12)]' : ''}`}
+                    className={`px-2 py-2.5 font-bold tracking-wide text-xs leading-tight border-b border-r border-slate-200 bg-slate-100 ${col.widthClass} ${alignCls} ${isSticky ? 'sticky z-40' : ''
+                      } ${col.lastSticky ? 'shadow-[4px_0_8px_-2px_rgba(15,23,42,0.12)]' : ''}`}
                   >
                     <div className="flex flex-col gap-0.5">
                       <span>{col.label}</span>
@@ -818,21 +952,21 @@ const PayrollTable = ({
 
               <th
                 colSpan={4}
-                className="px-2 py-2 font-bold uppercase tracking-wide text-xs text-center border-b border-r border-slate-200 bg-rose-50/70 text-rose-900"
+                className="px-2 py-2 font-bold tracking-wide text-xs text-center border-b border-r border-slate-200 bg-rose-50/70 text-rose-900"
               >
                 Deduction
               </th>
 
               <th
                 rowSpan={2}
-                className={`px-2 py-2.5 font-bold uppercase tracking-wide text-xs text-right border-b border-r border-slate-200 bg-emerald-50/70 text-emerald-950 ${netPayCol.widthClass}`}
+                className={`px-2 py-2.5 font-bold tracking-wide text-xs text-right border-b border-r border-slate-200 bg-emerald-50/70 text-emerald-950 ${netPayCol.widthClass}`}
               >
                 {netPayCol.label}
               </th>
 
               <th
                 colSpan={4}
-                className="px-2 py-2 font-bold uppercase tracking-wide text-xs text-center border-b border-r border-slate-200 bg-sky-50/80 text-sky-900"
+                className="px-2 py-2 font-bold tracking-wide text-xs text-center border-b border-r border-slate-200 bg-sky-50/80 text-sky-900"
               >
                 Statutory
               </th>
@@ -841,13 +975,12 @@ const PayrollTable = ({
                 <th
                   key={col.key}
                   rowSpan={2}
-                  className={`px-2 py-2.5 font-bold uppercase tracking-wide text-xs text-right border-b border-r border-slate-200 ${
-                    col.key === 'bankPay'
+                  className={`px-2 py-2.5 font-bold tracking-wide text-xs text-right border-b border-r border-slate-200 ${col.key === 'bankPay'
                       ? 'bg-emerald-100/70 text-emerald-950'
                       : col.key === 'finalPay'
-                      ? 'bg-indigo-50/70 text-indigo-950'
-                      : 'bg-slate-100 text-slate-700'
-                  } ${col.widthClass}`}
+                        ? 'bg-indigo-50/70 text-indigo-950'
+                        : 'bg-slate-100 text-slate-700'
+                    } ${col.widthClass}`}
                 >
                   <div className="flex flex-col items-end gap-0.5">
                     <span>{col.label}</span>
@@ -862,14 +995,13 @@ const PayrollTable = ({
 
               <th
                 rowSpan={2}
-                className={`px-2 py-2.5 font-bold uppercase tracking-wide text-xs text-center border-b border-slate-200 bg-slate-100 text-slate-700 ${verifiedCol.widthClass}`}
+                className={`px-2 py-2.5 font-bold tracking-wide text-xs text-center border-b border-slate-200 bg-slate-100 text-slate-700 ${verifiedCol.widthClass}`}
               >
                 <div className="flex flex-col items-center gap-0.5">
                   <span>{verifiedCol.label}</span>
                   <span
-                    className={`text-[10px] font-bold normal-case tracking-normal ${
-                      allDisplayedVerified ? 'text-emerald-600' : 'text-amber-600'
-                    }`}
+                    className={`text-[10px] font-bold normal-case tracking-normal ${allDisplayedVerified ? 'text-emerald-600' : 'text-amber-600'
+                      }`}
                   >
                     {verifiedCount}/{rows.length}
                   </span>
@@ -882,7 +1014,7 @@ const PayrollTable = ({
               {deductionCols.map((col) => (
                 <th
                   key={col.key}
-                  className={`px-2 py-2 font-bold uppercase tracking-wide text-[11px] text-right border-b border-r border-slate-200 bg-rose-50/50 text-rose-900 ${col.widthClass}`}
+                  className={`px-2 py-2 font-bold tracking-wide text-[11px] text-right border-b border-r border-slate-200 bg-rose-50/50 text-rose-900 ${col.widthClass}`}
                 >
                   <div className="flex flex-col items-end gap-0.5">
                     <span>{col.label}</span>
@@ -897,7 +1029,7 @@ const PayrollTable = ({
               {statutoryCols.map((col) => (
                 <th
                   key={col.key}
-                  className={`px-2 py-2 font-bold uppercase tracking-wide text-[11px] text-right border-b border-r border-slate-200 bg-sky-50/50 text-sky-900 ${col.widthClass}`}
+                  className={`px-2 py-2 font-bold tracking-wide text-[11px] text-right border-b border-r border-slate-200 bg-sky-50/50 text-sky-900 ${col.widthClass}`}
                 >
                   <div className="flex flex-col items-end gap-0.5">
                     <span>{col.label}</span>
@@ -919,26 +1051,28 @@ const PayrollTable = ({
               const status = rowStates[id];
               const revCount = revertCounters[id] || 0;
               const isVerified = Boolean(row.verified);
+              const isRowLocked = Boolean(row.locked && !unlockedRowIds?.has(id));
+              const isRowUnlocked = Boolean(row.locked && unlockedRowIds?.has(id));
               const isMissingBasic = !(Number(row.basicPay) > 0);
               const empStatus = row.employmentStatus || 'Training';
               const isPermanent = empStatus.toLowerCase() === 'permanent';
               const rowBg = isVerified
                 ? 'bg-emerald-100'
                 : isMissingBasic
-                ? 'bg-rose-50'
-                : idx % 2 === 0
-                ? 'bg-white'
-                : 'bg-slate-50';
+                  ? 'bg-rose-50'
+                  : idx % 2 === 0
+                    ? 'bg-white'
+                    : 'bg-slate-50';
               const rowHoverBg = isVerified
                 ? 'hover:bg-emerald-200/70'
                 : isMissingBasic
-                ? 'hover:bg-rose-100/70'
-                : 'hover:bg-indigo-50/40';
+                  ? 'hover:bg-rose-100/70'
+                  : 'hover:bg-indigo-50/40';
               const stickyHoverBg = isVerified
                 ? 'group-hover:bg-emerald-200'
                 : isMissingBasic
-                ? 'group-hover:bg-rose-100'
-                : 'group-hover:bg-indigo-50';
+                  ? 'group-hover:bg-rose-100'
+                  : 'group-hover:bg-indigo-50';
 
               return (
                 <tr
@@ -986,13 +1120,12 @@ const PayrollTable = ({
                         {row.name || '-'}
                       </div>
                       <span
-                        className={`self-start px-1.5 py-0.25 rounded text-[9px] font-bold leading-tight border ${
-                          isPermanent
+                        className={`self-start px-1.5 py-0.25 rounded text-[9px] font-bold leading-tight border ${isPermanent
                             ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
                             : empStatus === 'Probation'
-                            ? 'bg-amber-50 text-amber-800 border-amber-200'
-                            : 'bg-sky-50 text-sky-700 border-sky-200'
-                        }`}
+                              ? 'bg-amber-50 text-amber-800 border-amber-200'
+                              : 'bg-sky-50 text-sky-700 border-sky-200'
+                          }`}
                       >
                         {empStatus}
                       </span>
@@ -1026,6 +1159,8 @@ const PayrollTable = ({
                       savedUan={saved.uan}
                       disabled={!isPermanent}
                       disabledTitle={`UAN not applicable in ${empStatus} phase (available once Permanent)`}
+                      locked={isRowLocked}
+                      onLockedClick={() => onRequestUnlockRow?.(row, 'UAN No.')}
                       onPreview={(patch) => onPreviewChange(id, patch)}
                       onCommit={(patch) => onCommitPatch(id, patch)}
                     />
@@ -1037,6 +1172,8 @@ const PayrollTable = ({
                       key={`bp-${id}-${revCount}`}
                       row={row}
                       savedBasicPay={saved.basicPay}
+                      locked={isRowLocked}
+                      onLockedClick={() => onRequestUnlockRow?.(row, 'Basic Pay')}
                       onPreview={(patch) => onPreviewChange(id, patch)}
                       onCommit={(patch) => onCommitPatch(id, patch)}
                     />
@@ -1053,8 +1190,22 @@ const PayrollTable = ({
                   </td>
 
                   {/* 11. Working Days */}
-                  <td className="px-1.5 py-2 text-center text-slate-700 font-semibold border-r border-slate-100 tabular-nums">
-                    {row.workingDays}
+                  <td
+                    className="px-1.5 py-2 text-center text-slate-700 font-semibold border-r border-slate-100 tabular-nums"
+                    title={
+                      row.sundayPayDays > 0
+                        ? `Sunday/Holiday worked pay: +${row.sundayPayDays} day(s) (+₹${formatRupees(row.sundayWorkPay || 0)})`
+                        : undefined
+                    }
+                  >
+                    <div className="flex flex-col items-center gap-0.5">
+                      <span>{row.workingDays}</span>
+                      {row.sundayPayDays > 0 && (
+                        <span className="px-1 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200/80 text-[9px] font-bold leading-tight whitespace-nowrap">
+                          +{row.sundayPayDays}d
+                        </span>
+                      )}
+                    </div>
                   </td>
 
                   {/* 12. Pay Per Day */}
@@ -1075,6 +1226,8 @@ const PayrollTable = ({
                       payrollSettings={lateSettings}
                       savedLeaves={saved.leaves}
                       savedOverridden={saved.leavesOverridden}
+                      locked={isRowLocked}
+                      onLockedClick={() => onRequestUnlockRow?.(row, 'Leaves')}
                       onPreview={(patch) => onPreviewChange(id, patch)}
                       onCommit={(patch) => onCommitPatch(id, patch)}
                     />
@@ -1156,20 +1309,24 @@ const PayrollTable = ({
                     className="px-3 py-2 text-center text-slate-700 font-medium border-r border-slate-100 tabular-nums"
                     title={(() => {
                       const flatDays = row.lateCounts?.flatDays ?? 0;
+                      const freeAllowed = lateSettings?.allowedLateMarks ?? 2;
+                      const chargeable = Math.max(0, flatDays - freeAllowed);
                       const flatAmt = lateSettings?.lateFlatAmount ?? 300;
                       return flatDays > 0
-                        ? `${flatDays} Late (Attendance status) × ₹${flatAmt}`
+                        ? `${flatDays} Late − ${freeAllowed} Free = ${chargeable} × ₹${flatAmt}`
                         : '0 Late (from Attendance status)';
                     })()}
                   >
                     {(() => {
                       const flatDays = row.lateCounts?.flatDays ?? 0;
+                      const freeAllowed = lateSettings?.allowedLateMarks ?? 2;
+                      const chargeable = Math.max(0, flatDays - freeAllowed);
                       return (
                         <div className="flex flex-col items-center gap-0.5">
                           <span>{flatDays}</span>
                           {flatDays > 0 && (
                             <span className="px-1.5 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200/80 text-[9.5px] font-bold leading-tight whitespace-nowrap">
-                              {flatDays} Late
+                              {chargeable} Charged
                             </span>
                           )}
                         </div>
@@ -1201,6 +1358,8 @@ const PayrollTable = ({
                           ? `${totalHalf} Half Day(s) (${appHalf} Approved + ${lateHalf} Late) = ₹${formatRupees(row.halfDayDeductionComputed ?? 0)}`
                           : '0 Half Days';
                       })()}
+                      locked={isRowLocked}
+                      onLockedClick={() => onRequestUnlockRow?.(row, 'Half Day Deduction')}
                       onPreview={(patch) => onPreviewChange(id, patch)}
                       onCommit={(patch) => onCommitPatch(id, patch)}
                     />
@@ -1214,6 +1373,8 @@ const PayrollTable = ({
                       lateSettings={lateSettings}
                       savedLateDeduction={saved.lateDeduction}
                       savedOverridden={saved.lateDeductionOverridden}
+                      locked={isRowLocked}
+                      onLockedClick={() => onRequestUnlockRow?.(row, 'Late Marks Deduction')}
                       onPreview={(patch) => onPreviewChange(id, patch)}
                       onCommit={(patch) => onCommitPatch(id, patch)}
                     />
@@ -1221,28 +1382,39 @@ const PayrollTable = ({
 
                   {/* 19. Deduction: Other (Editable) */}
                   <td className="px-1.5 py-1.5 border-r border-slate-100">
-                    <EditableAmountCell
-                      key={`oth-${id}-${revCount}`}
-                      value={row.otherDeduction ?? 0}
-                      savedValue={saved.otherDeduction ?? 0}
-                      field="otherDeduction"
-                      ariaLabel={`Other Deduction for ${row.name}`}
-                      onPreview={(patch) => onPreviewChange(id, patch)}
-                      onCommit={(patch) => onCommitPatch(id, patch)}
-                    />
+                    <div className="flex flex-col items-end gap-0.5">
+                      <EditableAmountCell
+                        key={`oth-${id}-${revCount}`}
+                        value={row.otherDeduction ?? 0}
+                        savedValue={saved.otherDeduction ?? 0}
+                        field="otherDeduction"
+                        ariaLabel={`Other Deduction for ${row.name}`}
+                        locked={isRowLocked}
+                        onLockedClick={() => onRequestUnlockRow?.(row, 'Other Deduction')}
+                        onPreview={(patch) => onPreviewChange(id, patch)}
+                        onCommit={(patch) => onCommitPatch(id, patch)}
+                      />
+                      {(row.breakDeduction ?? 0) > 0 && (
+                        <span
+                          title={`Monthly break exceeded 2 hrs by ${row.breakExcessMinutes || 0} min`}
+                          className="px-1.5 py-0.5 rounded bg-rose-50 text-rose-700 border border-rose-200/80 text-[9px] font-bold leading-tight whitespace-nowrap"
+                        >
+                          Break −₹{formatRupees(row.breakDeduction)}
+                        </span>
+                      )}
+                    </div>
                   </td>
 
                   {/* 19. Net Pay */}
                   <td
-                    className={`px-2 py-2 text-right font-extrabold border-r border-slate-100 tabular-nums ${
-                      row.netPay < 0
+                    className={`px-2 py-2 text-right font-extrabold border-r border-slate-100 tabular-nums ${row.netPay < 0
                         ? isVerified
                           ? 'text-rose-700'
                           : 'text-rose-600 bg-rose-50/50'
                         : isVerified
-                        ? 'text-emerald-800'
-                        : 'text-emerald-700 bg-emerald-50/20'
-                    }`}
+                          ? 'text-emerald-800'
+                          : 'text-emerald-700 bg-emerald-50/20'
+                      }`}
                   >
                     {formatRupees(row.netPay)}
                   </td>
@@ -1257,6 +1429,8 @@ const PayrollTable = ({
                       ariaLabel={`PF for ${row.name}`}
                       disabled={!isPermanent}
                       disabledTitle={`Not applicable in ${empStatus} phase (only Retention applies)`}
+                      locked={isRowLocked}
+                      onLockedClick={() => onRequestUnlockRow?.(row, 'PF')}
                       onPreview={(patch) => onPreviewChange(id, patch)}
                       onCommit={(patch) => onCommitPatch(id, patch)}
                     />
@@ -1272,6 +1446,8 @@ const PayrollTable = ({
                       ariaLabel={`ESIC for ${row.name}`}
                       disabled={!isPermanent}
                       disabledTitle={`Not applicable in ${empStatus} phase (only Retention applies)`}
+                      locked={isRowLocked}
+                      onLockedClick={() => onRequestUnlockRow?.(row, 'ESIC')}
                       onPreview={(patch) => onPreviewChange(id, patch)}
                       onCommit={(patch) => onCommitPatch(id, patch)}
                     />
@@ -1291,6 +1467,8 @@ const PayrollTable = ({
                       tooltip={`Maharashtra PT (${row.gender || 'Male'}${Number(row.month) === 2 ? ', Feb' : ''}): ₹${formatRupees(row.ptComputed ?? 0)}`}
                       disabled={!isPermanent}
                       disabledTitle={`Not applicable in ${empStatus} phase (only Retention applies)`}
+                      locked={isRowLocked}
+                      onLockedClick={() => onRequestUnlockRow?.(row, 'PT')}
                       onPreview={(patch) => onPreviewChange(id, patch)}
                       onCommit={(patch) => onCommitPatch(id, patch)}
                     />
@@ -1310,6 +1488,8 @@ const PayrollTable = ({
                       tooltip={`PF + ESIC + PT = ₹${formatRupees(row.statutoryTotalComputed ?? ((row.pf ?? 0) + (row.esic ?? 0) + (row.pt ?? 0)))}`}
                       disabled={!isPermanent}
                       disabledTitle={`Not applicable in ${empStatus} phase (only Retention applies)`}
+                      locked={isRowLocked}
+                      onLockedClick={() => onRequestUnlockRow?.(row, 'Statutory Total')}
                       onPreview={(patch) => onPreviewChange(id, patch)}
                       onCommit={(patch) => onCommitPatch(id, patch)}
                     />
@@ -1317,15 +1497,14 @@ const PayrollTable = ({
 
                   {/* 24. Final Pay (Net Pay - Statutory Total) */}
                   <td
-                    className={`px-2 py-2 text-right font-bold border-r border-slate-100 tabular-nums ${
-                      (row.finalPay ?? 0) < 0
+                    className={`px-2 py-2 text-right font-bold border-r border-slate-100 tabular-nums ${(row.finalPay ?? 0) < 0
                         ? isVerified
                           ? 'text-rose-700'
                           : 'text-rose-600 bg-rose-50/50'
                         : isVerified
-                        ? 'text-indigo-900'
-                        : 'text-indigo-800 bg-indigo-50/20'
-                    }`}
+                          ? 'text-indigo-900'
+                          : 'text-indigo-800 bg-indigo-50/20'
+                      }`}
                   >
                     {formatRupees(row.finalPay ?? 0)}
                   </td>
@@ -1344,6 +1523,8 @@ const PayrollTable = ({
                       tooltip={`5% of Basic Pay = ₹${formatRupees(row.retentionComputed ?? 0)} (${empStatus})`}
                       disabled={isPermanent}
                       disabledTitle="Not applicable for Permanent employees (only PF, ESIC, PT apply)"
+                      locked={isRowLocked}
+                      onLockedClick={() => onRequestUnlockRow?.(row, 'Retention')}
                       onPreview={(patch) => onPreviewChange(id, patch)}
                       onCommit={(patch) => onCommitPatch(id, patch)}
                     />
@@ -1357,6 +1538,8 @@ const PayrollTable = ({
                       savedValue={saved.advance ?? 0}
                       field="advance"
                       ariaLabel={`Advance for ${row.name}`}
+                      locked={isRowLocked}
+                      onLockedClick={() => onRequestUnlockRow?.(row, 'Advance')}
                       onPreview={(patch) => onPreviewChange(id, patch)}
                       onCommit={(patch) => onCommitPatch(id, patch)}
                     />
@@ -1370,6 +1553,8 @@ const PayrollTable = ({
                       savedValue={saved.loan ?? 0}
                       field="loan"
                       ariaLabel={`Loan for ${row.name}`}
+                      locked={isRowLocked}
+                      onLockedClick={() => onRequestUnlockRow?.(row, 'Loan')}
                       onPreview={(patch) => onPreviewChange(id, patch)}
                       onCommit={(patch) => onCommitPatch(id, patch)}
                     />
@@ -1377,15 +1562,14 @@ const PayrollTable = ({
 
                   {/* 28. Bank Pay (Final Pay - Retention - Advance - Loan) */}
                   <td
-                    className={`px-2 py-2 text-right font-extrabold border-r border-slate-100 tabular-nums ${
-                      (row.bankPay ?? 0) < 0
+                    className={`px-2 py-2 text-right font-extrabold border-r border-slate-100 tabular-nums ${(row.bankPay ?? 0) < 0
                         ? isVerified
                           ? 'text-rose-700'
                           : 'text-rose-600 bg-rose-50/50'
                         : isVerified
-                        ? 'text-emerald-900'
-                        : 'text-emerald-800 bg-emerald-50/30'
-                    }`}
+                          ? 'text-emerald-900'
+                          : 'text-emerald-800 bg-emerald-50/30'
+                      }`}
                   >
                     {formatRupees(row.bankPay ?? 0)}
                   </td>
@@ -1398,18 +1582,43 @@ const PayrollTable = ({
                         aria-label={`Verification status for ${row.name}`}
                         onChange={(e) => {
                           const nextVerified = e.target.value === 'verified';
+                          if (isRowLocked) {
+                            onRequestUnlockRow?.(row, 'Status', { pendingVerified: nextVerified });
+                            return;
+                          }
                           onPreviewChange(id, { verified: nextVerified });
                           onCommitPatch(id, { verified: nextVerified });
                         }}
-                        className={`w-full px-2 py-1.5 text-[11px] font-bold rounded-lg border outline-none cursor-pointer transition-all ${
-                          row.verified
+                        className={`w-full px-2 py-1.5 text-[11px] font-bold rounded-lg border outline-none cursor-pointer transition-all ${row.verified
                             ? 'bg-emerald-50 text-emerald-800 border-emerald-300 focus:border-emerald-500 focus:ring-2 focus:ring-emerald-400/30'
                             : 'bg-amber-50 text-amber-800 border-amber-300 focus:border-amber-500 focus:ring-2 focus:ring-amber-400/30'
-                        }`}
+                          }`}
                       >
                         <option value="needs_review">• Needs review</option>
                         <option value="verified">✓ Verified</option>
                       </select>
+                      {isRowLocked && (
+                        <button
+                          type="button"
+                          onClick={() => onRequestUnlockRow?.(row, 'Salary fields')}
+                          title="Salary is locked for previous month — click to confirm unlock"
+                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-100 hover:bg-amber-100 text-emerald-800 hover:text-amber-900 border border-emerald-300 hover:border-amber-300 text-[9.5px] font-bold leading-tight whitespace-nowrap cursor-pointer transition-colors"
+                        >
+                          <Lock size={9} />
+                          Locked
+                        </button>
+                      )}
+                      {isRowUnlocked && (
+                        <button
+                          type="button"
+                          onClick={() => onRelockRow?.(id)}
+                          title="Unlocked for editing — click to lock again"
+                          className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-100 hover:bg-emerald-100 text-amber-900 hover:text-emerald-800 border border-amber-300 hover:border-emerald-300 text-[9.5px] font-bold leading-tight whitespace-nowrap cursor-pointer transition-colors"
+                        >
+                          <Unlock size={9} />
+                          Unlocked · Lock
+                        </button>
+                      )}
                       {isMissingBasic && !row.verified && (
                         <span className="px-1.5 py-0.5 rounded bg-rose-100 text-rose-700 border border-rose-200 text-[9.5px] font-bold leading-tight whitespace-nowrap">
                           ! Basic Pay missing
@@ -1469,9 +1678,8 @@ const PayrollTable = ({
               </td>
               {/* 19. Net Pay Sum */}
               <td
-                className={`px-2 py-2.5 text-right border-r border-slate-200 tabular-nums ${
-                  totals.netPay < 0 ? 'text-rose-600' : 'text-emerald-800'
-                }`}
+                className={`px-2 py-2.5 text-right border-r border-slate-200 tabular-nums ${totals.netPay < 0 ? 'text-rose-600' : 'text-emerald-800'
+                  }`}
               >
                 ₹{formatRupees(totals.netPay)}
               </td>
@@ -1493,9 +1701,8 @@ const PayrollTable = ({
               </td>
               {/* 24. Final Pay Sum */}
               <td
-                className={`px-2 py-2.5 text-right border-r border-slate-200 tabular-nums ${
-                  totals.finalPay < 0 ? 'text-rose-600' : 'text-indigo-900'
-                }`}
+                className={`px-2 py-2.5 text-right border-r border-slate-200 tabular-nums ${totals.finalPay < 0 ? 'text-rose-600' : 'text-indigo-900'
+                  }`}
               >
                 ₹{formatRupees(totals.finalPay)}
               </td>
@@ -1513,17 +1720,15 @@ const PayrollTable = ({
               </td>
               {/* 28. Bank Pay Sum */}
               <td
-                className={`px-2 py-2.5 text-right border-r border-slate-200 tabular-nums ${
-                  totals.bankPay < 0 ? 'text-rose-600' : 'text-emerald-900'
-                }`}
+                className={`px-2 py-2.5 text-right border-r border-slate-200 tabular-nums ${totals.bankPay < 0 ? 'text-rose-600' : 'text-emerald-900'
+                  }`}
               >
                 ₹{formatRupees(totals.bankPay)}
               </td>
               {/* 29. Verified Progress */}
               <td
-                className={`px-2 py-2.5 text-center text-xs font-bold tabular-nums ${
-                  allDisplayedVerified ? 'text-emerald-700' : 'text-amber-700'
-                }`}
+                className={`px-2 py-2.5 text-center text-xs font-bold tabular-nums ${allDisplayedVerified ? 'text-emerald-700' : 'text-amber-700'
+                  }`}
               >
                 {verifiedCount}/{rows.length}
               </td>

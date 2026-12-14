@@ -26,6 +26,7 @@ import {
   Phone,
   Plane,
   RefreshCw,
+  RotateCcw,
   Search,
   ShieldCheck,
   Trash2,
@@ -43,8 +44,10 @@ import toast from 'react-hot-toast';
 import { useSelector } from 'react-redux';
 import { useLocation, useSearchParams } from 'react-router-dom';
 import api from '../api/axios';
+import { getViewableProofUrl, isPdfProof, openProofDocument } from '../utils/proofUrl';
 import ExpenseClaimDetailContent from '../components/ExpenseClaimDetailContent';
 import LoanJourneyTimeline, { getLoanRepaymentProgress, LoanRepaymentScheduleTable } from '../components/loan/LoanJourneyTimeline';
+import OtherApprovalsTab from '../components/OtherApprovalsTab';
 import SearchableDropdown from '../components/SearchableDropdown';
 const normStr = (v) => String(v || '').trim().toLowerCase();
 const roundRupee = (n) => {
@@ -52,31 +55,31 @@ const roundRupee = (n) => {
   if (!Number.isFinite(num) || num <= 0) return 0;
   return Math.floor(num + 0.5 + 1e-9);
 };
-const MANAGEMENT_ROLES = [
-  'management', 'company_admin', 'companyadmin', 'admin',
-  'super_admin', 'superadmin', 'tcca1', 'tcsa1', 'tcmgt',
-  'tcdr1a', 'tcdr2a', 'vp', 'avp', 'general_manager', 'director', 'ceo'
-];
-
+// Approval-bypass check: ONLY CEO and Departmental VP / Vice President (strictly NEVER AVP or any other role)
 const isManagementFiler = (u) => {
   if (!u) return false;
   const role = normStr(u.role);
   const roleCode = String(u.roleCode || '').trim().toUpperCase();
-  if (MANAGEMENT_ROLES.some((t) => role === t || normStr(roleCode) === t)) return true;
   const desig = normStr(u.designation);
-  const dept = normStr(u.department);
-  const cat = String(u.levelRef?.category || u.effectiveCategory || u.category || '').trim().toUpperCase();
-  const deptAdminType = normStr(u.departmentAdminType || u.adminType);
-  if (cat === 'MANAGEMENT') return true;
-  if (['management', 'general_manager', 'vp', 'avp', 'ceo', 'director'].includes(role)) return true;
-  if (/^(TC(MN)|MANAGEMENT|TCMGT|VP|AVP|GM|CEO|TCCA|TCSA|TCDR|TCDI)/i.test(roleCode)) return true;
-  if (deptAdminType === 'management') return true;
-  if (/^(management|executive|director|directors|board of directors|bod)$/i.test(dept) || /management/i.test(dept)) return true;
-  if (/(ceo|vp|vice president|general manager|president|chairman|director|^management$)/i.test(desig)) return true;
-  const resp = Array.isArray(u.responsibilityCodes)
-    ? u.responsibilityCodes
-    : (u.responsibilityCodes ? [String(u.responsibilityCodes)] : []);
-  if (resp.some((r) => String(r).toUpperCase().trim() === 'MANAGEMENT_APPROVER')) return true;
+  const levelName = normStr(u.levelRef?.name || u.levelName);
+  const levelCode = String(u.levelRef?.code || u.levelCode || '').trim().toUpperCase();
+
+  const isAvp =
+    role === 'avp' ||
+    /^AVP\b/i.test(roleCode) ||
+    /(^|[\s_\-/])(avp|assistant[\s_\-]*vice[\s_\-]*president|associate[\s_\-]*vice[\s_\-]*president|asst\.?[\s_\-]*vp|asst\.?[\s_\-]*vice[\s_\-]*president)($|[\s_\-/])/i.test(desig) ||
+    /(^|[\s_\-/])(avp|assistant[\s_\-]*vice[\s_\-]*president|associate[\s_\-]*vice[\s_\-]*president)($|[\s_\-/])/i.test(levelName) ||
+    /^AVP\b/i.test(levelCode);
+  if (isAvp) return false;
+
+  if (role === 'ceo' || roleCode === 'CEO' || /^CEO[\s_\-\d]/i.test(roleCode)) return true;
+  if (/(^|[\s_\-/])(ceo|chief[\s_\-]*executive[\s_\-]*officer)($|[\s_\-/])/i.test(desig)) return true;
+  if (/(^|[\s_\-/])ceo($|[\s_\-/])/i.test(levelName) || levelCode === 'CEO') return true;
+
+  if (role === 'vp' || role === 'vice_president' || roleCode === 'VP' || /^VP[\s_\-\d]/i.test(roleCode)) return true;
+  if (/(^|[\s_\-/])(vp|vice[\s_\-]*president)($|[\s_\-/])/i.test(desig)) return true;
+  if (/(^|[\s_\-/])(vp|vice[\s_\-]*president)($|[\s_\-/])/i.test(levelName) || levelCode === 'VP') return true;
+
   return false;
 };
 
@@ -372,9 +375,16 @@ const PendingApprovals = () => {
 
   const userRole = (user?.role || '').toLowerCase();
   const userRoleCode = (user?.roleCode || '').toUpperCase();
+  const userDesig = (user?.designation || '').trim().toLowerCase();
+  const isExecutiveHierarchyUser =
+    !['TCCA1', 'TCSA1', 'COMPANY_ADMIN', 'SUPER_ADMIN'].includes(userRoleCode) && (
+      /^[A-Z]{2,5}[A-Z]{2}\d{1,2}[A-Z]$/i.test(userRoleCode) ||
+      (Number.isFinite(Number(user?.roleLevel)) && Number(user?.roleLevel) >= 1) ||
+      userDesig === 'management'
+    );
 
   const isSuperAdmin = userRole === 'superadmin' || userRole === 'super_admin' || userRoleCode === 'TCSA1' || user?.scope === 'GLOBAL';
-  const isCompanyAdmin = userRole === 'company_admin' || userRole === 'companyadmin' || userRole === 'admin' || userRoleCode === 'TCCA1';
+  const isCompanyAdmin = userRole === 'company_admin' || userRole === 'companyadmin' || userRoleCode === 'TCCA1' || (userRole === 'admin' && !isExecutiveHierarchyUser);
   const isHRAdmin = userRole === 'hr' || userRole === 'hr_admin' || userRoleCode === 'TCSF2A' || userRoleCode === 'TCSFA' || userRoleCode === 'HR_ADMIN';
   const isStoreAdmin = userRole === 'store' || userRole === 'store_admin' || userRole === 'store_manager' || userRoleCode === 'TCST7A';
   const isAccountAdmin = userRole === 'accounts' || userRole === 'account_admin' || userRole === 'finance' || userRoleCode === 'TCACC1' || userRoleCode === 'TCACC2' || userRoleCode === 'ACCOUNT_ADMIN';
@@ -383,9 +393,17 @@ const PendingApprovals = () => {
   const canViewStoreTab = isSuperAdmin || isCompanyAdmin || isStoreAdmin;
   const canViewExpenseTab = isSuperAdmin || isCompanyAdmin || isAccountAdmin;
   const canViewRmPendingTab = isSuperAdmin || isCompanyAdmin;
+  const canViewOtherApprovalsTab = isSuperAdmin || isCompanyAdmin || isHRAdmin;
+  const canActionOtherApprovals = isSuperAdmin || isCompanyAdmin;
   const canViewExpenseHistoryTab = isSuperAdmin || isCompanyAdmin || isAccountAdmin;
   const canViewLoanHistoryTab = isSuperAdmin || isCompanyAdmin || isHRAdmin || isAccountAdmin;
-  const defaultTab = canViewStoreTab ? (isStoreAdmin ? 'store' : 'all') : canViewExpenseTab ? 'expense_claims' : 'all';
+  const defaultTab = canViewStoreTab
+    ? (isStoreAdmin ? 'store' : 'all')
+    : canViewExpenseTab
+      ? 'expense_claims'
+      : canViewOtherApprovalsTab
+        ? 'other_approvals'
+        : 'all';
   const [searchParams] = useSearchParams();
   const location = useLocation();
   const locationTab = location.state?.tab;
@@ -396,6 +414,9 @@ const PendingApprovals = () => {
     if (!t) return defaultTab;
     if (['rm_pending_claims', 'reporting_manager_pending', 'rm_pending'].includes(t)) {
       return canViewRmPendingTab ? 'rm_pending_claims' : defaultTab;
+    }
+    if (['other_approvals', 'other', 'otherApprovals'].includes(t)) {
+      return canViewOtherApprovalsTab ? 'other_approvals' : defaultTab;
     }
     if (['approved_claims', 'pending_payment', 'awaiting_payment'].includes(t)) {
       return canViewExpenseTab ? 'approved_claims' : 'all';
@@ -464,6 +485,57 @@ const PendingApprovals = () => {
   const [loanPayProof, setLoanPayProof] = useState(null);
   const [loanPayUploading, setLoanPayUploading] = useState(false);
   const [loanPayBusy, setLoanPayBusy] = useState(false);
+  const [otherApprovalsPendingCount, setOtherApprovalsPendingCount] = useState(0);
+
+  // Fetch Other Approvals pending count for tab badge (Super Admin, Company Admin, HR Admin only)
+  useEffect(() => {
+    if (!canViewOtherApprovalsTab) return;
+    let cancelled = false;
+    const reqCfg = selectedCompanyId
+      ? { headers: { 'x-company-id': selectedCompanyId }, params: { status: 'PENDING', companyId: selectedCompanyId } }
+      : { params: { status: 'PENDING' } };
+    api
+      .get('/attendance/other-approvals/admin', reqCfg)
+      .then((res) => {
+        if (!cancelled && typeof res.data?.pendingCount === 'number') {
+          setOtherApprovalsPendingCount(res.data.pendingCount);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [canViewOtherApprovalsTab, selectedCompanyId]);
+
+  // Server-side 15-per-page pagination & exact DB totals (keeps tab badges & Sidebar counts exact)
+  const PAGE_SIZE = 15;
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [expenseMeta, setExpenseMeta] = useState({
+    loaded: false,
+    pendingPage: 0,
+    pendingHasMore: false,
+    pendingTotal: 0,
+    pendingFilteredTotal: null,
+    approvedPage: 0,
+    approvedHasMore: false,
+    approvedTotal: 0,
+    approvedFilteredTotal: null,
+    allPage: 0,
+    allHasMore: false,
+    allFilteredTotal: null,
+    accountsApprovalRequired: undefined,
+  });
+  const [rmMeta, setRmMeta] = useState({ loaded: false, page: 0, hasMore: false, total: 0, filteredTotal: null });
+  const [historyMeta, setHistoryMeta] = useState({ loaded: false, countLoaded: false, page: 0, hasMore: false, total: 0, unfilteredTotal: null });
+  const [visibleLimits, setVisibleLimits] = useState({
+    all: PAGE_SIZE,
+    expense_claims: PAGE_SIZE,
+    approved_claims: PAGE_SIZE,
+    rm_pending_claims: PAGE_SIZE,
+    store: PAGE_SIZE,
+    account_materials: PAGE_SIZE,
+    expense_history: PAGE_SIZE,
+  });
 
   // Advanced Filter States for Claims and Approvals
   const [showAdvancedFilters, setShowAdvancedFilters] = useState(true);
@@ -474,8 +546,36 @@ const PendingApprovals = () => {
   const [filterVisitType, setFilterVisitType] = useState('ALL');
   const [filterFromDate, setFilterFromDate] = useState('');
   const [filterToDate, setFilterToDate] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
   const [allDbEmployees, setAllDbEmployees] = useState([]);
   const [allDbCities, setAllDbCities] = useState([]);
+
+  // Debounce search text (300ms) before hitting server; clear immediately when emptied
+  useEffect(() => {
+    const trimmed = searchTerm.trim();
+    if (!trimmed) {
+      setDebouncedSearch('');
+      return;
+    }
+    const timer = setTimeout(() => setDebouncedSearch(trimmed), 300);
+    return () => clearTimeout(timer);
+  }, [searchTerm]);
+
+  const activeServerFilters = useMemo(() => {
+    const f = {};
+    if (debouncedSearch) f.search = debouncedSearch;
+    if (filterEmployee && filterEmployee !== 'ALL') f.employee = filterEmployee;
+    if (filterCity && filterCity.trim()) f.city = filterCity.trim();
+    if (filterExpenseType && filterExpenseType !== 'ALL') f.expenseType = filterExpenseType;
+    if (filterVisitType && filterVisitType !== 'ALL') f.visitType = filterVisitType;
+    if (filterFromDate) f.dateFrom = filterFromDate;
+    if (filterToDate) f.dateTo = filterToDate;
+    if (filterStatus && filterStatus !== 'ALL') f.statusFilter = filterStatus;
+    return f;
+  }, [debouncedSearch, filterEmployee, filterCity, filterExpenseType, filterVisitType, filterFromDate, filterToDate, filterStatus]);
+
+  const hasServerFilters = Object.keys(activeServerFilters).length > 0;
+  const serverFilterKey = useMemo(() => JSON.stringify(activeServerFilters), [activeServerFilters]);
 
   // Load All Database Employees & Expense Cities for Filters (company-scoped)
   useEffect(() => {
@@ -592,13 +692,13 @@ const PendingApprovals = () => {
   const [actionType, setActionType] = useState(''); // 'approve' | 'pay' | 'reject'
   const [selectedApprovedIds, setSelectedApprovedIds] = useState([]);
   const [bulkPayProgress, setBulkPayProgress] = useState({ current: 0, total: 0 });
+  const [confirmingClaimIds, setConfirmingClaimIds] = useState({});
+  const [bulkConfirming, setBulkConfirming] = useState(false);
+  const [confirmActionDialog, setConfirmActionDialog] = useState(null); // { mode: 'confirm_single' | 'confirm_bulk' | 'revert_single', item?, items? }
   const [adminNote, setAdminNote] = useState('');
   const [paymentDate, setPaymentDate] = useState(() => new Date().toISOString().split('T')[0]);
   const [paymentReference, setPaymentReference] = useState('');
-  const [paymentProofUrl, setPaymentProofUrl] = useState('');
-  const [paymentProofName, setPaymentProofName] = useState('');
-  const [paymentProofType, setPaymentProofType] = useState('');
-  const [paymentProofSize, setPaymentProofSize] = useState(0);
+  const [paymentProofs, setPaymentProofs] = useState([]);
   const [uploadingPaymentProof, setUploadingPaymentProof] = useState(false);
   const [newSplitBarcode, setNewSplitBarcode] = useState('');
   const [splitPhase, setSplitPhase] = useState(1); // 1 = Accept & Tally Stock Journal, 2 = Scan Barcode & Split Remark
@@ -643,10 +743,7 @@ const PendingApprovals = () => {
     setAdminNote('');
     setPaymentDate(new Date().toISOString().split('T')[0]);
     setPaymentReference('');
-    setPaymentProofUrl('');
-    setPaymentProofName('');
-    setPaymentProofType('');
-    setPaymentProofSize(0);
+    setPaymentProofs([]);
     setUploadingPaymentProof(false);
     setNewSplitBarcode('');
     setSplitPhase(1);
@@ -673,10 +770,7 @@ const PendingApprovals = () => {
     setAdminNote('');
     setPaymentDate(new Date().toISOString().split('T')[0]);
     setPaymentReference('');
-    setPaymentProofUrl('');
-    setPaymentProofName('');
-    setPaymentProofType('');
-    setPaymentProofSize(0);
+    setPaymentProofs([]);
     setUploadingPaymentProof(false);
     if (item?.type === 'split') {
       if (item.raw?.status === 'store_accepted') {
@@ -696,38 +790,72 @@ const PendingApprovals = () => {
   };
 
   const handlePaymentProofUpload = async (e) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
+    const selectedFiles = Array.from(e.target.files || []);
+    if (e.target) e.target.value = '';
+    if (selectedFiles.length === 0) return;
 
-    if (file.size > 15 * 1024 * 1024) {
-      toast.error('File size exceeds 15MB limit.');
-      return;
+    const validFiles = [];
+    for (const file of selectedFiles) {
+      if (file.size > 15 * 1024 * 1024) {
+        toast.error(`${file.name} exceeds the 15MB limit.`);
+      } else {
+        validFiles.push(file);
+      }
     }
+    if (validFiles.length === 0) return;
 
     setUploadingPaymentProof(true);
     try {
-      const formData = new FormData();
-      formData.append('file', file);
+      const uploaded = [];
+      const failedNames = [];
 
-      let res;
-      try {
-        res = await api.post('/expense/uploads', formData, {
-          headers: { 'Content-Type': 'multipart/form-data' },
-        });
-      } catch (_) {
-        res = await api.post('/upload', formData, {
-          headers: { 'Content-Type': 'multipart/form-data' },
-        });
+      for (const file of validFiles) {
+        try {
+          const formData = new FormData();
+          formData.append('file', file);
+
+          let res;
+          try {
+            res = await api.post('/expense/uploads', formData, {
+              headers: { 'Content-Type': 'multipart/form-data' },
+            });
+          } catch (_) {
+            res = await api.post('/upload', formData, {
+              headers: { 'Content-Type': 'multipart/form-data' },
+            });
+          }
+
+          const dataObj = res.data?.data || res.data || {};
+          const url = dataObj.url || res.data?.fileUrl || '';
+          if (!url) throw new Error('No URL returned from server.');
+          uploaded.push({
+            name: dataObj.name || file.name || 'Payment Confirmation Proof',
+            url,
+            publicId: dataObj.publicId || '',
+            type: dataObj.type || file.type || '',
+            size: dataObj.size || file.size || 0,
+          });
+        } catch (fileErr) {
+          console.error(`Payment proof upload failed for ${file.name}:`, fileErr);
+          failedNames.push(file.name);
+        }
       }
 
-      const dataObj = res.data?.data || res.data || {};
-      const url = dataObj.url || res.data?.fileUrl || '';
-      if (!url) throw new Error('No URL returned from server.');
-      setPaymentProofUrl(url);
-      setPaymentProofName(dataObj.name || file.name);
-      setPaymentProofType(dataObj.type || file.type || '');
-      setPaymentProofSize(dataObj.size || file.size || 0);
-      toast.success('Payment confirmation proof uploaded successfully!');
+      if (uploaded.length > 0) {
+        setPaymentProofs((prev) => {
+          const existingUrls = new Set(prev.map((p) => p.url));
+          const uniqueNew = uploaded.filter((p) => !existingUrls.has(p.url));
+          return [...prev, ...uniqueNew];
+        });
+        toast.success(
+          uploaded.length === 1
+            ? 'Payment confirmation proof uploaded successfully!'
+            : `${uploaded.length} payment confirmation proofs uploaded successfully!`
+        );
+      }
+      if (failedNames.length > 0) {
+        toast.error(`Failed to upload: ${failedNames.join(', ')}`);
+      }
     } catch (err) {
       console.error('Payment proof upload failed:', err);
       toast.error(err.response?.data?.message || 'Failed to upload payment confirmation proof.');
@@ -783,6 +911,8 @@ const PendingApprovals = () => {
   };
 
   const loadedTabsRef = useRef(new Set());
+  const inFlightTabsRef = useRef(new Set());
+  const lastTabFilterKeyRef = useRef({});
   const handledTargetClaimIdRef = useRef(null);
 
   const getReqConfig = (targetCompId = selectedCompanyId) => {
@@ -791,58 +921,223 @@ const PendingApprovals = () => {
       : { headers: { 'x-company-id': 'ALL' }, params: { companyId: 'ALL' } };
   };
 
-  const fetchExpenseClaimsData = async (reqConfig) => {
-    if (!canViewExpenseTab) return;
-    try {
-      const [claimsRes, visitsRes] = await Promise.all([
-        api.get('/expense/accounts/pending', reqConfig).catch(() => null),
-        api.get('/visits', reqConfig).catch(() => null),
-      ]);
-      const data = claimsRes?.data?.data || claimsRes?.data || [];
-      const list = (Array.isArray(data) ? [...data] : []).filter(c => {
-        const st = String(c?.status || '').toUpperCase().trim();
-        if (['DRAFT', 'CREATED', 'RETURNED', 'APPROVAL_PENDING'].includes(st)) return false;
-        const ma = String(c?.managerApproval?.status || '').toUpperCase().trim();
-        const fa = String(c?.financeApproval?.status || '').toUpperCase().trim();
-        if (ma === 'PENDING' || ma === 'REJECTED' || fa === 'PENDING' || fa === 'REJECTED') return false;
-        return true;
-      });
-      // Sort latest applied claims first
-      list.sort((a, b) => new Date(b.submittedAt || b.createdAt || 0) - new Date(a.submittedAt || a.createdAt || 0));
-      setExpenseClaims(list);
+  const mergeUniqueById = (prevList, nextList) => {
+    const map = new Map();
+    (prevList || []).forEach((item) => {
+      if (item && item._id) map.set(String(item._id), item);
+    });
+    (nextList || []).forEach((item) => {
+      if (item && item._id) map.set(String(item._id), item);
+    });
+    return Array.from(map.values());
+  };
 
+  const filterValidAccountClaims = (rawList) =>
+    (Array.isArray(rawList) ? rawList : []).filter((c) => {
+      const st = String(c?.status || '').toUpperCase().trim();
+      if (['DRAFT', 'CREATED', 'RETURNED', 'APPROVAL_PENDING'].includes(st)) return false;
+      const ma = String(c?.managerApproval?.status || '').toUpperCase().trim();
+      const fa = String(c?.financeApproval?.status || '').toUpperCase().trim();
+      if (ma === 'PENDING' || ma === 'REJECTED' || fa === 'PENDING' || fa === 'REJECTED') return false;
+      return true;
+    });
+
+  const fetchPendingVisitsOnce = async (reqConfig, targetCompId = selectedCompanyId, force = false) => {
+    if (!canViewExpenseTab) return;
+    const visitKey = `${targetCompId}_visits`;
+    if (!force && loadedTabsRef.current.has(visitKey)) return;
+    try {
+      const visitsRes = await api.get('/visits', reqConfig).catch(() => null);
       const vData = visitsRes?.data?.data || visitsRes?.data || [];
       const pendingVisits = Array.isArray(vData)
         ? vData.filter(v => (v.status || '').toLowerCase() === 'pending' || (v.approvalStatus || '').toLowerCase() === 'pending')
         : [];
       setAccountsData(pendingVisits);
+      loadedTabsRef.current.add(visitKey);
     } catch (_) {
-      setExpenseClaims([]);
       setAccountsData([]);
     }
   };
 
-  const fetchRmPendingClaimsData = async (reqConfig) => {
-    if (!canViewRmPendingTab) return;
+  const fetchExpenseClaimsData = async (
+    reqConfig,
+    { stage = 'ALL', page = 1, offset = undefined, append = false, includeVisits = false, targetCompId = selectedCompanyId, forceVisits = false, filters = {} } = {}
+  ) => {
+    if (!canViewExpenseTab) return;
+    const isFiltered = Object.keys(filters || {}).length > 0;
     try {
-      const res = await api.get('/expense/approvals/reporting-manager-pending', reqConfig);
-      const data = res.data?.data || res.data || [];
-      const list = Array.isArray(data) ? [...data] : [];
+      const claimsReq = api.get('/expense/accounts/pending', {
+        ...reqConfig,
+        params: {
+          ...(reqConfig?.params || {}),
+          ...(filters || {}),
+          stage,
+          page,
+          limit: PAGE_SIZE,
+          ...(offset !== undefined ? { offset } : {}),
+          ...(append ? { skipCounts: 'true' } : {}),
+        },
+      }).catch(() => null);
+
+      const promises = [claimsReq];
+      if (includeVisits) promises.push(fetchPendingVisitsOnce(reqConfig, targetCompId, forceVisits));
+      const [claimsRes] = await Promise.all(promises);
+
+      const resBody = claimsRes?.data || {};
+      const data = resBody?.data || resBody || [];
+      const list = filterValidAccountClaims(data);
       list.sort((a, b) => new Date(b.submittedAt || b.createdAt || 0) - new Date(a.submittedAt || a.createdAt || 0));
-      setRmPendingClaims(list);
+
+      setExpenseClaims((prev) => {
+        if (append) {
+          const merged = mergeUniqueById(prev, list);
+          merged.sort((a, b) => new Date(b.submittedAt || b.createdAt || 0) - new Date(a.submittedAt || a.createdAt || 0));
+          return merged;
+        }
+        if (stage === 'PENDING_APPROVAL') {
+          const keepApproved = prev.filter((c) => String(c?.status || '').toUpperCase() === 'ACCOUNTS_APPROVED');
+          const merged = mergeUniqueById(keepApproved, list);
+          merged.sort((a, b) => new Date(b.submittedAt || b.createdAt || 0) - new Date(a.submittedAt || a.createdAt || 0));
+          return merged;
+        }
+        if (stage === 'APPROVED') {
+          const keepPending = prev.filter((c) => String(c?.status || '').toUpperCase() !== 'ACCOUNTS_APPROVED');
+          const merged = mergeUniqueById(keepPending, list);
+          merged.sort((a, b) => new Date(b.submittedAt || b.createdAt || 0) - new Date(a.submittedAt || a.createdAt || 0));
+          return merged;
+        }
+        // stage === 'ALL' replaces expenseClaims, so invalidate stage-specific tabs to ensure fresh 15-item pages
+        loadedTabsRef.current.delete(`${targetCompId}_expense_claims`);
+        loadedTabsRef.current.delete(`${targetCompId}_approved_claims`);
+        return list;
+      });
+
+      const hasMore = Boolean(resBody.hasMore);
+
+      setExpenseMeta((prev) => {
+        const pendingTotal = typeof resBody.pendingApprovalCount === 'number'
+          ? resBody.pendingApprovalCount
+          : ((append || isFiltered || prev.loaded) ? prev.pendingTotal : list.filter((c) => String(c?.status || '').toUpperCase() !== 'ACCOUNTS_APPROVED').length);
+        const approvedTotal = typeof resBody.approvedPendingCount === 'number'
+          ? resBody.approvedPendingCount
+          : ((append || isFiltered || prev.loaded) ? prev.approvedTotal : list.filter((c) => String(c?.status || '').toUpperCase() === 'ACCOUNTS_APPROVED').length);
+        const filteredTotalVal = typeof resBody.filteredTotal === 'number'
+          ? resBody.filteredTotal
+          : (typeof resBody.total === 'number' ? resBody.total : null);
+        return {
+          ...prev,
+          loaded: true,
+          pendingTotal,
+          approvedTotal,
+          ...(resBody.accountsApprovalRequired !== undefined ? { accountsApprovalRequired: resBody.accountsApprovalRequired } : {}),
+          ...(stage === 'PENDING_APPROVAL' ? {
+            pendingPage: page,
+            pendingHasMore: hasMore,
+            ...(!append ? { pendingFilteredTotal: isFiltered ? filteredTotalVal : null } : {}),
+          } : {}),
+          ...(stage === 'APPROVED' ? {
+            approvedPage: page,
+            approvedHasMore: hasMore,
+            ...(!append ? { approvedFilteredTotal: isFiltered ? filteredTotalVal : null } : {}),
+          } : {}),
+          ...(stage === 'ALL' ? {
+            allPage: page,
+            allHasMore: hasMore,
+            ...(!append ? { allFilteredTotal: isFiltered ? filteredTotalVal : null } : {}),
+          } : {}),
+        };
+      });
+
+      if (typeof resBody.historyCount === 'number' && !append && !isFiltered) {
+        setHistoryMeta((prev) => ({
+          ...prev,
+          countLoaded: true,
+          unfilteredTotal: resBody.historyCount,
+          ...(!prev.loaded ? { total: resBody.historyCount } : {}),
+        }));
+      }
     } catch (_) {
-      setRmPendingClaims([]);
+      if (!append) setExpenseClaims([]);
     }
   };
 
-  const fetchExpenseHistoryData = async (reqConfig) => {
-    if (!canViewExpenseHistoryTab) return;
+  const fetchRmPendingClaimsData = async (reqConfig, { page = 1, offset = undefined, append = false, filters = {} } = {}) => {
+    if (!canViewRmPendingTab) return;
+    const isFiltered = Object.keys(filters || {}).length > 0;
     try {
+      const res = await api.get('/expense/approvals/reporting-manager-pending', {
+        ...reqConfig,
+        params: {
+          ...(reqConfig?.params || {}),
+          ...(filters || {}),
+          page,
+          limit: PAGE_SIZE,
+          ...(offset !== undefined ? { offset } : {}),
+          ...(append ? { skipCounts: 'true' } : {}),
+        },
+      });
+      const resBody = res.data || {};
+      const data = resBody.data || resBody || [];
+      const list = Array.isArray(data) ? [...data] : [];
+      list.sort((a, b) => new Date(b.submittedAt || b.createdAt || 0) - new Date(a.submittedAt || a.createdAt || 0));
+
+      setRmPendingClaims((prev) => {
+        if (!append) return list;
+        const merged = mergeUniqueById(prev, list);
+        merged.sort((a, b) => new Date(b.submittedAt || b.createdAt || 0) - new Date(a.submittedAt || a.createdAt || 0));
+        return merged;
+      });
+      setRmMeta((prev) => ({
+        loaded: true,
+        page,
+        total: !isFiltered && typeof resBody.total === 'number'
+          ? resBody.total
+          : (!isFiltered && typeof resBody.count === 'number' ? resBody.count : ((append || isFiltered || prev.loaded) ? prev.total : list.length)),
+        filteredTotal: append
+          ? prev.filteredTotal
+          : (isFiltered
+            ? (typeof resBody.filteredTotal === 'number' ? resBody.filteredTotal : (typeof resBody.total === 'number' ? resBody.total : list.length))
+            : null),
+        hasMore: Boolean(resBody.hasMore),
+      }));
+    } catch (_) {
+      if (!append) setRmPendingClaims([]);
+    }
+  };
+
+  const fetchExpenseHistoryData = async (
+    reqConfig,
+    { page = 1, offset = undefined, append = false, filters = {} } = {}
+  ) => {
+    if (!canViewExpenseHistoryTab) return;
+    const f = filters || {};
+    const isFiltered = Object.keys(f).length > 0;
+    try {
+      const upperStatus = String(f.statusFilter || 'ALL').toUpperCase();
+      const queryParams = {
+        ...(reqConfig?.params || {}),
+        ...(f.search ? { search: f.search } : {}),
+        ...(f.employee ? { employee: f.employee } : {}),
+        ...(f.city ? { city: f.city } : {}),
+        ...(f.expenseType ? { expenseType: f.expenseType } : {}),
+        ...(f.visitType ? { visitType: f.visitType } : {}),
+        ...(f.dateFrom ? { dateFrom: f.dateFrom } : {}),
+        ...(f.dateTo ? { dateTo: f.dateTo } : {}),
+        page,
+        limit: PAGE_SIZE,
+        historyOnly: 'true',
+        lite: 'true',
+        status: upperStatus === 'PAID' || upperStatus === 'REJECTED' ? upperStatus : 'HISTORY',
+        ...(offset !== undefined ? { offset } : {}),
+        ...(append ? { skipCounts: 'true' } : {}),
+      };
+
       const res = await api.get('/expense/claims', {
         ...reqConfig,
-        params: { ...(reqConfig?.params || {}), limit: 100 }
+        params: queryParams,
       });
-      const data = res.data?.data || res.data || [];
+      const resBody = res.data || {};
+      const data = resBody.data || resBody || [];
       const list = Array.isArray(data) ? data : [];
       const historyList = list.filter(c => {
         const st = String(c.status || '').toUpperCase().trim();
@@ -863,12 +1158,34 @@ const PendingApprovals = () => {
           st === 'REJECTED'
         );
       });
-      // Sort latest applied / actioned first
       historyList.sort((a, b) => new Date(b.submittedAt || b.createdAt || b.claimDate || 0) - new Date(a.submittedAt || a.createdAt || a.claimDate || 0));
-      setExpenseHistory(historyList);
+
+      setExpenseHistory((prev) => {
+        if (!append) return historyList;
+        const merged = mergeUniqueById(prev, historyList);
+        merged.sort((a, b) => new Date(b.submittedAt || b.createdAt || b.claimDate || 0) - new Date(a.submittedAt || a.createdAt || a.claimDate || 0));
+        return merged;
+      });
+      setHistoryMeta((prev) => {
+        const nextTotal = typeof resBody.total === 'number'
+          ? resBody.total
+          : (append ? prev.total : historyList.length);
+        const hasMore = typeof resBody.hasMore === 'boolean' ? resBody.hasMore : (page * PAGE_SIZE < nextTotal);
+        return {
+          loaded: true,
+          countLoaded: true,
+          page,
+          total: nextTotal,
+          unfilteredTotal: (!isFiltered && typeof resBody.total === 'number') ? resBody.total : prev.unfilteredTotal,
+          hasMore,
+        };
+      });
     } catch (err) {
       console.error('Failed to fetch expense history:', err);
-      setExpenseHistory([]);
+      if (!append) {
+        setExpenseHistory([]);
+        setHistoryMeta((prev) => ({ ...prev, loaded: true, page: 1, total: 0, hasMore: false }));
+      }
     }
   };
 
@@ -943,72 +1260,210 @@ const PendingApprovals = () => {
     }
   };
 
-  const fetchPendingData = useCallback(async (targetCompId = selectedCompanyId, tabToFetch = activeTab, force = false) => {
+  const fetchPendingData = useCallback(async (targetCompId = selectedCompanyId, tabToFetch = activeTab, force = false, filters = activeServerFilters) => {
     const tabKey = `${targetCompId}_${tabToFetch}`;
-    if (!force && loadedTabsRef.current.has(tabKey)) {
+    const fKey = JSON.stringify(filters || {});
+    if (!force && loadedTabsRef.current.has(tabKey) && lastTabFilterKeyRef.current[tabKey] === fKey) {
+      return;
+    }
+    if (!force && inFlightTabsRef.current.has(`${tabKey}|${fKey}`)) {
       return;
     }
 
+    const flightKey = `${tabKey}|${fKey}`;
+    inFlightTabsRef.current.add(flightKey);
     try {
       setLoading(true);
       const reqConfig = getReqConfig(targetCompId);
+      const isFiltered = Object.keys(filters || {}).length > 0;
 
       if (tabToFetch === 'all') {
         const allPromises = [];
         if (canViewExpenseTab) {
-          allPromises.push(fetchExpenseClaimsData(reqConfig));
-          allPromises.push(fetchLoanPaymentsData(reqConfig));
+          allPromises.push(
+            fetchExpenseClaimsData(reqConfig, {
+              stage: 'ALL',
+              page: 1,
+              append: false,
+              includeVisits: true,
+              targetCompId,
+              forceVisits: force && !isFiltered,
+              filters,
+            })
+          );
+          if ((force && !isFiltered) || !loadedTabsRef.current.has(`${targetCompId}_loan_payments`)) {
+            allPromises.push(
+              fetchLoanPaymentsData(reqConfig).then(() => {
+                loadedTabsRef.current.add(`${targetCompId}_loan_payments`);
+              })
+            );
+          }
         }
-        if (canViewRmPendingTab) allPromises.push(fetchRmPendingClaimsData(reqConfig));
-        if (canViewStoreTab) allPromises.push(fetchStoreData(reqConfig));
-        if (canViewStoreTab || isAccountAdmin) allPromises.push(fetchAccountMaterialsData(reqConfig));
-        if (canViewExpenseHistoryTab) allPromises.push(fetchExpenseHistoryData(reqConfig));
-        if (canViewLoanHistoryTab) allPromises.push(fetchLoanHistoryData(reqConfig));
+        if (canViewRmPendingTab && (force && !isFiltered || !loadedTabsRef.current.has(`${targetCompId}_rm_pending_claims`))) {
+          allPromises.push(
+            fetchRmPendingClaimsData(reqConfig, { page: 1, append: false, filters: {} }).then(() => {
+              loadedTabsRef.current.add(`${targetCompId}_rm_pending_claims`);
+              lastTabFilterKeyRef.current[`${targetCompId}_rm_pending_claims`] = '{}';
+            })
+          );
+        }
+        if (canViewStoreTab && (force && !isFiltered || !loadedTabsRef.current.has(`${targetCompId}_store`))) {
+          allPromises.push(
+            fetchStoreData(reqConfig).then(() => {
+              loadedTabsRef.current.add(`${targetCompId}_store`);
+            })
+          );
+        }
+        if ((canViewStoreTab || isAccountAdmin) && (force && !isFiltered || !loadedTabsRef.current.has(`${targetCompId}_account_materials`))) {
+          allPromises.push(
+            fetchAccountMaterialsData(reqConfig).then(() => {
+              loadedTabsRef.current.add(`${targetCompId}_account_materials`);
+            })
+          );
+        }
+        if (canViewLoanHistoryTab && ((force && !isFiltered) || !loadedTabsRef.current.has(`${targetCompId}_loan_history`))) {
+          allPromises.push(
+            fetchLoanHistoryData(reqConfig).then(() => {
+              loadedTabsRef.current.add(`${targetCompId}_loan_history`);
+            })
+          );
+        }
         await Promise.all(allPromises);
-      } else if (tabToFetch === 'expense_claims' || tabToFetch === 'approved_claims' || tabToFetch === 'account_claims') {
-        await fetchExpenseClaimsData(reqConfig);
+      } else if (tabToFetch === 'expense_claims' || tabToFetch === 'account_claims') {
+        const promises = [
+          fetchExpenseClaimsData(reqConfig, {
+            stage: 'PENDING_APPROVAL',
+            page: 1,
+            append: false,
+            includeVisits: true,
+            targetCompId,
+            forceVisits: force && !isFiltered,
+            filters,
+          }),
+        ];
+        // For Account Admin, load close requests once so Sidebar pending count stays 100% accurate
+        if (isAccountAdmin && ((force && !isFiltered) || !loadedTabsRef.current.has(`${targetCompId}_account_materials`))) {
+          promises.push(
+            fetchAccountMaterialsData(reqConfig).then(() => {
+              loadedTabsRef.current.add(`${targetCompId}_account_materials`);
+            })
+          );
+        }
+        await Promise.all(promises);
+      } else if (tabToFetch === 'approved_claims') {
+        await fetchExpenseClaimsData(reqConfig, {
+          stage: 'APPROVED',
+          page: 1,
+          append: false,
+          includeVisits: false,
+          targetCompId,
+          filters,
+        });
       } else if (tabToFetch === 'loan_payments') {
         await fetchLoanPaymentsData(reqConfig);
       } else if (tabToFetch === 'loan_history') {
         await fetchLoanHistoryData(reqConfig);
       } else if (tabToFetch === 'rm_pending_claims') {
-        await fetchRmPendingClaimsData(reqConfig);
+        await fetchRmPendingClaimsData(reqConfig, { page: 1, append: false, filters });
       } else if (tabToFetch === 'store') {
         await fetchStoreData(reqConfig);
       } else if (tabToFetch === 'account_materials') {
         await fetchAccountMaterialsData(reqConfig);
       } else if (tabToFetch === 'expense_history') {
-        await fetchExpenseHistoryData(reqConfig);
+        await fetchExpenseHistoryData(reqConfig, {
+          page: 1,
+          append: false,
+          filters,
+        });
       }
 
       loadedTabsRef.current.add(tabKey);
+      lastTabFilterKeyRef.current[tabKey] = fKey;
+      setVisibleLimits((prev) => ({ ...prev, [tabToFetch]: PAGE_SIZE }));
     } catch (err) {
       toast.error('Failed to load pending approvals');
     } finally {
+      inFlightTabsRef.current.delete(flightKey);
       setLoading(false);
     }
-  }, [selectedCompanyId, activeTab, isSuperAdmin, isCompanyAdmin, isHRAdmin, isAccountAdmin, canViewStoreTab, canViewExpenseTab, canViewRmPendingTab, canViewExpenseHistoryTab]);
+  }, [selectedCompanyId, activeTab, isSuperAdmin, isCompanyAdmin, isHRAdmin, isAccountAdmin, canViewStoreTab, canViewExpenseTab, canViewRmPendingTab, canViewExpenseHistoryTab, activeServerFilters]);
 
   useEffect(() => {
     if (isSuperAdmin) {
       fetchCompanies();
     }
     loadedTabsRef.current.clear();
-    fetchPendingData(selectedCompanyId, activeTab, true);
+    lastTabFilterKeyRef.current = {};
+    setExpenseClaims([]);
+    setRmPendingClaims([]);
+    setExpenseHistory([]);
+    setExpenseMeta({
+      loaded: false,
+      pendingPage: 0,
+      pendingHasMore: false,
+      pendingTotal: 0,
+      pendingFilteredTotal: null,
+      approvedPage: 0,
+      approvedHasMore: false,
+      approvedTotal: 0,
+      approvedFilteredTotal: null,
+      allPage: 0,
+      allHasMore: false,
+      allFilteredTotal: null,
+      accountsApprovalRequired: undefined,
+    });
+    setRmMeta({ loaded: false, page: 0, hasMore: false, total: 0, filteredTotal: null });
+    setHistoryMeta({ loaded: false, countLoaded: false, page: 0, hasMore: false, total: 0, unfilteredTotal: null });
+    setVisibleLimits({
+      all: PAGE_SIZE,
+      expense_claims: PAGE_SIZE,
+      approved_claims: PAGE_SIZE,
+      rm_pending_claims: PAGE_SIZE,
+      store: PAGE_SIZE,
+      account_materials: PAGE_SIZE,
+      expense_history: PAGE_SIZE,
+    });
   }, [selectedCompanyId]);
 
+  // Unified loader for initial mount, tab switch, and server-side filters (always 15 matching items per page)
   useEffect(() => {
-    fetchPendingData(selectedCompanyId, activeTab, false);
-  }, [activeTab]);
+    const tabKey = `${selectedCompanyId}_${activeTab}`;
+    const isClientOnlyTab = activeTab === 'store' || activeTab === 'account_materials';
+    if (isClientOnlyTab) {
+      setVisibleLimits((prev) => ({ ...prev, [activeTab]: PAGE_SIZE }));
+      if (!loadedTabsRef.current.has(tabKey)) {
+        fetchPendingData(selectedCompanyId, activeTab, false, {});
+      }
+      return;
+    }
+    if (loadedTabsRef.current.has(tabKey) && lastTabFilterKeyRef.current[tabKey] === serverFilterKey) {
+      return;
+    }
+    fetchPendingData(selectedCompanyId, activeTab, true, activeServerFilters);
+  }, [selectedCompanyId, activeTab, serverFilterKey]);
 
   useEffect(() => {
     setSelectedApprovedIds([]);
   }, [activeTab, selectedCompanyId]);
 
-  // Broadcast total pending approvals count whenever data changes
+  // Broadcast total pending approvals count using REAL server totals (never truncated to 15!)
+  // and only once all pending categories for the user's role have been fetched so Sidebar never loses counts.
   useEffect(() => {
+    const needsExpense = canViewExpenseTab;
+    const needsStore = canViewStoreTab;
+    const needsAccountMat = canViewStoreTab || isAccountAdmin;
+
+    const expenseReady = !needsExpense || (expenseMeta.loaded && loadedTabsRef.current.has(`${selectedCompanyId}_visits`));
+    const storeReady = !needsStore || loadedTabsRef.current.has(`${selectedCompanyId}_store`);
+    const accountMatReady = !needsAccountMat || loadedTabsRef.current.has(`${selectedCompanyId}_account_materials`);
+
+    if (!expenseReady || !storeReady || !accountMatReady) return;
+
+    const expenseServerTotal = canViewExpenseTab
+      ? (expenseMeta.pendingTotal + expenseMeta.approvedTotal)
+      : 0;
     const totalPendingCount =
-      (expenseClaims?.length || 0) +
+      expenseServerTotal +
       (materials?.length || 0) +
       (transfers?.filter(t => ['pending', 'approved'].includes(t.status))?.length || 0) +
       (returns?.filter(r => !['completed', 'accepted', 'rejected', 'cancelled'].includes(r.status))?.length || 0) +
@@ -1023,7 +1478,23 @@ const PendingApprovals = () => {
         detail: { count: totalPendingCount },
       })
     );
-  }, [materials, transfers, returns, splits, exchanges, merges, accountsData, expenseClaims, closeRequests]);
+  }, [
+    materials,
+    transfers,
+    returns,
+    splits,
+    exchanges,
+    merges,
+    accountsData,
+    closeRequests,
+    expenseMeta.loaded,
+    expenseMeta.pendingTotal,
+    expenseMeta.approvedTotal,
+    selectedCompanyId,
+    canViewExpenseTab,
+    canViewStoreTab,
+    isAccountAdmin,
+  ]);
 
   // Handle Action (Approve / Reject)
   const handleAction = async () => {
@@ -1262,6 +1733,12 @@ const PendingApprovals = () => {
               },
             };
             setExpenseClaims(prev => prev.map(e => String(e._id) === String(selectedItem._id) ? updatedClaim : e));
+            setExpenseMeta(prev => ({
+              ...prev,
+              pendingTotal: Math.max(0, prev.pendingTotal - 1),
+              approvedTotal: prev.approvedTotal + 1,
+            }));
+            loadedTabsRef.current.delete(`${selectedCompanyId}_approved_claims`);
             toast.success('Claim approved! Now ready to Mark Paid with payment proof, paid date, and remark.');
           } else if (actionType === 'pay') {
             // Step 2: Mark Paid with Paid Date, Payment Confirmation Proof, and Required Remark (only after Accounts Approval)
@@ -1270,8 +1747,8 @@ const PendingApprovals = () => {
               setProcessing(false);
               return;
             }
-            if (!paymentProofUrl) {
-              toast.error('Please upload a payment confirmation proof.');
+            if (paymentProofs.length === 0) {
+              toast.error('Please upload at least one payment confirmation proof.');
               setProcessing(false);
               return;
             }
@@ -1286,12 +1763,7 @@ const PendingApprovals = () => {
             const payable = allowed > 0 ? (claimed > 0 ? Math.min(allowed, claimed) : allowed) : (claimed > 0 ? claimed : 0);
             const finalPayable = roundRupee(payable > 0 ? payable : (claimed > 0 ? claimed : 0));
 
-            const proofObj = {
-              name: paymentProofName || 'Payment Confirmation Proof',
-              url: paymentProofUrl,
-              type: paymentProofType || '',
-              size: paymentProofSize || 0,
-            };
+            const proofObj = paymentProofs[0];
 
             if (selectedItem.isBulkPay && Array.isArray(selectedItem.bulkItems)) {
               const itemsToPay = selectedItem.bulkItems;
@@ -1319,8 +1791,8 @@ const PendingApprovals = () => {
                     remarks: trimmedRemark,
                     reason: trimmedRemark,
                     paymentProof: proofObj,
-                    paymentProofs: [proofObj],
-                    paymentProofUrl,
+                    paymentProofs,
+                    paymentProofUrl: proofObj.url,
                     paymentProofName: proofObj.name,
                     paymentProofType: proofObj.type,
                   });
@@ -1333,8 +1805,24 @@ const PendingApprovals = () => {
 
               if (succeededIds.length > 0) {
                 const paidSet = new Set(succeededIds);
+                const paidItems = itemsToPay.filter(ci => paidSet.has(String(ci._id)));
+                const paidApprovedCount = paidItems.filter(ci => ci.isAccountsApproved || String(ci.raw?.status || '').toUpperCase() === 'ACCOUNTS_APPROVED').length;
+                const paidDirectCount = succeededIds.length - paidApprovedCount;
                 setExpenseClaims(prev => prev.filter(e => !paidSet.has(String(e._id))));
+                setExpenseMeta(prev => ({
+                  ...prev,
+                  approvedTotal: Math.max(0, prev.approvedTotal - paidApprovedCount),
+                  pendingTotal: Math.max(0, prev.pendingTotal - paidDirectCount),
+                  approvedFilteredTotal: prev.approvedFilteredTotal !== null ? Math.max(0, prev.approvedFilteredTotal - paidApprovedCount) : null,
+                  pendingFilteredTotal: prev.pendingFilteredTotal !== null ? Math.max(0, prev.pendingFilteredTotal - paidDirectCount) : null,
+                  allFilteredTotal: prev.allFilteredTotal !== null ? Math.max(0, prev.allFilteredTotal - succeededIds.length) : null,
+                }));
                 setSelectedApprovedIds(prev => prev.filter(id => !paidSet.has(String(id))));
+                setHistoryMeta(prev => (prev.countLoaded || prev.loaded ? {
+                  ...prev,
+                  total: prev.total + succeededIds.length,
+                  unfilteredTotal: prev.unfilteredTotal !== null ? prev.unfilteredTotal + succeededIds.length : prev.unfilteredTotal,
+                } : prev));
                 loadedTabsRef.current.delete(`${selectedCompanyId}_expense_history`);
               }
 
@@ -1361,14 +1849,27 @@ const PendingApprovals = () => {
                 remarks: trimmedRemark,
                 reason: trimmedRemark,
                 paymentProof: proofObj,
-                paymentProofs: [proofObj],
-                paymentProofUrl,
+                paymentProofs,
+                paymentProofUrl: proofObj.url,
                 paymentProofName: proofObj.name,
                 paymentProofType: proofObj.type,
               });
               toast.success('Expense claim marked as Paid successfully!');
               setExpenseClaims(prev => prev.filter(e => e._id !== selectedItem._id));
+              setExpenseMeta(prev => ({
+                ...prev,
+                approvedTotal: isAlreadyAccountsApproved ? Math.max(0, prev.approvedTotal - 1) : prev.approvedTotal,
+                pendingTotal: !isAlreadyAccountsApproved ? Math.max(0, prev.pendingTotal - 1) : prev.pendingTotal,
+                approvedFilteredTotal: isAlreadyAccountsApproved && prev.approvedFilteredTotal !== null ? Math.max(0, prev.approvedFilteredTotal - 1) : prev.approvedFilteredTotal,
+                pendingFilteredTotal: !isAlreadyAccountsApproved && prev.pendingFilteredTotal !== null ? Math.max(0, prev.pendingFilteredTotal - 1) : prev.pendingFilteredTotal,
+                allFilteredTotal: prev.allFilteredTotal !== null ? Math.max(0, prev.allFilteredTotal - 1) : null,
+              }));
               setSelectedApprovedIds(prev => prev.filter(id => String(id) !== String(selectedItem._id)));
+              setHistoryMeta(prev => (prev.countLoaded || prev.loaded ? {
+                ...prev,
+                total: prev.total + 1,
+                unfilteredTotal: prev.unfilteredTotal !== null ? prev.unfilteredTotal + 1 : prev.unfilteredTotal,
+              } : prev));
               loadedTabsRef.current.delete(`${selectedCompanyId}_expense_history`);
             }
           } else {
@@ -1410,6 +1911,20 @@ const PendingApprovals = () => {
             }
             toast.success('Expense claim rejected.');
             setExpenseClaims(prev => prev.filter(e => e._id !== selectedItem._id));
+            setExpenseMeta(prev => ({
+              ...prev,
+              approvedTotal: isAlreadyAccountsApproved ? Math.max(0, prev.approvedTotal - 1) : prev.approvedTotal,
+              pendingTotal: !isAlreadyAccountsApproved ? Math.max(0, prev.pendingTotal - 1) : prev.pendingTotal,
+              approvedFilteredTotal: isAlreadyAccountsApproved && prev.approvedFilteredTotal !== null ? Math.max(0, prev.approvedFilteredTotal - 1) : prev.approvedFilteredTotal,
+              pendingFilteredTotal: !isAlreadyAccountsApproved && prev.pendingFilteredTotal !== null ? Math.max(0, prev.pendingFilteredTotal - 1) : prev.pendingFilteredTotal,
+              allFilteredTotal: prev.allFilteredTotal !== null ? Math.max(0, prev.allFilteredTotal - 1) : null,
+            }));
+            setHistoryMeta(prev => (prev.countLoaded || prev.loaded ? {
+              ...prev,
+              total: prev.total + 1,
+              unfilteredTotal: prev.unfilteredTotal !== null ? prev.unfilteredTotal + 1 : prev.unfilteredTotal,
+            } : prev));
+            loadedTabsRef.current.delete(`${selectedCompanyId}_expense_history`);
           }
         } else if (selectedItem.type === 'close_request_accounts') {
           // Close / Conversion request (DC FOC / Invoice) -> Accounts Approval
@@ -1482,10 +1997,11 @@ const PendingApprovals = () => {
           });
           const updatedClaim = res.data?.data;
           setRmPendingClaims(prev => prev.filter(c => String(c._id) !== String(selectedItem._id)));
+          setRmMeta(prev => ({ ...prev, total: Math.max(0, prev.total - 1) }));
           if (updatedClaim && String(updatedClaim.status || '').toUpperCase() === 'SUBMITTED') {
             loadedTabsRef.current.delete(`${selectedCompanyId}_expense_claims`);
             loadedTabsRef.current.delete(`${selectedCompanyId}_all`);
-            fetchExpenseClaimsData(getReqConfig(selectedCompanyId));
+            fetchExpenseClaimsData(getReqConfig(selectedCompanyId), { stage: 'PENDING_APPROVAL', page: 1, append: false });
             toast.success('Reporting Manager approval completed! Claim forwarded to Accounts.');
           } else {
             toast.success('1st approval completed! Claim forwarded for 2nd approval.');
@@ -1497,6 +2013,7 @@ const PendingApprovals = () => {
             rejectionReason: trimmedNote,
           });
           setRmPendingClaims(prev => prev.filter(c => String(c._id) !== String(selectedItem._id)));
+          setRmMeta(prev => ({ ...prev, total: Math.max(0, prev.total - 1) }));
           loadedTabsRef.current.delete(`${selectedCompanyId}_expense_history`);
           toast.success('Claim rejected.');
         }
@@ -1713,17 +2230,19 @@ const PendingApprovals = () => {
       const isAccApproved =
         String(c.status || '').toUpperCase() === 'ACCOUNTS_APPROVED' ||
         String(c.paymentStatus || '').toUpperCase() === 'AWAITING_DISBURSEMENT';
+      const isDirectPay = c.permissions?.accountsApprovalRequired === false;
       return {
         _id: c._id,
         category: 'accounts',
         type: 'accounts_expense',
         isAccountsApproved: isAccApproved,
+        isDirectPay,
         title: `Expense Claim (${getResolvedClaimType(c).label}) • ₹${roundRupee(c.payableAmount || c.grandAllowed || c.grandRequested || 0)}`,
         applicant: c.submittedBy?.name || c.submittedByName || c.employeeClaims?.[0]?.employee?.name || 'Employee',
         empCode: c.claimNumber || 'EXP-CLAIM',
         companyName: resolveItemCompany(c),
         details: `${c.employeeCount || 1} Employee(s) • Req: ₹${c.grandRequested} • Allowed: ₹${c.grandAllowed}${c.fullPayment?.requested ? ' • ⚡ Full Payment Requested' : (c.managerApproval?.kind === 'OTHER_EXPENSE' ? ' • 👤 Manager Approval' : '')}`,
-        reason: c.trip?.purpose || c.purpose || (c.employeeClaims?.[0]?.items?.[0]?.description) || (isAccApproved ? 'Approved by Accounts • Ready for payment' : 'Pending Accounts approval'),
+        reason: c.trip?.purpose || c.purpose || (c.employeeClaims?.[0]?.items?.[0]?.description) || (isAccApproved ? 'Approved by Accounts • Ready for payment' : (isDirectPay ? 'Accounts Pending • Ready for payment' : 'Pending Accounts approval')),
         date: c.submittedAt || c.createdAt,
         expenseDate: c.claimDate || c.fromDate || c.submittedAt || c.createdAt,
         raw: c
@@ -1942,18 +2461,29 @@ const PendingApprovals = () => {
     };
   }, [targetClaimId, expenseClaims, expenseHistory, loading]);
 
+  const isServerFilteredClaim = (item) =>
+    item?.type === 'accounts_expense' ||
+    item?.type === 'rm_pending_expense' ||
+    item?.type === 'expense_history';
+  const isSearchMidDebounce = searchTerm.trim() !== debouncedSearch;
+
   if (searchTerm) {
-    displayItems = displayItems.filter(item =>
-      item.title.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      item.applicant.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      item.details.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      item.reason.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      (item.reportingManagerName && item.reportingManagerName.toLowerCase().includes(searchTerm.toLowerCase())) ||
-      (item.reportingManagerCode && item.reportingManagerCode.toLowerCase().includes(searchTerm.toLowerCase())) ||
-      (item.statusBadge && item.statusBadge.toLowerCase().includes(searchTerm.toLowerCase())) ||
-      (item.empCode && item.empCode.toLowerCase().includes(searchTerm.toLowerCase())) ||
-      (item.companyName && item.companyName.toLowerCase().includes(searchTerm.toLowerCase()))
-    );
+    const qSearch = searchTerm.toLowerCase();
+    displayItems = displayItems.filter(item => {
+      // Server-filtered claims already matched debouncedSearch; only client-filter them mid-typing
+      if (isServerFilteredClaim(item) && !isSearchMidDebounce) return true;
+      return (
+        item.title.toLowerCase().includes(qSearch) ||
+        item.applicant.toLowerCase().includes(qSearch) ||
+        item.details.toLowerCase().includes(qSearch) ||
+        item.reason.toLowerCase().includes(qSearch) ||
+        (item.reportingManagerName && item.reportingManagerName.toLowerCase().includes(qSearch)) ||
+        (item.reportingManagerCode && item.reportingManagerCode.toLowerCase().includes(qSearch)) ||
+        (item.statusBadge && item.statusBadge.toLowerCase().includes(qSearch)) ||
+        (item.empCode && item.empCode.toLowerCase().includes(qSearch)) ||
+        (item.companyName && item.companyName.toLowerCase().includes(qSearch))
+      );
+    });
   }
 
   // Available filter options (All Database Employees + any extra from loaded claims)
@@ -1999,10 +2529,11 @@ const PendingApprovals = () => {
     return Array.from(map.values()).sort((a, b) => a.city.localeCompare(b.city));
   }, [allDbCities, expenseClaims, expenseHistory]);
 
-  // Apply Advanced Filters to displayItems
+  // Apply Advanced Filters to client-side items (server-filtered expense claims already match in MongoDB -> always 15/page)
   if (filterEmployee && filterEmployee !== 'ALL') {
     const qEmp = filterEmployee.toLowerCase().trim();
     displayItems = displayItems.filter(item => {
+      if (isServerFilteredClaim(item)) return true;
       const candidates = [
         item.applicant,
         item.raw?.submittedBy?.name,
@@ -2019,6 +2550,7 @@ const PendingApprovals = () => {
   if (filterCity && filterCity.trim()) {
     const qCity = filterCity.toLowerCase().trim();
     displayItems = displayItems.filter(item => {
+      if (isServerFilteredClaim(item)) return true;
       const candidates = [
         item.raw?.trip?.destination,
         item.raw?.destinationCity,
@@ -2031,17 +2563,13 @@ const PendingApprovals = () => {
   }
 
   if (filterExpenseType && filterExpenseType !== 'ALL') {
-    const qType = filterExpenseType.toUpperCase().trim();
-    displayItems = displayItems.filter(item => {
-      if (item.type !== 'accounts_expense' && item.type !== 'expense_history' && item.type !== 'rm_pending_expense') return false;
-      const resolved = getResolvedClaimType(item.raw);
-      return resolved.code === qType;
-    });
+    displayItems = displayItems.filter(item => isServerFilteredClaim(item));
   }
 
   if (filterStatus && filterStatus !== 'ALL') {
     const qStatus = filterStatus.toUpperCase();
     displayItems = displayItems.filter(item => {
+      if (isServerFilteredClaim(item)) return true;
       const rawSt = String(item.raw?.status || '').toUpperCase().trim();
       const isAccApp = Boolean(item.isAccountsApproved || rawSt === 'ACCOUNTS_APPROVED' || String(item.raw?.paymentStatus || '').toUpperCase() === 'AWAITING_DISBURSEMENT');
       if (qStatus === 'RM_PENDING') {
@@ -2067,27 +2595,15 @@ const PendingApprovals = () => {
   }
 
   if (filterVisitType && filterVisitType !== 'ALL') {
-    const qVisit = filterVisitType.toUpperCase();
     displayItems = displayItems.filter(item => {
-      if (item.type !== 'accounts_expense' && item.type !== 'rm_pending_expense') return false;
-      const raw = item.raw || {};
-      const cMode = (raw.claimMode || '').toUpperCase().trim();
-      const cType = (raw.claimType || raw.expenseType || '').toUpperCase().trim();
-      const isLodg = cMode === 'LODGING' || cType === 'LODGING' || cType === 'LODGING_EXPENSE';
-      if (isLodg) return false;
-      const isVisit = Boolean(
-        raw.isVisit ||
-        String(raw.visitType || '').toUpperCase() === 'VISIT' ||
-        (Array.isArray(raw.serviceReports) && raw.serviceReports.length > 0) ||
-        raw.entries?.some(e => e.isVisit || String(e.visitType || '').toUpperCase() === 'VISIT') ||
-        raw.employeeClaims?.some(ec => ec.items?.some(it => it.isVisit || String(it.visitType || '').toUpperCase() === 'VISIT'))
-      );
-      return qVisit === 'VISIT' ? isVisit : !isVisit;
+      if (isServerFilteredClaim(item)) return true;
+      return false;
     });
   }
 
   if (filterFromDate || filterToDate) {
     displayItems = displayItems.filter(item => {
+      if (isServerFilteredClaim(item)) return true;
       let targetDateStr =
         item.raw?.claimDate ||
         item.raw?.fromDate ||
@@ -2115,6 +2631,129 @@ const PendingApprovals = () => {
     return timeB - timeA;
   });
 
+  // 15-per-page visible slice + server-side Load More for EVERY tab
+  const currentTabLimit = visibleLimits[activeTab] || PAGE_SIZE;
+  const visibleItems = displayItems.slice(0, currentTabLimit);
+
+  const serverHasMoreForTab =
+    activeTab === 'all'
+      ? expenseMeta.allHasMore
+      : (activeTab === 'expense_claims' || activeTab === 'account_claims')
+        ? expenseMeta.pendingHasMore
+        : activeTab === 'approved_claims'
+          ? expenseMeta.approvedHasMore
+          : activeTab === 'rm_pending_claims'
+            ? rmMeta.hasMore
+            : activeTab === 'expense_history'
+              ? historyMeta.hasMore
+              : false;
+
+  const clientHasMoreForTab = displayItems.length > visibleItems.length;
+  const hasMoreForTab = clientHasMoreForTab || serverHasMoreForTab;
+
+  const totalForCurrentTab = (() => {
+    if (isSearchMidDebounce) return Math.max(displayItems.length, visibleItems.length);
+    if (activeTab === 'expense_claims' || activeTab === 'account_claims') {
+      if (hasServerFilters && typeof expenseMeta.pendingFilteredTotal === 'number') {
+        const matchingVisits = displayItems.filter((i) => i.type === 'visit').length;
+        return Math.max(displayItems.length, expenseMeta.pendingFilteredTotal + matchingVisits);
+      }
+      return expenseMeta.loaded ? (expenseMeta.pendingTotal + allAccountClaimItems.length) : displayItems.length;
+    }
+    if (activeTab === 'approved_claims') {
+      if (hasServerFilters && typeof expenseMeta.approvedFilteredTotal === 'number') {
+        return Math.max(displayItems.length, expenseMeta.approvedFilteredTotal);
+      }
+      return expenseMeta.loaded ? expenseMeta.approvedTotal : displayItems.length;
+    }
+    if (activeTab === 'rm_pending_claims') {
+      if (hasServerFilters && typeof rmMeta.filteredTotal === 'number') {
+        return Math.max(displayItems.length, rmMeta.filteredTotal);
+      }
+      return rmMeta.loaded ? rmMeta.total : displayItems.length;
+    }
+    if (activeTab === 'expense_history') {
+      return historyMeta.loaded ? Math.max(displayItems.length, historyMeta.total) : displayItems.length;
+    }
+    if (activeTab === 'all') {
+      if (hasServerFilters && typeof expenseMeta.allFilteredTotal === 'number') {
+        const nonExpenseMatching = displayItems.filter((i) => i.type !== 'accounts_expense').length;
+        return Math.max(displayItems.length, expenseMeta.allFilteredTotal + nonExpenseMatching);
+      }
+      const expTot = expenseMeta.loaded ? (expenseMeta.pendingTotal + expenseMeta.approvedTotal) : expenseClaims.length;
+      return expTot + allAccountClaimItems.length + allStoreItems.length + allAccountMaterialItems.length;
+    }
+    return displayItems.length;
+  })();
+
+  const handleLoadMore = async () => {
+    if (loadingMore || loading) return;
+    const nextLimit = currentTabLimit + PAGE_SIZE;
+    setVisibleLimits((prev) => ({ ...prev, [activeTab]: nextLimit }));
+
+    // Only hit the DB if we need more server records to fill the next 15 items
+    const needsServerFetch = serverHasMoreForTab && displayItems.length < nextLimit;
+    if (!needsServerFetch) return;
+
+    setLoadingMore(true);
+    try {
+      const reqConfig = getReqConfig(selectedCompanyId);
+      if (activeTab === 'all' && expenseMeta.allHasMore) {
+        await fetchExpenseClaimsData(reqConfig, {
+          stage: 'ALL',
+          page: (expenseMeta.allPage || 1) + 1,
+          offset: expenseClaims.length,
+          append: true,
+          includeVisits: false,
+          targetCompId: selectedCompanyId,
+          filters: activeServerFilters,
+        });
+      } else if ((activeTab === 'expense_claims' || activeTab === 'account_claims') && expenseMeta.pendingHasMore) {
+        const loadedPendingClaims = expenseClaims.filter(
+          (c) => String(c?.status || '').toUpperCase() !== 'ACCOUNTS_APPROVED'
+        ).length;
+        await fetchExpenseClaimsData(reqConfig, {
+          stage: 'PENDING_APPROVAL',
+          page: (expenseMeta.pendingPage || 1) + 1,
+          offset: loadedPendingClaims,
+          append: true,
+          includeVisits: false,
+          targetCompId: selectedCompanyId,
+          filters: activeServerFilters,
+        });
+      } else if (activeTab === 'approved_claims' && expenseMeta.approvedHasMore) {
+        const loadedApprovedClaims = expenseClaims.filter(
+          (c) => String(c?.status || '').toUpperCase() === 'ACCOUNTS_APPROVED'
+        ).length;
+        await fetchExpenseClaimsData(reqConfig, {
+          stage: 'APPROVED',
+          page: (expenseMeta.approvedPage || 1) + 1,
+          offset: loadedApprovedClaims,
+          append: true,
+          includeVisits: false,
+          targetCompId: selectedCompanyId,
+          filters: activeServerFilters,
+        });
+      } else if (activeTab === 'rm_pending_claims' && rmMeta.hasMore) {
+        await fetchRmPendingClaimsData(reqConfig, {
+          page: (rmMeta.page || 1) + 1,
+          offset: rmPendingClaims.length,
+          append: true,
+          filters: activeServerFilters,
+        });
+      } else if (activeTab === 'expense_history' && historyMeta.hasMore) {
+        await fetchExpenseHistoryData(reqConfig, {
+          page: (historyMeta.page || 1) + 1,
+          offset: expenseHistory.length,
+          append: true,
+          filters: activeServerFilters,
+        });
+      }
+    } finally {
+      setLoadingMore(false);
+    }
+  };
+
   const activeFiltersCount = [
     filterEmployee !== 'ALL' && filterEmployee,
     filterCity.trim(),
@@ -2136,11 +2775,23 @@ const PendingApprovals = () => {
     setSearchTerm('');
   };
 
+  const isClaimAccountsConfirmed = (item) =>
+    item?.type === 'accounts_expense' &&
+    Boolean(item.raw?.accountsConfirmation?.confirmed || item.raw?.permissions?.isAccountsConfirmed);
+
   const isApprovedPayableClaim = (item) =>
     item?.type === 'accounts_expense' &&
     (item.isAccountsApproved ||
+      item.isDirectPay ||
+      item.raw?.permissions?.canMarkPaid === true ||
       String(item.raw?.status || '').toUpperCase() === 'ACCOUNTS_APPROVED' ||
       String(item.raw?.paymentStatus || '').toUpperCase() === 'AWAITING_DISBURSEMENT');
+
+  const isSelectableExpenseClaim = (item) =>
+    item?.type === 'accounts_expense' &&
+    (isApprovedPayableClaim(item) ||
+      item.raw?.permissions?.canAccountsConfirm === true ||
+      item.raw?.permissions?.canAccountsUnconfirm === true);
 
   const getClaimPayableAmount = (raw = {}) => {
     const claimed = Number(raw.grandRequested || raw.amount || 0);
@@ -2149,11 +2800,19 @@ const PendingApprovals = () => {
     return roundRupee(payable > 0 ? payable : (claimed > 0 ? claimed : 0));
   };
 
-  const selectableApprovedItems = displayItems.filter(isApprovedPayableClaim);
+  const selectableApprovedItems = visibleItems.filter(isSelectableExpenseClaim);
   const selectedApprovedIdSet = new Set(selectedApprovedIds.map(String));
   const selectedApprovedItems = selectableApprovedItems.filter((item) =>
     selectedApprovedIdSet.has(String(item._id))
   );
+  const selectedPayableItems = selectedApprovedItems.filter(isApprovedPayableClaim);
+  const selectedConfirmableItems = selectedApprovedItems.filter(
+    (item) => !isClaimAccountsConfirmed(item) && item.raw?.permissions?.canAccountsConfirm !== false
+  );
+  const allSelectedConfirmed =
+    selectedApprovedItems.length > 0 &&
+    selectedConfirmableItems.length === 0 &&
+    selectedApprovedItems.every(isClaimAccountsConfirmed);
   const allVisibleApprovedSelected =
     selectableApprovedItems.length > 0 &&
     selectedApprovedItems.length === selectableApprovedItems.length;
@@ -2161,6 +2820,126 @@ const PendingApprovals = () => {
     (sum, item) => sum + getClaimPayableAmount(item.raw),
     0
   );
+
+  const applyUpdatedClaimToState = (updatedClaim) => {
+    if (!updatedClaim?._id) return;
+    const targetId = String(updatedClaim._id);
+    setExpenseClaims((prev) =>
+      prev.map((c) => (String(c._id) === targetId ? { ...c, ...updatedClaim } : c))
+    );
+    setDetailItem((prev) =>
+      prev && String(prev.raw?._id || prev._id) === targetId
+        ? { ...prev, raw: { ...prev.raw, ...updatedClaim } }
+        : prev
+    );
+  };
+
+  const runConfirmSingleClaim = async (item) => {
+    const id = String(item?._id || '');
+    if (!id || confirmingClaimIds[id]) return;
+    setConfirmingClaimIds((prev) => ({ ...prev, [id]: true }));
+    try {
+      const res = await api.post(`/expense/claims/${id}/accounts-confirm`);
+      if (res.data?.data) {
+        applyUpdatedClaimToState(res.data.data);
+      }
+      toast.success('Claim confirmed for payment. Employee editing is now locked.');
+    } catch (err) {
+      toast.error(err?.response?.data?.message || 'Failed to confirm claim.');
+    } finally {
+      setConfirmingClaimIds((prev) => {
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
+    }
+  };
+
+  const runUnconfirmSingleClaim = async (item) => {
+    const id = String(item?._id || '');
+    if (!id || confirmingClaimIds[id]) return;
+    if (!isClaimAccountsConfirmed(item)) {
+      toast.error('Only confirmed claims can have their confirmation removed.');
+      return;
+    }
+    setConfirmingClaimIds((prev) => ({ ...prev, [id]: true }));
+    try {
+      const res = await api.post(`/expense/claims/${id}/accounts-unconfirm`);
+      if (res.data?.data) {
+        applyUpdatedClaimToState(res.data.data);
+      }
+      toast.success('Confirmation removed. Employee can edit this claim again.');
+    } catch (err) {
+      toast.error(err?.response?.data?.message || 'Failed to remove confirmation.');
+    } finally {
+      setConfirmingClaimIds((prev) => {
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
+    }
+  };
+
+  const runBulkConfirmClaims = async (itemsToConfirm) => {
+    if (!Array.isArray(itemsToConfirm) || itemsToConfirm.length === 0) {
+      toast.error('Please select at least one unconfirmed claim to confirm.');
+      return;
+    }
+    setBulkConfirming(true);
+    try {
+      const claimIds = itemsToConfirm.map((i) => String(i._id));
+      const res = await api.post('/expense/claims/accounts-confirm-bulk', { claimIds });
+      const updatedList = Array.isArray(res.data?.data) ? res.data.data : [];
+      if (updatedList.length > 0) {
+        const byId = new Map(updatedList.map((c) => [String(c._id), c]));
+        setExpenseClaims((prev) =>
+          prev.map((c) => (byId.has(String(c._id)) ? { ...c, ...byId.get(String(c._id)) } : c))
+        );
+      }
+      toast.success(`${updatedList.length || claimIds.length} claim(s) confirmed for payment!`);
+    } catch (err) {
+      toast.error(err?.response?.data?.message || 'Failed to confirm selected claims.');
+    } finally {
+      setBulkConfirming(false);
+    }
+  };
+
+  const handleConfirmSingleClaim = (item) => {
+    const id = String(item?._id || '');
+    if (!id || confirmingClaimIds[id]) return;
+    setConfirmActionDialog({ mode: 'confirm_single', item });
+  };
+
+  const handleUnconfirmSingleClaim = (item) => {
+    const id = String(item?._id || '');
+    if (!id || confirmingClaimIds[id]) return;
+    if (!isClaimAccountsConfirmed(item)) {
+      toast.error('Only confirmed claims can have their confirmation removed.');
+      return;
+    }
+    setConfirmActionDialog({ mode: 'revert_single', item });
+  };
+
+  const handleBulkConfirmClaims = () => {
+    if (selectedConfirmableItems.length === 0) {
+      toast.error('Please select at least one unconfirmed claim to confirm.');
+      return;
+    }
+    setConfirmActionDialog({ mode: 'confirm_bulk', items: [...selectedConfirmableItems] });
+  };
+
+  const executeConfirmActionDialog = async () => {
+    const dlg = confirmActionDialog;
+    if (!dlg) return;
+    if (dlg.mode === 'confirm_single' && dlg.item) {
+      await runConfirmSingleClaim(dlg.item);
+    } else if (dlg.mode === 'revert_single' && dlg.item) {
+      await runUnconfirmSingleClaim(dlg.item);
+    } else if (dlg.mode === 'confirm_bulk' && Array.isArray(dlg.items)) {
+      await runBulkConfirmClaims(dlg.items);
+    }
+    setConfirmActionDialog(null);
+  };
 
   const toggleSelectApprovedClaim = (id) => {
     const idStr = String(id);
@@ -2179,14 +2958,14 @@ const PendingApprovals = () => {
   };
 
   const openBulkPayModal = () => {
-    if (selectedApprovedItems.length === 0) {
-      toast.error('Please select at least one approved claim to mark as paid.');
+    if (selectedPayableItems.length === 0) {
+      toast.error('Please select at least one approved/payable claim to mark as paid.');
       return;
     }
-    const uniqueApplicants = [...new Set(selectedApprovedItems.map((i) => i.applicant).filter(Boolean))];
-    const totalReq = selectedApprovedItems.reduce((s, i) => s + Number(i.raw?.grandRequested || i.raw?.amount || 0), 0);
-    const totalAllowed = selectedApprovedItems.reduce((s, i) => s + Number(i.raw?.grandAllowed || 0), 0);
-    const totalPayable = selectedApprovedItems.reduce((s, i) => s + getClaimPayableAmount(i.raw), 0);
+    const uniqueApplicants = [...new Set(selectedPayableItems.map((i) => i.applicant).filter(Boolean))];
+    const totalReq = selectedPayableItems.reduce((s, i) => s + Number(i.raw?.grandRequested || i.raw?.amount || 0), 0);
+    const totalAllowed = selectedPayableItems.reduce((s, i) => s + Number(i.raw?.grandAllowed || 0), 0);
+    const totalPayable = selectedPayableItems.reduce((s, i) => s + getClaimPayableAmount(i.raw), 0);
 
     openActionModal(
       {
@@ -2194,13 +2973,13 @@ const PendingApprovals = () => {
         category: 'accounts',
         type: 'accounts_expense',
         isBulkPay: true,
-        bulkItems: selectedApprovedItems,
-        title: `${selectedApprovedItems.length} Approved Expense Claim${selectedApprovedItems.length > 1 ? 's' : ''} • ₹${totalPayable.toLocaleString('en-IN')}`,
+        bulkItems: selectedPayableItems,
+        title: `${selectedPayableItems.length} Approved Expense Claim${selectedPayableItems.length > 1 ? 's' : ''} • ₹${totalPayable.toLocaleString('en-IN')}`,
         applicant:
           uniqueApplicants.length === 1
             ? uniqueApplicants[0]
             : `${uniqueApplicants.length} Employees (${uniqueApplicants.slice(0, 3).join(', ')}${uniqueApplicants.length > 3 ? ` +${uniqueApplicants.length - 3} more` : ''})`,
-        details: `${selectedApprovedItems.length} Claim(s) Selected • Req: ₹${totalReq.toLocaleString('en-IN')} • Allowed: ₹${totalAllowed.toLocaleString('en-IN')}`,
+        details: `${selectedPayableItems.length} Claim(s) Selected • Req: ₹${totalReq.toLocaleString('en-IN')} • Allowed: ₹${totalAllowed.toLocaleString('en-IN')}`,
         raw: {
           payableAmount: totalPayable,
           grandAllowed: totalAllowed,
@@ -2234,7 +3013,8 @@ const PendingApprovals = () => {
           <button
             onClick={() => {
               loadedTabsRef.current.clear();
-              fetchPendingData(selectedCompanyId, activeTab, true);
+              lastTabFilterKeyRef.current = {};
+              fetchPendingData(selectedCompanyId, activeTab, true, activeServerFilters);
             }}
             disabled={loading}
             className="px-5 py-2.5 bg-white/10 hover:bg-white/20 backdrop-blur-md border border-white/20 rounded-2xl text-xs font-bold transition-all flex items-center gap-2 active:scale-95 text-white cursor-pointer"
@@ -2259,7 +3039,7 @@ const PendingApprovals = () => {
               className={`px-5 py-2.5 rounded-2xl font-bold text-xs transition-all flex items-center gap-2 whitespace-nowrap cursor-pointer ${activeTab === 'all' ? 'bg-indigo-600 text-white shadow-lg shadow-indigo-100' : 'bg-slate-50 text-slate-600 hover:bg-slate-100'}`}
             >
               <Layers size={15} />
-              All Approvals ({allExpenseClaimItems.length + allStoreItems.length + allAccountMaterialItems.length})
+              All Approvals ({(expenseMeta.loaded ? (expenseMeta.pendingTotal + expenseMeta.approvedTotal + allAccountClaimItems.length) : allExpenseClaimItems.length) + allStoreItems.length + allAccountMaterialItems.length})
             </button>
           )}
 
@@ -2269,17 +3049,17 @@ const PendingApprovals = () => {
               className={`px-5 py-2.5 rounded-2xl font-bold text-xs transition-all flex items-center gap-2 whitespace-nowrap cursor-pointer ${activeTab === 'expense_claims' ? 'bg-indigo-600 text-white shadow-lg shadow-indigo-100' : 'bg-slate-50 text-slate-600 hover:bg-slate-100'}`}
             >
               <DollarSign size={15} />
-              Expense Claims ({pendingApprovalClaimItems.length})
+              Expense Claims ({expenseMeta.loaded ? (expenseMeta.pendingTotal + allAccountClaimItems.length) : pendingApprovalClaimItems.length})
             </button>
           )}
 
-          {canViewExpenseTab && (
+          {canViewExpenseTab && ((expenseMeta.loaded ? expenseMeta.approvedTotal : approvedPendingPaymentItems.length) > 0 || (expenseMeta.accountsApprovalRequired !== false && !(allExpenseClaimItems.length > 0 && allExpenseClaimItems.every(i => i.isDirectPay || i.raw?.permissions?.accountsApprovalRequired === false)))) && (
             <button
               onClick={() => setActiveTab('approved_claims')}
               className={`px-5 py-2.5 rounded-2xl font-bold text-xs transition-all flex items-center gap-2 whitespace-nowrap cursor-pointer ${activeTab === 'approved_claims' ? 'bg-teal-600 text-white shadow-lg shadow-teal-100' : 'bg-teal-50/70 text-teal-800 hover:bg-teal-100/80 border border-teal-200/60'}`}
             >
               <CheckCircle2 size={15} />
-              Approved • Payment Pending ({approvedPendingPaymentItems.length})
+              Approved • Payment Pending ({expenseMeta.loaded ? expenseMeta.approvedTotal : approvedPendingPaymentItems.length})
             </button>
           )}
 
@@ -2289,7 +3069,17 @@ const PendingApprovals = () => {
               className={`px-5 py-2.5 rounded-2xl font-bold text-xs transition-all flex items-center gap-2 whitespace-nowrap cursor-pointer ${activeTab === 'rm_pending_claims' ? 'bg-amber-600 text-white shadow-lg shadow-amber-100' : 'bg-amber-50/80 text-amber-800 hover:bg-amber-100/80 border border-amber-200/70'}`}
             >
               <Users size={15} />
-              Reporting Manager Pending ({allRmPendingItems.length})
+              Reporting Manager Pending ({rmMeta.loaded ? rmMeta.total : allRmPendingItems.length})
+            </button>
+          )}
+
+          {canViewOtherApprovalsTab && (
+            <button
+              onClick={() => setActiveTab('other_approvals')}
+              className={`px-5 py-2.5 rounded-2xl font-bold text-xs transition-all flex items-center gap-2 whitespace-nowrap cursor-pointer ${activeTab === 'other_approvals' ? 'bg-violet-600 text-white shadow-lg shadow-violet-100' : 'bg-violet-50/80 text-violet-800 hover:bg-violet-100/80 border border-violet-200/70'}`}
+            >
+              <ShieldCheck size={15} />
+              Other Approvals ({otherApprovalsPendingCount})
             </button>
           )}
 
@@ -2319,7 +3109,7 @@ const PendingApprovals = () => {
               className={`px-5 py-2.5 rounded-2xl font-bold text-xs transition-all flex items-center gap-2 whitespace-nowrap cursor-pointer ${activeTab === 'expense_history' ? 'bg-indigo-600 text-white shadow-lg shadow-indigo-100' : 'bg-slate-50 text-slate-600 hover:bg-slate-100'}`}
             >
               <History size={15} />
-              Expense History ({allExpenseHistoryItems.length})
+              Expense History ({historyMeta.unfilteredTotal !== null ? historyMeta.unfilteredTotal : ((historyMeta.loaded || historyMeta.countLoaded) ? historyMeta.total : allExpenseHistoryItems.length)})
             </button>
           )}
 
@@ -2356,18 +3146,20 @@ const PendingApprovals = () => {
               className="w-full pl-11 pr-4 py-2.5 bg-slate-50 border border-slate-200 rounded-2xl text-xs font-bold text-slate-800 outline-none focus:border-indigo-500 focus:bg-white transition-all"
             />
           </div>
-          <button
-            onClick={() => setShowAdvancedFilters(!showAdvancedFilters)}
-            className={`px-3.5 py-2.5 rounded-2xl border text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer ${showAdvancedFilters || activeFiltersCount > 0 ? 'bg-indigo-50 text-indigo-700 border-indigo-300' : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'}`}
-          >
-            <ListFilter size={14} className={showAdvancedFilters ? 'text-indigo-600' : ''} />
-            <span>Filters</span>
-            {activeFiltersCount > 0 && (
-              <span className="w-5 h-5 rounded-full bg-indigo-600 text-white text-[10px] flex items-center justify-center font-extrabold ml-0.5">
-                {activeFiltersCount}
-              </span>
-            )}
-          </button>
+          {activeTab !== 'other_approvals' && (
+            <button
+              onClick={() => setShowAdvancedFilters(!showAdvancedFilters)}
+              className={`px-3.5 py-2.5 rounded-2xl border text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer ${showAdvancedFilters || activeFiltersCount > 0 ? 'bg-indigo-50 text-indigo-700 border-indigo-300' : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'}`}
+            >
+              <ListFilter size={14} className={showAdvancedFilters ? 'text-indigo-600' : ''} />
+              <span>Filters</span>
+              {activeFiltersCount > 0 && (
+                <span className="w-5 h-5 rounded-full bg-indigo-600 text-white text-[10px] flex items-center justify-center font-extrabold ml-0.5">
+                  {activeFiltersCount}
+                </span>
+              )}
+            </button>
+          )}
         </div>
       </div>
 
@@ -2375,7 +3167,7 @@ const PendingApprovals = () => {
 
       {/* Advanced Collapsible Filter Panel */}
       <AnimatePresence>
-        {showAdvancedFilters && (
+        {showAdvancedFilters && activeTab !== 'other_approvals' && (
           <motion.div
             initial={{ opacity: 0, height: 0 }}
             animate={{ opacity: 1, height: 'auto', transitionEnd: { overflow: 'visible' } }}
@@ -2593,7 +3385,15 @@ const PendingApprovals = () => {
       </AnimatePresence>
 
       {/* Approvals Table / Grid */}
-      {loading ? (
+      {activeTab === 'other_approvals' && canViewOtherApprovalsTab ? (
+        <OtherApprovalsTab
+          selectedCompanyId={selectedCompanyId}
+          canAction={canActionOtherApprovals}
+          isHRAdmin={isHRAdmin}
+          externalSearch={searchTerm}
+          onPendingCountChange={setOtherApprovalsPendingCount}
+        />
+      ) : loading ? (
         <div className="bg-white rounded-3xl p-16 text-center border border-slate-200 shadow-sm flex flex-col items-center justify-center gap-3">
           <div className="w-10 h-10 border-4 border-indigo-600 border-t-transparent rounded-full animate-spin" />
           <p className="text-sm font-bold text-slate-500">Loading pending requests queue...</p>
@@ -2983,8 +3783,8 @@ const PendingApprovals = () => {
         </div>
       ) : (
         <div className="space-y-4">
-          {/* Bulk Pay Toolbar for Approved Claims */}
-          {selectableApprovedItems.length > 0 && (activeTab === 'approved_claims' || activeTab === 'all') && (
+          {/* Bulk Pay Toolbar for Payable Claims */}
+          {selectableApprovedItems.length > 0 && (activeTab === 'approved_claims' || activeTab === 'expense_claims' || activeTab === 'all') && (
             <div className="bg-emerald-50/80 border border-emerald-200/90 rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 shadow-xs">
               <div className="flex flex-wrap items-center gap-3">
                 <label className="inline-flex items-center gap-2.5 cursor-pointer select-none">
@@ -2997,7 +3797,9 @@ const PendingApprovals = () => {
                   <span className="text-xs font-extrabold text-emerald-950">
                     {allVisibleApprovedSelected
                       ? `Deselect All (${selectableApprovedItems.length})`
-                      : `Select All Approved (${selectableApprovedItems.length})`}
+                      : selectableApprovedItems.some((i) => i.isDirectPay || i.raw?.permissions?.accountsApprovalRequired === false)
+                        ? `Select All (${selectableApprovedItems.length})`
+                        : `Select All Approved (${selectableApprovedItems.length})`}
                   </span>
                 </label>
 
@@ -3017,36 +3819,57 @@ const PendingApprovals = () => {
                 )}
               </div>
 
-              <button
-                type="button"
-                onClick={openBulkPayModal}
-                disabled={selectedApprovedItems.length === 0}
-                className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-45 disabled:cursor-not-allowed text-white rounded-xl font-bold text-xs shadow-sm shadow-emerald-200 transition-all flex items-center gap-1.5 active:scale-95 cursor-pointer"
-              >
-                <CheckCircle2 size={15} />
-                {selectedApprovedItems.length > 0
-                  ? `Mark Selected as Paid (${selectedApprovedItems.length})`
-                  : 'Mark Selected as Paid'}
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleBulkConfirmClaims}
+                  disabled={bulkConfirming || selectedConfirmableItems.length === 0}
+                  className={`px-4 py-2 rounded-xl font-bold text-xs shadow-sm transition-all flex items-center gap-1.5 active:scale-95 cursor-pointer ${
+                    allSelectedConfirmed
+                      ? 'bg-yellow-400 text-yellow-950 border border-yellow-500 shadow-yellow-200 cursor-default'
+                      : 'bg-amber-500 hover:bg-amber-600 disabled:opacity-45 disabled:cursor-not-allowed text-white shadow-amber-200'
+                  }`}
+                >
+                  {bulkConfirming ? <Loader2 size={15} className="animate-spin" /> : <ShieldCheck size={15} />}
+                  {allSelectedConfirmed
+                    ? `Confirmed (${selectedApprovedItems.length})`
+                    : selectedConfirmableItems.length > 0
+                      ? `Confirm Selected (${selectedConfirmableItems.length})`
+                      : 'Confirm Selected'}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={openBulkPayModal}
+                  disabled={selectedPayableItems.length === 0}
+                  className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-45 disabled:cursor-not-allowed text-white rounded-xl font-bold text-xs shadow-sm shadow-emerald-200 transition-all flex items-center gap-1.5 active:scale-95 cursor-pointer"
+                >
+                  <CheckCircle2 size={15} />
+                  {selectedPayableItems.length > 0
+                    ? `Mark Selected as Paid (${selectedPayableItems.length})`
+                    : 'Mark Selected as Paid'}
+                </button>
+              </div>
             </div>
           )}
 
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-          {displayItems.map((item) => {
-            const isSelectableApproved = isApprovedPayableClaim(item);
+          {visibleItems.map((item) => {
+            const isSelectableApproved = isSelectableExpenseClaim(item);
             const isCardSelected = isSelectableApproved && selectedApprovedIdSet.has(String(item._id));
+            const isCardConfirmed = isClaimAccountsConfirmed(item);
             return (
-            <motion.div
+            <div
               key={item._id}
-              layout
-              initial={{ opacity: 0, scale: 0.95 }}
-              animate={{ opacity: 1, scale: 1 }}
-              exit={{ opacity: 0, scale: 0.95 }}
               onClick={() => setDetailItem(item)}
-              className={`bg-white rounded-3xl p-6 shadow-sm hover:shadow-xl transition-all flex flex-col justify-between space-y-4 group cursor-pointer relative border ${
-                isCardSelected
-                  ? 'border-emerald-500 ring-2 ring-emerald-200 bg-emerald-50/20'
-                  : 'border-slate-200/80 hover:border-indigo-300'
+              className={`bg-white rounded-3xl p-6 shadow-sm hover:shadow-xl transition-shadow flex flex-col justify-between space-y-4 group cursor-pointer relative ${
+                isCardConfirmed
+                  ? isCardSelected
+                    ? 'border-2 border-yellow-500 ring-2 ring-yellow-300 bg-yellow-50/30'
+                    : 'border-2 border-yellow-400 ring-2 ring-yellow-200/80 bg-yellow-50/20'
+                  : isCardSelected
+                    ? 'border border-emerald-500 ring-2 ring-emerald-200 bg-emerald-50/20'
+                    : 'border border-slate-200/80 hover:border-indigo-300'
               }`}
             >
               <div>
@@ -3059,17 +3882,19 @@ const PendingApprovals = () => {
                         checked={isCardSelected}
                         onClick={(e) => e.stopPropagation()}
                         onChange={() => toggleSelectApprovedClaim(item._id)}
-                        title="Select claim for bulk payment"
-                        aria-label={`Select ${item.empCode || item.title} for payment`}
+                        title="Select claim for confirm / bulk payment"
+                        aria-label={`Select ${item.empCode || item.title}`}
                         className="w-4 h-4 rounded border-emerald-400 text-emerald-600 focus:ring-emerald-500 cursor-pointer accent-emerald-600 shrink-0"
                       />
                     )}
                     <span className={`text-[10px] font-extrabold px-3 py-1 rounded-full tracking-wider border ${
                       item.type === 'rm_pending_expense'
                         ? 'bg-amber-50 text-amber-800 border-amber-200'
-                        : item.type === 'accounts_expense' && (item.isAccountsApproved || String(item.raw?.status || '').toUpperCase() === 'ACCOUNTS_APPROVED')
-                          ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                          : 'bg-indigo-50 text-indigo-600 border-indigo-200'
+                        : isCardConfirmed
+                          ? 'bg-yellow-100 text-yellow-900 border-yellow-400'
+                          : item.type === 'accounts_expense' && (item.isAccountsApproved || String(item.raw?.status || '').toUpperCase() === 'ACCOUNTS_APPROVED')
+                            ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                            : 'bg-indigo-50 text-indigo-600 border-indigo-200'
                     }`}>
                       {item.isMaterialRequest || item.type?.startsWith('close_request') || item.type === 'material'
                         ? '📦 Material Movement'
@@ -3077,11 +3902,15 @@ const PendingApprovals = () => {
                           ? '📋 Expense History'
                           : item.type === 'rm_pending_expense'
                             ? '👤 Reporting Manager Pending'
-                            : item.type === 'accounts_expense'
-                              ? ((item.isAccountsApproved || String(item.raw?.status || '').toUpperCase() === 'ACCOUNTS_APPROVED')
-                                ? '✅ Approved • Payment Pending'
-                                : '⏳ Expense Claim • Pending')
-                              : '💰 Customer Visit Claim'}
+                            : isCardConfirmed
+                              ? '🔒 Confirmed for Payment'
+                              : item.type === 'accounts_expense'
+                                ? ((item.isAccountsApproved || String(item.raw?.status || '').toUpperCase() === 'ACCOUNTS_APPROVED')
+                                  ? '✅ Approved • Payment Pending'
+                                  : (item.isDirectPay || item.raw?.permissions?.accountsApprovalRequired === false)
+                                    ? '⏳ Accounts Pending'
+                                    : '⏳ Expense Claim • Pending')
+                                : '💰 Customer Visit Claim'}
                     </span>
                   </div>
 
@@ -3097,6 +3926,21 @@ const PendingApprovals = () => {
                     <div className="p-1 rounded-lg bg-slate-50 text-slate-400 group-hover:text-indigo-600 group-hover:bg-indigo-50 transition-colors">
                       <Eye size={13} />
                     </div>
+                    {isCardConfirmed && item.type === 'accounts_expense' && item.raw?.permissions?.canAccountsUnconfirm !== false && (
+                      <button
+                        type="button"
+                        disabled={Boolean(confirmingClaimIds[String(item._id)])}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleUnconfirmSingleClaim(item);
+                        }}
+                        title="Revert payment confirmation"
+                        aria-label="Revert payment confirmation"
+                        className="p-1 rounded-lg bg-yellow-100 hover:bg-yellow-200 text-yellow-900 border border-yellow-400 transition-colors cursor-pointer disabled:opacity-50"
+                      >
+                        {confirmingClaimIds[String(item._id)] ? <Loader2 size={13} className="animate-spin" /> : <RotateCcw size={13} />}
+                      </button>
+                    )}
                   </div>
                 </div>
 
@@ -3108,15 +3952,47 @@ const PendingApprovals = () => {
                   By: <span className="text-slate-800">{item.applicant}</span> ({item.empCode})
                 </p>
 
-                {item.type === 'rm_pending_expense' && (
-                  <div className="mt-2.5 px-3 py-2 rounded-xl bg-amber-50/90 border border-amber-200/80 flex items-center justify-between gap-2 text-[11px]">
-                    <span className="font-bold text-amber-800">Reporting Manager:</span>
-                    <span className="font-extrabold text-amber-950 truncate">
-                      {item.reportingManagerName}
-                      {item.reportingManagerCode ? ` (${item.reportingManagerCode})` : ''}
-                    </span>
-                  </div>
-                )}
+                {item.type === 'rm_pending_expense' && (() => {
+                  const vpSlots = Array.isArray(item.raw?.managerApproval?.approvers) ? item.raw.managerApproval.approvers : [];
+                  if (vpSlots.length > 0) {
+                    const approvedCnt = vpSlots.filter((s) => String(s?.status || '').toUpperCase() === 'APPROVED').length;
+                    return (
+                      <div className="mt-2.5 px-3 py-2 rounded-xl bg-indigo-50/80 border border-indigo-200/80 space-y-1.5 text-[11px]">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-extrabold text-indigo-800">
+                            {vpSlots.length > 1 ? `Cross-VP Approvals (${approvedCnt}/${vpSlots.length})` : 'Dept. VP Approval'}
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap gap-1">
+                          {vpSlots.map((slot, sIdx) => {
+                            const st = String(slot?.status || 'PENDING').toUpperCase();
+                            const sName = (slot?.approver && typeof slot.approver === 'object' ? slot.approver.name : '') || slot?.approverName || 'Dept. VP';
+                            const cls = st === 'APPROVED'
+                              ? 'bg-emerald-100 text-emerald-800 border-emerald-200'
+                              : st === 'REJECTED'
+                                ? 'bg-rose-100 text-rose-800 border-rose-200'
+                                : 'bg-amber-100 text-amber-800 border-amber-200';
+                            const icon = st === 'APPROVED' ? '✓' : st === 'REJECTED' ? '✕' : '⏳';
+                            return (
+                              <span key={`rm_vp_${item._id}_${sIdx}`} className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[10px] font-extrabold ${cls}`}>
+                                {icon} {sName} ({st})
+                              </span>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    );
+                  }
+                  return (
+                    <div className="mt-2.5 px-3 py-2 rounded-xl bg-amber-50/90 border border-amber-200/80 flex items-center justify-between gap-2 text-[11px]">
+                      <span className="font-bold text-amber-800">Reporting Manager:</span>
+                      <span className="font-extrabold text-amber-950 truncate">
+                        {item.reportingManagerName}
+                        {item.reportingManagerCode ? ` (${item.reportingManagerCode})` : ''}
+                      </span>
+                    </div>
+                  );
+                })()}
 
                 {/* Details & Reason Box */}
                 <div className="mt-4 p-3.5 bg-slate-50 group-hover:bg-indigo-50/40 rounded-2xl border border-slate-100 group-hover:border-indigo-100/60 transition-colors space-y-1">
@@ -3194,12 +4070,16 @@ const PendingApprovals = () => {
               ) : (
                 <div className="flex items-center gap-3 pt-2 border-t border-slate-100">
                   {(() => {
-                    const isExpensePaidStep =
+                    const isAccApprovedStep =
                       item.type === 'accounts_expense' &&
                       (item.isAccountsApproved ||
                         String(item.raw?.status || '').toUpperCase() === 'ACCOUNTS_APPROVED' ||
                         String(item.raw?.paymentStatus || '').toUpperCase() === 'AWAITING_DISBURSEMENT');
-                    const showRejectBtn = !isExpensePaidStep || isSuperAdmin;
+                    const isExpensePaidStep =
+                      isAccApprovedStep ||
+                      (item.type === 'accounts_expense' &&
+                        (item.isDirectPay || item.raw?.permissions?.accountsApprovalRequired === false));
+                    const showRejectBtn = !isAccApprovedStep || isSuperAdmin;
                     return (
                       <>
                         <button
@@ -3234,9 +4114,38 @@ const PendingApprovals = () => {
                   })()}
                 </div>
               )}
-            </motion.div>
+            </div>
             );
           })}
+          </div>
+
+          {/* Load More Footer (15 per batch across every tab) */}
+          <div className="flex flex-col sm:flex-row items-center justify-between gap-3 bg-white rounded-2xl border border-slate-200/80 px-5 py-3.5 shadow-xs">
+            <p className="text-xs font-bold text-slate-500 m-0">
+              Showing <span className="text-slate-900 font-extrabold">{visibleItems.length}</span> of{' '}
+              <span className="text-indigo-700 font-extrabold">{totalForCurrentTab}</span> item{totalForCurrentTab === 1 ? '' : 's'}
+            </p>
+            {hasMoreForTab ? (
+              <button
+                type="button"
+                onClick={handleLoadMore}
+                disabled={loadingMore}
+                className="px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white text-xs font-extrabold shadow-sm shadow-indigo-200 transition-all flex items-center gap-2 active:scale-95 cursor-pointer"
+              >
+                {loadingMore ? (
+                  <>
+                    <Loader2 size={14} className="animate-spin" />
+                    Loading next {PAGE_SIZE}...
+                  </>
+                ) : (
+                  <>
+                    Load More (Next {Math.min(PAGE_SIZE, Math.max(1, totalForCurrentTab - visibleItems.length))})
+                  </>
+                )}
+              </button>
+            ) : (
+              <span className="text-[11px] font-bold text-emerald-600">All items loaded</span>
+            )}
           </div>
         </div>
       )}
@@ -3310,7 +4219,9 @@ const PendingApprovals = () => {
                           (detailItem.category === 'store' || detailItem.isMaterialRequest || detailItem.type?.startsWith('close_request') || detailItem.type === 'material') ? '📦 Material Movement Request' :
                             (detailItem.type === 'disburse_claim' || detailItem.raw?.paymentStatus === 'AWAITING_DISBURSEMENT' || detailItem.raw?.status === 'ACCOUNTS_APPROVED')
                               ? '⏳ Awaiting Disbursement'
-                              : '💰 Accounts & Expense Claim'}
+                              : (detailItem.isDirectPay || detailItem.raw?.permissions?.accountsApprovalRequired === false)
+                                ? '⏳ Accounts Pending'
+                                : '💰 Accounts & Expense Claim'}
                     </span>
                     <span className="text-xs text-slate-300 flex items-center gap-1.5 font-bold bg-white/10 px-3 py-1 rounded-full">
                       <Clock size={13} />
@@ -3597,9 +4508,10 @@ const PendingApprovals = () => {
                             {detailItem.raw.documents.map((d, dIdx) => (
                               <a
                                 key={dIdx}
-                                href={d.url}
+                                href={getViewableProofUrl(d, d.name || `Document_${dIdx + 1}.pdf`)}
                                 target="_blank"
                                 rel="noopener noreferrer"
+                                onClick={(e) => openProofDocument(d, d.name || `Document_${dIdx + 1}.pdf`, e)}
                                 className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-white hover:bg-slate-100 border border-slate-200 rounded-xl text-[11px] font-extrabold text-slate-700 transition-all shadow-sm"
                               >
                                 <FileText size={13} className="text-indigo-600" />
@@ -3939,9 +4851,10 @@ const PendingApprovals = () => {
                           {detailItem.raw?.invoiceUrl && (
                             <div className="pt-1">
                               <a
-                                href={detailItem.raw.invoiceUrl}
+                                href={getViewableProofUrl(detailItem.raw.invoiceUrl, 'Tax_Invoice.pdf')}
                                 target="_blank"
                                 rel="noopener noreferrer"
+                                onClick={(e) => openProofDocument(detailItem.raw.invoiceUrl, 'Tax_Invoice.pdf', e)}
                                 className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-white hover:bg-emerald-100/50 border border-emerald-300 rounded-xl text-[11px] font-extrabold text-emerald-700 transition-all shadow-sm"
                               >
                                 <FileText size={13} />
@@ -3991,14 +4904,45 @@ const PendingApprovals = () => {
                   ) : (
                     <div className="flex items-center gap-2 shrink-0">
                       {(() => {
-                        const isDetailPaidStep =
+                        const isDetailAccApproved =
                           detailItem.type === 'accounts_expense' &&
                           (detailItem.isAccountsApproved ||
                             String(detailItem.raw?.status || '').toUpperCase() === 'ACCOUNTS_APPROVED' ||
                             String(detailItem.raw?.paymentStatus || '').toUpperCase() === 'AWAITING_DISBURSEMENT');
-                        const showRejectBtn = !isDetailPaidStep || isSuperAdmin;
+                        const isDetailPaidStep =
+                          isDetailAccApproved ||
+                          (detailItem.type === 'accounts_expense' &&
+                            (detailItem.isDirectPay || detailItem.raw?.permissions?.accountsApprovalRequired === false));
+                        const isDetailConfirmed = isClaimAccountsConfirmed(detailItem);
+                        const detailIdStr = String(detailItem._id || '');
+                        const showRejectBtn = !isDetailAccApproved || isSuperAdmin;
                         return (
                           <>
+                            {detailItem.type === 'accounts_expense' && (
+                              isDetailConfirmed ? (
+                                detailItem.raw?.permissions?.canAccountsUnconfirm !== false && (
+                                  <button
+                                    type="button"
+                                    disabled={Boolean(confirmingClaimIds[detailIdStr])}
+                                    onClick={() => handleUnconfirmSingleClaim(detailItem)}
+                                    className="px-3.5 sm:px-4 py-2.5 rounded-xl font-extrabold text-xs text-yellow-950 bg-yellow-400 hover:bg-yellow-500 border border-yellow-500 transition-all flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+                                  >
+                                    {confirmingClaimIds[detailIdStr] ? <Loader2 size={14} className="animate-spin" /> : <RotateCcw size={14} />}
+                                    <span>Remove Confirmation</span>
+                                  </button>
+                                )
+                              ) : detailItem.raw?.permissions?.canAccountsConfirm !== false ? (
+                                <button
+                                  type="button"
+                                  disabled={Boolean(confirmingClaimIds[detailIdStr])}
+                                  onClick={() => handleConfirmSingleClaim(detailItem)}
+                                  className="px-3.5 sm:px-4 py-2.5 rounded-xl font-bold text-xs text-amber-800 bg-amber-50 hover:bg-amber-100 border border-amber-300 transition-all flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+                                >
+                                  {confirmingClaimIds[detailIdStr] ? <Loader2 size={14} className="animate-spin" /> : <ShieldCheck size={14} />}
+                                  <span>Confirm</span>
+                                </button>
+                              ) : null
+                            )}
                             {showRejectBtn && (
                               <button
                                 type="button"
@@ -4071,9 +5015,18 @@ const PendingApprovals = () => {
                             : selectedItem.type === 'accounts_expense' && actionType === 'approve'
                               ? 'Step 1: Approve Expense Claim'
                             : selectedItem.type === 'accounts_expense' && actionType === 'pay'
-                              ? (selectedItem.isBulkPay
-                                ? `Step 2: Mark ${selectedItem.bulkItems?.length || 0} Claim${(selectedItem.bulkItems?.length || 0) > 1 ? 's' : ''} as Paid`
-                                : 'Step 2: Mark Claim as Paid')
+                              ? (() => {
+                                const isDirect = Boolean(
+                                  selectedItem.isDirectPay
+                                  || selectedItem.raw?.permissions?.accountsApprovalRequired === false
+                                  || (selectedItem.isBulkPay && (selectedItem.bulkItems || []).length > 0 && (selectedItem.bulkItems || []).every((i) => i.isDirectPay || i.raw?.permissions?.accountsApprovalRequired === false))
+                                );
+                                if (selectedItem.isBulkPay) {
+                                  const cnt = selectedItem.bulkItems?.length || 0;
+                                  return `${isDirect ? '' : 'Step 2: '}Mark ${cnt} Claim${cnt > 1 ? 's' : ''} as Paid`;
+                                }
+                                return isDirect ? 'Mark Claim as Paid' : 'Step 2: Mark Claim as Paid';
+                              })()
                               : actionType === 'approve'
                                 ? 'Approve Request'
                                 : 'Reject Request'}
@@ -4348,7 +5301,11 @@ const PendingApprovals = () => {
                     <div className="flex items-center justify-between">
                       <div className="flex items-center gap-2 text-emerald-900 font-extrabold text-[11px] tracking-wider">
                         <CheckCircle2 size={14} className="text-emerald-600" />
-                        Step 2: Record Payment &amp; Mark as Paid
+                        {(selectedItem.isDirectPay
+                          || selectedItem.raw?.permissions?.accountsApprovalRequired === false
+                          || (selectedItem.isBulkPay && (selectedItem.bulkItems || []).length > 0 && (selectedItem.bulkItems || []).every((i) => i.isDirectPay || i.raw?.permissions?.accountsApprovalRequired === false)))
+                          ? 'Record Payment & Mark as Paid'
+                          : 'Step 2: Record Payment & Mark as Paid'}
                       </div>
                       <span className="px-2.5 py-0.5 rounded-lg bg-emerald-100 text-emerald-800 border border-emerald-200 text-[11px] font-extrabold">
                         {selectedItem.isBulkPay ? 'Total Payable' : 'Payable'}: ₹{roundRupee(selectedItem.raw?.payableAmount || selectedItem.raw?.grandAllowed || selectedItem.raw?.grandRequested || 0).toLocaleString('en-IN')}
@@ -4374,68 +5331,93 @@ const PendingApprovals = () => {
                       />
                     </div>
 
-                    <div className="space-y-1">
-                      <label className="text-[11px] font-extrabold text-slate-800 block">
-                        Upload Payment Confirmation Proof <span className="text-rose-500">*</span>
-                      </label>
-                      {paymentProofUrl ? (
-                        <div className="flex items-center justify-between p-2.5 bg-white border border-emerald-300 rounded-xl shadow-2xs">
-                          <div className="flex items-center gap-2 min-w-0">
-                            <CheckCircle2 size={16} className="text-emerald-600 shrink-0" />
-                            <a
-                              href={paymentProofUrl}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="text-xs font-bold text-indigo-600 hover:underline truncate"
-                            >
-                              {paymentProofName || 'Uploaded Payment Proof'}
-                            </a>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setPaymentProofUrl('');
-                              setPaymentProofName('');
-                              setPaymentProofType('');
-                              setPaymentProofSize(0);
-                            }}
-                            className="p-1 text-slate-400 hover:text-rose-600 rounded-lg transition-colors ml-2 shrink-0"
-                            title="Remove proof"
-                          >
-                            <Trash2 size={14} />
-                          </button>
-                        </div>
-                      ) : (
-                        <div className="relative">
-                          <input
-                            type="file"
-                            id="payment-proof-file-upload"
-                            accept="image/*,.pdf,application/pdf"
-                            onChange={handlePaymentProofUpload}
-                            disabled={uploadingPaymentProof}
-                            className="hidden"
-                          />
-                          <label
-                            htmlFor="payment-proof-file-upload"
-                            className={`w-full p-3 bg-white border-2 border-dashed rounded-xl flex items-center justify-center gap-2 cursor-pointer transition-all ${uploadingPaymentProof
-                              ? 'border-emerald-300 bg-emerald-50/50 text-emerald-700 cursor-wait'
-                              : 'border-emerald-300 hover:border-emerald-500 hover:bg-white text-slate-700'
-                              }`}
-                          >
-                            {uploadingPaymentProof ? (
-                              <>
-                                <div className="w-4 h-4 border-2 border-emerald-600 border-t-transparent rounded-full animate-spin" />
-                                <span className="text-xs font-bold">Uploading payment confirmation proof...</span>
-                              </>
-                            ) : (
-                              <>
-                                <UploadCloud size={16} className="text-emerald-600" />
-                                <span className="text-xs font-bold">Upload Payment Confirmation Proof (Image / PDF) *</span>
-                              </>
-                            )}
-                          </label>
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <label className="text-[11px] font-extrabold text-slate-800 block">
+                          Upload Payment Confirmation Proof(s) <span className="text-rose-500">*</span>
+                        </label>
+                        {paymentProofs.length > 0 && (
+                          <span className="text-[10px] font-extrabold px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-700 border border-emerald-200">
+                            {paymentProofs.length} {paymentProofs.length === 1 ? 'file' : 'files'} attached
+                          </span>
+                        )}
+                      </div>
+
+                      {paymentProofs.length > 0 && (
+                        <div className="space-y-1.5 max-h-40 overflow-y-auto pr-0.5">
+                          {paymentProofs.map((proof, idx) => {
+                            const isPdf =
+                              String(proof.type || '').toLowerCase().includes('pdf') ||
+                              String(proof.name || '').toLowerCase().endsWith('.pdf') ||
+                              String(proof.url || '').toLowerCase().includes('.pdf');
+                            return (
+                              <div
+                                key={`${proof.url}_${idx}`}
+                                className="flex items-center justify-between p-2 bg-white border border-emerald-300 rounded-xl shadow-2xs"
+                              >
+                                <div className="flex items-center gap-2 min-w-0">
+                                  <CheckCircle2 size={15} className="text-emerald-600 shrink-0" />
+                                  <span className={`text-[9px] font-extrabold px-1.5 py-0.5 rounded shrink-0 ${isPdf ? 'bg-rose-50 text-rose-700 border border-rose-200' : 'bg-indigo-50 text-indigo-700 border border-indigo-200'}`}>
+                                    {isPdf ? 'PDF' : 'IMG'}
+                                  </span>
+                                  <a
+                                    href={getViewableProofUrl(proof, proof.name || `Payment_Proof_${idx + 1}.pdf`)}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    onClick={(e) => openProofDocument(proof, proof.name || `Payment_Proof_${idx + 1}.pdf`, e)}
+                                    className="text-xs font-bold text-indigo-600 hover:underline truncate"
+                                  >
+                                    {proof.name || `Payment Proof #${idx + 1}`}
+                                  </a>
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() => setPaymentProofs((prev) => prev.filter((_, i) => i !== idx))}
+                                  className="p-1 text-slate-400 hover:text-rose-600 rounded-lg transition-colors ml-2 shrink-0 cursor-pointer"
+                                  title="Remove proof"
+                                >
+                                  <Trash2 size={14} />
+                                </button>
+                              </div>
+                            );
+                          })}
                         </div>
                       )}
+
+                      <div className="relative">
+                        <input
+                          type="file"
+                          id="payment-proof-file-upload"
+                          accept="image/*,.pdf,application/pdf"
+                          multiple
+                          onChange={handlePaymentProofUpload}
+                          disabled={uploadingPaymentProof}
+                          className="hidden"
+                        />
+                        <label
+                          htmlFor="payment-proof-file-upload"
+                          className={`w-full p-3 bg-white border-2 border-dashed rounded-xl flex items-center justify-center gap-2 cursor-pointer transition-all ${uploadingPaymentProof
+                            ? 'border-emerald-300 bg-emerald-50/50 text-emerald-700 cursor-wait'
+                            : 'border-emerald-300 hover:border-emerald-500 hover:bg-white text-slate-700'
+                            }`}
+                        >
+                          {uploadingPaymentProof ? (
+                            <>
+                              <div className="w-4 h-4 border-2 border-emerald-600 border-t-transparent rounded-full animate-spin" />
+                              <span className="text-xs font-bold">Uploading payment confirmation proof(s)...</span>
+                            </>
+                          ) : (
+                            <>
+                              <UploadCloud size={16} className="text-emerald-600" />
+                              <span className="text-xs font-bold">
+                                {paymentProofs.length > 0
+                                  ? 'Add More Proofs (Images / PDF)'
+                                  : 'Upload Payment Confirmation Proofs (Images / PDF) *'}
+                              </span>
+                            </>
+                          )}
+                        </label>
+                      </div>
                     </div>
                   </div>
                 )}
@@ -4487,7 +5469,7 @@ const PendingApprovals = () => {
                       uploadingPaymentProof ||
                       (selectedItem.type === 'split' && actionType === 'approve' && splitPhase === 2 && !newSplitBarcode.trim()) ||
                       (selectedItem.type === 'accounts_expense' && actionType === 'approve' && !adminNote.trim()) ||
-                      (selectedItem.type === 'accounts_expense' && actionType === 'pay' && (!paymentDate || !paymentProofUrl || !adminNote.trim())) ||
+                      (selectedItem.type === 'accounts_expense' && actionType === 'pay' && (!paymentDate || paymentProofs.length === 0 || !adminNote.trim())) ||
                       (selectedItem.type === 'accounts_expense' && actionType === 'reject' && !adminNote.trim()) ||
                       (selectedItem.type === 'rm_pending_expense' && !adminNote.trim())
                     }
@@ -4773,6 +5755,113 @@ const PendingApprovals = () => {
             <LoanRepaymentScheduleTable loan={loanJourneyModal} defaultExpanded />
           </div>
         </div>,
+        document.body
+      )}
+
+      {/* Confirmation Box for Accounts Confirm / Bulk Confirm / Revert Confirmation */}
+      {typeof document !== 'undefined' && createPortal(
+        <AnimatePresence>
+          {confirmActionDialog && (() => {
+            const isRevert = confirmActionDialog.mode === 'revert_single';
+            const isBulk = confirmActionDialog.mode === 'confirm_bulk';
+            const busy = isBulk
+              ? bulkConfirming
+              : Boolean(confirmingClaimIds[String(confirmActionDialog.item?._id || '')]);
+            const bulkCount = confirmActionDialog.items?.length || 0;
+            return (
+              <div
+                className="fixed inset-0 z-[10000] flex items-center justify-center bg-slate-900/50 backdrop-blur-xs p-4"
+                onClick={() => !busy && setConfirmActionDialog(null)}
+              >
+                <motion.div
+                  initial={{ opacity: 0, scale: 0.95, y: 8 }}
+                  animate={{ opacity: 1, scale: 1, y: 0 }}
+                  exit={{ opacity: 0, scale: 0.95, y: 8 }}
+                  onClick={(e) => e.stopPropagation()}
+                  className="bg-white w-full max-w-md rounded-3xl shadow-2xl border border-slate-200 p-6 space-y-4"
+                >
+                  <div className="flex items-start gap-3">
+                    <div
+                      className={`w-11 h-11 rounded-2xl flex items-center justify-center shrink-0 ${
+                        isRevert
+                          ? 'bg-amber-100 text-amber-800 border border-amber-300'
+                          : 'bg-yellow-100 text-yellow-800 border border-yellow-400'
+                      }`}
+                    >
+                      {isRevert ? <RotateCcw size={20} /> : <ShieldCheck size={20} />}
+                    </div>
+                    <div className="flex-1 min-w-0">
+                      <h3 className="text-base font-extrabold text-slate-900 m-0">
+                        {isRevert
+                          ? 'Revert Payment Confirmation?'
+                          : isBulk
+                            ? `Confirm ${bulkCount} Selected Claim${bulkCount > 1 ? 's' : ''}?`
+                            : 'Confirm Claim for Payment?'}
+                      </h3>
+                      <p className="text-xs font-medium text-slate-600 mt-1 mb-0 leading-relaxed">
+                        {isRevert
+                          ? 'Are you sure you want to remove payment confirmation for this claim? Once reverted, the employee will be able to edit this claim again.'
+                          : isBulk
+                            ? `Are you sure you want to confirm ${bulkCount} selected claim${bulkCount > 1 ? 's' : ''} for payment? Once confirmed, employees will not be able to edit these claims.`
+                            : 'Are you sure you want to confirm this claim for payment? Once confirmed, the employee will not be able to edit the claim.'}
+                      </p>
+                    </div>
+                  </div>
+
+                  {!isBulk && confirmActionDialog.item && (
+                    <div className="rounded-2xl bg-slate-50 border border-slate-200 px-3.5 py-2.5 text-xs space-y-0.5">
+                      <div className="font-extrabold text-slate-900">{confirmActionDialog.item.title}</div>
+                      <div className="font-semibold text-slate-500">
+                        By {confirmActionDialog.item.applicant} ({confirmActionDialog.item.empCode})
+                      </div>
+                    </div>
+                  )}
+
+                  {isBulk && Array.isArray(confirmActionDialog.items) && confirmActionDialog.items.length > 0 && (
+                    <div className="rounded-2xl bg-yellow-50/70 border border-yellow-300 px-3.5 py-2.5 max-h-36 overflow-y-auto space-y-1 text-xs">
+                      {confirmActionDialog.items.map((it) => (
+                        <div key={it._id} className="flex items-center justify-between gap-2">
+                          <span className="font-bold text-slate-800 truncate">{it.applicant} ({it.empCode})</span>
+                          <span className="font-extrabold text-amber-800 shrink-0">₹{getClaimPayableAmount(it.raw).toLocaleString('en-IN')}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  <div className="flex justify-end gap-2.5 pt-2">
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => setConfirmActionDialog(null)}
+                      className="px-4 py-2 rounded-xl font-bold text-xs text-slate-600 bg-slate-100 hover:bg-slate-200 transition-colors cursor-pointer disabled:opacity-50"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={executeConfirmActionDialog}
+                      className={`px-5 py-2 rounded-xl font-extrabold text-xs transition-all flex items-center gap-1.5 shadow-sm active:scale-95 cursor-pointer disabled:opacity-50 ${
+                        isRevert
+                          ? 'bg-amber-600 hover:bg-amber-700 text-white'
+                          : 'bg-yellow-400 hover:bg-yellow-500 text-yellow-950 border border-yellow-500'
+                      }`}
+                    >
+                      {busy ? <Loader2 size={14} className="animate-spin" /> : (isRevert ? <RotateCcw size={14} /> : <ShieldCheck size={14} />)}
+                      {busy
+                        ? 'Processing...'
+                        : isRevert
+                          ? 'OK, Revert Confirmation'
+                          : isBulk
+                            ? `OK, Confirm (${bulkCount})`
+                            : 'OK, Confirm'}
+                    </button>
+                  </div>
+                </motion.div>
+              </div>
+            );
+          })()}
+        </AnimatePresence>,
         document.body
       )}
     </div>

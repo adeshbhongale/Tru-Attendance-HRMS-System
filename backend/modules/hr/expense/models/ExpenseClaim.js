@@ -68,14 +68,28 @@ const fullPaymentSchema = new mongoose.Schema({
   decisionRemarks: { type: String, default: '' },
 }, { _id: false });
 
+// Individual approver slot for Cross-VP / Multi-VP co-approval (all mapped VPs must approve)
+const approvalSlotSchema = new mongoose.Schema({
+  approver: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
+  approverName: { type: String, default: '' },
+  approverRole: { type: String, default: 'DEPARTMENTAL_VP' },
+  isPrimary: { type: Boolean, default: false },
+  status: { type: String, enum: ['PENDING', 'APPROVED', 'REJECTED'], default: 'PENDING' },
+  decidedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+  decidedByName: { type: String, default: '' },
+  decidedAt: { type: Date, default: null },
+  remarks: { type: String, default: '' },
+}, { _id: false });
+
 // In-app approval before a claim reaches Accounts:
-// FULL_PAYMENT  -> approved by an employee-selected Management user
-// OTHER_EXPENSE -> approved by an employee-selected Reporting Manager
+// FULL_PAYMENT / STOCK_PURCHASE -> Departmental VP (+ any configured Cross-VP co-approvers; fallback Default VP -> CEO)
+// OTHER_EXPENSE (beyond limit)  -> Reporting Manager
 const managerApprovalSchema = new mongoose.Schema({
   kind: { type: String, enum: ['NONE', 'FULL_PAYMENT', 'OTHER_EXPENSE'], default: 'NONE' },
   approver: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
   approverName: { type: String, default: '' },
-  approverRole: { type: String, enum: ['', 'MANAGEMENT', 'REPORTING_MANAGER'], default: '' },
+  approverRole: { type: String, enum: ['', 'MANAGEMENT', 'REPORTING_MANAGER', 'DEPARTMENTAL_VP', 'CEO'], default: '' },
+  approvers: { type: [approvalSlotSchema], default: [] },
   status: { type: String, enum: ['NOT_REQUIRED', 'PENDING', 'APPROVED', 'REJECTED'], default: 'NOT_REQUIRED' },
   requestedAt: { type: Date, default: null },
   decidedAt: { type: Date, default: null },
@@ -171,6 +185,8 @@ const expenseClaimSchema = new mongoose.Schema(
     // NORMAL  -> Food / Travel / Local Conveyance / Other, rules evaluated on claimDate.
     // LODGING -> Lodging, rules evaluated on the fromDate -> toDate range.
     claimMode: { type: String, enum: ['NORMAL', 'LODGING'], default: 'NORMAL', index: true },
+    // LODGING only: 'LODGING' (standard multi-day stay) or 'DAY_ALLOWANCE' (single-day, 50% of 1-day limit)
+    lodgingType: { type: String, enum: ['LODGING', 'DAY_ALLOWANCE'], default: 'LODGING' },
     // LODGING only, explicitly chosen by the employee (no default). Older lodging claims
     // without this field were calculated with the normal (hotel) lodging rules.
     stayType: { type: String, enum: ['IN_HOTEL', 'WITH_RELATIVE'], default: undefined },
@@ -290,6 +306,19 @@ const expenseClaimSchema = new mongoose.Schema(
       rejectedByName: { type: String, default: '' },
     },
 
+    // Accounts Admin payment confirmation lock (before Mark Paid):
+    // When confirmed, the employee can no longer edit/delete the claim and UI highlights it in yellow.
+    // Accounts Admin can remove/revert this confirmation on any particular confirmed claim.
+    accountsConfirmation: {
+      confirmed: { type: Boolean, default: false },
+      confirmedAt: { type: Date, default: null },
+      confirmedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+      confirmedByName: { type: String, default: '' },
+      revertedAt: { type: Date, default: null },
+      revertedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+      revertedByName: { type: String, default: '' },
+    },
+
     // Petty cash wallet link (submitter's wallet). debitedPaise = net amount currently
     // debited for this claim; creditedPaise = payment credit already posted. Every wallet
     // change for a claim is computed as a delta against these, so nothing is applied twice.
@@ -311,6 +340,9 @@ const expenseClaimSchema = new mongoose.Schema(
     hrRemarks: { type: String, default: '' },
 
     submittedAt: { type: Date, default: null },
+    editedAt: { type: Date, default: null },
+    deletedByUser: { type: Boolean, default: false },
+    deletedByUserAt: { type: Date, default: null },
     createdAt: { type: Date, default: Date.now },
   },
   {
@@ -319,9 +351,11 @@ const expenseClaimSchema = new mongoose.Schema(
 );
 
 expenseClaimSchema.index({ companyId: 1, status: 1 });
+expenseClaimSchema.index({ companyId: 1, status: 1, submittedAt: -1, createdAt: -1 });
 expenseClaimSchema.index({ companyId: 1, approvalStatus: 1, paymentStatus: 1 });
 expenseClaimSchema.index({ submittedBy: 1, createdAt: -1 });
 expenseClaimSchema.index({ 'managerApproval.approver': 1, status: 1 });
+expenseClaimSchema.index({ 'managerApproval.approvers.approver': 1, status: 1 });
 expenseClaimSchema.index({ 'financeApproval.approver': 1, status: 1 });
 expenseClaimSchema.index({ companyId: 1, submittedAt: -1 });
 expenseClaimSchema.index({ companyId: 1, disbursedAt: -1 });

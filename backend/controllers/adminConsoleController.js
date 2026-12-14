@@ -414,15 +414,18 @@ exports.updateLevel = async (req, res) => {
     // Prevent duplicate key error on levelNumber during basic edit
     delete req.body.levelNumber;
 
+    const companyId = resolveTenantCompanyId(req);
     const level = await Level.findOneAndUpdate(
-      { _id: req.params.id, ...companyScopeFilter(resolveTenantCompanyId(req)) },
+      { _id: req.params.id, ...companyScopeFilter(companyId) },
       req.body,
       { new: true, runValidators: true }
     );
     if (!level) return res.status(404).json({ success: false, message: 'Level not found' });
 
-    // Sync the in-memory cache
+    // Sync the in-memory cache and auto-update Employee Master role codes
     await syncLevelsFromDB();
+    const { syncLevelUpdate } = require('../services/officeSetupSyncService');
+    await syncLevelUpdate({ companyId: companyId || level.companyId || level.company, level });
 
     res.status(200).json({ success: true, data: level });
   } catch (err) {
@@ -582,12 +585,23 @@ exports.updateGrade = async (req, res) => {
     if (req.body.order !== undefined) {
       req.body.gradeOrder = req.body.order;
     }
+    const companyId = resolveTenantCompanyId(req);
+    const scopeFilter = companyScopeFilter(companyId);
+    const existingGrade = await Grade.findOne({ _id: req.params.id, ...scopeFilter }).lean();
     const grade = await Grade.findOneAndUpdate(
-      { _id: req.params.id, ...companyScopeFilter(resolveTenantCompanyId(req)) },
+      { _id: req.params.id, ...scopeFilter },
       req.body,
       { new: true, runValidators: true }
     );
     if (!grade) return res.status(404).json({ success: false, message: 'Grade not found' });
+
+    const { syncGradeUpdate } = require('../services/officeSetupSyncService');
+    await syncGradeUpdate({
+      companyId: companyId || grade.companyId || grade.company,
+      grade,
+      oldCode: existingGrade?.code,
+    });
+
     res.status(200).json({ success: true, data: grade });
   } catch (err) {
     res.status(400).json({ success: false, message: err.message });
@@ -1512,14 +1526,26 @@ exports.updateResponsibility = async (req, res) => {
     if (assignedEmployees) updateFields.assignedEmployees = assignedEmployees;
     if (status) updateFields.status = status;
 
+    const companyId = resolveTenantCompanyId(req);
+    const scopeFilter = companyScopeFilter(companyId);
+    const existingResp = await Responsibility.findOne({ _id: req.params.id, ...scopeFilter }).lean();
     const resp = await Responsibility.findOneAndUpdate(
-      { _id: req.params.id, ...companyScopeFilter(resolveTenantCompanyId(req)) },
+      { _id: req.params.id, ...scopeFilter },
       updateFields,
       { new: true, runValidators: true }
     )
       .populate('assignedEmployees', 'name fullName email role roleCode employeeIdCode employeeId department designation');
 
     if (!resp) return res.status(404).json({ success: false, message: 'Responsibility not found' });
+
+    const { syncResponsibilityUpdate } = require('../services/officeSetupSyncService');
+    await syncResponsibilityUpdate({
+      companyId: companyId || resp.companyId || resp.company,
+      responsibility: resp,
+      oldCode: existingResp?.code,
+      syncAssignments: assignedEmployees !== undefined,
+    });
+
     res.status(200).json({ success: true, data: resp });
   } catch (err) {
     res.status(400).json({ success: false, message: err.message });
@@ -1563,6 +1589,14 @@ exports.assignEmployeesToResponsibility = async (req, res) => {
     resp.assignedEmployees = employeeIds || [];
     await resp.save();
 
+    const { syncResponsibilityUpdate } = require('../services/officeSetupSyncService');
+    await syncResponsibilityUpdate({
+      companyId: companyId || resp.companyId || resp.company,
+      responsibility: resp,
+      oldCode: resp.code,
+      syncAssignments: true,
+    });
+
     const populated = await Responsibility.findOne({ _id: resp._id, ...scopeFilter })
       .populate('assignedEmployees', 'name fullName email role roleCode employeeIdCode employeeId department designation');
 
@@ -1603,6 +1637,178 @@ exports.getAllEmployeesAcrossCompanies = async (req, res) => {
       success: true,
       data: employees,
       count: employees.length
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+// --- EXECUTIVE LEADERSHIP (VP, CFO, CEO) ---
+const CompanyExecutiveConfig = require('../models/CompanyExecutiveConfig');
+const leadershipService = require('../services/companyLeadershipService');
+
+// @desc    Get authoritative company CEO, CFO, Default VP, and Departmental VPs
+// @route   GET /api/admin/console/leadership
+// @access  Private (Authenticated users of company; Super Admin may pass companyId)
+exports.getCompanyLeadership = async (req, res) => {
+  try {
+    let companyId = resolveTenantCompanyId(req);
+    if (!companyId && isSuperAdminUser(req)) {
+      const firstComp = await Company.findOne({ status: { $nin: ['SUSPENDED', 'INACTIVE', 'inactive'] } }).select('_id').lean();
+      if (firstComp) companyId = String(firstComp._id);
+    }
+    if (!companyId) {
+      return res.status(422).json({ success: false, message: 'Please select a company.' });
+    }
+    const data = await leadershipService.getCompanyLeadership(companyId);
+    res.json({
+      success: true,
+      companyId: String(companyId),
+      data,
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+// @desc    Save authoritative company CEO, CFO, Default VP, and Departmental VPs (used everywhere)
+// @route   PUT /api/admin/console/leadership
+// @access  Private (Super Admin / Company Admin)
+exports.updateCompanyLeadership = async (req, res) => {
+  try {
+    if (!canManageAdminConsole(req)) {
+      return res.status(403).json({ success: false, message: 'Only Super Admin or Company Admin can update executive leadership.' });
+    }
+    let companyId = resolveTenantCompanyId(req);
+    if (!companyId && isSuperAdminUser(req)) {
+      const firstComp = await Company.findOne({ status: { $nin: ['SUSPENDED', 'INACTIVE', 'inactive'] } }).select('_id').lean();
+      if (firstComp) companyId = String(firstComp._id);
+    }
+    const cid = leadershipService.toOid(companyId);
+    if (!cid) {
+      return res.status(422).json({ success: false, message: 'Please select a company.' });
+    }
+
+    const body = req.body || {};
+
+    let ceoUser = null;
+    if (body.ceoId || body.ceo) {
+      ceoUser = await leadershipService.findSelectableExecutive(cid, body.ceoId || body.ceo);
+      if (!ceoUser) {
+        return res.status(422).json({ success: false, message: 'Selected CEO is not an active employee of this company.' });
+      }
+    }
+
+    let cfoUser = null;
+    if (body.cfoId || body.cfo) {
+      cfoUser = await leadershipService.findSelectableExecutive(cid, body.cfoId || body.cfo);
+      if (!cfoUser) {
+        return res.status(422).json({ success: false, message: 'Selected CFO is not an active employee of this company.' });
+      }
+    }
+
+    let defaultVpUser = null;
+    if (body.defaultVpId || body.defaultVp) {
+      defaultVpUser = await leadershipService.findSelectableExecutive(cid, body.defaultVpId || body.defaultVp);
+      if (!defaultVpUser) {
+        return res.status(422).json({ success: false, message: 'Selected Default VP is not an active employee of this company.' });
+      }
+    }
+
+    const rawDeptVps = Array.isArray(body.departmentalVps) ? body.departmentalVps : [];
+    const departmentalVps = [];
+    const seenDepts = new Set();
+    for (const row of rawDeptVps) {
+      const vpId = row?.vpId || row?.vp?._id || row?.vp;
+      if (!vpId) continue;
+      let deptId = leadershipService.toOid(row?.departmentId);
+      let deptName = String(row?.departmentName || '').trim();
+      if (deptId) {
+        // eslint-disable-next-line no-await-in-loop
+        const deptDoc = await Department.findOne({ _id: deptId, companyId: cid }).select('name').lean();
+        if (deptDoc) deptName = deptDoc.name;
+      }
+      if (!deptName) continue;
+      const deptKey = deptName.toLowerCase();
+      if (seenDepts.has(deptKey)) continue;
+      // eslint-disable-next-line no-await-in-loop
+      const vpUser = await leadershipService.findSelectableExecutive(cid, vpId);
+      if (!vpUser) {
+        return res.status(422).json({ success: false, message: `Selected VP for ${deptName} is not an active employee of this company.` });
+      }
+      seenDepts.add(deptKey);
+      departmentalVps.push({
+        departmentId: deptId || null,
+        departmentName: deptName,
+        vp: vpUser._id,
+      });
+    }
+
+    const rawCrossVp = Array.isArray(body.crossVpApprovals) ? body.crossVpApprovals : [];
+    const crossVpApprovals = [];
+    const seenCrossVps = new Set();
+    for (const row of rawCrossVp) {
+      const vpId = row?.vpId || row?.vp?._id || row?.vp;
+      if (!vpId) continue;
+      const vpKey = String(vpId);
+      if (seenCrossVps.has(vpKey)) continue;
+      // eslint-disable-next-line no-await-in-loop
+      const vpUser = await leadershipService.findSelectableExecutive(cid, vpId);
+      if (!vpUser) {
+        return res.status(422).json({ success: false, message: 'Selected primary VP in Cross-VP Approvals is not an active employee of this company.' });
+      }
+      const rawApprovers = Array.isArray(row?.approverVpIds)
+        ? row.approverVpIds
+        : (Array.isArray(row?.approverVps) ? row.approverVps : []);
+      const validApproverIds = [];
+      const seenApprovers = new Set([String(vpUser._id)]);
+      for (const aItem of rawApprovers) {
+        const aId = aItem && typeof aItem === 'object' ? (aItem._id || aItem.id || aItem.vpId) : aItem;
+        if (!aId || seenApprovers.has(String(aId))) continue;
+        // eslint-disable-next-line no-await-in-loop
+        const aUser = await leadershipService.findSelectableExecutive(cid, aId);
+        if (!aUser) {
+          return res.status(422).json({ success: false, message: `Selected cross-approver VP for ${vpUser.name} is not an active employee of this company.` });
+        }
+        seenApprovers.add(String(aUser._id));
+        validApproverIds.push(aUser._id);
+      }
+      if (validApproverIds.length > 0) {
+        seenCrossVps.add(vpKey);
+        crossVpApprovals.push({
+          vp: vpUser._id,
+          approverVps: validApproverIds,
+        });
+      }
+    }
+
+    await CompanyExecutiveConfig.findOneAndUpdate(
+      { companyId: cid },
+      {
+        $set: {
+          companyId: cid,
+          company: cid,
+          ceo: ceoUser ? ceoUser._id : null,
+          cfo: cfoUser ? cfoUser._id : null,
+          defaultVp: defaultVpUser ? defaultVpUser._id : null,
+          departmentalVps,
+          crossVpApprovals,
+          updatedBy: req.user?._id || null,
+          updatedByName: req.user?.name || '',
+        },
+      },
+      { upsert: true, new: true, setDefaultsOnInsert: true }
+    );
+
+    // Keep ExpenseFinanceHead synced with the Office Setup CFO
+    await leadershipService.syncFinanceHeadFromCfo(cid, cfoUser, req.user);
+
+    const updated = await leadershipService.getCompanyLeadership(cid);
+    res.json({
+      success: true,
+      message: 'Executive leadership (VP, CFO, CEO) updated successfully',
+      companyId: String(cid),
+      data: updated,
     });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });

@@ -45,7 +45,8 @@ const _lp_end = [
 const LeavePolicies = () => {
   const [policies, setPolicies] = useState([]);
   const [leaveTypes, setLeaveTypes] = useState([]);
-  const [meta, setMeta] = useState({ levels: [], grades: [], departments: [], roles: [], employees: [] });
+  const [meta, setMeta] = useState({ levels: [], grades: [], departments: [], roles: [], employees: [], leaveYearCycle: 'APRIL_MARCH', activeYearWindow: null, activeHalfWindow: null });
+  const [savingCycle, setSavingCycle] = useState(false);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [showModal, setShowModal] = useState(false);
@@ -58,10 +59,18 @@ const LeavePolicies = () => {
 
   const [formData, setFormData] = useState({
     leaveTypeRef: '',
-    periodType: 'YEARLY',
+    periodType: 'FISCAL_YEAR',
     carryForward: false,
     maxCarryForward: 0,
     prorateNewJoiner: true,
+    sandwichRule: false,
+    minServiceMonths: 0,
+    halfYearCaps: { enabled: false, h1Max: 4, h2Max: 3 },
+    cannotClubWith: [],
+    maxAnnualUsage: '',
+    encashmentMinYears: 0,
+    isBirthdayLeave: false,
+    allowSameDay: true,
     name: '',
   });
 
@@ -98,6 +107,40 @@ const LeavePolicies = () => {
     fetchAll();
   }, []);
 
+  const handleChangeYearCycle = async (nextCycle) => {
+    if (savingCycle || meta.leaveYearCycle === nextCycle) return;
+    try {
+      setSavingCycle(true);
+      const res = await api.put('/leave/admin/year-cycle', { leaveYearCycle: nextCycle });
+      const d = res.data?.data || {};
+      setMeta((prev) => ({
+        ...prev,
+        leaveYearCycle: d.leaveYearCycle || nextCycle,
+        activeYearWindow: d.activeYearWindow || prev.activeYearWindow,
+        activeHalfWindow: d.activeHalfWindow || prev.activeHalfWindow,
+      }));
+      toast.success(
+        nextCycle === 'APRIL_MARCH'
+          ? 'Company Leave Year set to April – March (Fiscal Year)'
+          : 'Company Leave Year set to January – December (Calendar Year)'
+      );
+    } catch (err) {
+      toast.error(err.response?.data?.message || 'Failed to update leave year cycle');
+    } finally {
+      setSavingCycle(false);
+    }
+  };
+
+  const isAprilMarch = (meta.leaveYearCycle || 'APRIL_MARCH') !== 'JAN_DEC';
+
+  const formatPeriodBadge = (pt) => {
+    if (pt === 'HALF_YEARLY') return isAprilMarch ? 'HALF-QUARTER (Apr–Sep / Oct–Mar)' : 'HALF-QUARTER (Jan–Jun / Jul–Dec)';
+    if (pt === 'FISCAL_YEAR') return 'FISCAL YEAR (Apr–Mar)';
+    if (pt === 'YEARLY') return isAprilMarch ? 'YEARLY (Apr–Mar)' : 'YEARLY (Jan–Dec)';
+    if (pt === 'QUARTERLY') return isAprilMarch ? 'QUARTERLY (Apr–Mar)' : 'QUARTERLY (Jan–Dec)';
+    return pt;
+  };
+
   const typeById = (id) => leaveTypes.find((t) => t._id === id);
   const policyByType = (typeId) => policies.find((p) => p.leaveTypeRef === typeId);
 
@@ -120,6 +163,18 @@ const LeavePolicies = () => {
         carryForward: policy.carryForward || false,
         maxCarryForward: policy.maxCarryForward || 0,
         prorateNewJoiner: policy.prorateNewJoiner !== undefined ? policy.prorateNewJoiner : true,
+        sandwichRule: Boolean(policy.sandwichRule),
+        minServiceMonths: Number(policy.minServiceMonths) || 0,
+        halfYearCaps: {
+          enabled: Boolean(policy.halfYearCaps?.enabled),
+          h1Max: Number(policy.halfYearCaps?.h1Max) || 4,
+          h2Max: Number(policy.halfYearCaps?.h2Max) || 3,
+        },
+        cannotClubWith: Array.isArray(policy.cannotClubWith) ? policy.cannotClubWith : [],
+        maxAnnualUsage: policy.maxAnnualUsage > 0 ? policy.maxAnnualUsage : '',
+        encashmentMinYears: Number(policy.encashmentMinYears) || 0,
+        isBirthdayLeave: Boolean(policy.isBirthdayLeave),
+        allowSameDay: policy.allowSameDay !== false,
         allowedDays: Array.isArray(policy.allowedDays) ? policy.allowedDays : [],
         maxAdvanceDays: resolveMaxAdvance(lt, policy),
         sequenceOrder: policy.sequenceOrder || 1,
@@ -129,10 +184,18 @@ const LeavePolicies = () => {
       setEditingPolicy(null);
       setFormData({
         leaveTypeRef: '',
-        periodType: 'YEARLY',
+        periodType: 'FISCAL_YEAR',
         carryForward: false,
         maxCarryForward: 0,
         prorateNewJoiner: true,
+        sandwichRule: false,
+        minServiceMonths: 0,
+        halfYearCaps: { enabled: false, h1Max: 4, h2Max: 3 },
+        cannotClubWith: [],
+        maxAnnualUsage: '',
+        encashmentMinYears: 0,
+        isBirthdayLeave: false,
+        allowSameDay: true,
         allowedDays: [],
         maxAdvanceDays: 0,
         name: '',
@@ -276,6 +339,41 @@ const LeavePolicies = () => {
           </div>
         </div>
 
+        {/* Company Leave Year Cycle Indicator & Switcher */}
+        <div className="bg-white rounded-3xl border border-indigo-100 shadow-sm px-6 py-4 flex flex-col md:flex-row md:items-center justify-between gap-4">
+          <div>
+            <div className="flex items-center gap-2 flex-wrap">
+              <span className="text-[11px] font-extrabold tracking-widest text-indigo-600">Company Leave Year</span>
+              <span className={`px-2.5 py-0.5 rounded-full text-[11px] font-extrabold border ${isAprilMarch ? 'bg-emerald-50 text-emerald-700 border-emerald-200' : 'bg-amber-50 text-amber-700 border-amber-200'}`}>
+                {isAprilMarch ? 'April – March (Fiscal Year)' : 'January – December (Calendar Year)'}
+              </span>
+            </div>
+            <p className="text-xs font-bold text-slate-500 mt-1 m-0">
+              Active Year: <span className="text-slate-800">{meta.activeYearWindow?.label || (isAprilMarch ? 'Apr – Mar' : 'Jan – Dec')}</span>
+              {' · '}
+              Active Half-Quarter: <span className="text-slate-800">{meta.activeHalfWindow?.label || (isAprilMarch ? 'Apr–Sep / Oct–Mar' : 'Jan–Jun / Jul–Dec')}</span>
+            </p>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              disabled={savingCycle}
+              onClick={() => handleChangeYearCycle('APRIL_MARCH')}
+              className={`px-3.5 py-2 rounded-xl text-xs font-extrabold border transition-all ${isAprilMarch ? 'bg-indigo-600 text-white border-indigo-600 shadow-sm' : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'}`}
+            >
+              April – March
+            </button>
+            <button
+              type="button"
+              disabled={savingCycle}
+              onClick={() => handleChangeYearCycle('JAN_DEC')}
+              className={`px-3.5 py-2 rounded-xl text-xs font-extrabold border transition-all ${!isAprilMarch ? 'bg-indigo-600 text-white border-indigo-600 shadow-sm' : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'}`}
+            >
+              Jan – Dec
+            </button>
+          </div>
+        </div>
+
         <div className="bg-white rounded-[2.5rem] border border-slate-100 shadow-xl overflow-hidden">
           <div className="p-6 border-b border-slate-50 flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-2">
@@ -328,9 +426,16 @@ const LeavePolicies = () => {
                         </div>
                       </td>
                       <td className="px-6 py-5 text-center border border-slate-200">
-                        <span className={`px-2.5 py-1 rounded-lg text-[10px] font-bold tracking-widest ${p.periodType === 'MONTHLY' ? 'bg-indigo-50 text-indigo-600' : p.periodType === 'QUARTERLY' ? 'bg-violet-50 text-violet-600' : 'bg-amber-50 text-amber-600'}`}>
-                          {p.periodType}
-                        </span>
+                        <div className="flex flex-col items-center gap-1">
+                          <span className={`px-2.5 py-1 rounded-lg text-[10px] font-bold tracking-wider ${p.periodType === 'MONTHLY' ? 'bg-indigo-50 text-indigo-600' : p.periodType === 'QUARTERLY' ? 'bg-violet-50 text-violet-600' : p.periodType === 'HALF_YEARLY' ? 'bg-emerald-50 text-emerald-700' : 'bg-amber-50 text-amber-700'}`}>
+                            {formatPeriodBadge(p.periodType)}
+                          </span>
+                          {p.halfYearCaps?.enabled && (
+                            <span className="text-[10px] font-bold text-slate-500">
+                              H1: {p.halfYearCaps.h1Max} · H2: {p.halfYearCaps.h2Max}
+                            </span>
+                          )}
+                        </div>
                       </td>
                       <td className="px-6 py-5 text-center border border-slate-200">
                         <button
@@ -511,7 +616,15 @@ const LeavePolicies = () => {
                           onClick={() => setPeriodDropdownOpen(!periodDropdownOpen)}
                           className={`w-full flex items-center justify-between px-5 py-4 rounded-2xl cursor-pointer border-2 transition-all ${periodDropdownOpen ? 'border-indigo-100 bg-white' : 'border-transparent bg-slate-50 hover:border-indigo-50'}`}
                         >
-                          <span className="text-sm font-bold text-slate-800">{formData.periodType}</span>
+                          <span className="text-sm font-bold text-slate-800">
+                            {formData.periodType === 'HALF_YEARLY'
+                              ? (isAprilMarch ? 'Half-Quarter (Apr–Sep / Oct–Mar)' : 'Half-Quarter (Jan–Jun / Jul–Dec)')
+                              : formData.periodType === 'FISCAL_YEAR'
+                                ? 'Fiscal Year (Apr–Mar)'
+                                : formData.periodType === 'YEARLY'
+                                  ? (isAprilMarch ? 'Yearly (Apr–Mar)' : 'Yearly (Jan–Dec)')
+                                  : formData.periodType}
+                          </span>
                           <ChevronDown size={18} className={`text-slate-400 transition-transform ${periodDropdownOpen ? 'rotate-180' : ''}`} />
                         </div>
                         <AnimatePresence>
@@ -522,14 +635,20 @@ const LeavePolicies = () => {
                               exit={{ opacity: 0, y: 10, scale: 0.95 }}
                               className="absolute left-0 right-0 top-full mt-2 bg-white border border-slate-100 rounded-2xl shadow-xl z-50 overflow-hidden p-2"
                             >
-                              {['MONTHLY', 'QUARTERLY', 'YEARLY'].map((pt) => (
+                              {[
+                                { value: 'MONTHLY', label: 'Monthly' },
+                                { value: 'QUARTERLY', label: 'Quarterly (3 Months)' },
+                                { value: 'HALF_YEARLY', label: isAprilMarch ? 'Half-Quarter (6 Months: Apr–Sep / Oct–Mar)' : 'Half-Quarter (6 Months: Jan–Jun / Jul–Dec)' },
+                                { value: 'YEARLY', label: isAprilMarch ? 'Yearly (Apr–Mar)' : 'Yearly (Jan–Dec)' },
+                                { value: 'FISCAL_YEAR', label: 'Fiscal Year (Apr–Mar)' },
+                              ].map((pt) => (
                                 <div
-                                  key={pt}
-                                  onClick={() => { setFormData({ ...formData, periodType: pt }); setPeriodDropdownOpen(false); }}
-                                  className={`flex items-center justify-between px-4 py-3 rounded-xl cursor-pointer transition-all ${formData.periodType === pt ? 'bg-indigo-50 text-indigo-700' : 'hover:bg-slate-50 text-slate-700'}`}
+                                  key={pt.value}
+                                  onClick={() => { setFormData({ ...formData, periodType: pt.value }); setPeriodDropdownOpen(false); }}
+                                  className={`flex items-center justify-between px-4 py-3 rounded-xl cursor-pointer transition-all ${formData.periodType === pt.value ? 'bg-indigo-50 text-indigo-700' : 'hover:bg-slate-50 text-slate-700'}`}
                                 >
-                                  <span className="text-sm font-bold">{pt.charAt(0) + pt.slice(1).toLowerCase()}</span>
-                                  {formData.periodType === pt && <Check size={16} className="text-indigo-600" />}
+                                  <span className="text-sm font-bold">{pt.label}</span>
+                                  {formData.periodType === pt.value && <Check size={16} className="text-indigo-600" />}
                                 </div>
                               ))}
                             </motion.div>
@@ -587,6 +706,170 @@ const LeavePolicies = () => {
                         />
                       </div>
                     )}
+
+                    <div className="flex items-center justify-between p-5 rounded-2xl border border-slate-100 bg-slate-50/50">
+                      <div>
+                        <p className="text-sm font-bold text-slate-800">Allow Same-Day Leave Application</p>
+                        <p className="text-[11px] font-bold text-slate-500">When OFF, employees cannot apply for today&apos;s date (must apply at least 1 day in advance)</p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setFormData({ ...formData, allowSameDay: formData.allowSameDay === false ? true : false })}
+                        className={`w-12 h-7 rounded-full transition-all relative shrink-0 ${formData.allowSameDay !== false ? 'bg-indigo-600' : 'bg-slate-200'}`}
+                      >
+                        <span className={`absolute top-1 w-5 h-5 rounded-full bg-white shadow transition-all ${formData.allowSameDay !== false ? 'left-6' : 'left-1'}`} />
+                      </button>
+                    </div>
+
+                    <div className="flex items-center justify-between p-5 rounded-2xl border border-slate-100 bg-slate-50/50">
+                      <div>
+                        <p className="text-sm font-bold text-slate-800">Sandwich Leave Policy</p>
+                        <p className="text-[11px] font-bold text-slate-500">Intervening weekly offs / holidays between leaves (e.g. Sat &amp; Mon) also deduct from balance</p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setFormData({ ...formData, sandwichRule: !formData.sandwichRule })}
+                        className={`w-12 h-7 rounded-full transition-all relative shrink-0 ${formData.sandwichRule ? 'bg-indigo-600' : 'bg-slate-200'}`}
+                      >
+                        <span className={`absolute top-1 w-5 h-5 rounded-full bg-white shadow transition-all ${formData.sandwichRule ? 'left-6' : 'left-1'}`} />
+                      </button>
+                    </div>
+
+                    <div className="p-5 rounded-2xl border border-slate-100 bg-slate-50/50 space-y-3">
+                      <div className="flex items-center justify-between">
+                        <div>
+                          <p className="text-sm font-bold text-slate-800">
+                            Half-Quarter Utilization Caps ({isAprilMarch ? 'Apr–Sep / Oct–Mar' : 'Jan–Jun / Jul–Dec'})
+                          </p>
+                          <p className="text-[11px] font-bold text-slate-500">
+                            Cap usage per 6-month half-quarter for any leave type (e.g. max 4 in H1, 3 in H2)
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setFormData({
+                            ...formData,
+                            halfYearCaps: { ...(formData.halfYearCaps || { h1Max: 4, h2Max: 3 }), enabled: !formData.halfYearCaps?.enabled }
+                          })}
+                          className={`w-12 h-7 rounded-full transition-all relative shrink-0 ${formData.halfYearCaps?.enabled ? 'bg-indigo-600' : 'bg-slate-200'}`}
+                        >
+                          <span className={`absolute top-1 w-5 h-5 rounded-full bg-white shadow transition-all ${formData.halfYearCaps?.enabled ? 'left-6' : 'left-1'}`} />
+                        </button>
+                      </div>
+                      {formData.halfYearCaps?.enabled && (
+                        <div className="grid grid-cols-2 gap-3 pt-1">
+                          <div>
+                            <label className="text-[10px] font-bold text-slate-500 block mb-1">
+                              {isAprilMarch ? 'Apr – Sep Max (H1)' : 'Jan – Jun Max (H1)'}
+                            </label>
+                            <input
+                              type="number"
+                              min="0"
+                              value={formData.halfYearCaps.h1Max}
+                              onChange={(e) => setFormData({
+                                ...formData,
+                                halfYearCaps: { ...formData.halfYearCaps, h1Max: Math.max(0, parseInt(e.target.value, 10) || 0) }
+                              })}
+                              className="w-full bg-white border border-slate-200 px-3 py-2 rounded-xl text-xs font-bold text-slate-800 outline-none focus:border-indigo-400"
+                            />
+                          </div>
+                          <div>
+                            <label className="text-[10px] font-bold text-slate-500 block mb-1">
+                              {isAprilMarch ? 'Oct – Mar Max (H2)' : 'Jul – Dec Max (H2)'}
+                            </label>
+                            <input
+                              type="number"
+                              min="0"
+                              value={formData.halfYearCaps.h2Max}
+                              onChange={(e) => setFormData({
+                                ...formData,
+                                halfYearCaps: { ...formData.halfYearCaps, h2Max: Math.max(0, parseInt(e.target.value, 10) || 0) }
+                              })}
+                              className="w-full bg-white border border-slate-200 px-3 py-2 rounded-xl text-xs font-bold text-slate-800 outline-none focus:border-indigo-400"
+                            />
+                          </div>
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="grid grid-cols-3 gap-3">
+                      <div className="p-4 rounded-2xl border border-slate-100 bg-slate-50/50 space-y-1.5">
+                        <label className="text-[10px] font-bold text-slate-500 block">Min Service (Months)</label>
+                        <input
+                          type="number"
+                          min="0"
+                          value={formData.minServiceMonths ?? 0}
+                          onChange={(e) => setFormData({ ...formData, minServiceMonths: Math.max(0, parseInt(e.target.value, 10) || 0) })}
+                          placeholder="0 (e.g. 3)"
+                          className="w-full bg-white border border-slate-200 px-3 py-2 rounded-xl text-xs font-bold text-slate-800 outline-none focus:border-indigo-400"
+                        />
+                      </div>
+                      <div className="p-4 rounded-2xl border border-slate-100 bg-slate-50/50 space-y-1.5">
+                        <label className="text-[10px] font-bold text-slate-500 block">Annual Usage Cap</label>
+                        <input
+                          type="number"
+                          min="0"
+                          value={formData.maxAnnualUsage ?? ''}
+                          onChange={(e) => setFormData({ ...formData, maxAnnualUsage: e.target.value === '' ? '' : Math.max(0, parseInt(e.target.value, 10) || 0) })}
+                          placeholder="None"
+                          className="w-full bg-white border border-slate-200 px-3 py-2 rounded-xl text-xs font-bold text-slate-800 outline-none focus:border-indigo-400"
+                        />
+                      </div>
+                      <div className="p-4 rounded-2xl border border-slate-100 bg-slate-50/50 space-y-1.5">
+                        <label className="text-[10px] font-bold text-slate-500 block">Encash After (Yrs)</label>
+                        <input
+                          type="number"
+                          min="0"
+                          value={formData.encashmentMinYears ?? 0}
+                          onChange={(e) => setFormData({ ...formData, encashmentMinYears: Math.max(0, parseInt(e.target.value, 10) || 0) })}
+                          placeholder="0 (e.g. 3)"
+                          className="w-full bg-white border border-slate-200 px-3 py-2 rounded-xl text-xs font-bold text-slate-800 outline-none focus:border-indigo-400"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="p-5 rounded-2xl border border-slate-100 bg-slate-50/50 space-y-2.5">
+                      <div>
+                        <p className="text-sm font-bold text-slate-800">Cannot Be Clubbed With</p>
+                        <p className="text-[11px] font-bold text-slate-500">Select leave types that cannot be adjacent to or combined with this leave</p>
+                      </div>
+                      <div className="flex flex-wrap gap-2">
+                        {leaveTypes
+                          .filter((t) => t._id !== formData.leaveTypeRef)
+                          .map((t) => {
+                            const code = String(t.code || '').toUpperCase();
+                            const selected = (formData.cannotClubWith || []).includes(code);
+                            return (
+                              <button
+                                key={t._id}
+                                type="button"
+                                onClick={() => {
+                                  const cur = formData.cannotClubWith || [];
+                                  const next = selected ? cur.filter((c) => c !== code) : [...cur, code];
+                                  setFormData({ ...formData, cannotClubWith: next });
+                                }}
+                                className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition-all ${selected ? 'bg-rose-600 text-white border-rose-600' : 'bg-white text-slate-700 border-slate-200'}`}
+                              >
+                                {t.name} ({code})
+                              </button>
+                            );
+                          })}
+                      </div>
+                    </div>
+
+                    <div className="flex items-center justify-between p-5 rounded-2xl border border-slate-100 bg-slate-50/50">
+                      <div>
+                        <p className="text-sm font-bold text-slate-800">Birthday Leave Rules</p>
+                        <p className="text-[11px] font-bold text-slate-500">Must be availed on actual DOB only; automatically lapses if DOB falls on weekly off / holiday</p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setFormData({ ...formData, isBirthdayLeave: !formData.isBirthdayLeave })}
+                        className={`w-12 h-7 rounded-full transition-all relative shrink-0 ${formData.isBirthdayLeave ? 'bg-indigo-600' : 'bg-slate-200'}`}
+                      >
+                        <span className={`absolute top-1 w-5 h-5 rounded-full bg-white shadow transition-all ${formData.isBirthdayLeave ? 'left-6' : 'left-1'}`} />
+                      </button>
+                    </div>
 
                     <div className="flex items-center justify-between p-5 rounded-2xl border border-slate-100 bg-slate-50/50">
                       <div>

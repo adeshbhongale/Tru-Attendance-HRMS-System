@@ -1,4 +1,5 @@
 const Company = require('../../../../models/Company');
+const CompanyExecutiveConfig = require('../../../../models/CompanyExecutiveConfig');
 const ExpenseFinanceHead = require('../models/ExpenseFinanceHead');
 const ExpensePolicy = require('../models/ExpensePolicy');
 const ExpenseType = require('../models/ExpenseType');
@@ -148,6 +149,10 @@ exports.setFinanceHead = async (req, res) => {
 
     if (!employeeId) {
       await ExpenseFinanceHead.deleteOne({ companyId });
+      await CompanyExecutiveConfig.updateOne(
+        { companyId },
+        { $set: { cfo: null, updatedBy: req.user._id, updatedByName: req.user.name || '' } }
+      ).catch(() => {});
       await access.audit({
         req,
         action: 'FINANCE_HEAD_REMOVED',
@@ -185,6 +190,19 @@ exports.setFinanceHead = async (req, res) => {
       },
       { upsert: true, new: true, setDefaultsOnInsert: true }
     );
+    await CompanyExecutiveConfig.findOneAndUpdate(
+      { companyId },
+      {
+        $set: {
+          companyId,
+          company: companyId,
+          cfo: emp._id,
+          updatedBy: req.user._id,
+          updatedByName: req.user.name || '',
+        },
+      },
+      { upsert: true, new: true, setDefaultsOnInsert: true }
+    ).catch(() => {});
     await access.audit({
       req,
       action: 'FINANCE_HEAD_SET',

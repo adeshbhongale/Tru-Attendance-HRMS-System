@@ -387,6 +387,27 @@ exports.getMe = async (req, res, next) => {
   // Resolve shift status for the client - allowed at any time
   let shiftStatus = { allowed: true, status: 'Active', message: 'Shift is active' };
 
+  // Flag whether the active attendance date (or today in IST) is a Sunday or an active Holiday for this user
+  let isSundayOrHoliday = false;
+  try {
+    const checkDate = attendance?.date ? new Date(attendance.date) : new Date();
+    const checkIST = getISTDateComponents(checkDate);
+    if (checkIST.dayName === 'Sunday') {
+      isSundayOrHoliday = true;
+    } else if (user?.companyId || user?.company) {
+      const Holiday = require('../models/Holiday');
+      const holidayPolicyService = require('../services/holidayPolicyService');
+      const { getStartOfDayIST, getEndOfDayIST } = require('../utils/timezone');
+      const holidayQuery = await holidayPolicyService.getHolidayQueryForUser(
+        user.companyId || user.company,
+        user,
+        { status: 'active', holiday_date: { $gte: getStartOfDayIST(checkDate), $lte: getEndOfDayIST(checkDate) } }
+      );
+      const matchedHoliday = await Holiday.findOne(holidayQuery).select('_id').lean();
+      if (matchedHoliday) isSundayOrHoliday = true;
+    }
+  } catch (_) {}
+
   let todayAttendanceMapped = null;
   if (attendance) {
     const statsService = require('../services/employeeStatsService');
@@ -436,10 +457,37 @@ exports.getMe = async (req, res, next) => {
     userData.companyName = companyDoc.companyName || companyDoc.name || userData.companyName;
   }
 
+  // Monthly break summary for current IST month (excludes today's record so mobile adds today's live timer accurately)
+  let priorMonthBreakMins = 0;
+  try {
+    const nowIST = getISTDateComponents(new Date());
+    const monthStart = createDateFromIST(nowIST.year, nowIST.month, 1, 0, 0, 0, 0);
+    const monthEnd = createDateFromIST(nowIST.year, nowIST.month + 1, 1, 0, 0, 0, 0);
+    const monthQuery = {
+      user: req.user.id,
+      date: { $gte: monthStart, $lt: monthEnd },
+      ...(attendance?._id ? { _id: { $ne: attendance._id } } : {}),
+    };
+    const priorRecs = await AttendanceModel.find(monthQuery).select('breaks').lean();
+    priorMonthBreakMins = priorRecs.reduce((sum, r) => {
+      const daySum = (r.breaks || []).reduce((acc, b) => {
+        if (!b || b.status === 'REJECTED') return acc;
+        return acc + (Number(b.duration) || 0);
+      }, 0);
+      return sum + daySum;
+    }, 0);
+  } catch (_) {}
+
   res.status(200).json({
     success: true,
     data: userData,
     todayAttendance: todayAttendanceMapped,
+    isSundayOrHoliday,
+    monthlyBreakSummary: {
+      priorDaysMins: priorMonthBreakMins,
+      dailyLimitMins: 60,
+      monthlyLimitMins: 120,
+    },
     shiftStatus
   });
 };

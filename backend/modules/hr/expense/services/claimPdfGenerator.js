@@ -19,6 +19,11 @@ const formatINR = (val) => {
  * Check if the claimant is an authorized Management user (approval not applicable).
  */
 function isClaimantManagement(claim) {
+  const mgrRemarks = String(claim?.managerApproval?.remarks || '').toLowerCase();
+  const fpRemarks = String(claim?.fullPayment?.decisionRemarks || '').toLowerCase();
+  if (mgrRemarks.includes('not applicable for management') || fpRemarks.includes('not applicable for management')) {
+    return true;
+  }
   const applicant = claim.submittedBy || {};
   const userObj = {
     role: applicant.role || claim.applicantRole,
@@ -215,11 +220,13 @@ function getEmployeeLimitsBreakdown(claim, rawEcList, days, isLodging) {
     let totalLimitStr = '';
     if (isLodging) {
       const stayNights = Number(claim.lodgingNights ?? claim.numberOfNights ?? ((parsedInfo && parsedInfo.stayDays > 0) ? parsedInfo.stayDays : days)) || days || 1;
-      const stayAmt = (parsedInfo && parsedInfo.totalStay > 0)
-        ? parsedInfo.totalStay
-        : (perDay > 0 && stayNights > 0
-          ? perDay * stayNights
-          : Number(targetItem.policyLimit ?? ec.policyLimitTotal ?? 0));
+      const stayAmt = (isRelativeStay && targetItem.policyLimit !== undefined && targetItem.policyLimit !== null)
+        ? Number(targetItem.policyLimit)
+        : ((parsedInfo && parsedInfo.totalStay > 0)
+          ? parsedInfo.totalStay
+          : (perDay > 0 && stayNights > 0
+            ? perDay * stayNights
+            : Number(targetItem.policyLimit ?? ec.policyLimitTotal ?? 0)));
 
       let effectiveStayDays = (parsedInfo && parsedInfo.stayDays > 0) ? parsedInfo.stayDays : stayNights;
       if (!effectiveStayDays && stayAmt > 0 && perDay > 0) {
@@ -1490,8 +1497,12 @@ async function generateClaimPdf(claim, res) {
   const fin = claim.financeApproval || {};
   const acc = claim.accountsApproval || {};
   const rej = claim.rejection || {};
-  const isMgmt = isClaimantManagement(claim);
   const statusUpper = String(claim.status || '').toUpperCase();
+  const hasActualExecutiveApproval = Boolean(
+    ['DEPARTMENTAL_VP', 'CEO'].includes(String(mgr.approverRole || '').toUpperCase()) ||
+    statusUpper === 'APPROVAL_PENDING'
+  );
+  const isMgmt = !hasActualExecutiveApproval && isClaimantManagement(claim);
 
   // 1. Full Payment claim: applied, approved, or rejected
   const isFpRequested = Boolean(
@@ -1519,6 +1530,8 @@ async function generateClaimPdf(claim, res) {
   const claimTypeCodes = Array.from(
     new Set(
       [
+        String(claim.claimMode || '').toUpperCase() === 'LODGING' ? 'LODGING' : '',
+        String(claim.claimMode || '').toUpperCase() === 'LODGING' && (claim.includeFood || (Array.isArray(claim.foodEntries) && claim.foodEntries.length > 0)) ? 'FOOD' : '',
         normalizeTypeCode(claim.claimType),
         normalizeTypeCode(claim.expenseType),
         ...(Array.isArray(claim.entries)
@@ -1535,18 +1548,24 @@ async function generateClaimPdf(claim, res) {
               : normalizeTypeCode(it?.expenseType)
           )
         ),
-      ].filter(Boolean)
+      ].filter((c) => Boolean(c) && c !== 'COMBINE' && c !== 'COMBINED')
     )
   );
+  const VP_ONLY_FP_TYPES = new Set(['FOOD', 'TRAVEL', 'CONVEYANCE']);
   const snapCfoCfg = claim.policySnapshot?.cfoApprovalConfig;
   const cfoCfgEnabled = snapCfoCfg ? snapCfoCfg.enabled !== false : true;
   const cfoCfgFullPayment = snapCfoCfg ? snapCfoCfg.applyOnFullPayment !== false : true;
   const cfoCfgTypes = Array.isArray(snapCfoCfg?.applicableClaimTypes)
     ? snapCfoCfg.applicableClaimTypes.map(normalizeTypeCode).filter(Boolean)
     : ['STOCK_PURCHASE'];
+  const isVpOnlyFullPayment = Boolean(
+    isFpRequested &&
+    claimTypeCodes.length > 0 &&
+    claimTypeCodes.every((code) => VP_ONLY_FP_TYPES.has(code))
+  );
   const isCfoApplicableByRule = Boolean(
     cfoCfgEnabled &&
-      ((isFpRequested && cfoCfgFullPayment) ||
+      ((isFpRequested && !isVpOnlyFullPayment && cfoCfgFullPayment) ||
         claimTypeCodes.some((code) => cfoCfgTypes.includes(code)))
   );
 
@@ -1654,7 +1673,13 @@ async function generateClaimPdf(claim, res) {
   const accObjShared = (typeof acc.approvedBy === 'object' && acc.approvedBy !== null) ? acc.approvedBy : null;
   const accBaseName = accObjShared?.name || acc.approvedByName || (isPaid ? (claim.disbursement?.recordedByName || claim.disbursedBy?.name || 'Accounts Admin') : 'Accounts Admin');
   const accCodeRaw = accObjShared?.employeeIdCode || '';
-  const isAccountsStep1Approved = Boolean(acc.status === 'APPROVED' || statusUpper === 'ACCOUNTS_APPROVED' || isPaid);
+  const isAccountsApprovalSkipped = Boolean(
+    claim?.permissions?.accountsApprovalRequired === false || String(acc.status || '').toUpperCase() === 'NOT_REQUIRED'
+  );
+  const isAccountsStep1Approved = Boolean(
+    acc.status === 'APPROVED' || statusUpper === 'ACCOUNTS_APPROVED' || (isPaid && !isAccountsApprovalSkipped)
+  );
+  const isDirectPayMode = isAccountsApprovalSkipped && !isAccountsStep1Approved;
   const isAccountsRejected = acc.status === 'REJECTED' || (statusUpper === 'REJECTED' && !isStep1Rejected && !isFinRejected);
 
   if (shouldShowAuditBox) {
@@ -1688,9 +1713,14 @@ async function generateClaimPdf(claim, res) {
       const codeStr = mgrCodeRaw ? ` [${mgrCodeRaw}]` : '';
       approverName = `${mgrBaseName}${codeStr}`;
 
-      const baseRole = isFpRequested
+      const mgrRoleUpper = String(mgr.approverRole || '').toUpperCase();
+      const baseRole = mgrRoleUpper === 'DEPARTMENTAL_VP'
+        ? (isFpRequested ? 'Departmental VP (Full Payment)' : 'Departmental VP')
+        : mgrRoleUpper === 'CEO'
+        ? (isFpRequested ? 'CEO (Full Payment)' : 'CEO')
+        : isFpRequested
         ? 'Management Approver (Full Payment)'
-        : (mgr.approverRole === 'MANAGEMENT' ? 'Management Approver' : 'Reporting Manager');
+        : (mgrRoleUpper === 'MANAGEMENT' ? 'Management Approver' : 'Reporting Manager');
       const roleDesig = [approverObj?.designation, approverObj?.department].filter(Boolean).join(' • ');
       appRole = roleDesig ? `${baseRole} (${roleDesig})` : baseRole;
 
@@ -1802,10 +1832,16 @@ async function generateClaimPdf(claim, res) {
       });
     }
 
-    // 1st Approval Card: Reporting Manager Approval
+    // 1st Approval Card: Departmental VP / CEO / Reporting Manager Approval
+    const stage1RoleUpper = String(mgr.approverRole || '').toUpperCase();
+    const stage1RoleTitle = stage1RoleUpper === 'DEPARTMENTAL_VP'
+      ? 'DEPARTMENTAL VP APPROVAL'
+      : stage1RoleUpper === 'CEO'
+      ? 'CEO APPROVAL'
+      : 'REPORTING MANAGER APPROVAL';
     const stage1Title = isMgmt
       ? '1ST & 2ND APPROVAL: MANAGEMENT EXEMPTION'
-      : `1ST APPROVAL: REPORTING MANAGER APPROVAL${isFpRequested ? ' (FULL PAYMENT)' : ''}`;
+      : `${showFinSection ? '1ST APPROVAL: ' : ''}${stage1RoleTitle}${isFpRequested ? ' (FULL PAYMENT)' : ''}`;
     const stage1Badge = isMgmt
       ? { text: 'NOT APPLICABLE', bg: '#dcfce7', border: '#86efac', color: '#15803d' }
       : isStep1Approved
@@ -1980,10 +2016,10 @@ async function generateClaimPdf(claim, res) {
     let accBadge = { text: 'PENDING', bg: '#fef3c7', border: '#fde68a', color: '#b45309' };
 
     if (isPaid) {
-      accStatusText = 'APPROVED & PAID';
+      accStatusText = isDirectPayMode ? 'PAID' : 'APPROVED & PAID';
       accStatusColor = '#059669';
-      accDateLabel = 'Approved On:';
-      accDateVal = acc.approvedAt ? formatDateTime(acc.approvedAt) : pDate;
+      accDateLabel = isDirectPayMode ? 'Paid On:' : 'Approved On:';
+      accDateVal = !isDirectPayMode && acc.approvedAt ? formatDateTime(acc.approvedAt) : pDate;
       accBadge = { text: 'PAID & SETTLED', bg: '#dcfce7', border: '#86efac', color: '#15803d' };
     } else if (isAccountsStep1Approved) {
       accStatusText = 'APPROVED BY ACCOUNTS (AWAITING PAYMENT)';
@@ -1998,10 +2034,10 @@ async function generateClaimPdf(claim, res) {
       accDateVal = (rej.rejectedAt || claim.rejectedAt) ? formatDateTime(rej.rejectedAt || claim.rejectedAt) : 'Rejected';
       accBadge = { text: 'REJECTED', bg: '#fee2e2', border: '#fca5a5', color: '#b91c1c' };
     } else if (statusUpper === 'SUBMITTED') {
-      accStatusText = 'AWAITING ACCOUNTS STEP 1 APPROVAL';
+      accStatusText = isDirectPayMode ? 'ACCOUNTS PENDING' : 'AWAITING ACCOUNTS STEP 1 APPROVAL';
       accStatusColor = '#d97706';
-      accDateVal = 'Pending Accounts Verification';
-      accBadge = { text: 'AWAITING ACCOUNTS', bg: '#fef3c7', border: '#fde68a', color: '#b45309' };
+      accDateVal = isDirectPayMode ? 'Pending Accounts Payment' : 'Pending Accounts Verification';
+      accBadge = { text: isDirectPayMode ? 'ACCOUNTS PENDING' : 'AWAITING ACCOUNTS', bg: '#fef3c7', border: '#fde68a', color: '#b45309' };
     } else {
       accStatusText = 'PENDING (AFTER PRIOR APPROVALS)';
       accStatusColor = '#64748b';
@@ -2016,7 +2052,9 @@ async function generateClaimPdf(claim, res) {
       : (mgr.status === 'REJECTED' ? '1st Approval (Reporting Manager)' : 'Accounts Admin Review');
 
     drawStructuredCard({
-      title: 'ACCOUNTS ADMIN APPROVAL (STEP 1 VERIFICATION) & PAYMENT',
+      title: isDirectPayMode
+        ? 'ACCOUNTS PAYMENT & SETTLEMENT'
+        : 'ACCOUNTS ADMIN APPROVAL (STEP 1 VERIFICATION) & PAYMENT',
       badgeText: accBadge.text,
       badgeBg: accBadge.bg,
       badgeBorder: accBadge.border,
@@ -2031,18 +2069,22 @@ async function generateClaimPdf(claim, res) {
           value: accStatusText,
           valueColor: accStatusColor,
         },
-        {
-          label: 'Approved By (Step 1):',
-          value: `${accApproverName} — Accounts Admin (Step 1 Approval)`,
-          valueColor: '#0f172a',
-        },
+        ...(!isDirectPayMode
+          ? [
+              {
+                label: 'Approved By (Step 1):',
+                value: `${accApproverName} — Accounts Admin (Step 1 Approval)`,
+                valueColor: '#0f172a',
+              },
+            ]
+          : []),
         {
           label: accDateLabel,
           value: accDateVal,
           valueColor: '#0f172a',
           valueFont: 'Helvetica',
         },
-        ...(step1Rem
+        ...(!isDirectPayMode && step1Rem
           ? [
               {
                 label: 'Approval Remark (Step 1):',
@@ -2068,7 +2110,7 @@ async function generateClaimPdf(claim, res) {
               ...(pRecordedBy
                 ? [
                     {
-                      label: 'Paid / Recorded By (Step 2):',
+                      label: isDirectPayMode ? 'Paid / Recorded By:' : 'Paid / Recorded By (Step 2):',
                       value: pRecordedBy,
                       valueColor: '#0f172a',
                     },
@@ -2077,7 +2119,7 @@ async function generateClaimPdf(claim, res) {
               ...(step2Rem
                 ? [
                     {
-                      label: 'Payment Remark (Step 2):',
+                      label: isDirectPayMode ? 'Payment Remark:' : 'Payment Remark (Step 2):',
                       value: `"${step2Rem}"`,
                       valueColor: '#166534',
                       valueFont: 'Helvetica-Oblique',
@@ -2264,33 +2306,51 @@ async function generateClaimPdf(claim, res) {
     const aWho = `${accBaseName}${accCodeRaw ? ` (${accCodeRaw})` : ''}`;
     const accApprovedAtVal = acc.approvedAt || (isPaid ? (claim.disbursedAt || claim.disbursement?.paymentDate) : null);
     const accApprovedStr = accApprovedAtVal ? formatDateTime(accApprovedAtVal) : '';
-    journeySteps.push({
-      num: stepNum++,
-      title: 'Accounts Admin Approval (Step 1)',
-      badge: isAccountsStep1Approved ? 'Approved' : isAccountsRejected ? 'Rejected' : (isStep1Rejected || isFinRejected) ? 'Cancelled' : 'Pending',
-      tone: isAccountsStep1Approved ? 'emerald' : (isAccountsRejected || isStep1Rejected || isFinRejected) ? 'rose' : 'amber',
-      desc: isAccountsStep1Approved
-        ? `Verified & approved by ${aWho}${accApprovedStr ? ` on ${accApprovedStr}` : ''}.${acc.remarks ? ` Remark: "${acc.remarks}"` : ''}`
-        : isAccountsRejected
-        ? `Rejected by ${rej.rejectedByName || aWho}${rej.rejectedAt ? ` on ${formatDateTime(rej.rejectedAt)}` : ''}.${rej.reason ? ` Reason: "${rej.reason}"` : ''}`
-        : (isStep1Rejected || isFinRejected)
-        ? 'Cancelled due to prior approval rejection.'
-        : statusUpper === 'SUBMITTED'
-        ? 'Awaiting Accounts Admin Step 1 verification & approval.'
-        : 'Will be routed to Accounts Admin after prior approvals complete.',
-    });
+    if (!isDirectPayMode) {
+      journeySteps.push({
+        num: stepNum++,
+        title: 'Accounts Admin Approval (Step 1)',
+        badge: isAccountsStep1Approved ? 'Approved' : isAccountsRejected ? 'Rejected' : (isStep1Rejected || isFinRejected) ? 'Cancelled' : 'Pending',
+        tone: isAccountsStep1Approved ? 'emerald' : (isAccountsRejected || isStep1Rejected || isFinRejected) ? 'rose' : 'amber',
+        desc: isAccountsStep1Approved
+          ? `Verified & approved by ${aWho}${accApprovedStr ? ` on ${accApprovedStr}` : ''}.${acc.remarks ? ` Remark: "${acc.remarks}"` : ''}`
+          : isAccountsRejected
+          ? `Rejected by ${rej.rejectedByName || aWho}${rej.rejectedAt ? ` on ${formatDateTime(rej.rejectedAt)}` : ''}.${rej.reason ? ` Reason: "${rej.reason}"` : ''}`
+          : (isStep1Rejected || isFinRejected)
+          ? 'Cancelled due to prior approval rejection.'
+          : statusUpper === 'SUBMITTED'
+          ? 'Awaiting Accounts Admin Step 1 verification & approval.'
+          : 'Will be routed to Accounts Admin after prior approvals complete.',
+      });
+    }
 
     journeySteps.push({
       num: stepNum++,
-      title: 'Payment & Settlement (Step 2)',
-      badge: isPaid ? 'Paid' : hasRejectionRecord ? 'Cancelled' : isAccountsStep1Approved ? 'Awaiting Payment' : 'Pending',
+      title: isDirectPayMode ? 'Accounts Payment & Settlement' : 'Payment & Settlement (Step 2)',
+      badge: isPaid
+        ? 'Paid'
+        : isDirectPayMode && isAccountsRejected
+        ? 'Rejected'
+        : hasRejectionRecord
+        ? 'Cancelled'
+        : isAccountsStep1Approved
+        ? 'Awaiting Payment'
+        : isDirectPayMode && statusUpper === 'SUBMITTED'
+        ? 'Accounts Pending'
+        : 'Pending',
       tone: isPaid ? 'emerald' : hasRejectionRecord ? 'rose' : 'amber',
       desc: isPaid
         ? `Disbursed Rs. ${formatINR(paidAmt)} via ${pMethod}${pRef && pRef !== 'N/A' ? ` (UTR/Ref: ${pRef})` : ''}${pDate && pDate !== 'N/A' ? ` on ${pDate}` : ''}${pRecordedBy ? ` by ${pRecordedBy}` : ''}.${step2Rem ? ` Remark: "${step2Rem}"` : ''}`
+        : isDirectPayMode && isAccountsRejected
+        ? `Rejected by ${rej.rejectedByName || aWho}${rej.rejectedAt ? ` on ${formatDateTime(rej.rejectedAt)}` : ''}.${rej.reason ? ` Reason: "${rej.reason}"` : ''}`
         : hasRejectionRecord
         ? 'Payment cancelled because the claim was rejected.'
         : isAccountsStep1Approved
         ? `Approved for Rs. ${formatINR(payAmt)} — awaiting disbursement & UTR recording by Accounts Admin.`
+        : isDirectPayMode
+        ? (statusUpper === 'SUBMITTED'
+          ? 'Pending direct payment & settlement by Accounts Admin.'
+          : 'Will be routed to Accounts Admin for direct payment after prior approvals complete.')
         : 'Payment will be processed after Accounts Admin Step 1 approval.',
     });
 
@@ -2320,12 +2380,14 @@ async function generateClaimPdf(claim, res) {
         });
       }
     }
-    statusSummaryRows.push({
-      label: 'Accounts Admin Approval:',
-      value: accSummaryStr,
-      valueColor: isPaid || isAccountsStep1Approved ? '#059669' : hasRejectionRecord ? '#dc2626' : '#d97706',
-      valueFont: 'Helvetica-Bold',
-    });
+    if (!isDirectPayMode) {
+      statusSummaryRows.push({
+        label: 'Accounts Admin Approval:',
+        value: accSummaryStr,
+        valueColor: isPaid || isAccountsStep1Approved ? '#059669' : hasRejectionRecord ? '#dc2626' : '#d97706',
+        valueFont: 'Helvetica-Bold',
+      });
+    }
     statusSummaryRows.push({
       label: 'Payment:',
       value: isPaid ? `PAID (Rs. ${formatINR(paidAmt)})` : 'UNPAID',

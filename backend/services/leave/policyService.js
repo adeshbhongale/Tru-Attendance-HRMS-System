@@ -1,7 +1,7 @@
 const LeavePolicy = require('../../models/LeavePolicy');
 const LeavePolicyRule = require('../../models/LeavePolicyRule');
 const LeaveType = require('../../models/LeaveType');
-const { getPeriodWindow } = require('./periodService');
+const { getPeriodWindow, periodTypeFromLimitType } = require('./periodService');
 const { getISTDateComponents } = require('../../utils/timezone');
 
 // ── Policy engine ────────────────────────────────────────────────────────────
@@ -232,7 +232,7 @@ exports.buildPolicySnapshot = async (user, companyId, leaveTypeRef, refDate = ne
   if (!policy) {
     return {
       policyId: null,
-      periodType: lt.limitType === 'Monthly' ? 'MONTHLY' : 'YEARLY',
+      periodType: periodTypeFromLimitType(lt.limitType, lt.code),
       entitlement: lt.limit || 0,
     };
   }

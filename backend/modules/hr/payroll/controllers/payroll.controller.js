@@ -4,7 +4,16 @@ const { z } = require('zod');
 const Employee = require('../../../../models/Employee');
 const CompanySetting = require('../../../../models/CompanySetting');
 const PayrollEntry = require('../models/PayrollEntry');
-const { getPayrollData, recalculateSingleRow } = require('../services/payrollService');
+const {
+  getPayrollData,
+  recalculateSingleRow,
+  compareYearMonth,
+  getCurrentISTYearMonth,
+  isPreviousMonth,
+  ensurePayrollPolicyHistory,
+  resolvePayrollSettingsForMonth,
+  extractRowSnapshot,
+} = require('../services/payrollService');
 const { closeCompletedLoansForVerifiedPayroll } = require('../../loan/services/loanClosureService');
 const { formatDateDDMMYYYY } = require('../services/calendarService');
 const { PAY_PER_DAY_DIVISOR, parseTime, roundUpRupee } = require('../services/payrollCalculator');
@@ -75,12 +84,15 @@ const patchEntrySchema = z.object({
   advance: z.number().min(0, 'advance must be >= 0').refine(Number.isFinite, 'advance must be finite').optional(),
   loan: z.number().min(0, 'loan must be >= 0').refine(Number.isFinite, 'loan must be finite').optional(),
   verified: z.boolean().optional(),
+  confirmLockedEdit: z.boolean().optional(),
 });
 
 const timeHHMMRegex = /^([01]\d|2[0-3]):[0-5]\d$/;
 
 const payrollSettingsSchema = z
   .object({
+    month: z.number().int().min(1).max(12).optional(),
+    year: z.number().int().min(1970).max(2100).optional(),
     lateStartTime: z
       .string()
       .trim()
@@ -95,6 +107,11 @@ const payrollSettingsSchema = z
       .number()
       .int('lateFlatAmount must be a whole rupee integer')
       .min(0, 'lateFlatAmount must be >= 0')
+      .optional(),
+    allowedLateMarks: z
+      .number()
+      .int('allowedLateMarks must be a whole integer')
+      .min(0, 'allowedLateMarks must be >= 0')
       .optional(),
     approvedLeaveMultiplier: z
       .number()
@@ -113,6 +130,13 @@ const payrollSettingsSchema = z
       .optional(),
   })
   .refine(
+    (data) => (data.month === undefined) === (data.year === undefined),
+    {
+      message: 'month and year must both be provided together',
+      path: ['month'],
+    }
+  )
+  .refine(
     (data) => {
       if (data.lateStartTime && data.halfDayTime) {
         return parseTime(data.halfDayTime, '10:30') >= parseTime(data.lateStartTime, '09:30');
@@ -124,6 +148,28 @@ const payrollSettingsSchema = z
       path: ['halfDayTime'],
     }
   );
+
+const normRole = (v) => String(v || '').trim().toLowerCase().replace(/[-\s]/g, '_');
+const SUPER_OR_COMPANY_ADMIN_ROLES = [
+  'superadmin',
+  'super_admin',
+  'tcsa1',
+  'admin',
+  'company_admin',
+  'companyadmin',
+  'tcca1',
+];
+
+function isSuperOrCompanyAdmin(user) {
+  if (!user) return false;
+  if (user.scope === 'GLOBAL') return true;
+  const role = normRole(user.role);
+  const roleCode = normRole(user.roleCode);
+  return (
+    SUPER_OR_COMPANY_ADMIN_ROLES.includes(role) ||
+    SUPER_OR_COMPANY_ADMIN_ROLES.includes(roleCode)
+  );
+}
 
 function resolveTenantCompany(req) {
   const cid = req.tenant?.companyId || req.companyId || null;
@@ -211,6 +257,7 @@ exports.updatePayrollEntry = async (req, res) => {
       advance,
       loan,
       verified,
+      confirmLockedEdit,
     } = parsed.data;
 
     // Verify the employee belongs to the caller's company
@@ -233,28 +280,61 @@ exports.updatePayrollEntry = async (req, res) => {
       });
     }
 
+    // Check if this previous-month employee salary is verified & locked
+    const isPrevMonth = isPreviousMonth(year, month);
+    const existingEntry = await PayrollEntry.findOne({
+      companyId,
+      employee: employee._id,
+      month,
+      year,
+    }).lean();
+
+    const isCurrentlyLocked = Boolean(isPrevMonth && existingEntry?.verified);
+    if (isCurrentlyLocked && !confirmLockedEdit) {
+      return res.status(409).json({
+        success: false,
+        code: 'PAYROLL_ROW_LOCKED',
+        requiresConfirmation: true,
+        message:
+          "This employee's verified salary for the previous month is locked. Please confirm with HR Admin before changing any field.",
+      });
+    }
+
     const effectiveEmploymentStatus =
-      employee.userId?.employmentStatus || employee.employmentStatus || 'Training';
+      (isPrevMonth && (existingEntry?.lockedSnapshot?.employmentStatus || existingEntry?.employmentStatusOverride)) ||
+      employee.userId?.employmentStatus ||
+      employee.employmentStatus ||
+      'Training';
     const isPermanent = String(effectiveEmploymentStatus).trim().toLowerCase() === 'permanent';
 
-    // Persist salary master fields on Employee (applies to all future months)
-    let employeeModified = false;
-    if (basicPay !== undefined) {
-      const roundedBasic = roundUpRupee(basicPay);
-      employee.basicPay = roundedBasic;
-      employee.payPerDay = roundUpRupee(roundedBasic / PAY_PER_DAY_DIVISOR);
-      employeeModified = true;
-    }
+    // Validate UAN up front before any DB writes
+    let trimmedUan;
     if (uan !== undefined) {
-      const trimmedUan = uan.trim();
+      trimmedUan = uan.trim();
       if (!isPermanent && trimmedUan !== '') {
         return res.status(400).json({
           success: false,
           message: `UAN is only applicable for Permanent employees (current status: ${effectiveEmploymentStatus}).`,
         });
       }
-      employee.uan = trimmedUan;
-      employeeModified = true;
+    }
+
+    // Persist salary master fields on Employee (for current/future months; on previous months store per-month override
+    // so editing a locked/previous month does not overwrite newer salary master changes, except populating missing basicPay=0)
+    let employeeModified = false;
+    if (basicPay !== undefined) {
+      const roundedBasic = roundUpRupee(basicPay);
+      if (!isPrevMonth || !(Number(employee.basicPay) > 0)) {
+        employee.basicPay = roundedBasic;
+        employee.payPerDay = roundUpRupee(roundedBasic / PAY_PER_DAY_DIVISOR);
+        employeeModified = true;
+      }
+    }
+    if (uan !== undefined) {
+      if (!isPrevMonth || !employee.uan) {
+        employee.uan = trimmedUan;
+        employeeModified = true;
+      }
     }
     if (employeeModified) {
       await employee.save();
@@ -274,12 +354,19 @@ exports.updatePayrollEntry = async (req, res) => {
       retentionOverride !== undefined ||
       advance !== undefined ||
       loan !== undefined ||
-      verified !== undefined;
+      verified !== undefined ||
+      (isPrevMonth && (basicPay !== undefined || uan !== undefined));
 
     if (hasMonthlyChange) {
       const setFields = {
         updatedBy: req.user?._id || req.user?.id || null,
       };
+      if (isPrevMonth && basicPay !== undefined) {
+        setFields.basicPayOverride = roundUpRupee(basicPay);
+      }
+      if (isPrevMonth && uan !== undefined) {
+        setFields.uanOverride = trimmedUan;
+      }
       if (leaves !== undefined) {
         setFields.leaves = leaves === null ? null : Math.max(0, Math.floor(leaves));
       }
@@ -338,6 +425,36 @@ exports.updatePayrollEntry = async (req, res) => {
       }
       if (verified !== undefined) {
         setFields.verified = Boolean(verified);
+        if (!verified) {
+          // Preserve historical basicPay, UAN & employmentStatus from the locked snapshot
+          // so unverifying a previous-month row never jumps to next month's Employee master values
+          if (isPrevMonth && existingEntry?.lockedSnapshot) {
+            if (
+              basicPay === undefined &&
+              (existingEntry.basicPayOverride === null || existingEntry.basicPayOverride === undefined) &&
+              existingEntry.lockedSnapshot.basicPay !== undefined
+            ) {
+              setFields.basicPayOverride = roundUpRupee(existingEntry.lockedSnapshot.basicPay);
+            }
+            if (
+              uan === undefined &&
+              (existingEntry.uanOverride === null || existingEntry.uanOverride === undefined) &&
+              existingEntry.lockedSnapshot.uan !== undefined
+            ) {
+              setFields.uanOverride = String(existingEntry.lockedSnapshot.uan || '');
+            }
+            if (
+              !existingEntry.employmentStatusOverride &&
+              existingEntry.lockedSnapshot.employmentStatus
+            ) {
+              setFields.employmentStatusOverride = existingEntry.lockedSnapshot.employmentStatus;
+            }
+          }
+          setFields.locked = false;
+          setFields.lockedAt = null;
+          setFields.lockedBy = null;
+          setFields.lockedSnapshot = null;
+        }
       }
 
       await PayrollEntry.findOneAndUpdate(
@@ -378,12 +495,38 @@ exports.updatePayrollEntry = async (req, res) => {
       }
     }
 
+    const willBeVerified =
+      verified !== undefined ? Boolean(verified) : Boolean(existingEntry?.verified);
+    const shouldRecalcFromSnapshot = Boolean(
+      isPrevMonth && existingEntry?.lockedSnapshot && willBeVerified
+    );
+
     const updatedRow = await recalculateSingleRow({
       companyId,
       employeeId: employee._id,
       month,
       year,
+      recalculateFromSnapshot: shouldRecalcFromSnapshot,
     });
+
+    // Whenever a row is verified (either newly verified or confirmed-edited while verified),
+    // freeze/refresh its lockedSnapshot so future policies or master changes never alter it.
+    if (updatedRow && willBeVerified) {
+      const lockTimestamp = existingEntry?.lockedAt || new Date();
+      await PayrollEntry.updateOne(
+        { companyId, employee: employee._id, month, year },
+        {
+          $set: {
+            locked: isPrevMonth,
+            lockedAt: lockTimestamp,
+            lockedBy: existingEntry?.lockedBy || req.user?._id || req.user?.id || null,
+            lockedSnapshot: extractRowSnapshot(updatedRow),
+          },
+        }
+      );
+      updatedRow.locked = isPrevMonth;
+      updatedRow.lockedAt = lockTimestamp;
+    }
 
     return res.status(200).json({
       success: true,
@@ -773,9 +916,12 @@ exports.updatePayrollSettings = async (req, res) => {
     const toOptNum = (v) => (v !== undefined && v !== null && v !== '' ? Number(v) : undefined);
 
     const parsed = payrollSettingsSchema.safeParse({
+      month: toOptNum(req.body?.month),
+      year: toOptNum(req.body?.year),
       lateStartTime: req.body?.lateStartTime,
       halfDayTime: req.body?.halfDayTime,
       lateFlatAmount: toOptNum(req.body?.lateFlatAmount),
+      allowedLateMarks: toOptNum(req.body?.allowedLateMarks),
       approvedLeaveMultiplier: toOptNum(req.body?.approvedLeaveMultiplier),
       uninformedAbsentMultiplier: toOptNum(req.body?.uninformedAbsentMultiplier),
       rejectedLeaveAbsentMultiplier: toOptNum(req.body?.rejectedLeaveAbsentMultiplier),
@@ -790,27 +936,184 @@ exports.updatePayrollSettings = async (req, res) => {
     }
 
     const {
+      month: targetMonth,
+      year: targetYear,
       lateStartTime,
       halfDayTime,
       lateFlatAmount,
+      allowedLateMarks,
       approvedLeaveMultiplier,
       uninformedAbsentMultiplier,
       rejectedLeaveAbsentMultiplier,
     } = parsed.data;
 
-    const setPayload = { updatedAt: new Date() };
-    if (lateStartTime !== undefined) setPayload['payroll.lateStartTime'] = lateStartTime;
-    if (halfDayTime !== undefined) setPayload['payroll.halfDayTime'] = halfDayTime;
-    if (lateFlatAmount !== undefined) setPayload['payroll.lateFlatAmount'] = Math.round(lateFlatAmount);
-    if (approvedLeaveMultiplier !== undefined) {
-      setPayload['payroll.approvedLeaveMultiplier'] = Math.round(approvedLeaveMultiplier * 100) / 100;
+    const now = new Date();
+    const isTargetPrevMonth =
+      targetMonth !== undefined &&
+      targetYear !== undefined &&
+      isPreviousMonth(targetYear, targetMonth, now);
+
+    if (isTargetPrevMonth && !isSuperOrCompanyAdmin(req.user)) {
+      return res.status(403).json({
+        success: false,
+        message:
+          'Forbidden: Previous month payroll rules can only be changed by Super Admin or Company Admin.',
+      });
     }
-    if (uninformedAbsentMultiplier !== undefined) {
-      setPayload['payroll.uninformedAbsentMultiplier'] = Math.round(uninformedAbsentMultiplier * 100) / 100;
+
+    const existingSetting = await CompanySetting.findOne({ companyId }).lean();
+    const history = await ensurePayrollPolicyHistory(companyId, existingSetting, now);
+    const nowIST = getCurrentISTYearMonth(now);
+
+    if (isTargetPrevMonth) {
+      const { settings: targetCur } = resolvePayrollSettingsForMonth(
+        history,
+        existingSetting?.payroll || {},
+        targetYear,
+        targetMonth
+      );
+      const targetPolicy = {
+        effectiveFromYear: targetYear,
+        effectiveFromMonth: targetMonth,
+        lateStartTime: lateStartTime !== undefined ? lateStartTime : (targetCur.lateStartTime || '09:30'),
+        halfDayTime: halfDayTime !== undefined ? halfDayTime : (targetCur.halfDayTime || '10:30'),
+        lateFlatAmount: lateFlatAmount !== undefined ? Math.round(lateFlatAmount) : (targetCur.lateFlatAmount ?? 300),
+        allowedLateMarks: allowedLateMarks !== undefined ? Math.floor(allowedLateMarks) : (targetCur.allowedLateMarks ?? 0),
+        approvedLeaveMultiplier:
+          approvedLeaveMultiplier !== undefined
+            ? Math.round(approvedLeaveMultiplier * 100) / 100
+            : (targetCur.approvedLeaveMultiplier ?? 1),
+        uninformedAbsentMultiplier:
+          uninformedAbsentMultiplier !== undefined
+            ? Math.round(uninformedAbsentMultiplier * 100) / 100
+            : (targetCur.uninformedAbsentMultiplier ?? 2),
+        rejectedLeaveAbsentMultiplier:
+          rejectedLeaveAbsentMultiplier !== undefined
+            ? Math.round(rejectedLeaveAbsentMultiplier * 100) / 100
+            : (targetCur.rejectedLeaveAbsentMultiplier ?? 2.5),
+        enableSundayWorkPay: Boolean(targetCur.enableSundayWorkPay),
+        enableBreakDeduction: Boolean(targetCur.enableBreakDeduction),
+        enableSameDayLeavePenalty: Boolean(targetCur.enableSameDayLeavePenalty),
+        enableHolidayPolicyFilter: Boolean(targetCur.enableHolidayPolicyFilter),
+        useLiveLeaveTypePaidFlag: Boolean(targetCur.useLiveLeaveTypePaidFlag),
+        updatedAt: now,
+        updatedBy: req.user?._id || req.user?.id || null,
+      };
+
+      const nextYM =
+        targetMonth === 12
+          ? { year: targetYear + 1, month: 1 }
+          : { year: targetYear, month: targetMonth + 1 };
+      const hasNextEntry = history.some(
+        (h) => compareYearMonth(h.effectiveFromYear, h.effectiveFromMonth, nextYM.year, nextYM.month) === 0
+      );
+
+      const nextHistory = history.filter(
+        (h) => compareYearMonth(h.effectiveFromYear, h.effectiveFromMonth, targetYear, targetMonth) !== 0
+      );
+      // Preserve the following month's existing rules so this previous-month change never spills forward
+      if (!hasNextEntry) {
+        const { settings: nextCur } = resolvePayrollSettingsForMonth(
+          history,
+          existingSetting?.payroll || {},
+          nextYM.year,
+          nextYM.month
+        );
+        nextHistory.push({
+          effectiveFromYear: nextYM.year,
+          effectiveFromMonth: nextYM.month,
+          ...nextCur,
+          updatedAt: now,
+          updatedBy: req.user?._id || req.user?.id || null,
+        });
+      }
+      nextHistory.push(targetPolicy);
+      nextHistory.sort((a, b) =>
+        compareYearMonth(a.effectiveFromYear, a.effectiveFromMonth, b.effectiveFromYear, b.effectiveFromMonth)
+      );
+
+      await CompanySetting.findOneAndUpdate(
+        { companyId },
+        {
+          $set: {
+            updatedAt: now,
+            'payroll.policyHistory': nextHistory,
+          },
+          $setOnInsert: {
+            companyId,
+          },
+        },
+        {
+          upsert: true,
+          new: true,
+          runValidators: true,
+        }
+      ).lean();
+
+      return res.status(200).json({
+        success: true,
+        data: {
+          lateStartTime: targetPolicy.lateStartTime,
+          halfDayTime: targetPolicy.halfDayTime,
+          lateFlatAmount: targetPolicy.lateFlatAmount,
+          allowedLateMarks: targetPolicy.allowedLateMarks,
+          approvedLeaveMultiplier: targetPolicy.approvedLeaveMultiplier,
+          uninformedAbsentMultiplier: targetPolicy.uninformedAbsentMultiplier,
+          rejectedLeaveAbsentMultiplier: targetPolicy.rejectedLeaveAbsentMultiplier,
+          effectiveFrom: { year: targetYear, month: targetMonth },
+        },
+      });
     }
-    if (rejectedLeaveAbsentMultiplier !== undefined) {
-      setPayload['payroll.rejectedLeaveAbsentMultiplier'] = Math.round(rejectedLeaveAbsentMultiplier * 100) / 100;
-    }
+
+    const cur = existingSetting?.payroll || {};
+    const nextPolicy = {
+      effectiveFromYear: nowIST.year,
+      effectiveFromMonth: nowIST.month,
+      lateStartTime: lateStartTime !== undefined ? lateStartTime : (cur.lateStartTime || '09:30'),
+      halfDayTime: halfDayTime !== undefined ? halfDayTime : (cur.halfDayTime || '10:30'),
+      lateFlatAmount: lateFlatAmount !== undefined ? Math.round(lateFlatAmount) : (cur.lateFlatAmount ?? 300),
+      allowedLateMarks: allowedLateMarks !== undefined ? Math.floor(allowedLateMarks) : (cur.allowedLateMarks ?? 2),
+      approvedLeaveMultiplier:
+        approvedLeaveMultiplier !== undefined
+          ? Math.round(approvedLeaveMultiplier * 100) / 100
+          : (cur.approvedLeaveMultiplier ?? 1),
+      uninformedAbsentMultiplier:
+        uninformedAbsentMultiplier !== undefined
+          ? Math.round(uninformedAbsentMultiplier * 100) / 100
+          : (cur.uninformedAbsentMultiplier ?? 2),
+      rejectedLeaveAbsentMultiplier:
+        rejectedLeaveAbsentMultiplier !== undefined
+          ? Math.round(rejectedLeaveAbsentMultiplier * 100) / 100
+          : (cur.rejectedLeaveAbsentMultiplier ?? 2.5),
+      enableSundayWorkPay: true,
+      enableBreakDeduction: true,
+      enableSameDayLeavePenalty: true,
+      enableHolidayPolicyFilter: true,
+      useLiveLeaveTypePaidFlag: true,
+      updatedAt: now,
+      updatedBy: req.user?._id || req.user?.id || null,
+    };
+
+    // Preserve all previous-month policy entries untouched; upsert only for current IST month onward
+    const nextHistory = history.filter(
+      (h) => compareYearMonth(h.effectiveFromYear, h.effectiveFromMonth, nowIST.year, nowIST.month) !== 0
+    );
+    nextHistory.push(nextPolicy);
+    nextHistory.sort((a, b) =>
+      compareYearMonth(a.effectiveFromYear, a.effectiveFromMonth, b.effectiveFromYear, b.effectiveFromMonth)
+    );
+
+    const setPayload = {
+      updatedAt: now,
+      'payroll.lateStartTime': nextPolicy.lateStartTime,
+      'payroll.halfDayTime': nextPolicy.halfDayTime,
+      'payroll.lateFlatAmount': nextPolicy.lateFlatAmount,
+      'payroll.allowedLateMarks': nextPolicy.allowedLateMarks,
+      'payroll.approvedLeaveMultiplier': nextPolicy.approvedLeaveMultiplier,
+      'payroll.uninformedAbsentMultiplier': nextPolicy.uninformedAbsentMultiplier,
+      'payroll.rejectedLeaveAbsentMultiplier': nextPolicy.rejectedLeaveAbsentMultiplier,
+      'payroll.policyHistory': nextHistory,
+    };
 
     const updated = await CompanySetting.findOneAndUpdate(
       { companyId },
@@ -833,9 +1136,11 @@ exports.updatePayrollSettings = async (req, res) => {
         lateStartTime: updated?.payroll?.lateStartTime || '09:30',
         halfDayTime: updated?.payroll?.halfDayTime || '10:30',
         lateFlatAmount: updated?.payroll?.lateFlatAmount ?? 300,
+        allowedLateMarks: updated?.payroll?.allowedLateMarks ?? 2,
         approvedLeaveMultiplier: updated?.payroll?.approvedLeaveMultiplier ?? 1,
         uninformedAbsentMultiplier: updated?.payroll?.uninformedAbsentMultiplier ?? 2,
         rejectedLeaveAbsentMultiplier: updated?.payroll?.rejectedLeaveAbsentMultiplier ?? 2.5,
+        effectiveFrom: { year: nowIST.year, month: nowIST.month },
       },
     });
   } catch (err) {

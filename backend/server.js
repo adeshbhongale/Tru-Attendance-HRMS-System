@@ -138,6 +138,10 @@ app.get('/api', (req, res) => {
 
 app.use('/api/auth', require('./routes/auth'));
 app.get('/api/settings/public-version', require('./controllers/settings').getPublicAppVersion);
+// Short-lived HMAC-signed PDF/document stream (verifies exp + HMAC-SHA256 signature; never requires JWT in URL)
+const expenseUploadCtrl = require('./modules/hr/expense/controllers/expenseUpload.controller');
+app.get('/api/expense/uploads/documents/:id/stream', expenseUploadCtrl.streamSignedDocument);
+app.get('/api/expenses/uploads/documents/:id/stream', expenseUploadCtrl.streamSignedDocument);
 app.use('/api', protect, tenantContext, sanitizeTenantPayload);
 app.use('/api/employees', require('./routes/employees'));
 app.use('/api/attendance', require('./routes/attendance'));
@@ -462,6 +466,18 @@ const notificationLogCleanupService = require('./services/notificationLogCleanup
   }
 })();
 notificationLogCleanupService.scheduleDailyCleanup();
+
+// Enhanced Petty Cash Daily Penalty & Deadline Reminder Cycle (runs on startup, then every 30 minutes).
+const enhancedPettyCashService = require('./modules/hr/expense/services/enhancedPettyCashService');
+const runEnhancedPenaltySafe = async () => {
+  try {
+    await enhancedPettyCashService.runDailyPenaltyCycle({ now: new Date(), io });
+  } catch (err) {
+    console.error('[Server] Enhanced Petty Cash penalty cycle failed:', err.message);
+  }
+};
+setTimeout(runEnhancedPenaltySafe, 15000);
+setInterval(runEnhancedPenaltySafe, 30 * 60 * 1000);
 
 server.listen(PORT, '0.0.0.0', () => {
   console.log(`Server running on port ${PORT}`);

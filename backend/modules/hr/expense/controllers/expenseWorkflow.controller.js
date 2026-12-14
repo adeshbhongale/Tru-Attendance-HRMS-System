@@ -1,7 +1,7 @@
 const mongoose = require('mongoose');
-try { require('../../../../models/Company'); } catch (_) {}
-try { require('../../../../models/User'); } catch (_) {}
-try { require('../../../../models/Location'); } catch (_) {}
+try { require('../../../../models/Company'); } catch (_) { }
+try { require('../../../../models/User'); } catch (_) { }
+try { require('../../../../models/Location'); } catch (_) { }
 const User = require('../../../../models/User');
 const ExpenseClaim = require('../models/ExpenseClaim');
 const ExpenseAuditLog = require('../models/ExpenseAuditLog');
@@ -11,6 +11,8 @@ const access = require('../services/expenseAccess');
 const { computePayable, formatINR, approvalKindFor } = require('../services/claimRules');
 const { round2, roundRupee } = require('../services/calculationEngine');
 const pettyCash = require('../services/pettyCashService');
+const enhancedPettyCash = require('../services/enhancedPettyCashService');
+const { buildExpenseReportWorkbook, formatReadableDate } = require('../services/expenseReportExcelService');
 
 /**
  * Conditional claim update + petty cash wallet effect in ONE transaction.
@@ -62,7 +64,7 @@ const POPULATE_QUEUE = [
   { path: 'rejection.rejectedBy', select: 'name employeeIdCode department designation' },
 ];
 
-const withPermissions = (req, claim) => {
+const withPermissions = (req, claim, opts = {}) => {
   const c = claim.toObject ? claim.toObject() : claim;
   const pc = c.pettyCash || {};
   const isPaid = access.businessStatus(c) === 'PAID';
@@ -71,28 +73,202 @@ const withPermissions = (req, claim) => {
     creditedAmount: isPaid ? pettyCash.fromPaise(pc.creditedPaise || 0) : 0,
     ...(claim._walletBalancePaise !== undefined ? { walletBalance: pettyCash.fromPaise(claim._walletBalancePaise) } : {}),
   };
-  return { ...c, pettyCashSummary, permissions: access.claimPermissions(req, c) };
+  return { ...c, pettyCashSummary, permissions: access.claimPermissions(req, c, opts) };
 };
+
+const flagForClaim = (map, c) => {
+  const cid = String(c?.companyId?._id || c?.companyId || c?.company?._id || c?.company || '');
+  return map && map.has(cid) ? map.get(cid) : true;
+};
+
+const Company = mongoose.models.Company || require('../../../../models/Company');
+const USER_QUEUE_SELECT = 'name employeeIdCode department designation role roleCode';
+
+async function hydrateQueueClaims(claims, preloadedCompany = null) {
+  if (!Array.isArray(claims) || claims.length === 0) return claims;
+  const userIds = new Set();
+  const companyIds = new Set();
+  const extractId = (v) => (v && typeof v === 'object' ? (v._id || v) : v);
+  const addUser = (v) => {
+    const id = extractId(v);
+    if (id) userIds.add(String(id));
+  };
+  for (const c of claims) {
+    addUser(c.submittedBy);
+    addUser(c.managerApproval?.approver);
+    addUser(c.financeApproval?.approver);
+    addUser(c.accountsApproval?.approvedBy);
+    addUser(c.fullPayment?.decidedBy);
+    addUser(c.disbursement?.recordedBy);
+    addUser(c.rejection?.rejectedBy);
+    if (!preloadedCompany && c.companyId && !c.companyId.name) {
+      const cid = extractId(c.companyId);
+      if (cid) companyIds.add(String(cid));
+    }
+  }
+  const [users, companies] = await Promise.all([
+    userIds.size > 0
+      ? User.find({ _id: { $in: Array.from(userIds) } }).select(USER_QUEUE_SELECT).lean()
+      : Promise.resolve([]),
+    !preloadedCompany && companyIds.size > 0
+      ? Company.find({ _id: { $in: Array.from(companyIds) } }).select('name code').lean()
+      : Promise.resolve([]),
+  ]);
+  const userMap = new Map(users.map((u) => [String(u._id), u]));
+  const compMap = new Map(companies.map((co) => [String(co._id), co]));
+  if (preloadedCompany?._id) compMap.set(String(preloadedCompany._id), preloadedCompany);
+
+  const pickUser = (v) => {
+    if (!v) return v;
+    const id = extractId(v);
+    return id ? (userMap.get(String(id)) || v) : v;
+  };
+  for (const c of claims) {
+    if (c.submittedBy) c.submittedBy = pickUser(c.submittedBy);
+    if (c.companyId) {
+      const cid = extractId(c.companyId);
+      if (cid && compMap.has(String(cid))) c.companyId = compMap.get(String(cid));
+    }
+    if (c.managerApproval?.approver) c.managerApproval.approver = pickUser(c.managerApproval.approver);
+    if (c.financeApproval?.approver) c.financeApproval.approver = pickUser(c.financeApproval.approver);
+    if (c.accountsApproval?.approvedBy) c.accountsApproval.approvedBy = pickUser(c.accountsApproval.approvedBy);
+    if (c.fullPayment?.decidedBy) c.fullPayment.decidedBy = pickUser(c.fullPayment.decidedBy);
+    if (c.disbursement?.recordedBy) c.disbursement.recordedBy = pickUser(c.disbursement.recordedBy);
+    if (c.rejection?.rejectedBy) c.rejection.rejectedBy = pickUser(c.rejection.rejectedBy);
+  }
+  return claims;
+}
 
 /**
  * GET /api/expense/accounts/pending — Pending claims waiting for a Paid / Rejected decision.
+ * Supports optional server-side pagination (?page=1&limit=15&stage=PENDING_APPROVAL|APPROVED|ALL&skipCounts=true)
+ * while preserving full backward compatibility for countOnly=true (Sidebar) and unpaginated callers.
  */
 exports.pendingQueue = async (req, res) => {
   try {
     if (!isAccounts(req.user) && !isHR(req.user)) return fail(res, 403, 'Accounts, HR or Admin role required.');
     const companyId = await resolveTenantCompanyId(req);
-    const filter = {
-      status: { $in: access.PENDING_STATUSES },
+    const baseFilter = {
       'managerApproval.status': { $nin: ['PENDING', 'REJECTED'] },
       'financeApproval.status': { $nin: ['PENDING', 'REJECTED'] },
     };
-    if (companyId && companyId !== 'ALL') filter.companyId = companyId;
+    if (companyId && companyId !== 'ALL') baseFilter.companyId = companyId;
+
+    const fullFilter = { ...baseFilter, status: { $in: access.PENDING_STATUSES } };
     if (req.query.countOnly === 'true') {
-      const count = await ExpenseClaim.countDocuments(filter);
+      const count = await ExpenseClaim.countDocuments(fullFilter);
       return res.json({ success: true, count });
     }
-    const claims = await ExpenseClaim.find(filter).populate(POPULATE_QUEUE).sort({ submittedAt: 1, createdAt: 1 }).lean();
-    res.json({ success: true, data: claims.map((c) => withPermissions(req, c)) });
+
+    const stage = String(req.query.stage || 'ALL').toUpperCase();
+    const stageFilter = stage === 'PENDING_APPROVAL'
+      ? { ...baseFilter, status: { $in: access.ACCOUNTS_APPROVAL_PENDING_STATUSES } }
+      : stage === 'APPROVED'
+        ? { ...baseFilter, status: { $in: access.ACCOUNTS_APPROVED_STATUSES } }
+        : fullFilter;
+
+    const { conditions: extraConditions, hasFilters } = await access.buildPendingClaimFilters(req.query, {
+      companyId,
+      includeDate: true,
+      includeStatusFilter: true,
+    });
+    const effectiveStageFilter = hasFilters
+      ? { $and: [stageFilter, ...extraConditions] }
+      : stageFilter;
+
+    const hasPagination = req.query.limit !== undefined && req.query.limit !== '';
+    const limit = hasPagination ? Math.min(200, Math.max(1, parseInt(req.query.limit, 10) || 15)) : null;
+    const page = hasPagination ? Math.max(1, parseInt(req.query.page, 10) || 1) : 1;
+    const hasOffset = req.query.offset !== undefined && req.query.offset !== '';
+    const skip = hasPagination ? (hasOffset ? Math.max(0, parseInt(req.query.offset, 10) || 0) : (page - 1) * limit) : 0;
+    const skipCounts = hasPagination && req.query.skipCounts === 'true';
+    const hasSingleCompany = Boolean(companyId && companyId !== 'ALL');
+
+    let findQuery = ExpenseClaim.find(effectiveStageFilter)
+      .sort(hasPagination ? { submittedAt: -1, createdAt: -1 } : { submittedAt: 1, createdAt: 1 });
+    if (hasPagination) {
+      findQuery = findQuery.select('-timeline').skip(skip).limit(skipCounts ? limit + 1 : limit);
+    }
+
+    const pendingApprovalFilter = { ...baseFilter, status: { $in: access.ACCOUNTS_APPROVAL_PENDING_STATUSES } };
+    const approvedPendingFilter = { ...baseFilter, status: { $in: access.ACCOUNTS_APPROVED_STATUSES } };
+    const historyFilter = { ...baseFilter, status: { $in: [...access.PAID_STATUSES, ...access.REJECTED_STATUSES] } };
+
+    const [rawClaims, pendingApprovalCount, approvedPendingCount, historyCount, filteredTotal, preloadedCompany, preloadedAccReqMap] = await Promise.all([
+      findQuery.lean(),
+      (skipCounts || hasFilters) ? Promise.resolve(null) : ExpenseClaim.countDocuments(pendingApprovalFilter),
+      (skipCounts || hasFilters) ? Promise.resolve(null) : ExpenseClaim.countDocuments(approvedPendingFilter),
+      (skipCounts || hasFilters) ? Promise.resolve(null) : ExpenseClaim.countDocuments(historyFilter),
+      (!skipCounts && hasFilters) ? ExpenseClaim.countDocuments(effectiveStageFilter) : Promise.resolve(null),
+      hasSingleCompany ? Company.findById(companyId).select('name code').lean() : Promise.resolve(null),
+      hasSingleCompany ? access.getAccountsApprovalRequiredMap([companyId]) : Promise.resolve(null),
+    ]);
+
+    const effectiveStageTotal = hasFilters
+      ? filteredTotal
+      : (stage === 'PENDING_APPROVAL' ? pendingApprovalCount : stage === 'APPROVED' ? approvedPendingCount : (pendingApprovalCount + approvedPendingCount));
+    const hasMore = hasPagination
+      ? (skipCounts ? rawClaims.length > limit : skip + rawClaims.length < effectiveStageTotal)
+      : false;
+    const claims = skipCounts && rawClaims.length > limit ? rawClaims.slice(0, limit) : rawClaims;
+
+    const [, accReqMap] = await Promise.all([
+      hydrateQueueClaims(claims, preloadedCompany),
+      preloadedAccReqMap ? Promise.resolve(preloadedAccReqMap) : access.getAccountsApprovalRequiredMap(claims),
+    ]);
+
+    const companyAccountsApprovalRequired = hasSingleCompany
+      ? (accReqMap.has(String(companyId)) ? accReqMap.get(String(companyId)) : true)
+      : undefined;
+
+    if (skipCounts) {
+      return res.json({
+        success: true,
+        data: claims.map((c) => withPermissions(req, c, { accountsApprovalRequired: flagForClaim(accReqMap, c) })),
+        page,
+        limit,
+        hasMore,
+        filtered: hasFilters,
+        ...(companyAccountsApprovalRequired !== undefined ? { accountsApprovalRequired: companyAccountsApprovalRequired } : {}),
+      });
+    }
+
+    if (hasFilters) {
+      return res.json({
+        success: true,
+        data: claims.map((c) => withPermissions(req, c, { accountsApprovalRequired: flagForClaim(accReqMap, c) })),
+        total: filteredTotal,
+        filteredTotal,
+        filtered: true,
+        page,
+        limit: limit || filteredTotal,
+        hasMore,
+        ...(companyAccountsApprovalRequired !== undefined ? { accountsApprovalRequired: companyAccountsApprovalRequired } : {}),
+      });
+    }
+
+    const totalCount = pendingApprovalCount + approvedPendingCount;
+    const total = stage === 'PENDING_APPROVAL'
+      ? pendingApprovalCount
+      : stage === 'APPROVED'
+        ? approvedPendingCount
+        : totalCount;
+
+    res.json({
+      success: true,
+      data: claims.map((c) => withPermissions(req, c, { accountsApprovalRequired: flagForClaim(accReqMap, c) })),
+      total,
+      totalCount,
+      count: totalCount,
+      pendingApprovalCount,
+      approvedPendingCount,
+      historyCount,
+      filtered: false,
+      page,
+      limit: limit || total,
+      hasMore,
+      ...(companyAccountsApprovalRequired !== undefined ? { accountsApprovalRequired: companyAccountsApprovalRequired } : {}),
+    });
   } catch (err) {
     res.status(err.status || 500).json({ success: false, message: err.message });
   }
@@ -111,10 +287,13 @@ function denyReason(req, perms, action) {
   if ((action === 'accounts_approve' || action === 'pay' || action === 'reject') && perms.awaitingApproval && !isAdm) {
     return [409, 'This claim is still waiting for approval from the selected Management user / Reporting Manager.'];
   }
+  if (action === 'accounts_approve' && perms.accountsApprovalRequired === false) {
+    return [409, 'Accounts approval step is disabled — mark the claim as Paid directly.'];
+  }
   if (action === 'accounts_approve' && perms.isAccountsApproved) {
     return [409, 'This claim has already been approved by Accounts and is awaiting payment.'];
   }
-  if (action === 'pay' && !perms.isAccountsApproved) {
+  if (action === 'pay' && !perms.isAccountsApproved && perms.accountsApprovalRequired !== false) {
     return [409, 'Claim must be approved by Accounts Admin first before recording payment.'];
   }
   if (action === 'reject' && perms.isAccountsApproved && !access.isSuperAdmin(req.user)) {
@@ -157,7 +336,8 @@ exports.accountsApproveClaim = async (req, res) => {
   try {
     const claim = await loadClaim(req, res);
     if (!claim) return;
-    const perms = access.claimPermissions(req, claim);
+    const accountsApprovalRequired = await access.isAccountsApprovalRequired(claim.companyId);
+    const perms = access.claimPermissions(req, claim, { accountsApprovalRequired });
     if (!perms.canAccountsApprove) {
       const [code, msg] = denyReason(req, perms, 'accounts_approve');
       return fail(res, code, msg);
@@ -257,7 +437,232 @@ exports.accountsApproveClaim = async (req, res) => {
       metadata: { payableAmount: updated.payableAmount || payable, remarks },
     });
 
-    res.json({ success: true, data: withPermissions(req, updated) });
+    res.json({ success: true, data: withPermissions(req, updated, { accountsApprovalRequired }) });
+  } catch (err) {
+    res.status(err.status || 500).json({ success: false, message: err.message });
+  }
+};
+
+/**
+ * POST /api/expense/claims/:id/accounts-confirm — Accounts Admin confirms a pending claim for payment.
+ * Locks the claim from employee edits/deletes and highlights it in yellow until paid or confirmation is reverted.
+ */
+exports.confirmClaim = async (req, res) => {
+  try {
+    if (!isAccounts(req.user)) return fail(res, 403, 'Only Accounts Admin, Company Admin or Super Admin can confirm claims for payment.');
+    const claim = await loadClaim(req, res);
+    if (!claim) return;
+    const accountsApprovalRequired = await access.isAccountsApprovalRequired(claim.companyId);
+    const perms = access.claimPermissions(req, claim, { accountsApprovalRequired });
+    if (access.isAccountsConfirmed(claim)) {
+      return fail(res, 409, 'This claim is already confirmed for payment.');
+    }
+    if (!perms.canAccountsConfirm) {
+      return fail(res, perms.businessStatus === 'PENDING' ? 403 : 409, 'Only pending claims at Accounts can be confirmed for payment.');
+    }
+
+    const now = new Date();
+    const before = access.snapshot(claim);
+    const confirmedByName = req.user.name || 'Accounts Admin';
+    const updated = await ExpenseClaim.findOneAndUpdate(
+      {
+        _id: claim._id,
+        status: { $in: [...access.PENDING_STATUSES, 'PENDING'] },
+        paymentStatus: { $nin: ['PAID', 'DISBURSED'] },
+        'accountsConfirmation.confirmed': { $ne: true },
+      },
+      {
+        $set: {
+          'accountsConfirmation.confirmed': true,
+          'accountsConfirmation.confirmedAt': now,
+          'accountsConfirmation.confirmedBy': req.user._id,
+          'accountsConfirmation.confirmedByName': confirmedByName,
+          'accountsConfirmation.revertedAt': null,
+          'accountsConfirmation.revertedBy': null,
+          'accountsConfirmation.revertedByName': '',
+        },
+        $push: {
+          timeline: {
+            action: 'ACCOUNTS_CONFIRMED',
+            description: `Claim confirmed for payment by ${confirmedByName}. Employee editing is locked.`,
+            user: req.user._id,
+            timestamp: now,
+          },
+        },
+      },
+      { new: true }
+    );
+    if (!updated) return fail(res, 409, 'This claim was already confirmed or processed.');
+
+    await access.audit({
+      req,
+      action: 'CLAIM_ACCOUNTS_CONFIRMED',
+      claim: updated,
+      description: `Claim ${updated.claimNumber} confirmed for payment by ${confirmedByName}.`,
+      before,
+      after: access.snapshot(updated),
+    });
+
+    res.json({ success: true, data: withPermissions(req, updated, { accountsApprovalRequired }) });
+  } catch (err) {
+    res.status(err.status || 500).json({ success: false, message: err.message });
+  }
+};
+
+/**
+ * POST /api/expense/claims/accounts-confirm-bulk — Accounts Admin confirms multiple selected pending claims for payment.
+ * Body: { claimIds: string[] }
+ */
+exports.bulkConfirmClaims = async (req, res) => {
+  try {
+    if (!isAccounts(req.user)) return fail(res, 403, 'Only Accounts Admin, Company Admin or Super Admin can confirm claims for payment.');
+    const rawIds = Array.isArray(req.body?.claimIds) ? req.body.claimIds : [];
+    const uniqueIds = [...new Set(rawIds.map((id) => String(id || '').trim()).filter((id) => mongoose.Types.ObjectId.isValid(id)))];
+    if (!uniqueIds.length) return fail(res, 422, 'Please select at least one claim to confirm.');
+
+    const tenantCompanyId = await resolveTenantCompanyId(req);
+    const claims = await ExpenseClaim.find({ _id: { $in: uniqueIds } });
+    const accReqMap = await access.getAccountsApprovalRequiredMap(claims);
+    const now = new Date();
+    const confirmedByName = req.user.name || 'Accounts Admin';
+
+    const confirmed = [];
+    const skipped = [];
+
+    for (const claim of claims) {
+      if (!access.sameCompany(claim, tenantCompanyId)) {
+        skipped.push({ id: String(claim._id), reason: 'Claim not in active company' });
+        continue;
+      }
+      const accountsApprovalRequired = flagForClaim(accReqMap, claim);
+      const perms = access.claimPermissions(req, claim, { accountsApprovalRequired });
+      if (access.isAccountsConfirmed(claim)) {
+        skipped.push({ id: String(claim._id), reason: 'Already confirmed' });
+        continue;
+      }
+      if (!perms.canAccountsConfirm) {
+        skipped.push({ id: String(claim._id), reason: 'Not eligible for confirmation' });
+        continue;
+      }
+      const before = access.snapshot(claim);
+      const updated = await ExpenseClaim.findOneAndUpdate(
+        {
+          _id: claim._id,
+          status: { $in: [...access.PENDING_STATUSES, 'PENDING'] },
+          paymentStatus: { $nin: ['PAID', 'DISBURSED'] },
+          'accountsConfirmation.confirmed': { $ne: true },
+        },
+        {
+          $set: {
+            'accountsConfirmation.confirmed': true,
+            'accountsConfirmation.confirmedAt': now,
+            'accountsConfirmation.confirmedBy': req.user._id,
+            'accountsConfirmation.confirmedByName': confirmedByName,
+            'accountsConfirmation.revertedAt': null,
+            'accountsConfirmation.revertedBy': null,
+            'accountsConfirmation.revertedByName': '',
+          },
+          $push: {
+            timeline: {
+              action: 'ACCOUNTS_CONFIRMED',
+              description: `Claim confirmed for payment by ${confirmedByName}. Employee editing is locked.`,
+              user: req.user._id,
+              timestamp: now,
+            },
+          },
+        },
+        { new: true }
+      );
+      if (updated) {
+        await access.audit({
+          req,
+          action: 'CLAIM_ACCOUNTS_CONFIRMED',
+          claim: updated,
+          description: `Claim ${updated.claimNumber} confirmed for payment by ${confirmedByName}.`,
+          before,
+          after: access.snapshot(updated),
+        });
+        confirmed.push(withPermissions(req, updated, { accountsApprovalRequired }));
+      } else {
+        skipped.push({ id: String(claim._id), reason: 'Already processed' });
+      }
+    }
+
+    if (!confirmed.length) {
+      return fail(res, 409, skipped[0]?.reason || 'No selected claims were eligible to confirm.');
+    }
+
+    res.json({
+      success: true,
+      confirmedCount: confirmed.length,
+      confirmedIds: confirmed.map((c) => String(c._id)),
+      skipped,
+      data: confirmed,
+    });
+  } catch (err) {
+    res.status(err.status || 500).json({ success: false, message: err.message });
+  }
+};
+
+/**
+ * POST /api/expense/claims/:id/accounts-unconfirm — Accounts Admin removes/reverts payment confirmation
+ * from a particular confirmed pending claim so the employee can edit that claim again.
+ * Strictly works ONLY on confirmed pending claims (not unconfirmed, paid, or rejected claims).
+ */
+exports.unconfirmClaim = async (req, res) => {
+  try {
+    if (!isAccounts(req.user)) return fail(res, 403, 'Only Accounts Admin, Company Admin or Super Admin can remove payment confirmation.');
+    const claim = await loadClaim(req, res);
+    if (!claim) return;
+    const accountsApprovalRequired = await access.isAccountsApprovalRequired(claim.companyId);
+    const perms = access.claimPermissions(req, claim, { accountsApprovalRequired });
+    if (!access.isAccountsConfirmed(claim)) {
+      return fail(res, 409, 'Only confirmed pending claims can have their confirmation removed.');
+    }
+    if (!perms.canAccountsUnconfirm) {
+      return fail(res, 403, 'Not authorized to remove payment confirmation for this claim.');
+    }
+
+    const now = new Date();
+    const before = access.snapshot(claim);
+    const revertedByName = req.user.name || 'Accounts Admin';
+    const updated = await ExpenseClaim.findOneAndUpdate(
+      {
+        _id: claim._id,
+        status: { $in: [...access.PENDING_STATUSES, 'PENDING'] },
+        paymentStatus: { $nin: ['PAID', 'DISBURSED'] },
+        'accountsConfirmation.confirmed': true,
+      },
+      {
+        $set: {
+          'accountsConfirmation.confirmed': false,
+          'accountsConfirmation.revertedAt': now,
+          'accountsConfirmation.revertedBy': req.user._id,
+          'accountsConfirmation.revertedByName': revertedByName,
+        },
+        $push: {
+          timeline: {
+            action: 'ACCOUNTS_CONFIRMATION_REVERTED',
+            description: `Payment confirmation removed by ${revertedByName}. Employee can edit this claim again.`,
+            user: req.user._id,
+            timestamp: now,
+          },
+        },
+      },
+      { new: true }
+    );
+    if (!updated) return fail(res, 409, 'Only confirmed pending claims can have their confirmation removed.');
+
+    await access.audit({
+      req,
+      action: 'CLAIM_ACCOUNTS_UNCONFIRMED',
+      claim: updated,
+      description: `Payment confirmation removed on claim ${updated.claimNumber} by ${revertedByName}.`,
+      before,
+      after: access.snapshot(updated),
+    });
+
+    res.json({ success: true, data: withPermissions(req, updated, { accountsApprovalRequired }) });
   } catch (err) {
     res.status(err.status || 500).json({ success: false, message: err.message });
   }
@@ -271,7 +676,8 @@ exports.markPaid = async (req, res) => {
   try {
     const claim = await loadClaim(req, res);
     if (!claim) return;
-    const perms = access.claimPermissions(req, claim);
+    const accountsApprovalRequired = await access.isAccountsApprovalRequired(claim.companyId);
+    const perms = access.claimPermissions(req, claim, { accountsApprovalRequired });
     if (!perms.canMarkPaid) { const [code, msg] = denyReason(req, perms, 'pay'); return fail(res, code, msg); }
 
     const body = req.body || {};
@@ -376,14 +782,25 @@ exports.markPaid = async (req, res) => {
       }
     }
 
-    // Atomic: only an Accounts-Approved, not-yet-paid claim can be updated -> no duplicate or unapproved payments.
+    if (!perms.isAccountsApproved && !accountsApprovalRequired) {
+      updateSet.approvalStatus = 'APPROVED';
+      updateSet['accountsApproval.status'] = 'NOT_REQUIRED';
+    }
+
+    // Atomic: only an Accounts-Approved (or pending Accounts claim when Accounts Approval is OFF) and not-yet-paid claim can be updated.
+    const payMatchOr = !accountsApprovalRequired
+      ? [
+          { status: { $in: isApprovalPending ? [...access.PENDING_STATUSES, 'APPROVAL_PENDING'] : access.PENDING_STATUSES } },
+          { paymentStatus: 'AWAITING_DISBURSEMENT' },
+        ]
+      : [
+          { status: 'ACCOUNTS_APPROVED' },
+          { paymentStatus: 'AWAITING_DISBURSEMENT' },
+        ];
     const updated = await updateWithWallet(
       {
         _id: claim._id,
-        $or: [
-          { status: 'ACCOUNTS_APPROVED' },
-          { paymentStatus: 'AWAITING_DISBURSEMENT' },
-        ],
+        $or: payMatchOr,
         paymentStatus: { $nin: ['PAID', 'DISBURSED'] },
       },
       {
@@ -403,6 +820,13 @@ exports.markPaid = async (req, res) => {
     );
     if (!updated) return fail(res, 409, 'This claim was already processed by someone else.');
 
+    // If this paid claim is a Lodging Claim with a linked Enhanced Petty Cash Return decision, start the 2-day countdown
+    if (String(updated.claimMode || '').toUpperCase() === 'LODGING') {
+      await enhancedPettyCash.onLodgingClaimPaid(updated, { paidAt: now, req, io: req.app?.get?.('io') || null }).catch((err) => {
+        console.error('[EnhancedPettyCash] onLodgingClaimPaid failed:', err.message);
+      });
+    }
+
     await access.audit({
       req,
       action: 'PAYMENT_COMPLETED',
@@ -421,7 +845,7 @@ exports.markPaid = async (req, res) => {
         metadata: { paidAmount, payableAmount: payable, claimedAmount: updated.grandRequested },
       });
     }
-    res.json({ success: true, data: withPermissions(req, updated) });
+    res.json({ success: true, data: withPermissions(req, updated, { accountsApprovalRequired }) });
   } catch (err) {
     res.status(err.status || 500).json({ success: false, message: err.message });
   }
@@ -432,7 +856,8 @@ exports.rejectClaim = async (req, res) => {
   try {
     const claim = await loadClaim(req, res);
     if (!claim) return;
-    const perms = access.claimPermissions(req, claim);
+    const accountsApprovalRequired = await access.isAccountsApprovalRequired(claim.companyId);
+    const perms = access.claimPermissions(req, claim, { accountsApprovalRequired });
     if (!perms.canReject) { const [code, msg] = denyReason(req, perms, 'reject'); return fail(res, code, msg); }
     const rawReason = str(
       req.body?.reason ||
@@ -466,6 +891,7 @@ exports.rejectClaim = async (req, res) => {
         approvedAt: now,
         remarks: reason,
       },
+      'accountsConfirmation.confirmed': false,
     };
     if (isApprovalPending) {
       if (claim.financeApproval?.status === 'PENDING') {
@@ -501,6 +927,10 @@ exports.rejectClaim = async (req, res) => {
     );
     if (!updated) return fail(res, 409, 'This claim was already processed by someone else.');
 
+    if (String(updated.claimMode || '').toUpperCase() === 'LODGING') {
+      await enhancedPettyCash.onLodgingClaimRejectedOrDeleted(updated, { now, actorId: req.user?._id, actorName: rejectedByName }).catch(() => {});
+    }
+
     await access.audit({
       req,
       action: 'CLAIM_REJECTED',
@@ -510,7 +940,7 @@ exports.rejectClaim = async (req, res) => {
       after: access.snapshot(updated),
       metadata: { reason },
     });
-    res.json({ success: true, data: withPermissions(req, updated) });
+    res.json({ success: true, data: withPermissions(req, updated, { accountsApprovalRequired }) });
   } catch (err) {
     res.status(err.status || 500).json({ success: false, message: err.message });
   }
@@ -521,7 +951,8 @@ exports.reopenClaim = async (req, res) => {
   try {
     const claim = await loadClaim(req, res);
     if (!claim) return;
-    const perms = access.claimPermissions(req, claim);
+    const accountsApprovalRequired = await access.isAccountsApprovalRequired(claim.companyId);
+    const perms = access.claimPermissions(req, claim, { accountsApprovalRequired });
     if (!perms.canReopen) { const [code, msg] = denyReason(req, perms, 'reopen'); return fail(res, code, msg); }
     const rawReason = str(req.body?.reason || req.body?.rejectionReason || req.body?.remarks || req.body?.adminNote || '', 500);
     const reason = rawReason.length >= 3 ? rawReason : (rawReason ? `${rawReason} - Reopened by Admin` : 'Reopened by Admin');
@@ -538,6 +969,8 @@ exports.reopenClaim = async (req, res) => {
       paymentStatus: 'PENDING',
       rejection: { reason: '', rejectedAt: null, rejectedBy: null, rejectedByName: '' },
       accountsApproval: { status: 'PENDING', approvedBy: null, approvedByName: '', approvedAt: null, remarks: '' },
+      deletedByUser: false,
+      deletedByUserAt: null,
     };
     if (needsApproval) {
       Object.assign(set, {
@@ -582,7 +1015,7 @@ exports.reopenClaim = async (req, res) => {
       after: access.snapshot(updated),
       metadata: { reason, previousRejection, previousStatus: claim.status },
     });
-    res.json({ success: true, data: withPermissions(req, updated) });
+    res.json({ success: true, data: withPermissions(req, updated, { accountsApprovalRequired }) });
   } catch (err) {
     res.status(err.status || 500).json({ success: false, message: err.message });
   }
@@ -1215,6 +1648,7 @@ function normalizeClaimForReport(c) {
     fromDate: c.fromDate || null,
     toDate: c.toDate || null,
     submittedAt: c.submittedAt || c.createdAt,
+    editedAt: c.editedAt || null,
     claimedAmount: claimed,
     allowedAmount: allowed,
     excessAmount: excess,
@@ -1279,9 +1713,13 @@ exports.getExpenseReports = async (req, res) => {
       ExpenseClaim.countDocuments(filter),
     ]);
 
+    const accReqMap = await access.getAccountsApprovalRequiredMap(claims);
     res.json({
       success: true,
-      data: claims.map((c) => ({ ...normalizeClaimForReport(c), permissions: access.claimPermissions(req, c) })),
+      data: claims.map((c) => ({
+        ...normalizeClaimForReport(c),
+        permissions: access.claimPermissions(req, c, { accountsApprovalRequired: flagForClaim(accReqMap, c) }),
+      })),
       pagination: { page, limit, total, totalPages: Math.ceil(total / limit) || 1 },
     });
   } catch (err) {
@@ -1416,7 +1854,7 @@ exports.getReportFilterOptions = async (req, res) => {
     if (companyId && companyId !== 'ALL') {
       try {
         await ensureExpenseMasters(companyId);
-      } catch (_) {}
+      } catch (_) { }
     }
 
     // 1. Fetch cities: all active cities from Expense Management (CityClassification) + any claim destinations
@@ -1495,29 +1933,35 @@ exports.getReportFilterOptions = async (req, res) => {
   }
 };
 
+const formatCsvDate = (v) => {
+  const txt = formatReadableDate(v);
+  // Leading space inside quoted CSV text prevents Excel from converting to numeric date serial and showing "###"
+  return txt === '—' ? '-' : ` ${txt}`;
+};
+
 const CSV_COLUMNS = [
   ['Claim ID', (c) => c.claimNumber || ''],
   ['Employee', (c) => (c.employeeName ? `${c.employeeName}${c.employeeCode ? ` (${c.employeeCode})` : ''}` : '')],
   ['Customer', (c) => c.customerName || '-'],
   ['City', (c) => c.city || '-'],
   ['Expense Type', (c) => c.expenseType || '-'],
-  ['Expense Date', (c) => (c.expenseDate ? (c.expenseDate instanceof Date ? c.expenseDate.toLocaleDateString('en-GB', { timeZone: 'Asia/Kolkata' }) : String(c.expenseDate).split('T')[0]) : '-')],
-  ['Submitted', (c) => (c.submittedAt ? (c.submittedAt instanceof Date ? c.submittedAt.toLocaleDateString('en-GB', { timeZone: 'Asia/Kolkata' }) : String(c.submittedAt).split('T')[0]) : '-')],
-  ['Claimed', (c) => c.claimedAmount ?? 0],
-  ['Allowed', (c) => c.allowedAmount ?? 0],
-  ['Excess', (c) => c.excessAmount ?? 0],
+  ['Expense Date', (c) => formatCsvDate(c.expenseDate)],
+  ['Submitted', (c) => formatCsvDate(c.submittedAt)],
+  ['Claimed', (c) => roundRupee(c.claimedAmount ?? 0)],
+  ['Allowed', (c) => roundRupee(c.allowedAmount ?? 0)],
+  ['Excess', (c) => roundRupee(c.excessAmount ?? 0)],
   ['Paid Amount', (c) => (c.status === 'PAID' ? roundRupee(c.paidAmount ?? 0) : 0)],
   ['Status', (c) => c.statusLabel || c.status || ''],
-  ['Lodging', (c) => c.lodging ?? 0],
-  ['Food', (c) => c.food ?? 0],
-  ['Travel', (c) => c.travel ?? 0],
-  ['Local', (c) => c.local ?? 0],
-  ['Other', (c) => c.other ?? 0],
+  ['Lodging', (c) => roundRupee(c.lodging ?? 0)],
+  ['Food', (c) => roundRupee(c.food ?? 0)],
+  ['Travel', (c) => roundRupee(c.travel ?? 0)],
+  ['Local', (c) => roundRupee(c.local ?? 0)],
+  ['Other', (c) => roundRupee(c.other ?? 0)],
 ];
 
 const csvCell = (v) => {
   if (v === null || v === undefined) return '';
-  if (v instanceof Date) return v.toLocaleDateString('en-GB', { timeZone: 'Asia/Kolkata' });
+  if (v instanceof Date) return `" ${formatReadableDate(v)}"`;
   if (typeof v === 'number') return String(v);
   return `"${String(v).replace(/"/g, '""')}"`;
 };
@@ -1545,5 +1989,41 @@ exports.exportExpenseReportsCSV = async (req, res) => {
   }
 };
 
+/** GET /api/expense/reports/export-excel — Styled Excel (.xlsx) report matching Petty Cash Excel UI with readable dates. */
+exports.exportExpenseReportsExcel = async (req, res) => {
+  try {
+    const { blocked, filter } = await resolveReportFilter(req);
+    if (blocked) return fail(res, 403, 'Access denied: expense reports are not available for your role.');
+    const field = SORT_FIELDS[req.query.sortField] || 'submittedAt';
+    const dir = req.query.sortDirection === 'asc' ? 1 : -1;
+
+    const companyId = await resolveTenantCompanyId(req);
+    const [claims, company] = await Promise.all([
+      ExpenseClaim.find(filter).populate(REPORT_POPULATE).sort({ [field]: dir, _id: dir }).lean(),
+      companyId && companyId !== 'ALL' && mongoose.Types.ObjectId.isValid(String(companyId))
+        ? Company.findById(companyId).select('name').lean()
+        : Promise.resolve(null),
+    ]);
+
+    const rows = claims
+      .map(normalizeClaimForReport)
+      .filter((c) => c && c.status !== 'APPROVAL_PENDING' && c.statusLabel !== 'Awaiting Approval');
+
+    const wb = await buildExpenseReportWorkbook({
+      companyName: company?.name || '',
+      rows,
+    });
+
+    const filename = `Expense_Claims_Report_${new Date().toISOString().slice(0, 10)}.xlsx`;
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    await wb.xlsx.write(res);
+    res.end();
+  } catch (err) {
+    if (res.headersSent) return res.end();
+    res.status(err.status || 500).json({ success: false, message: err.message });
+  }
+};
+
 exports._internal = { buildReportFilter, normalizeClaimForReport, resolveClaimTypeInfo, computeCategoryBreakdown, parsePaymentDate, denyReason, CSV_COLUMNS };
-
+

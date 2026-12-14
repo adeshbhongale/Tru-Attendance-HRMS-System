@@ -407,8 +407,8 @@ class LivenessDialog(
 
     if (state.verified) {
       mainHandler.removeCallbacks(timeoutRunnable)
-      overlayView.setRingColor(Color.parseColor("#10B981"))
-      guidanceTitleView.setTextColor(Color.parseColor("#34D399"))
+      overlayView.setRingColor(Color.parseColor("#94A3B8"))
+      guidanceTitleView.setTextColor(Color.parseColor("#CBD5E1"))
       guidanceTitleView.text = state.title
       guidanceSubtitleView.text = state.subtitle
 

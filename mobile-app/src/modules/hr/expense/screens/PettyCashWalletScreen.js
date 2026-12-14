@@ -9,6 +9,7 @@ import {
   ChevronRight,
   CornerUpLeft,
   Image as ImageIcon,
+  Pencil,
   Plus,
   Receipt,
   Trash2,
@@ -35,11 +36,13 @@ import { SafeAreaView } from "react-native-safe-area-context";
 import HRModuleFooter from "../../../../components/HRModuleFooter";
 import { resolveProofImageUrl } from "../../../../utils/imageUrl";
 import expenseApi from "../api/expenseApi";
+import { getLivePhotoGeoTag } from "../api/geoTag";
 import ExpenseHeader from "../components/ExpenseHeader";
+import ZoomableImage from "../components/ZoomableImage";
 
 const fmtINR = (n) => {
-  const v = Number(n) || 0;
-  const abs = Math.abs(v).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const v = Math.round(Number(n) || 0);
+  const abs = Math.abs(v).toLocaleString("en-IN", { maximumFractionDigits: 0 });
   return `${v < 0 ? "-₹" : "₹"}${abs}`;
 };
 
@@ -182,21 +185,26 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
   const [pagination, setPagination] = useState({ page: 1, pages: 1, total: 0 });
   const [requests, setRequests] = useState([]);
   const [returnRequests, setReturnRequests] = useState([]);
+  const [enhancedData, setEnhancedData] = useState(null);
   const [advanceProviders, setAdvanceProviders] = useState([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
 
-  // Request Enhancement modal
+  // Request Enhancement modal (create or edit PENDING)
   const [reqModal, setReqModal] = useState(false);
+  const [editingRequest, setEditingRequest] = useState(null);
   const [reqProviderType, setReqProviderType] = useState("COMPANY"); // COMPANY | TEAM_LEAD
   const [reqProviderId, setReqProviderId] = useState("");
   const [reqAmount, setReqAmount] = useState("");
   const [reqReason, setReqReason] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [acceptingId, setAcceptingId] = useState(null);
+  const [deletingRequestId, setDeletingRequestId] = useState(null);
 
-  // Return Request modal + confirmation dialog
+  // Return Request modal + confirmation dialog (create or edit PENDING)
   const [retModal, setRetModal] = useState(false);
+  const [editingReturnRequest, setEditingReturnRequest] = useState(null);
+  const [retEnhancedCredit, setRetEnhancedCredit] = useState(null);
   const [retConfirmVisible, setRetConfirmVisible] = useState(false);
   const [retRecipientType, setRetRecipientType] = useState("COMPANY"); // COMPANY | TEAM_LEAD
   const [retRecipientId, setRetRecipientId] = useState("");
@@ -205,16 +213,20 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
   const [retProofs, setRetProofs] = useState([]); // [{ localId, uri, url, name, isUploading, uploadFailed }]
   const [retUploadingProof, setRetUploadingProof] = useState(false);
   const [retSubmitting, setRetSubmitting] = useState(false);
+  const [deletingReturnId, setDeletingReturnId] = useState(null);
+  const [photoPreviewModal, setPhotoPreviewModal] = useState({ visible: false, uri: "", title: "" });
+  const [requestDetailModal, setRequestDetailModal] = useState(null); // { kind: 'ENHANCE' | 'RETURN', item }
 
   const load = useCallback(async (page = 1, showSpinner = true) => {
     if (showSpinner) setLoading(true);
     try {
-      const [wRes, tRes, rRes, retRes, provRes] = await Promise.all([
+      const [wRes, tRes, rRes, retRes, provRes, enhRes] = await Promise.all([
         expenseApi.getMyPettyCashWallet(),
         expenseApi.getMyPettyCashTransactions({ page, limit: 15 }),
         expenseApi.getMyPettyCashRequests(),
         expenseApi.getMyPettyCashReturnRequests(),
         expenseApi.getPettyCashAdvanceProviders(),
+        expenseApi.getMyEnhancedPettyCash(),
       ]);
       if (wRes.success) setWallet(wRes.data);
       if (tRes.success) {
@@ -224,6 +236,7 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
       if (rRes.success) setRequests(rRes.data || []);
       if (retRes.success) setReturnRequests(retRes.data || []);
       if (provRes.success) setAdvanceProviders(Array.isArray(provRes.data) ? provRes.data : []);
+      if (enhRes.success) setEnhancedData(enhRes.data || null);
     } finally {
       setLoading(false);
       setRefreshing(false);
@@ -242,9 +255,50 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
   }, [route?.params?.tab, route?.params?.timestamp, load]);
 
   const openEnhanceModal = () => {
+    setEditingRequest(null);
     setReqProviderType("COMPANY");
     setReqProviderId(advanceProviders.length === 1 ? String(advanceProviders[0]._id) : "");
+    setReqAmount("");
+    setReqReason("");
     setReqModal(true);
+  };
+
+  const openEditEnhanceModal = (r) => {
+    setEditingRequest(r);
+    const pType = r.providerType === "TEAM_LEAD" ? "TEAM_LEAD" : "COMPANY";
+    setReqProviderType(pType);
+    const pId = r.providerEmployee?._id || r.providerEmployeeId || "";
+    setReqProviderId(pType === "TEAM_LEAD" ? String(pId) : (advanceProviders.length === 1 ? String(advanceProviders[0]._id) : ""));
+    setReqAmount(String(r.requestedAmount ?? ""));
+    setReqReason(String(r.reason || ""));
+    setReqModal(true);
+  };
+
+  const handleDeleteRequest = (r) => {
+    const runDelete = async () => {
+      setDeletingRequestId(r._id);
+      try {
+        const res = await expenseApi.deletePettyCashRequest(r._id);
+        if (res.success) {
+          notifyAlert("Enhancement Request Deleted", "Your pending enhancement request has been deleted.");
+          load(1, false);
+        } else {
+          notifyAlert("Delete Failed", res.message || "Unable to delete enhancement request.");
+        }
+      } finally {
+        setDeletingRequestId(null);
+      }
+    };
+
+    const msg = `Delete this pending enhancement request of ${fmtINR(r.requestedAmount)}?`;
+    if (Platform.OS === "web" && typeof window !== "undefined" && window.confirm) {
+      if (window.confirm(msg)) runDelete();
+    } else {
+      Alert.alert("Delete Enhancement Request", msg, [
+        { text: "Cancel", style: "cancel" },
+        { text: "Delete", style: "destructive", onPress: runDelete },
+      ]);
+    }
   };
 
   const handleCreateRequest = async () => {
@@ -269,23 +323,29 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
         providerType: reqProviderType,
         ...(reqProviderType === "TEAM_LEAD" ? { providerEmployeeId: reqProviderId } : {}),
       };
-      const res = await expenseApi.createPettyCashRequest(payload);
+      const isEditing = Boolean(editingRequest?._id);
+      const res = isEditing
+        ? await expenseApi.updatePettyCashRequest(editingRequest._id, payload)
+        : await expenseApi.createPettyCashRequest(payload);
       if (res.success) {
         const pickedTL = advanceProviders.find((p) => String(p._id) === String(reqProviderId));
         setReqModal(false);
+        setEditingRequest(null);
         setReqAmount("");
         setReqReason("");
         setReqProviderType("COMPANY");
         setReqProviderId("");
         notifyAlert(
-          "Enhancement Request Submitted",
-          reqProviderType === "TEAM_LEAD"
-            ? `Your petty cash advance request has been sent to ${pickedTL?.name || "the selected Team Lead"}.`
-            : "Your request to increase petty cash allocation has been sent to Accounts Admin."
+          isEditing ? "Enhancement Request Updated" : "Enhancement Request Submitted",
+          isEditing
+            ? "Your pending enhancement request has been updated."
+            : reqProviderType === "TEAM_LEAD"
+              ? `Your petty cash advance request has been sent to ${pickedTL?.name || "the selected Team Lead"}.`
+              : "Your petty cash enhancement request has been submitted for approval."
         );
         load(1, false);
       } else {
-        notifyAlert("Request Failed", res.message || "Unable to submit request.");
+        notifyAlert(isEditing ? "Update Failed" : "Request Failed", res.message || "Unable to submit request.");
       }
     } finally {
       setSubmitting(false);
@@ -337,10 +397,96 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
       ? wallet.availableForReturn
       : excessAboveBase
   );
+  const effectiveAvailableForReturn = editingReturnRequest
+    ? Math.min(
+        excessAboveBase,
+        Number((availableForReturn + Number(editingReturnRequest.requestedAmount || 0)).toFixed(2))
+      )
+    : availableForReturn;
   const isNegative = Boolean(wallet?.negative || currentBalance < 0);
+
+  const getCreditUnpaidPenalty = (c) => {
+    if (!c) return 0;
+    if (c.unpaidPenalty !== undefined && c.unpaidPenalty !== null) return Number(c.unpaidPenalty || 0);
+    return Math.max(0, Number(c.totalPenalty || 0) - Number(c.penaltyPaid || 0));
+  };
+
+  const getCreditTotalReturnable = (c) => {
+    if (!c) return 0;
+    if (c.totalReturnableAmount !== undefined && c.totalReturnableAmount !== null) {
+      return Number(c.totalReturnableAmount || 0);
+    }
+    return Number(c.outstandingAmount || 0) + getCreditUnpaidPenalty(c);
+  };
+
+  const openEditReturnModal = (r) => {
+    setEditingReturnRequest(r);
+    const linkedCredit = r.enhancedCreditId
+      ? (enhancedData?.credits || []).find((c) => String(c._id) === String(r.enhancedCreditId)) || null
+      : null;
+    setRetEnhancedCredit(linkedCredit);
+    const rType = r.recipientType === "TEAM_LEAD" ? "TEAM_LEAD" : "COMPANY";
+    setRetRecipientType(rType);
+    const rId = r.recipientEmployee?._id || r.recipientEmployeeId || "";
+    setRetRecipientId(rType === "TEAM_LEAD" ? String(rId) : (advanceProviders.length === 1 ? String(advanceProviders[0]._id) : ""));
+    setRetAmount(String(linkedCredit ? (getCreditTotalReturnable(linkedCredit) || r.requestedAmount || "") : (r.requestedAmount ?? "")));
+    setRetRemarks(String(r.remarks || r.employeeRemarks || r.reason || ""));
+    const existingProofs = (Array.isArray(r.attachments) ? r.attachments : [])
+      .map((att, idx) => {
+        const rawUrl = typeof att === "string" ? att : (att?.url || att?.uri || "");
+        if (!rawUrl) return null;
+        return {
+          localId: `existing_ret_${r._id}_${idx}`,
+          uri: resolveProofImageUrl(rawUrl) || rawUrl,
+          url: rawUrl,
+          name: `ReturnProof_${idx + 1}.jpg`,
+          isUploading: false,
+          uploadFailed: false,
+        };
+      })
+      .filter(Boolean);
+    setRetProofs(existingProofs);
+    setRetConfirmVisible(false);
+    setRetModal(true);
+  };
+
+  const handleDeleteReturnRequest = (r) => {
+    const runDelete = async () => {
+      setDeletingReturnId(r._id);
+      try {
+        const res = await expenseApi.deletePettyCashReturnRequest(r._id);
+        if (res.success) {
+          notifyAlert("Return Request Deleted", "Your pending return request has been deleted.");
+          load(1, false);
+        } else {
+          notifyAlert("Delete Failed", res.message || "Unable to delete return request.");
+        }
+      } finally {
+        setDeletingReturnId(null);
+      }
+    };
+
+    const msg = `Delete this pending return request of ${fmtINR(r.requestedAmount)}?`;
+    if (Platform.OS === "web" && typeof window !== "undefined" && window.confirm) {
+      if (window.confirm(msg)) runDelete();
+    } else {
+      Alert.alert("Delete Return Request", msg, [
+        { text: "Cancel", style: "cancel" },
+        { text: "Delete", style: "destructive", onPress: runDelete },
+      ]);
+    }
+  };
+
+  const MAX_RETURN_PROOF_IMAGES = 5;
 
   const handlePickReturnProof = async (useCamera = false) => {
     try {
+      const remainingSlots = Math.max(0, MAX_RETURN_PROOF_IMAGES - retProofs.length);
+      if (remainingSlots <= 0) {
+        notifyAlert("Image Limit Reached", `You can upload or capture a maximum of ${MAX_RETURN_PROOF_IMAGES} proof images.`);
+        return;
+      }
+
       let result;
       if (useCamera) {
         const { status } = await ImagePicker.requestCameraPermissionsAsync();
@@ -366,14 +512,27 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
           mediaTypes: ["images"],
           quality: 0.6,
           allowsMultipleSelection: true,
+          selectionLimit: remainingSlots,
           base64: true,
         });
       }
 
       if (result.canceled || !result.assets || !result.assets.length) return;
 
+      const selectedAssets = result.assets.slice(0, remainingSlots);
+      if (result.assets.length > remainingSlots) {
+        notifyAlert(
+          "Image Limit Reached",
+          `Only up to ${MAX_RETURN_PROOF_IMAGES} proof images are allowed. Extra images were skipped.`
+        );
+      }
+
+      // Geo-tag captured & gallery-uploaded return proof photos (stamped on the image by the server on upload)
+      const geoTag = await getLivePhotoGeoTag();
+      if (!geoTag) return;
+
       setRetUploadingProof(true);
-      for (const asset of result.assets) {
+      for (const asset of selectedAssets) {
         const localId = `ret_proof_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
         const fileName = asset.fileName || `ReturnProof_${Date.now()}.jpg`;
         const newFile = {
@@ -384,6 +543,7 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
           type: asset.mimeType || "image/jpeg",
           isUploading: true,
           uploadFailed: false,
+          geoTag,
         };
         setRetProofs((prev) => [...prev, newFile]);
 
@@ -395,15 +555,17 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
               type: asset.mimeType || "image/jpeg",
               file: asset.file,
               base64: asset.base64,
+              geoTag,
             },
             null,
             "receipt"
           );
           const uploadedUrl = upRes?.data?.url || upRes?.url || "";
           if (upRes?.success && uploadedUrl) {
+            const finalPreviewUri = resolveProofImageUrl(uploadedUrl) || uploadedUrl;
             setRetProofs((prev) =>
               prev.map((p) =>
-                p.localId === localId ? { ...p, url: uploadedUrl, isUploading: false } : p
+                p.localId === localId ? { ...p, url: uploadedUrl, uri: finalPreviewUri, isUploading: false } : p
               )
             );
           } else {
@@ -431,29 +593,66 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
     setRetProofs((prev) => prev.filter((p) => p.localId !== localId));
   };
 
-  const handleValidateReturnAndConfirm = () => {
-    if (retRecipientType === "TEAM_LEAD" && !retRecipientId) {
-      notifyAlert("Team Lead Required", "Please select a Team Lead to return petty cash to.");
-      return;
-    }
-    if (currentBalance <= currentBaseLimit || availableForReturn <= 0) {
-      notifyAlert(
-        "Return Not Allowed",
-        `You can only return excess petty cash when your Petty Cash Balance (${fmtINR(currentBalance)}) is greater than your Base Limit (${fmtINR(currentBaseLimit)}).`
+  const openEnhancedReturnModal = async (credit) => {
+    const applyCredit = (cObj) => {
+      const principalAmt = Number(cObj?.outstandingAmount || 0);
+      const penaltyAmt = getCreditUnpaidPenalty(cObj);
+      const exactAmt = getCreditTotalReturnable(cObj);
+      setRetEnhancedCredit(cObj);
+      setRetAmount(String(exactAmt || ""));
+      setRetRemarks(
+        penaltyAmt > 0
+          ? `Returning complete Enhanced Petty Cash (${fmtINR(principalAmt)}) + Penalty (${fmtINR(penaltyAmt)}) = ${fmtINR(exactAmt)}`
+          : `Returning complete Enhanced Petty Cash of ${fmtINR(exactAmt)}`
       );
-      return;
+    };
+    setEditingReturnRequest(null);
+    setRetConfirmVisible(false);
+    setRetRecipientType("COMPANY");
+    setRetRecipientId("");
+    setRetProofs([]);
+    applyCredit(credit);
+    setRetModal(true);
+
+    // Auto-fetch latest enhanced + penalty total from server so the displayed amount is always up-to-date
+    try {
+      const freshRes = await expenseApi.getMyEnhancedPettyCash();
+      if (freshRes?.success && freshRes?.data) {
+        setEnhancedData(freshRes.data);
+        const latestCredit = (freshRes.data.credits || []).find((c) => String(c._id) === String(credit?._id));
+        if (latestCredit && latestCredit.status !== "RETURNED" && latestCredit.status !== "REVERSED") {
+          applyCredit(latestCredit);
+        }
+      }
+    } catch (_) {}
+  };
+
+  const handleValidateReturnAndConfirm = () => {
+    const isCompanyEnhanced = Boolean(retEnhancedCredit) && retRecipientType === "COMPANY";
+    if (!isCompanyEnhanced) {
+      if (retRecipientType === "TEAM_LEAD" && !retRecipientId) {
+        notifyAlert("Team Lead Required", "Please select a Team Lead to return petty cash to.");
+        return;
+      }
     }
     const amt = Number(retAmount);
     if (!Number.isFinite(amt) || amt <= 0) {
       notifyAlert("Invalid Return Amount", "Please enter a valid return amount greater than zero.");
       return;
     }
-    if (amt > availableForReturn) {
-      notifyAlert(
-        "Exceeds Extra Amount Above Base Limit",
-        `Return amount (${fmtINR(amt)}) cannot exceed the extra amount above your Base Limit (${fmtINR(availableForReturn)} = ${fmtINR(currentBalance)} − ${fmtINR(currentBaseLimit)}).`
-      );
-      return;
+    if (isCompanyEnhanced) {
+      const principalAmt = Number(retEnhancedCredit.outstandingAmount || 0);
+      const penaltyAmt = getCreditUnpaidPenalty(retEnhancedCredit);
+      const requiredAmt = getCreditTotalReturnable(retEnhancedCredit);
+      if (Math.round(amt * 100) !== Math.round(requiredAmt * 100)) {
+        notifyAlert(
+          "Complete Return Required",
+          penaltyAmt > 0
+            ? `You must return the complete Enhanced Petty Cash (${fmtINR(principalAmt)}) + Total Penalty (${fmtINR(penaltyAmt)}) = ${fmtINR(requiredAmt)}.`
+            : `You must return the complete outstanding enhanced amount (${fmtINR(requiredAmt)}).`
+        );
+        return;
+      }
     }
     if (!retRemarks || retRemarks.trim().length < 3) {
       notifyAlert("Remark Required", "Please enter a remark for returning petty cash (at least 3 characters).");
@@ -483,34 +682,47 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
     }
     setRetSubmitting(true);
     try {
+      const isCompanyEnhanced = Boolean(retEnhancedCredit) && retRecipientType === "COMPANY";
       const pickedTL = advanceProviders.find((p) => String(p._id) === String(retRecipientId));
-      const res = await expenseApi.createPettyCashReturnRequest({
+      const payload = {
         amount: amt,
         requestedAmount: amt,
         remarks: retRemarks.trim(),
         reason: retRemarks.trim(),
         attachments: uploadedAttachments,
-        recipientType: retRecipientType,
-        ...(retRecipientType === "TEAM_LEAD" ? { recipientEmployeeId: retRecipientId } : {}),
-      });
+        recipientType: isCompanyEnhanced ? "COMPANY" : retRecipientType,
+        ...(isCompanyEnhanced ? { enhancedCreditId: retEnhancedCredit._id } : {}),
+        ...(!isCompanyEnhanced && retRecipientType === "TEAM_LEAD" ? { recipientEmployeeId: retRecipientId } : {}),
+      };
+      const isEditing = Boolean(editingReturnRequest?._id);
+      const res = isEditing
+        ? await expenseApi.updatePettyCashReturnRequest(editingReturnRequest._id, payload)
+        : await expenseApi.createPettyCashReturnRequest(payload);
       if (res.success) {
+        const wasEnh = isCompanyEnhanced;
         setRetConfirmVisible(false);
         setRetModal(false);
+        setEditingReturnRequest(null);
+        setRetEnhancedCredit(null);
         setRetRecipientType("COMPANY");
         setRetRecipientId("");
         setRetAmount("");
         setRetRemarks("");
         setRetProofs([]);
         notifyAlert(
-          "Return Request Submitted",
-          retRecipientType === "TEAM_LEAD"
-            ? `Your Petty Cash Return Request has been sent to ${pickedTL?.name || "the selected Team Lead"}. Once accepted, the amount will transfer to their petty cash.`
-            : "Your Petty Cash Return Request has been submitted to Accounts. Your Petty Cash Balance will update once Accounts approves the return."
+          isEditing ? "Return Request Updated" : "Return Request Submitted",
+          wasEnh
+            ? "Your Enhanced Petty Cash Return Request has been submitted to Accounts. No daily penalty applies while pending with Accounts."
+            : isEditing
+              ? "Your pending Petty Cash Return Request has been updated."
+              : retRecipientType === "TEAM_LEAD"
+                ? `Your Petty Cash Return Request has been sent to ${pickedTL?.name || "the selected Team Lead"}. Once accepted, the amount will transfer to their petty cash.`
+                : "Your Petty Cash Return Request has been submitted to Accounts. Your Petty Cash Balance will update once Accounts approves the return."
         );
         load(1, false);
       } else {
         setRetConfirmVisible(false);
-        notifyAlert("Submission Failed", res.message || "Unable to submit return request.");
+        notifyAlert(isEditing ? "Update Failed" : "Submission Failed", res.message || "Unable to submit return request.");
       }
     } finally {
       setRetSubmitting(false);
@@ -527,11 +739,6 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
         title="Petty Cash Wallet"
         subtitle={wallet?.enabled ? "Active Petty Cash Account" : "Petty Cash Allocation & Balance"}
         navigation={navigation}
-        rightElement={
-          <TouchableOpacity style={styles.reqTopBtn} onPress={openEnhanceModal}>
-            <Plus size={16} color="#ffffff" />
-          </TouchableOpacity>
-        }
       />
 
       <ScrollView
@@ -608,49 +815,45 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
                 </View>
               </TouchableOpacity>
 
+              {(() => {
+                const enhCredits = enhancedData?.credits || [];
+                const dueEnhanced =
+                  enhCredits.find(
+                    (c) =>
+                      c.status === "RETURN_DUE" &&
+                      getCreditTotalReturnable(c) > 0
+                  ) || null;
+                return (
               <TouchableOpacity
-                style={[
-                  styles.returnActionBtn,
-                  availableForReturn <= 0 && styles.returnActionBtnDisabled,
-                ]}
+                style={styles.returnActionBtn}
                 onPress={() => {
-                  if (currentBalance <= currentBaseLimit || availableForReturn <= 0) {
-                    notifyAlert(
-                      "No Excess Above Base Limit",
-                      `You can only return excess petty cash when your Petty Cash Balance (${fmtINR(currentBalance)}) is greater than your Base Limit (${fmtINR(currentBaseLimit)}).`
-                    );
+                  if (dueEnhanced) {
+                    openEnhancedReturnModal(dueEnhanced);
                     return;
                   }
+                  setEditingReturnRequest(null);
+                  setRetEnhancedCredit(null);
                   setRetRecipientType("COMPANY");
                   setRetRecipientId(advanceProviders.length === 1 ? String(advanceProviders[0]._id) : "");
-                  setRetAmount(String(availableForReturn));
+                  setRetAmount(availableForReturn > 0 ? String(Math.round(availableForReturn)) : "");
+                  setRetRemarks("");
+                  setRetProofs([]);
                   setRetConfirmVisible(false);
                   setRetModal(true);
                 }}
                 activeOpacity={0.85}
               >
-                <View
-                  style={[
-                    styles.returnIconCircle,
-                    availableForReturn <= 0 && styles.returnIconCircleDisabled,
-                  ]}
-                >
-                  <CornerUpLeft
-                    size={15}
-                    color={availableForReturn > 0 ? "#b91c1c" : "#e0e7ff"}
-                  />
+                <View style={styles.returnIconCircle}>
+                  <CornerUpLeft size={15} color="#b91c1c" />
                 </View>
                 <View style={styles.actionTextCol}>
-                  <Text
-                    style={[
-                      styles.returnActionBtnText,
-                      availableForReturn <= 0 && styles.returnActionBtnTextDisabled,
-                    ]}
-                  >
+                  <Text style={styles.returnActionBtnText}>
                     Return Request
                   </Text>
                 </View>
               </TouchableOpacity>
+                );
+              })()}
             </View>
           </View>
         </View>
@@ -691,10 +894,10 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
           </View>
         )}
 
-        {/* Sub-tabs: Transaction Ledger | Enhancement Requests | Return Requests */}
-        <View style={styles.tabRow}>
+        {/* Sub-tabs: Transaction Ledger | Enhanced & Penalty | Enhancement Requests | Return Requests */}
+        <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ marginBottom: 10 }} contentContainerStyle={{ gap: 6 }}>
           <TouchableOpacity
-            style={[styles.tabBtn, tab === "ledger" && styles.tabBtnActive]}
+            style={[styles.tabBtn, { flex: 0, paddingHorizontal: 12 }, tab === "ledger" && styles.tabBtnActive]}
             onPress={() => setTab("ledger")}
           >
             <Text style={[styles.tabText, tab === "ledger" && styles.tabTextActive]}>
@@ -702,22 +905,296 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
             </Text>
           </TouchableOpacity>
           <TouchableOpacity
-            style={[styles.tabBtn, tab === "enhance_requests" && styles.tabBtnActive]}
-            onPress={() => setTab("enhance_requests")}
+            style={[styles.tabBtn, { flex: 0, paddingHorizontal: 12 }, tab === "enhanced" && styles.tabBtnActive]}
+            onPress={() => setTab("enhanced")}
           >
-            <Text style={[styles.tabText, tab === "enhance_requests" && styles.tabTextActive]}>
-              Enhancements ({requests.length})
+            <Text style={[styles.tabText, tab === "enhanced" && styles.tabTextActive]}>
+              Enhanced ({(enhancedData?.activeCredits || (enhancedData?.credits || []).filter((c) => c.status !== "RETURNED" && c.status !== "REVERSED")).length})
             </Text>
           </TouchableOpacity>
           <TouchableOpacity
-            style={[styles.tabBtn, tab === "return_requests" && styles.tabBtnActive]}
+            style={[styles.tabBtn, { flex: 0, paddingHorizontal: 12 }, tab === "enhance_requests" && styles.tabBtnActive]}
+            onPress={() => setTab("enhance_requests")}
+          >
+            <Text style={[styles.tabText, tab === "enhance_requests" && styles.tabTextActive]}>
+              Requests ({requests.length})
+            </Text>
+          </TouchableOpacity>
+          <TouchableOpacity
+            style={[styles.tabBtn, { flex: 0, paddingHorizontal: 12 }, tab === "return_requests" && styles.tabBtnActive]}
             onPress={() => setTab("return_requests")}
           >
             <Text style={[styles.tabText, tab === "return_requests" && styles.tabTextActive]}>
               Returns ({returnRequests.length})
             </Text>
           </TouchableOpacity>
-        </View>
+        </ScrollView>
+
+        {tab === "enhanced" && (
+          <View style={{ gap: 10 }}>
+            <View style={{ backgroundColor: "#ffffff", borderRadius: 14, padding: 12, borderWidth: 1, borderColor: "#e2e8f0" }}>
+              <Text style={{ fontSize: 13, fontWeight: "800", color: "#0f172a", marginBottom: 8 }}>
+                Enhanced Petty Cash & Penalty Summary
+              </Text>
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+                {[
+                  { label: "Normal Limit", val: fmtINR(enhancedData?.normalAllowablePettyCash ?? currentBaseLimit), color: "#0f172a" },
+                  { label: "Current Balance", val: fmtINR(enhancedData?.currentPettyCashBalance ?? currentBalance), color: (enhancedData?.currentPettyCashBalance ?? currentBalance) < 0 ? "#dc2626" : "#059669" },
+                  { label: "Enhanced Received", val: fmtINR(enhancedData?.enhancedReceived || 0), color: "#4f46e5" },
+                  { label: "Outstanding Enhanced", val: fmtINR(enhancedData?.enhancedOutstanding || 0), color: "#d97706" },
+                  { label: "Enhanced Returned", val: fmtINR(enhancedData?.enhancedReturned || 0), color: "#0d9488" },
+                  { label: "Total Penalty (10%/d)", val: fmtINR(enhancedData?.totalPenalty || 0), color: (enhancedData?.totalPenalty || 0) > 0 ? "#dc2626" : "#64748b" },
+                  ...((enhancedData?.totalReturnableWithPenalty || 0) > 0
+                    ? [{
+                        label: "Total Returnable (Incl. Penalty)",
+                        val: fmtINR(enhancedData?.totalReturnableWithPenalty || 0),
+                        color: "#b91c1c",
+                        full: true,
+                      }]
+                    : []),
+                ].map((box) => (
+                  <View key={box.label} style={{ width: box.full ? "100%" : "48%", backgroundColor: box.full ? "#fef2f2" : "#f8fafc", borderRadius: 10, padding: 8, borderWidth: 1, borderColor: box.full ? "#fecaca" : "#e2e8f0" }}>
+                    <Text style={{ fontSize: 10, fontWeight: "700", color: box.full ? "#991b1b" : "#64748b" }}>{box.label}</Text>
+                    <Text style={{ fontSize: 14, fontWeight: "900", color: box.color, marginTop: 2 }}>{box.val}</Text>
+                  </View>
+                ))}
+              </View>
+            </View>
+
+            {(() => {
+              const activeEnhCredits = enhancedData?.activeCredits
+                || (enhancedData?.credits || []).filter((c) => c.status !== "RETURNED" && c.status !== "REVERSED");
+              if (activeEnhCredits.length === 0) {
+                return (
+                  <View style={styles.emptyBox}>
+                    <Wallet size={30} color="#cbd5e1" />
+                    <Text style={styles.emptyTitle}>No Active Enhanced Petty Cash</Text>
+                    <Text style={styles.emptySub}>
+                      {(enhancedData?.returnHistory || []).length > 0
+                        ? "All enhanced petty cash and penalties have been returned and cleared."
+                        : "Enhanced petty cash credits, return deadlines, defer status, and daily penalties will appear here."}
+                    </Text>
+                  </View>
+                );
+              }
+              return activeEnhCredits.map((c) => {
+                const statusMap = {
+                  AWAITING_LODGING_DECISION: { label: "Decide on Next Lodging Claim", bg: "#fef3c7", color: "#b45309" },
+                  RETURN_AWAITING_CLAIM_PAYMENT: { label: "Return Scheduled (Awaiting Claim Paid)", bg: "#e0e7ff", color: "#3730a3" },
+                  DEFER_PENDING_RM: { label: "Defer Pending Reporting Manager", bg: "#f3e8ff", color: "#7c3aed" },
+                  DEFERRED: { label: "Deferred (Prompted on Next Lodging)", bg: "#ede9fe", color: "#5b21b6" },
+                  RETURN_DUE: { label: "Return Due (2-Day Deadline)", bg: "#fee2e2", color: "#b91c1c" },
+                  RETURN_REQUEST_PENDING_ACCOUNTS: { label: "Pending Accounts (Penalty Paused)", bg: "#cffafe", color: "#0e7490" },
+                  RETURNED: { label: "Fully Returned", bg: "#d1fae5", color: "#065f46" },
+                };
+                const sm = statusMap[c.status] || { label: c.status, bg: "#f1f5f9", color: "#334155" };
+                const unpaidPenalty = getCreditUnpaidPenalty(c);
+                const totalReturnable = getCreditTotalReturnable(c);
+                const canReturnNow = totalReturnable > 0 && c.status !== "RETURNED" && c.status !== "REVERSED" && c.status !== "RETURN_REQUEST_PENDING_ACCOUNTS";
+                const isOverdue = c.status === "RETURN_DUE" && c.returnDeadlineAt && new Date(c.returnDeadlineAt).getTime() < Date.now();
+                const userChoice = c.decision?.lastChoice
+                  || (c.status === "RETURN_AWAITING_CLAIM_PAYMENT" ? "RETURN" : null)
+                  || (c.status === "DEFER_PENDING_RM" || c.status === "DEFERRED" ? "DEFER" : null);
+                return (
+                  <View key={String(c._id)} style={{ backgroundColor: "#ffffff", borderRadius: 14, padding: 12, borderWidth: 1, borderColor: isOverdue ? "#fca5a5" : "#e2e8f0" }}>
+                    <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
+                      <Text style={{ fontSize: 15, fontWeight: "900", color: "#0f172a" }}>
+                        {fmtINR(c.creditedAmount)}
+                      </Text>
+                      <View style={{ backgroundColor: sm.bg, paddingHorizontal: 8, paddingVertical: 3, borderRadius: 999 }}>
+                        <Text style={{ fontSize: 10, fontWeight: "800", color: sm.color }}>{sm.label}</Text>
+                      </View>
+                    </View>
+
+                    {/* Clearly show what the employee chose (RETURN vs DEFER) */}
+                    {userChoice ? (
+                      <View
+                        style={{
+                          backgroundColor: userChoice === "RETURN" ? "#ecfdf5" : "#eef2ff",
+                          borderWidth: 1,
+                          borderColor: userChoice === "RETURN" ? "#a7f3d0" : "#c7d2fe",
+                          borderRadius: 10,
+                          paddingHorizontal: 9,
+                          paddingVertical: 6,
+                          marginBottom: 6,
+                        }}
+                      >
+                        <Text style={{ fontSize: 11, fontWeight: "800", color: userChoice === "RETURN" ? "#065f46" : "#3730a3" }}>
+                          Your Choice: {userChoice === "RETURN" ? "RETURN" : "DEFER"}
+                          {c.decision?.lodgingClaimNumber ? ` (Claim #${c.decision.lodgingClaimNumber})` : ""}
+                        </Text>
+                        <Text style={{ fontSize: 10.5, color: userChoice === "RETURN" ? "#047857" : "#4338ca", marginTop: 2 }}>
+                          {userChoice === "RETURN"
+                            ? "You chose to Return this enhanced amount to the company. You can submit the return anytime — even if your balance goes below Base Limit or negative."
+                            : c.status === "DEFER_PENDING_RM"
+                              ? "You chose to Defer. Waiting for Reporting Manager approval."
+                              : c.status === "DEFERRED"
+                                ? "You chose to Defer and your Reporting Manager approved it. You will be asked again on your next Lodging Claim."
+                                : c.deadlineTrigger === "DEFER_REJECTED"
+                                  ? "You chose to Defer, but your Reporting Manager rejected it — full return is now due within 2 days."
+                                  : "You chose to Defer this enhanced return."}
+                        </Text>
+                        {c.decision?.decidedAt ? (
+                          <Text style={{ fontSize: 10, color: "#64748b", marginTop: 2 }}>
+                            Decided on: {fmtDate(c.decision.decidedAt)}
+                            {c.decision?.reason ? ` • Reason: ${c.decision.reason}` : ""}
+                          </Text>
+                        ) : null}
+                      </View>
+                    ) : c.status === "AWAITING_LODGING_DECISION" ? (
+                      <View
+                        style={{
+                          backgroundColor: "#fffbeb",
+                          borderWidth: 1,
+                          borderColor: "#fde68a",
+                          borderRadius: 10,
+                          paddingHorizontal: 9,
+                          paddingVertical: 6,
+                          marginBottom: 6,
+                        }}
+                      >
+                        <Text style={{ fontSize: 11, fontWeight: "800", color: "#92400e" }}>
+                          Your Choice: Pending (Return or Defer)
+                        </Text>
+                        <Text style={{ fontSize: 10.5, color: "#b45309", marginTop: 2 }}>
+                          You will be prompted to choose Return or Defer when submitting your next Lodging Claim — or you can return it right now below.
+                        </Text>
+                      </View>
+                    ) : null}
+
+                    <Text style={{ fontSize: 11, color: "#64748b" }}>Credited: {fmtDate(c.creditedAt)}</Text>
+                    <Text style={{ fontSize: 11, color: "#0f172a", marginTop: 2 }}>
+                      Outstanding Enhanced: <Text style={{ fontWeight: "800" }}>{fmtINR(c.outstandingAmount)}</Text> • Returned: <Text style={{ fontWeight: "800" }}>{fmtINR(c.returnedAmount)}</Text>
+                    </Text>
+                    {c.returnDeadlineAt && (
+                      <Text style={{ fontSize: 11, fontWeight: "700", color: isOverdue ? "#dc2626" : "#b45309", marginTop: 3 }}>
+                        Return Deadline: {fmtDate(c.returnDeadlineAt)}{isOverdue ? " (OVERDUE)" : ""}
+                      </Text>
+                    )}
+                    {c.totalPenalty > 0 && (
+                      <Text style={{ fontSize: 11, fontWeight: "800", color: "#dc2626", marginTop: 3 }}>
+                        Accumulated Daily Penalty: {fmtINR(c.totalPenalty)}
+                        {Number(c.penaltyPaid || 0) > 0 ? ` (Paid: ${fmtINR(c.penaltyPaid)} • Unpaid: ${fmtINR(unpaidPenalty)})` : ""}
+                      </Text>
+                    )}
+                    {unpaidPenalty > 0 && c.status !== "RETURNED" && (
+                      <View style={{ backgroundColor: "#fef2f2", borderWidth: 1, borderColor: "#fecaca", borderRadius: 8, paddingHorizontal: 8, paddingVertical: 5, marginTop: 5 }}>
+                        <Text style={{ fontSize: 11.5, fontWeight: "900", color: "#b91c1c" }}>
+                          Total Returnable to Company: {fmtINR(totalReturnable)}
+                        </Text>
+                        <Text style={{ fontSize: 10, color: "#991b1b", marginTop: 1 }}>
+                          Enhanced ({fmtINR(c.outstandingAmount)}) + Penalty ({fmtINR(unpaidPenalty)}) = {fmtINR(totalReturnable)}
+                        </Text>
+                      </View>
+                    )}
+                    {c.status === "RETURN_REQUEST_PENDING_ACCOUNTS" && (
+                      <Text style={{ fontSize: 11, color: "#0e7490", marginTop: 3 }}>
+                        Submitted to Accounts on {fmtDate(c.pendingAccountsSince)}. Daily penalty is paused during Accounts review.
+                      </Text>
+                    )}
+                    {canReturnNow && (
+                      <TouchableOpacity
+                        onPress={() => openEnhancedReturnModal(c)}
+                        style={{ marginTop: 10, backgroundColor: "#4f46e5", borderRadius: 10, paddingVertical: 9, alignItems: "center" }}
+                      >
+                        <Text style={{ color: "#ffffff", fontSize: 12, fontWeight: "800" }}>
+                          {unpaidPenalty > 0
+                            ? `Submit Complete Return (${fmtINR(totalReturnable)} — Enhanced + Penalty)`
+                            : `Submit Complete Return (${fmtINR(totalReturnable)}) to Accounts`}
+                        </Text>
+                      </TouchableOpacity>
+                    )}
+                  </View>
+                );
+              });
+            })()}
+
+            {(enhancedData?.deferRequests || []).length > 0 && (
+              <View style={{ backgroundColor: "#f5f3ff", borderRadius: 14, padding: 12, borderWidth: 1, borderColor: "#ddd6fe" }}>
+                <Text style={{ fontSize: 13, fontWeight: "800", color: "#5b21b6", marginBottom: 6 }}>
+                  Defer Request History ({enhancedData.deferRequests.length})
+                </Text>
+                {enhancedData.deferRequests.map((dr) => (
+                  <View key={String(dr._id)} style={{ borderTopWidth: 1, borderTopColor: "#ede9fe", paddingVertical: 6 }}>
+                    <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
+                      <Text style={{ fontSize: 11.5, fontWeight: "800", color: "#4c1d95" }}>
+                        Choice: DEFER • {fmtINR(dr.outstandingAtRequest)}
+                        {dr.lodgingClaimNumber ? ` (Claim #${dr.lodgingClaimNumber})` : ""}
+                      </Text>
+                      <Text
+                        style={{
+                          fontSize: 10.5,
+                          fontWeight: "800",
+                          color: dr.status === "APPROVED" ? "#059669" : dr.status === "REJECTED" ? "#dc2626" : "#7c3aed",
+                        }}
+                      >
+                        {dr.status}
+                      </Text>
+                    </View>
+                    {dr.reason ? (
+                      <Text style={{ fontSize: 10.5, color: "#5b21b6", marginTop: 2 }}>
+                        Your Reason: {dr.reason}
+                      </Text>
+                    ) : null}
+                    {dr.rmRemarks ? (
+                      <Text style={{ fontSize: 10.5, color: "#3730a3", marginTop: 2 }}>
+                        RM Remark: {dr.rmRemarks}
+                      </Text>
+                    ) : null}
+                    <Text style={{ fontSize: 10, color: "#64748b", marginTop: 2 }}>
+                      Requested: {fmtDate(dr.createdAt)}{dr.decidedAt ? ` • Decided: ${fmtDate(dr.decidedAt)}` : ""}
+                    </Text>
+                  </View>
+                ))}
+              </View>
+            )}
+
+            {(enhancedData?.penalties || []).length > 0 && (
+              <View style={{ backgroundColor: "#fff1f2", borderRadius: 14, padding: 12, borderWidth: 1, borderColor: "#fecdd3" }}>
+                <Text style={{ fontSize: 13, fontWeight: "800", color: "#9f1239", marginBottom: 6 }}>
+                  Daily Penalty History ({enhancedData.penalties.length})
+                </Text>
+                {enhancedData.penalties.map((p) => (
+                  <View key={String(p._id)} style={{ borderTopWidth: 1, borderTopColor: "#ffe4e6", paddingVertical: 6 }}>
+                    <View style={{ flexDirection: "row", justifyContent: "space-between" }}>
+                      <Text style={{ fontSize: 11, fontWeight: "800", color: "#881337" }}>{p.penaltyDate}</Text>
+                      <Text style={{ fontSize: 12, fontWeight: "900", color: "#dc2626" }}>+{fmtINR(p.penaltyAmount)}</Text>
+                    </View>
+                    <Text style={{ fontSize: 10, color: "#9f1239", marginTop: 2 }}>
+                      {p.ratePercent}% of {fmtINR(p.outstandingAmount)} • {p.reason}
+                    </Text>
+                  </View>
+                ))}
+              </View>
+            )}
+
+            {(enhancedData?.returnHistory || []).length > 0 && (
+              <View style={{ backgroundColor: "#ffffff", borderRadius: 14, padding: 12, borderWidth: 1, borderColor: "#e2e8f0" }}>
+                <Text style={{ fontSize: 13, fontWeight: "800", color: "#0f172a", marginBottom: 6 }}>
+                  Enhanced Return History ({enhancedData.returnHistory.length})
+                </Text>
+                {enhancedData.returnHistory.map((rh) => (
+                  <View key={String(rh._id)} style={{ borderTopWidth: 1, borderTopColor: "#f1f5f9", paddingVertical: 6 }}>
+                    <View style={{ flexDirection: "row", justifyContent: "space-between" }}>
+                      <Text style={{ fontSize: 12, fontWeight: "800", color: "#0f172a" }}>{fmtINR(rh.requestedAmount)}</Text>
+                      <Text style={{ fontSize: 11, fontWeight: "800", color: rh.status === "APPROVED" ? "#059669" : rh.status === "REJECTED" ? "#dc2626" : "#0e7490" }}>
+                        {rh.status}
+                      </Text>
+                    </View>
+                    {Number(rh.penaltyAmount || 0) > 0 && (
+                      <Text style={{ fontSize: 10.5, fontWeight: "700", color: "#b91c1c", marginTop: 1 }}>
+                        Includes Enhanced {fmtINR(rh.enhancedPrincipal)} + Penalty {fmtINR(rh.penaltyAmount)}
+                      </Text>
+                    )}
+                    <Text style={{ fontSize: 10, color: "#64748b" }}>
+                      Submitted: {fmtDate(rh.submittedAt)}{rh.processedAt ? ` • Confirmed: ${fmtDate(rh.processedAt)}` : ""}
+                    </Text>
+                  </View>
+                ))}
+              </View>
+            )}
+          </View>
+        )}
 
         {tab === "ledger" && (
           <>
@@ -850,9 +1327,15 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
                 const isAwaitingAccept = r.status === "AWAITING_EMPLOYEE_ACCEPTANCE";
                 const statusLabel = isAwaitingAccept
                   ? "READY TO ACCEPT"
-                  : r.status === "PENDING" && isTL
-                    ? "PENDING (TL)"
-                    : r.status;
+                  : r.status === "PENDING_RM_APPROVAL"
+                    ? (r.sameRmAndVp ? "AWAITING RM & DEPT. VP" : "AWAITING REPORTING MANAGER")
+                    : r.status === "PENDING_VP_APPROVAL"
+                      ? "AWAITING DEPT. VP"
+                      : r.status === "PENDING" && isTL
+                        ? "PENDING (TL)"
+                        : r.status === "PENDING"
+                          ? "AWAITING ACCOUNTS"
+                          : r.status;
                 const badgeBg =
                   r.status === "FULFILLED"
                     ? "#ecfdf5"
@@ -879,50 +1362,55 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
                       isAwaitingAccept && { borderColor: "#6366f1", backgroundColor: "#fafaff" },
                     ]}
                   >
-                    <View style={styles.txnTopRow}>
-                      <Text style={styles.reqAmount}>
-                        Requested: +{fmtINR(r.requestedAmount)}
-                      </Text>
-                      <View style={[styles.reqStatusBadge, { backgroundColor: badgeBg }]}>
-                        <Text style={[styles.reqStatusText, { color: badgeColor }]}>
-                          {statusLabel}
+                    <TouchableOpacity
+                      activeOpacity={0.75}
+                      onPress={() => setRequestDetailModal({ kind: "ENHANCE", item: r })}
+                    >
+                      <View style={styles.txnTopRow}>
+                        <Text style={styles.reqAmount}>
+                          Requested: +{fmtINR(r.requestedAmount)}
                         </Text>
+                        <View style={[styles.reqStatusBadge, { backgroundColor: badgeBg }]}>
+                          <Text style={[styles.reqStatusText, { color: badgeColor }]}>
+                            {statusLabel}
+                          </Text>
+                        </View>
                       </View>
-                    </View>
 
-                    <View style={styles.providerChipRow}>
-                      <View
-                        style={[
-                          styles.providerChip,
-                          { backgroundColor: isTL ? "#f3e8ff" : "#eef2ff" },
-                        ]}
-                      >
-                        <Text
+                      <View style={styles.providerChipRow}>
+                        <View
                           style={[
-                            styles.providerChipText,
-                            { color: isTL ? "#7e22ce" : "#4338ca" },
+                            styles.providerChip,
+                            { backgroundColor: isTL ? "#f3e8ff" : "#eef2ff" },
                           ]}
                         >
-                          {isTL ? `Team Lead: ${tlName}` : "Company (Accounts)"}
-                        </Text>
+                          <Text
+                            style={[
+                              styles.providerChipText,
+                              { color: isTL ? "#7e22ce" : "#4338ca" },
+                            ]}
+                          >
+                            {isTL ? `Team Lead: ${tlName}` : "Company (Accounts)"}
+                          </Text>
+                        </View>
                       </View>
-                    </View>
 
-                    {r.approvedAmount > 0 && (
-                      <Text style={styles.reqApproved}>
-                        {isAwaitingAccept
-                          ? `Sent by ${tlName}: +${fmtINR(r.approvedAmount)} (Tap Accept to credit)`
-                          : `Approved & Added to Petty Cash Balance: +${fmtINR(r.approvedAmount)}`}
-                      </Text>
-                    )}
+                      {r.approvedAmount > 0 && (
+                        <Text style={styles.reqApproved}>
+                          {isAwaitingAccept
+                            ? `Sent by ${tlName}: +${fmtINR(r.approvedAmount)} (Tap Accept to credit)`
+                            : `Approved & Added to Petty Cash Balance: +${fmtINR(r.approvedAmount)}`}
+                        </Text>
+                      )}
 
-                    <Text style={styles.txnDesc}>{r.reason}</Text>
+                      <Text style={styles.txnDesc}>{r.reason}</Text>
 
-                    {isTL && r.tlRemarks ? (
-                      <Text style={styles.reqRemarks}>Team Lead Remark: {r.tlRemarks}</Text>
-                    ) : !isTL && r.remarks ? (
-                      <Text style={styles.reqRemarks}>Accounts Remark: {r.remarks}</Text>
-                    ) : null}
+                      {isTL && r.tlRemarks ? (
+                        <Text style={styles.reqRemarks}>Team Lead Remark: {r.tlRemarks}</Text>
+                      ) : !isTL && r.remarks ? (
+                        <Text style={styles.reqRemarks}>Accounts Remark: {r.remarks}</Text>
+                      ) : null}
+                    </TouchableOpacity>
 
                     {Array.isArray(r.tlProofs) && r.tlProofs.length > 0 && (
                       <View style={styles.proofThumbRow}>
@@ -932,7 +1420,7 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
                           return (
                             <TouchableOpacity
                               key={`${r._id}_tlp_${idx}`}
-                              onPress={() => Linking.openURL(url).catch(() => {})}
+                              onPress={() => setPhotoPreviewModal({ visible: true, uri: url, title: `Advance Proof #${idx + 1}` })}
                               style={styles.proofThumbItem}
                             >
                               <Image source={{ uri: url }} style={styles.proofThumbImg} />
@@ -962,8 +1450,49 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
                       </TouchableOpacity>
                     )}
 
+                    {!isTL && !(Array.isArray(r.vpApproval?.approvers) && r.vpApproval.approvers.some((s) => String(s?.status || "").toUpperCase() === "APPROVED")) && (
+                      r.status === "PENDING_RM_APPROVAL"
+                      || (r.status === "PENDING_VP_APPROVAL" && (!r.rmApproval || r.rmApproval.status === "NOT_REQUIRED"))
+                      || (r.status === "PENDING" && (!r.rmApproval || r.rmApproval.status === "NOT_REQUIRED") && (!r.vpApproval || r.vpApproval.status === "NOT_REQUIRED"))
+                    ) && (
+                      <View style={styles.pendingActionRow}>
+                        <TouchableOpacity
+                          style={styles.editReqBtn}
+                          onPress={() => openEditEnhanceModal(r)}
+                          disabled={deletingRequestId === r._id}
+                          activeOpacity={0.8}
+                        >
+                          <Pencil size={13} color="#4338ca" />
+                          <Text style={styles.editReqBtnText}>Edit</Text>
+                        </TouchableOpacity>
+                        <TouchableOpacity
+                          style={[styles.deleteReqBtn, deletingRequestId === r._id && { opacity: 0.6 }]}
+                          onPress={() => handleDeleteRequest(r)}
+                          disabled={deletingRequestId === r._id}
+                          activeOpacity={0.8}
+                        >
+                          {deletingRequestId === r._id ? (
+                            <ActivityIndicator size="small" color="#dc2626" />
+                          ) : (
+                            <>
+                              <Trash2 size={13} color="#dc2626" />
+                              <Text style={styles.deleteReqBtnText}>Delete</Text>
+                            </>
+                          )}
+                        </TouchableOpacity>
+                      </View>
+                    )}
+
                     <View style={styles.txnMetaRow}>
                       <Text style={styles.txnDate}>{fmtDate(r.createdAt)}</Text>
+                      <TouchableOpacity
+                        style={styles.viewDetailsPill}
+                        onPress={() => setRequestDetailModal({ kind: "ENHANCE", item: r })}
+                        activeOpacity={0.75}
+                      >
+                        <Text style={styles.viewDetailsPillText}>View Details</Text>
+                        <ChevronRight size={13} color="#4f46e5" />
+                      </TouchableOpacity>
                     </View>
                   </View>
                 );
@@ -991,61 +1520,66 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
                 const tlName = r.recipientEmployee?.name || r.recipientEmployeeName || "Team Lead";
                 return (
                   <View key={r._id} style={styles.reqCard}>
-                    <View style={styles.txnTopRow}>
-                      <Text style={styles.reqAmount}>
-                        Requested Return: -{fmtINR(r.requestedAmount)}
-                      </Text>
-                      <View
-                        style={[
-                          styles.reqStatusBadge,
-                          isApproved
-                            ? { backgroundColor: "#ecfdf5" }
-                            : isRejected
-                              ? { backgroundColor: "#fef2f2" }
-                              : { backgroundColor: "#fffbeb" },
-                        ]}
-                      >
-                        <Text
+                    <TouchableOpacity
+                      activeOpacity={0.75}
+                      onPress={() => setRequestDetailModal({ kind: "RETURN", item: r })}
+                    >
+                      <View style={styles.txnTopRow}>
+                        <Text style={styles.reqAmount}>
+                          Requested Return: -{fmtINR(r.requestedAmount)}
+                        </Text>
+                        <View
                           style={[
-                            styles.reqStatusText,
+                            styles.reqStatusBadge,
                             isApproved
-                              ? { color: "#059669" }
+                              ? { backgroundColor: "#ecfdf5" }
                               : isRejected
-                                ? { color: "#dc2626" }
-                                : { color: "#d97706" },
+                                ? { backgroundColor: "#fef2f2" }
+                                : { backgroundColor: "#fffbeb" },
                           ]}
                         >
-                          {displayStatus === "PENDING" && isTL ? "PENDING (TL)" : displayStatus}
-                        </Text>
+                          <Text
+                            style={[
+                              styles.reqStatusText,
+                              isApproved
+                                ? { color: "#059669" }
+                                : isRejected
+                                  ? { color: "#dc2626" }
+                                  : { color: "#d97706" },
+                            ]}
+                          >
+                            {displayStatus === "PENDING" && isTL ? "PENDING (TL)" : displayStatus}
+                          </Text>
+                        </View>
                       </View>
-                    </View>
-                    <View style={styles.providerChipRow}>
-                      <View
-                        style={[
-                          styles.providerChip,
-                          { backgroundColor: isTL ? "#f3e8ff" : "#eef2ff" },
-                        ]}
-                      >
-                        <Text
+                      <View style={styles.providerChipRow}>
+                        <View
                           style={[
-                            styles.providerChipText,
-                            { color: isTL ? "#7e22ce" : "#4338ca" },
+                            styles.providerChip,
+                            { backgroundColor: isTL ? "#f3e8ff" : "#eef2ff" },
                           ]}
                         >
-                          {isTL ? `Return To Team Lead: ${tlName}` : "Return To: Company (Accounts)"}
-                        </Text>
+                          <Text
+                            style={[
+                              styles.providerChipText,
+                              { color: isTL ? "#7e22ce" : "#4338ca" },
+                            ]}
+                          >
+                            {isTL ? `Return To Team Lead: ${tlName}` : "Return To: Company (Accounts)"}
+                          </Text>
+                        </View>
                       </View>
-                    </View>
-                    {r.approvedAmount > 0 && (
-                      <Text style={[styles.reqApproved, { color: "#b91c1c" }]}>
-                        Approved Return Amount: -{fmtINR(r.approvedAmount)}
-                      </Text>
-                    )}
-                    {(r.remarks || r.employeeRemarks || r.reason) ? (
-                      <Text style={styles.txnDesc}>
-                        Remark: {r.remarks || r.employeeRemarks || r.reason}
-                      </Text>
-                    ) : null}
+                      {r.approvedAmount > 0 && (
+                        <Text style={[styles.reqApproved, { color: "#b91c1c" }]}>
+                          Approved Return Amount: -{fmtINR(r.approvedAmount)}
+                        </Text>
+                      )}
+                      {(r.remarks || r.employeeRemarks || r.reason) ? (
+                        <Text style={styles.txnDesc}>
+                          Remark: {r.remarks || r.employeeRemarks || r.reason}
+                        </Text>
+                      ) : null}
+                    </TouchableOpacity>
                     {Array.isArray(r.attachments) && r.attachments.length > 0 && (
                       <View style={styles.proofThumbRow}>
                         {r.attachments.map((att, idx) => {
@@ -1054,7 +1588,7 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
                           return (
                             <TouchableOpacity
                               key={`${r._id}_att_${idx}`}
-                              onPress={() => Linking.openURL(url).catch(() => { })}
+                              onPress={() => setPhotoPreviewModal({ visible: true, uri: url, title: `Return Proof #${idx + 1}` })}
                               style={styles.proofThumbItem}
                             >
                               <Image source={{ uri: url }} style={styles.proofThumbImg} />
@@ -1068,14 +1602,100 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
                         {isTL ? "Team Lead Remark: " : "Accounts Remark: "}{r.accountsRemarks}
                       </Text>
                     ) : null}
+                    {displayStatus === "PENDING" && (
+                      <View style={styles.pendingActionRow}>
+                        <TouchableOpacity
+                          style={styles.editReqBtn}
+                          onPress={() => openEditReturnModal(r)}
+                          disabled={deletingReturnId === r._id}
+                          activeOpacity={0.8}
+                        >
+                          <Pencil size={13} color="#4338ca" />
+                          <Text style={styles.editReqBtnText}>Edit</Text>
+                        </TouchableOpacity>
+                        <TouchableOpacity
+                          style={[styles.deleteReqBtn, deletingReturnId === r._id && { opacity: 0.6 }]}
+                          onPress={() => handleDeleteReturnRequest(r)}
+                          disabled={deletingReturnId === r._id}
+                          activeOpacity={0.8}
+                        >
+                          {deletingReturnId === r._id ? (
+                            <ActivityIndicator size="small" color="#dc2626" />
+                          ) : (
+                            <>
+                              <Trash2 size={13} color="#dc2626" />
+                              <Text style={styles.deleteReqBtnText}>Delete</Text>
+                            </>
+                          )}
+                        </TouchableOpacity>
+                      </View>
+                    )}
+                    {isRejected && !isTL && (() => {
+                      const linkedCredit = r.enhancedCreditId
+                        ? (enhancedData?.credits || []).find((c) => String(c._id) === String(r.enhancedCreditId))
+                        : null;
+                      const canResubmitEnh = Boolean(
+                        linkedCredit
+                        && getCreditTotalReturnable(linkedCredit) > 0
+                        && linkedCredit.status !== "RETURNED"
+                        && linkedCredit.status !== "REVERSED"
+                        && linkedCredit.status !== "RETURN_REQUEST_PENDING_ACCOUNTS"
+                      );
+                      const canResubmitNormal = !r.enhancedCreditId;
+                      if (!canResubmitEnh && !canResubmitNormal) return null;
+                      return (
+                        <View style={styles.pendingActionRow}>
+                          <TouchableOpacity
+                            style={styles.editReqBtn}
+                            activeOpacity={0.85}
+                            onPress={() => {
+                              if (canResubmitEnh) {
+                                openEnhancedReturnModal(linkedCredit);
+                                return;
+                              }
+                              const dueDeferRej = (enhancedData?.credits || []).find(
+                                (c) => c.status === "RETURN_DUE" && c.deadlineTrigger === "DEFER_REJECTED" && getCreditTotalReturnable(c) > 0
+                              );
+                              if (dueDeferRej) {
+                                openEnhancedReturnModal(dueDeferRej);
+                                return;
+                              }
+                              setEditingReturnRequest(null);
+                              setRetEnhancedCredit(null);
+                              setRetRecipientType("COMPANY");
+                              setRetRecipientId("");
+                              const prefillAmt = Number(r.requestedAmount || 0);
+                              setRetAmount(prefillAmt > 0 ? String(prefillAmt) : "");
+                              setRetRemarks(String(r.remarks || r.employeeRemarks || r.reason || ""));
+                              setRetProofs([]);
+                              setRetConfirmVisible(false);
+                              setRetModal(true);
+                            }}
+                          >
+                            <CornerUpLeft size={13} color="#4338ca" />
+                            <Text style={styles.editReqBtnText}>Resubmit Return Request</Text>
+                          </TouchableOpacity>
+                        </View>
+                      );
+                    })()}
                     <View style={styles.txnMetaRow}>
-                      <Text style={styles.txnDate}>Submitted: {fmtDate(r.createdAt)}</Text>
-                      {(r.reviewedAt || r.processedAt) ? (
-                        <Text style={styles.txnDate}>
-                          {isRejected ? "Reviewed: " : "Approved: "}
-                          {fmtDate(r.reviewedAt || r.processedAt)}
-                        </Text>
-                      ) : null}
+                      <View style={{ flex: 1 }}>
+                        <Text style={styles.txnDate}>Submitted: {fmtDate(r.createdAt)}</Text>
+                        {(r.reviewedAt || r.processedAt) ? (
+                          <Text style={styles.txnDate}>
+                            {isRejected ? "Reviewed: " : "Approved: "}
+                            {fmtDate(r.reviewedAt || r.processedAt)}
+                          </Text>
+                        ) : null}
+                      </View>
+                      <TouchableOpacity
+                        style={styles.viewDetailsPill}
+                        onPress={() => setRequestDetailModal({ kind: "RETURN", item: r })}
+                        activeOpacity={0.75}
+                      >
+                        <Text style={styles.viewDetailsPillText}>View Details</Text>
+                        <ChevronRight size={13} color="#4f46e5" />
+                      </TouchableOpacity>
                     </View>
                   </View>
                 );
@@ -1090,13 +1710,23 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
         visible={reqModal}
         transparent
         animationType="slide"
-        onRequestClose={() => setReqModal(false)}
+        onRequestClose={() => {
+          setReqModal(false);
+          setEditingRequest(null);
+        }}
       >
         <View style={styles.modalBackdrop}>
           <View style={styles.modalBox}>
             <View style={styles.modalHeader}>
-              <Text style={styles.modalTitle}>Request Petty Cash Enhancement</Text>
-              <TouchableOpacity onPress={() => setReqModal(false)}>
+              <Text style={styles.modalTitle}>
+                {editingRequest ? "Edit Petty Cash Enhancement" : "Request Petty Cash Enhancement"}
+              </Text>
+              <TouchableOpacity
+                onPress={() => {
+                  setReqModal(false);
+                  setEditingRequest(null);
+                }}
+              >
                 <X size={20} color="#64748b" />
               </TouchableOpacity>
             </View>
@@ -1170,8 +1800,8 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
               <Text style={styles.inputLabel}>Enhancement Amount Required (₹) *</Text>
               <TextInput
                 value={reqAmount}
-                onChangeText={setReqAmount}
-                keyboardType="numeric"
+                onChangeText={(t) => setReqAmount(t.replace(/[^0-9]/g, ""))}
+                keyboardType="number-pad"
                 placeholder="e.g. 2000"
                 style={styles.input}
               />
@@ -1187,7 +1817,13 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
               />
 
               <View style={styles.modalBtnRow}>
-                <TouchableOpacity style={styles.cancelBtn} onPress={() => setReqModal(false)}>
+                <TouchableOpacity
+                  style={styles.cancelBtn}
+                  onPress={() => {
+                    setReqModal(false);
+                    setEditingRequest(null);
+                  }}
+                >
                   <Text style={styles.cancelBtnText}>Cancel</Text>
                 </TouchableOpacity>
                 <TouchableOpacity
@@ -1199,7 +1835,9 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
                   onPress={handleCreateRequest}
                 >
                   <Text style={styles.submitBtnText}>
-                    {submitting ? "Submitting…" : "Submit Request"}
+                    {submitting
+                      ? (editingRequest ? "Saving…" : "Submitting…")
+                      : (editingRequest ? "Save Changes" : "Submit Request")}
                   </Text>
                 </TouchableOpacity>
               </View>
@@ -1210,32 +1848,62 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
 
       {/* Modal: Return Request */}
       <Modal
-        visible={retModal}
+        visible={retModal && !photoPreviewModal.visible}
         transparent
         animationType="slide"
         onRequestClose={() => {
           setRetConfirmVisible(false);
           setRetModal(false);
+          setEditingReturnRequest(null);
+          setRetEnhancedCredit(null);
         }}
       >
         <View style={styles.modalBackdrop}>
           <View style={styles.modalBox}>
             <View style={styles.modalHeader}>
-              <Text style={styles.modalTitle}>Petty Cash Return Request</Text>
+              <Text style={styles.modalTitle}>
+                {retEnhancedCredit && retRecipientType === "COMPANY"
+                  ? "Return Enhanced Petty Cash"
+                  : editingReturnRequest
+                    ? "Edit Petty Cash Return Request"
+                    : "Petty Cash Return Request"}
+              </Text>
               <TouchableOpacity
                 onPress={() => {
                   setRetConfirmVisible(false);
                   setRetModal(false);
+                  setEditingReturnRequest(null);
+                  setRetEnhancedCredit(null);
                 }}
               >
                 <X size={20} color="#64748b" />
               </TouchableOpacity>
             </View>
+            {(() => {
+              const isCompanyEnhanced = Boolean(retEnhancedCredit) && retRecipientType === "COMPANY";
+              const enhPrincipal = isCompanyEnhanced ? Number(retEnhancedCredit.outstandingAmount || 0) : 0;
+              const enhPenalty = isCompanyEnhanced ? getCreditUnpaidPenalty(retEnhancedCredit) : 0;
+              const enhTotal = isCompanyEnhanced ? getCreditTotalReturnable(retEnhancedCredit) : 0;
+              const activeOtherEnhanced = !retEnhancedCredit && retRecipientType === "COMPANY"
+                ? (enhancedData?.credits || []).find(
+                    (c) =>
+                      getCreditTotalReturnable(c) > 0 &&
+                      c.status !== "RETURNED" &&
+                      c.status !== "REVERSED" &&
+                      c.status !== "RETURN_REQUEST_PENDING_ACCOUNTS"
+                  )
+                : null;
+              return (
+                <>
             <Text style={styles.modalSub}>
-              Return the extra petty cash above your Base Limit ({fmtINR(currentBalance)} − {fmtINR(currentBaseLimit)} = {fmtINR(excessAboveBase)}) to the company.
+              {isCompanyEnhanced
+                ? enhPenalty > 0
+                  ? `Return your Enhanced Petty Cash (${fmtINR(enhPrincipal)}) + Penalty (${fmtINR(enhPenalty)}) = ${fmtINR(enhTotal)} to the company. Allowed even if your balance goes below Base Limit or negative.`
+                  : `Return your outstanding Enhanced Petty Cash (${fmtINR(enhTotal)}) to the company. Allowed even if your balance goes below Base Limit or negative.`
+                : `You can return any petty cash amount to Company (Accounts) or a Team Lead, even if your balance goes below Base Limit or becomes negative.`}
             </Text>
 
-            {/* Read-only Current Base Limit, Current Petty Cash Balance & Returnable Excess */}
+            {/* Read-only Current Base Limit, Current Petty Cash Balance & Return Amount */}
             <View style={styles.summaryReadOnlyRow}>
               <View style={styles.summaryReadOnlyBox}>
                 <Text style={styles.summaryReadOnlyLabel}>Base Limit</Text>
@@ -1243,51 +1911,115 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
               </View>
               <View style={styles.summaryReadOnlyBox}>
                 <Text style={styles.summaryReadOnlyLabel}>Petty Cash Balance</Text>
-                <Text style={[styles.summaryReadOnlyValue, { color: "#059669" }]}>
+                <Text style={[styles.summaryReadOnlyValue, { color: currentBalance < 0 ? "#dc2626" : "#059669" }]}>
                   {fmtINR(currentBalance)}
                 </Text>
               </View>
               <View style={styles.summaryReadOnlyBox}>
-                <Text style={styles.summaryReadOnlyLabel}>Extra to Return</Text>
+                <Text style={styles.summaryReadOnlyLabel}>
+                  {isCompanyEnhanced ? (enhPenalty > 0 ? "Total (Incl. Penalty)" : "Enhanced Return") : "After Return"}
+                </Text>
                 <Text style={[styles.summaryReadOnlyValue, { color: "#dc2626" }]}>
-                  {fmtINR(availableForReturn)}
+                  {isCompanyEnhanced
+                    ? fmtINR(enhTotal)
+                    : fmtINR(currentBalance - (Number.isFinite(Number(retAmount)) && Number(retAmount) > 0 ? Number(retAmount) : 0))}
                 </Text>
               </View>
             </View>
             {wallet?.reservedReturn > 0 && (
               <Text style={styles.reservedHint}>
-                Available to return after pending requests: {fmtINR(availableForReturn)}
+                Pending return requests total: {fmtINR(wallet.reservedReturn)}
               </Text>
             )}
 
             {!retConfirmVisible ? (
               <ScrollView style={{ maxHeight: 440 }} showsVerticalScrollIndicator={false}>
-                <Text style={styles.inputLabel}>Return Petty Cash To *</Text>
-                <View style={styles.providerToggleRow}>
-                  {[
-                    { key: "COMPANY", label: "Company (Accounts)" },
-                    { key: "TEAM_LEAD", label: "Team Lead" },
-                  ].map((opt) => {
-                    const active = retRecipientType === opt.key;
-                    return (
-                      <TouchableOpacity
-                        key={opt.key}
-                        style={[styles.providerToggleBtn, active && styles.providerToggleBtnActive]}
-                        onPress={() => {
-                          setRetRecipientType(opt.key);
-                          if (opt.key === "TEAM_LEAD" && !retRecipientId && advanceProviders.length === 1) {
-                            setRetRecipientId(String(advanceProviders[0]._id));
-                          }
-                        }}
-                        activeOpacity={0.85}
-                      >
-                        <Text style={[styles.providerToggleText, active && styles.providerToggleTextActive]}>
-                          {opt.label}
-                        </Text>
-                      </TouchableOpacity>
-                    );
-                  })}
-                </View>
+                {!(editingReturnRequest && retEnhancedCredit) && (
+                  <>
+                    <Text style={styles.inputLabel}>Return Petty Cash To *</Text>
+                    <View style={styles.providerToggleRow}>
+                      {[
+                        { key: "COMPANY", label: "Company (Accounts)" },
+                        { key: "TEAM_LEAD", label: "Team Lead" },
+                      ].map((opt) => {
+                        const active = retRecipientType === opt.key;
+                        return (
+                          <TouchableOpacity
+                            key={opt.key}
+                            style={[styles.providerToggleBtn, active && styles.providerToggleBtnActive]}
+                            onPress={() => {
+                              setRetRecipientType(opt.key);
+                              if (opt.key === "TEAM_LEAD") {
+                                if (!retRecipientId && advanceProviders.length === 1) {
+                                  setRetRecipientId(String(advanceProviders[0]._id));
+                                }
+                                if (retEnhancedCredit) {
+                                  setRetAmount("");
+                                  if (/^Returning complete Enhanced Petty Cash/i.test(String(retRemarks || "").trim())) {
+                                    setRetRemarks("");
+                                  }
+                                }
+                              } else if (opt.key === "COMPANY" && retEnhancedCredit) {
+                                const principalAmt = Number(retEnhancedCredit.outstandingAmount || 0);
+                                const penaltyAmt = getCreditUnpaidPenalty(retEnhancedCredit);
+                                const exactAmt = getCreditTotalReturnable(retEnhancedCredit);
+                                setRetAmount(String(exactAmt || ""));
+                                if (!String(retRemarks || "").trim()) {
+                                  setRetRemarks(
+                                    penaltyAmt > 0
+                                      ? `Returning complete Enhanced Petty Cash (${fmtINR(principalAmt)}) + Penalty (${fmtINR(penaltyAmt)}) = ${fmtINR(exactAmt)}`
+                                      : `Returning complete Enhanced Petty Cash of ${fmtINR(exactAmt)}`
+                                  );
+                                }
+                              }
+                            }}
+                            activeOpacity={0.85}
+                          >
+                            <Text style={[styles.providerToggleText, active && styles.providerToggleTextActive]}>
+                              {opt.label}
+                            </Text>
+                          </TouchableOpacity>
+                        );
+                      })}
+                    </View>
+                  </>
+                )}
+
+                {isCompanyEnhanced ? (
+                  <View style={{ backgroundColor: enhPenalty > 0 ? "#fef2f2" : "#eef2ff", borderColor: enhPenalty > 0 ? "#fecaca" : "#c7d2fe", borderWidth: 1, borderRadius: 10, padding: 10, marginBottom: 10 }}>
+                    <Text style={{ fontSize: 11.5, fontWeight: "800", color: enhPenalty > 0 ? "#991b1b" : "#3730a3" }}>
+                      Enhanced Petty Cash Return (Company / Accounts)
+                    </Text>
+                    {enhPenalty > 0 ? (
+                      <Text style={{ fontSize: 11, color: "#b91c1c", fontWeight: "700", marginTop: 3 }}>
+                        Enhanced Amount: {fmtINR(enhPrincipal)} + Total Penalty: {fmtINR(enhPenalty)} = Total Return: {fmtINR(enhTotal)}
+                      </Text>
+                    ) : null}
+                    <Text style={{ fontSize: 11, color: enhPenalty > 0 ? "#991b1b" : "#4338ca", marginTop: 2 }}>
+                      Complete return ({fmtINR(enhTotal)}) will be submitted to Accounts (allowed even if your petty cash balance goes below Base Limit or negative).
+                    </Text>
+                  </View>
+                ) : activeOtherEnhanced ? (
+                  <TouchableOpacity
+                    activeOpacity={0.85}
+                    onPress={() => openEnhancedReturnModal(activeOtherEnhanced)}
+                    style={{
+                      backgroundColor: "#eef2ff",
+                      borderColor: "#c7d2fe",
+                      borderWidth: 1,
+                      borderRadius: 10,
+                      padding: 9,
+                      marginBottom: 10,
+                    }}
+                  >
+                    <Text style={{ fontSize: 11.5, fontWeight: "800", color: "#3730a3" }}>
+                      Returning Enhanced Petty Cash ({fmtINR(getCreditTotalReturnable(activeOtherEnhanced))})?
+                    </Text>
+                    <Text style={{ fontSize: 10.5, color: "#4338ca", marginTop: 2 }}>
+                      Tap here to link this return directly to your active Enhanced Petty Cash credit (including any penalty).
+                    </Text>
+                  </TouchableOpacity>
+                ) : null}
 
                 {retRecipientType === "TEAM_LEAD" && (
                   <View style={styles.tlPickerBox}>
@@ -1324,39 +2056,83 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
                   </View>
                 )}
 
-                <Text style={styles.inputLabel}>Return Amount (₹) * (Max {fmtINR(availableForReturn)})</Text>
-                <TextInput
-                  value={retAmount}
-                  onChangeText={setRetAmount}
-                  keyboardType="numeric"
-                  placeholder={`Max ${fmtINR(availableForReturn)}`}
-                  style={styles.input}
-                />
+                <Text style={styles.inputLabel}>
+                  {isCompanyEnhanced
+                    ? (enhPenalty > 0 ? `Auto-Fetched Return Amount (Enhanced + Penalty) *` : `Auto-Fetched Enhanced Return Amount *`)
+                    : `Return Amount (₹) *`}
+                </Text>
+                {isCompanyEnhanced ? (
+                  <View
+                    style={{
+                      backgroundColor: "#f8fafc",
+                      borderWidth: 1.5,
+                      borderColor: enhPenalty > 0 ? "#fca5a5" : "#c7d2fe",
+                      borderRadius: 12,
+                      paddingHorizontal: 12,
+                      paddingVertical: 10,
+                      marginBottom: 10,
+                    }}
+                  >
+                    <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
+                      <Text style={{ fontSize: 16, fontWeight: "900", color: enhPenalty > 0 ? "#b91c1c" : "#1e1b4b" }}>
+                        {fmtINR(enhTotal)}
+                      </Text>
+                      <View style={{ backgroundColor: "#e2e8f0", paddingHorizontal: 8, paddingVertical: 2, borderRadius: 999 }}>
+                        <Text style={{ fontSize: 10, fontWeight: "800", color: "#475569" }}>AUTO-FETCHED · FIXED</Text>
+                      </View>
+                    </View>
+                    {enhPenalty > 0 ? (
+                      <Text style={{ fontSize: 11, color: "#991b1b", fontWeight: "700", marginTop: 3 }}>
+                        Enhanced {fmtINR(enhPrincipal)} + Penalty {fmtINR(enhPenalty)} = {fmtINR(enhTotal)} (cannot be edited)
+                      </Text>
+                    ) : (
+                      <Text style={{ fontSize: 10.5, color: "#475569", marginTop: 2 }}>
+                        Auto-fetched full enhanced amount (cannot be edited)
+                      </Text>
+                    )}
+                  </View>
+                ) : (
+                  <TextInput
+                    value={retAmount}
+                    onChangeText={(t) => setRetAmount(t.replace(/[^0-9]/g, ""))}
+                    keyboardType="number-pad"
+                    placeholder="Enter amount to return"
+                    style={styles.input}
+                  />
+                )}
 
                 <Text style={styles.inputLabel}>Remark *</Text>
                 <TextInput
                   value={retRemarks}
                   onChangeText={setRetRemarks}
-                  placeholder="Enter remark for returning excess petty cash"
+                  placeholder="Enter remark for returning petty cash"
                   multiline
                   numberOfLines={2}
                   style={[styles.input, { height: 68, textAlignVertical: "top" }]}
                 />
 
-                <Text style={styles.inputLabel}>Upload Payment Proof Photos *</Text>
+                <Text style={styles.inputLabel}>
+                  Upload Payment Proof Photos * ({retProofs.length}/{MAX_RETURN_PROOF_IMAGES} max)
+                </Text>
                 <View style={styles.proofPickerRow}>
                   <TouchableOpacity
-                    style={styles.proofPickerBtn}
+                    style={[
+                      styles.proofPickerBtn,
+                      (retUploadingProof || retProofs.length >= MAX_RETURN_PROOF_IMAGES) && { opacity: 0.45 },
+                    ]}
                     onPress={() => handlePickReturnProof(true)}
-                    disabled={retUploadingProof}
+                    disabled={retUploadingProof || retProofs.length >= MAX_RETURN_PROOF_IMAGES}
                   >
                     <Camera size={16} color="#4f46e5" />
                     <Text style={styles.proofPickerBtnText}>Camera</Text>
                   </TouchableOpacity>
                   <TouchableOpacity
-                    style={styles.proofPickerBtn}
+                    style={[
+                      styles.proofPickerBtn,
+                      (retUploadingProof || retProofs.length >= MAX_RETURN_PROOF_IMAGES) && { opacity: 0.45 },
+                    ]}
                     onPress={() => handlePickReturnProof(false)}
-                    disabled={retUploadingProof}
+                    disabled={retUploadingProof || retProofs.length >= MAX_RETURN_PROOF_IMAGES}
                   >
                     <ImageIcon size={16} color="#4f46e5" />
                     <Text style={styles.proofPickerBtnText}>Gallery</Text>
@@ -1365,32 +2141,55 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
 
                 {retProofs.length > 0 && (
                   <View style={styles.proofThumbRow}>
-                    {retProofs.map((p) => (
-                      <View key={p.localId} style={styles.proofThumbWrap}>
-                        <Image
-                          source={{ uri: p.uri || resolveProofImageUrl(p.url) }}
-                          style={styles.proofThumbImg}
-                        />
-                        {p.isUploading && (
-                          <View style={styles.proofUploadingOverlay}>
-                            <ActivityIndicator size="small" color="#ffffff" />
-                          </View>
-                        )}
-                        <TouchableOpacity
-                          style={styles.proofRemoveBtn}
-                          onPress={() => handleRemoveReturnProof(p.localId)}
-                        >
-                          <Trash2 size={11} color="#ffffff" />
-                        </TouchableOpacity>
-                      </View>
-                    ))}
+                    {retProofs.map((p, pIdx) => {
+                      const previewUri = resolveProofImageUrl(p.url) || p.uri;
+                      return (
+                        <View key={p.localId} style={styles.proofThumbWrap}>
+                          <TouchableOpacity
+                            style={styles.proofThumbTouch}
+                            activeOpacity={0.8}
+                            disabled={p.isUploading || !previewUri}
+                            onPress={() => {
+                              if (previewUri) {
+                                setPhotoPreviewModal({
+                                  visible: true,
+                                  uri: previewUri,
+                                  title: p.name || `Payment Proof #${pIdx + 1}`,
+                                });
+                              }
+                            }}
+                          >
+                            <Image
+                              source={{ uri: previewUri }}
+                              style={styles.proofThumbImg}
+                              resizeMode="cover"
+                            />
+                          </TouchableOpacity>
+                          {p.isUploading && (
+                            <View style={styles.proofUploadingOverlay}>
+                              <ActivityIndicator size="small" color="#ffffff" />
+                            </View>
+                          )}
+                          <TouchableOpacity
+                            style={styles.proofRemoveBtn}
+                            onPress={() => handleRemoveReturnProof(p.localId)}
+                          >
+                            <Trash2 size={11} color="#ffffff" />
+                          </TouchableOpacity>
+                        </View>
+                      );
+                    })}
                   </View>
                 )}
 
                 <View style={styles.modalBtnRow}>
                   <TouchableOpacity
                     style={styles.cancelBtn}
-                    onPress={() => setRetModal(false)}
+                    onPress={() => {
+                      setRetModal(false);
+                      setEditingReturnRequest(null);
+                      setRetEnhancedCredit(null);
+                    }}
                   >
                     <Text style={styles.cancelBtnText}>Cancel</Text>
                   </TouchableOpacity>
@@ -1403,7 +2202,9 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
                     ]}
                     onPress={handleValidateReturnAndConfirm}
                   >
-                    <Text style={styles.submitBtnText}>Review & Submit</Text>
+                    <Text style={styles.submitBtnText}>
+                      {editingReturnRequest ? "Review & Save" : "Review & Submit"}
+                    </Text>
                   </TouchableOpacity>
                 </View>
               </ScrollView>
@@ -1412,7 +2213,9 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
               <View style={styles.confirmBox}>
                 <View style={styles.confirmHeaderRow}>
                   <CheckCircle2 size={20} color="#dc2626" />
-                  <Text style={styles.confirmTitle}>Confirm Petty Cash Return Request</Text>
+                  <Text style={styles.confirmTitle}>
+                    {editingReturnRequest ? "Confirm Return Request Update" : "Confirm Petty Cash Return Request"}
+                  </Text>
                 </View>
                 <Text style={styles.confirmDesc}>
                   {retRecipientType === "TEAM_LEAD"
@@ -1427,8 +2230,22 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
                       : "Company (Accounts)"}
                   </Text>
                 </View>
+                {isCompanyEnhanced && enhPenalty > 0 && (
+                  <>
+                    <View style={styles.confirmDetailRow}>
+                      <Text style={styles.confirmDetailLabel}>Enhanced Amount:</Text>
+                      <Text style={styles.confirmDetailValue}>{fmtINR(enhPrincipal)}</Text>
+                    </View>
+                    <View style={styles.confirmDetailRow}>
+                      <Text style={styles.confirmDetailLabel}>Total Penalty:</Text>
+                      <Text style={[styles.confirmDetailValue, { color: "#dc2626" }]}>{fmtINR(enhPenalty)}</Text>
+                    </View>
+                  </>
+                )}
                 <View style={styles.confirmDetailRow}>
-                  <Text style={styles.confirmDetailLabel}>Return Amount:</Text>
+                  <Text style={styles.confirmDetailLabel}>
+                    {isCompanyEnhanced && enhPenalty > 0 ? "Total Return Amount:" : "Return Amount:"}
+                  </Text>
                   <Text style={[styles.confirmDetailValue, { color: "#dc2626" }]}>
                     {fmtINR(Number(retAmount || 0))}
                   </Text>
@@ -1472,12 +2289,382 @@ const PettyCashWalletScreen = ({ navigation, route }) => {
                     onPress={handleConfirmReturnSubmit}
                   >
                     <Text style={styles.submitBtnText}>
-                      {retSubmitting ? "Submitting…" : "Confirm & Submit"}
+                      {retSubmitting
+                        ? (editingReturnRequest ? "Saving…" : "Submitting…")
+                        : (editingReturnRequest ? "Confirm & Save" : "Confirm & Submit")}
                     </Text>
                   </TouchableOpacity>
                 </View>
               </View>
             )}
+                </>
+              );
+            })()}
+          </View>
+        </View>
+      </Modal>
+
+      {/* Modal: Request Details (Enhancement & Return) */}
+      <Modal
+        visible={!!requestDetailModal}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setRequestDetailModal(null)}
+      >
+        <View style={styles.modalBackdrop}>
+          <View style={styles.detailModalBox}>
+            <View style={styles.modalHeader}>
+              <Text style={styles.modalTitle}>
+                {requestDetailModal?.kind === "RETURN"
+                  ? "Return Request Details"
+                  : "Enhancement Request Details"}
+              </Text>
+              <TouchableOpacity onPress={() => setRequestDetailModal(null)}>
+                <X size={20} color="#64748b" />
+              </TouchableOpacity>
+            </View>
+
+            {requestDetailModal?.item && (() => {
+              const isReturn = requestDetailModal.kind === "RETURN";
+              const item = requestDetailModal.item;
+              const isTL = isReturn
+                ? item.recipientType === "TEAM_LEAD"
+                : item.providerType === "TEAM_LEAD";
+              const tlName = isReturn
+                ? (item.recipientEmployee?.name || item.recipientEmployeeName || "Team Lead")
+                : (item.providerEmployee?.name || item.providerEmployeeName || "Team Lead");
+              const tlCode = isReturn
+                ? item.recipientEmployee?.employeeIdCode
+                : item.providerEmployee?.employeeIdCode;
+
+              let statusLabel = item.status || "PENDING";
+              let badgeBg = "#fffbeb";
+              let badgeColor = "#d97706";
+              if (isReturn) {
+                const ds = item.status === "PROCESSED" ? "APPROVED" : item.status;
+                statusLabel = ds === "PENDING" && isTL ? "PENDING (TL)" : ds;
+                if (ds === "APPROVED") { badgeBg = "#ecfdf5"; badgeColor = "#059669"; }
+                else if (ds === "REJECTED") { badgeBg = "#fef2f2"; badgeColor = "#dc2626"; }
+              } else {
+                const isAwaitingAccept = item.status === "AWAITING_EMPLOYEE_ACCEPTANCE";
+                statusLabel = isAwaitingAccept
+                  ? "READY TO ACCEPT"
+                  : item.status === "PENDING_RM_APPROVAL"
+                    ? (item.sameRmAndVp ? "AWAITING RM & DEPT. VP" : "AWAITING REPORTING MANAGER")
+                    : item.status === "PENDING_VP_APPROVAL"
+                      ? "AWAITING DEPT. VP"
+                      : item.status === "PENDING" && isTL
+                        ? "PENDING (TL)"
+                        : item.status === "PENDING"
+                          ? "AWAITING ACCOUNTS"
+                          : item.status;
+                if (item.status === "FULFILLED") { badgeBg = "#ecfdf5"; badgeColor = "#059669"; }
+                else if (item.status === "REJECTED") { badgeBg = "#fef2f2"; badgeColor = "#dc2626"; }
+                else if (isAwaitingAccept) { badgeBg = "#eef2ff"; badgeColor = "#4f46e5"; }
+              }
+
+              const proofs = isReturn
+                ? (Array.isArray(item.attachments) ? item.attachments : [])
+                : (Array.isArray(item.tlProofs) ? item.tlProofs : []);
+
+              const reasonText = isReturn
+                ? (item.remarks || item.employeeRemarks || item.reason || "")
+                : (item.reason || "");
+
+              const reviewerRemark = isReturn
+                ? (item.accountsRemarks || item.reviewRemarks || "")
+                : (isTL ? item.tlRemarks : item.remarks) || "";
+
+              const rmStatus = item.rmApproval?.status;
+              const vpStatus = item.vpApproval?.status;
+              const showApprovalTrail = !isReturn && !isTL && (
+                (rmStatus && rmStatus !== "NOT_REQUIRED")
+                || (vpStatus && vpStatus !== "NOT_REQUIRED")
+              );
+
+              const stepBadgeColors = (st) => {
+                if (st === "APPROVED") return { bg: "#ecfdf5", fg: "#059669" };
+                if (st === "REJECTED") return { bg: "#fef2f2", fg: "#dc2626" };
+                if (st === "PENDING") return { bg: "#fffbeb", fg: "#d97706" };
+                return { bg: "#f1f5f9", fg: "#64748b" };
+              };
+
+              return (
+                <ScrollView
+                  showsVerticalScrollIndicator={false}
+                  style={styles.detailScroll}
+                  contentContainerStyle={{ paddingBottom: 10 }}
+                >
+                  <View style={styles.detailStatusRow}>
+                    <View style={[styles.providerChip, { backgroundColor: isTL ? "#f3e8ff" : "#eef2ff" }]}>
+                      <Text style={[styles.providerChipText, { color: isTL ? "#7e22ce" : "#4338ca" }]}>
+                        {isReturn
+                          ? (isTL ? `Return To Team Lead` : "Return To Company (Accounts)")
+                          : (isTL ? "Team Lead Advance" : "Company Enhancement")}
+                      </Text>
+                    </View>
+                    <View style={[styles.reqStatusBadge, { backgroundColor: badgeBg }]}>
+                      <Text style={[styles.reqStatusText, { color: badgeColor }]}>{statusLabel}</Text>
+                    </View>
+                  </View>
+
+                  <View style={styles.detailAmountGrid}>
+                    <View style={styles.detailAmountCard}>
+                      <Text style={styles.detailAmountLabel}>
+                        {isReturn ? "Requested Return" : "Requested Amount"}
+                      </Text>
+                      <Text style={[styles.detailAmountValue, { color: isReturn ? "#b91c1c" : "#1e1b4b" }]}>
+                        {isReturn ? `-${fmtINR(item.requestedAmount)}` : `+${fmtINR(item.requestedAmount)}`}
+                      </Text>
+                    </View>
+                    <View style={styles.detailAmountCard}>
+                      <Text style={styles.detailAmountLabel}>
+                        {isReturn ? "Approved Return" : (isTL ? "Sent Amount" : "Approved Amount")}
+                      </Text>
+                      <Text style={[styles.detailAmountValue, { color: item.approvedAmount > 0 ? (isReturn ? "#b91c1c" : "#059669") : "#94a3b8" }]}>
+                        {item.approvedAmount > 0
+                          ? `${isReturn ? "-" : "+"}${fmtINR(item.approvedAmount)}`
+                          : "Pending"}
+                      </Text>
+                    </View>
+                  </View>
+
+                  <View style={styles.detailSection}>
+                    <Text style={styles.detailSectionTitle}>Request Summary</Text>
+                    {isReturn && item.isEnhancedReturn && Number(item.penaltyAmount || 0) > 0 && (
+                      <>
+                        <View style={styles.detailRow}>
+                          <Text style={styles.detailKey}>Enhanced Principal</Text>
+                          <Text style={styles.detailVal}>{fmtINR(item.enhancedPrincipal)}</Text>
+                        </View>
+                        <View style={styles.detailRow}>
+                          <Text style={styles.detailKey}>Penalty Included</Text>
+                          <Text style={[styles.detailVal, { color: "#dc2626" }]}>{fmtINR(item.penaltyAmount)}</Text>
+                        </View>
+                      </>
+                    )}
+                    <View style={styles.detailRow}>
+                      <Text style={styles.detailKey}>{isReturn ? "Return To" : "Provider"}</Text>
+                      <Text style={styles.detailVal}>
+                        {isTL ? `${tlName}${tlCode ? ` (${tlCode})` : ""}` : "Company (Accounts)"}
+                      </Text>
+                    </View>
+                    <View style={styles.detailRow}>
+                      <Text style={styles.detailKey}>Submitted On</Text>
+                      <Text style={styles.detailVal}>{fmtDate(item.createdAt) || "—"}</Text>
+                    </View>
+                    {(item.reviewedAt || item.processedAt || item.fulfilledAt || item.tlDecidedAt) ? (
+                      <View style={styles.detailRow}>
+                        <Text style={styles.detailKey}>Last Updated</Text>
+                        <Text style={styles.detailVal}>
+                          {fmtDate(item.fulfilledAt || item.processedAt || item.reviewedAt || item.tlDecidedAt)}
+                        </Text>
+                      </View>
+                    ) : null}
+                    {item.reviewedByName ? (
+                      <View style={styles.detailRow}>
+                        <Text style={styles.detailKey}>Reviewed By</Text>
+                        <Text style={styles.detailVal}>{item.reviewedByName}</Text>
+                      </View>
+                    ) : null}
+                    {item.paymentReference ? (
+                      <View style={styles.detailRow}>
+                        <Text style={styles.detailKey}>Payment Ref</Text>
+                        <Text style={styles.detailVal}>{item.paymentReference}</Text>
+                      </View>
+                    ) : null}
+                    {!isReturn && item.isEnhancedPettyCash ? (
+                      <View style={styles.detailRow}>
+                        <Text style={styles.detailKey}>Enhanced Tracking</Text>
+                        <Text style={[styles.detailVal, { color: "#7c3aed" }]}>
+                          Company Enhanced Petty Cash
+                        </Text>
+                      </View>
+                    ) : null}
+                  </View>
+
+                  <View style={styles.detailSection}>
+                    <Text style={styles.detailSectionTitle}>
+                      {isReturn ? "Your Remark" : "Reason for Request"}
+                    </Text>
+                    <Text style={styles.detailParagraph}>{reasonText || "—"}</Text>
+                  </View>
+
+                  {showApprovalTrail && (
+                    <View style={styles.detailSection}>
+                      <Text style={styles.detailSectionTitle}>Approval Flow</Text>
+                      {rmStatus && rmStatus !== "NOT_REQUIRED" && (
+                        <View style={styles.detailStepCard}>
+                          <View style={styles.detailStepHeader}>
+                            <Text style={styles.detailStepLabel}>
+                              {item.sameRmAndVp ? "RM & Dept. VP (Combined)" : "1. Reporting Manager"}
+                            </Text>
+                            <View style={[styles.reqStatusBadge, { backgroundColor: stepBadgeColors(rmStatus).bg }]}>
+                              <Text style={[styles.reqStatusText, { color: stepBadgeColors(rmStatus).fg }]}>
+                                {rmStatus}
+                              </Text>
+                            </View>
+                          </View>
+                          <Text style={styles.detailStepSub}>
+                            {item.rmApproval?.decidedByName || item.rmApproval?.approverName || "Reporting Manager"}
+                            {item.rmApproval?.decidedAt ? ` • ${fmtDate(item.rmApproval.decidedAt)}` : ""}
+                          </Text>
+                          {item.rmApproval?.remarks ? (
+                            <Text style={styles.detailStepRemark}>Remark: {item.rmApproval.remarks}</Text>
+                          ) : null}
+                        </View>
+                      )}
+                      {!item.sameRmAndVp && vpStatus && vpStatus !== "NOT_REQUIRED" && (
+                        <View style={[styles.detailStepCard, { marginTop: 8 }]}>
+                          <View style={styles.detailStepHeader}>
+                            <Text style={styles.detailStepLabel}>2. Departmental VP</Text>
+                            <View style={[styles.reqStatusBadge, { backgroundColor: stepBadgeColors(vpStatus).bg }]}>
+                              <Text style={[styles.reqStatusText, { color: stepBadgeColors(vpStatus).fg }]}>
+                                {vpStatus}
+                              </Text>
+                            </View>
+                          </View>
+                          <Text style={styles.detailStepSub}>
+                            {item.vpApproval?.decidedByName || item.vpApproval?.approverName || "Departmental VP"}
+                            {item.vpApproval?.decidedAt ? ` • ${fmtDate(item.vpApproval.decidedAt)}` : ""}
+                          </Text>
+                          {item.vpApproval?.remarks ? (
+                            <Text style={styles.detailStepRemark}>Remark: {item.vpApproval.remarks}</Text>
+                          ) : null}
+                          {Array.isArray(item.vpApproval?.approvers) && item.vpApproval.approvers.length > 1 && (
+                            <View style={{ marginTop: 6, paddingTop: 6, borderTopWidth: 1, borderTopColor: "#e2e8f0", gap: 4 }}>
+                              <Text style={{ fontSize: 10.5, fontWeight: "800", color: "#4338ca" }}>
+                                Cross-VP Approvals ({item.vpApproval.approvers.filter((s) => String(s?.status || "").toUpperCase() === "APPROVED").length}/{item.vpApproval.approvers.length})
+                              </Text>
+                              {item.vpApproval.approvers.map((slot, sIdx) => {
+                                const st = String(slot?.status || "PENDING").toUpperCase();
+                                const sc = stepBadgeColors(st);
+                                return (
+                                  <View key={`w_vp_${sIdx}`} style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                                    <View style={{ flex: 1 }}>
+                                      <Text style={{ fontSize: 11, fontWeight: "700", color: "#0f172a" }}>
+                                        {slot?.approverName || "Departmental VP"}
+                                        {slot?.decidedAt ? ` • ${fmtDate(slot.decidedAt)}` : ""}
+                                      </Text>
+                                      {slot?.remarks ? (
+                                        <Text style={{ fontSize: 10, color: "#475569" }}>Remark: {slot.remarks}</Text>
+                                      ) : null}
+                                    </View>
+                                    <View style={[styles.reqStatusBadge, { backgroundColor: sc.bg }]}>
+                                      <Text style={[styles.reqStatusText, { color: sc.fg }]}>{st}</Text>
+                                    </View>
+                                  </View>
+                                );
+                              })}
+                            </View>
+                          )}
+                        </View>
+                      )}
+                    </View>
+                  )}
+
+                  {reviewerRemark ? (
+                    <View style={styles.detailSection}>
+                      <Text style={styles.detailSectionTitle}>
+                        {isTL ? "Team Lead Remark" : "Accounts / Reviewer Remark"}
+                      </Text>
+                      <Text style={styles.detailParagraph}>{reviewerRemark}</Text>
+                    </View>
+                  ) : null}
+
+                  {proofs.length > 0 && (
+                    <View style={styles.detailSection}>
+                      <Text style={styles.detailSectionTitle}>
+                        {isReturn ? "Return Proof Photos" : "Transfer Proof Photos"}
+                      </Text>
+                      <View style={styles.proofThumbRow}>
+                        {proofs.map((att, idx) => {
+                          const url = resolveProofImageUrl(typeof att === "string" ? att : att?.url);
+                          if (!url) return null;
+                          return (
+                            <TouchableOpacity
+                              key={`det_p_${idx}`}
+                              onPress={() => {
+                                setRequestDetailModal(null);
+                                setPhotoPreviewModal({
+                                  visible: true,
+                                  uri: url,
+                                  title: `${isReturn ? "Return" : "Advance"} Proof #${idx + 1}`,
+                                });
+                              }}
+                              style={styles.proofThumbItem}
+                            >
+                              <Image source={{ uri: url }} style={styles.proofThumbImg} />
+                            </TouchableOpacity>
+                          );
+                        })}
+                      </View>
+                    </View>
+                  )}
+                </ScrollView>
+              );
+            })()}
+
+            <View style={styles.detailModalFooter}>
+              {requestDetailModal?.kind === "ENHANCE" && requestDetailModal?.item?.status === "AWAITING_EMPLOYEE_ACCEPTANCE" && (
+                <TouchableOpacity
+                  style={[styles.submitBtn, { marginRight: 8, backgroundColor: "#4f46e5" }]}
+                  disabled={acceptingId === requestDetailModal.item._id}
+                  onPress={() => {
+                    const targetItem = requestDetailModal.item;
+                    setRequestDetailModal(null);
+                    handleAcceptAdvance(targetItem);
+                  }}
+                >
+                  <Text style={styles.submitBtnText}>Accept Advance</Text>
+                </TouchableOpacity>
+              )}
+              <TouchableOpacity
+                style={styles.detailCloseBtn}
+                onPress={() => setRequestDetailModal(null)}
+              >
+                <Text style={styles.detailCloseBtnText}>Close</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </View>
+      </Modal>
+
+      {/* Centered Zoomable Image Preview Modal (works from Add/Edit Return Request AND cards) */}
+      <Modal
+        visible={photoPreviewModal.visible}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setPhotoPreviewModal({ visible: false, uri: "", title: "" })}
+      >
+        <View style={styles.photoModalOverlay}>
+          <View style={styles.photoModalContainer}>
+            <View style={styles.photoModalHeader}>
+              <Text style={styles.photoModalTitle} numberOfLines={1}>
+                {photoPreviewModal.title || "Payment Proof"}
+              </Text>
+              <TouchableOpacity
+                style={styles.photoModalCloseBtn}
+                onPress={() => setPhotoPreviewModal({ visible: false, uri: "", title: "" })}
+              >
+                <X size={18} color="#ffffff" />
+              </TouchableOpacity>
+            </View>
+            <View style={styles.photoModalBody}>
+              {photoPreviewModal.uri ? (
+                <ZoomableImage
+                  key={photoPreviewModal.uri}
+                  uri={resolveProofImageUrl(photoPreviewModal.uri) || photoPreviewModal.uri}
+                  style={styles.photoModalImage}
+                  resizeMode="contain"
+                />
+              ) : (
+                <Text style={styles.photoModalNoImgText}>No preview available</Text>
+              )}
+            </View>
+            <View style={styles.photoModalFooter}>
+              <Text style={styles.photoModalHint}>Pinch or double-tap image to zoom</Text>
+            </View>
           </View>
         </View>
       </Modal>
@@ -1864,13 +3051,17 @@ const styles = StyleSheet.create({
     marginTop: 8,
   },
   proofThumbWrap: {
-    width: 60,
-    height: 60,
+    width: 64,
+    height: 64,
     borderRadius: 10,
     overflow: "hidden",
     borderWidth: 1,
     borderColor: "#cbd5e1",
     position: "relative",
+  },
+  proofThumbTouch: {
+    width: "100%",
+    height: "100%",
   },
   proofThumbItem: {
     width: 52,
@@ -1898,9 +3089,11 @@ const styles = StyleSheet.create({
     width: 18,
     height: 18,
     borderRadius: 9,
-    backgroundColor: "rgba(220,38,38,0.9)",
+    backgroundColor: "rgba(220,38,38,0.92)",
     alignItems: "center",
     justifyContent: "center",
+    zIndex: 5,
+    elevation: 5,
   },
   cancelBtn: {
     flex: 1,
@@ -2000,6 +3193,181 @@ const styles = StyleSheet.create({
   tlRadioInner: { width: 9, height: 9, borderRadius: 5, backgroundColor: "#4f46e5" },
   tlOptionName: { fontSize: 12.5, fontWeight: "800", color: "#0f172a" },
   tlOptionMeta: { fontSize: 10.5, color: "#64748b", marginTop: 1 },
+  pendingActionRow: {
+    flexDirection: "row",
+    gap: 8,
+    marginTop: 10,
+  },
+  editReqBtn: {
+    flex: 1,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 6,
+    paddingVertical: 8,
+    borderRadius: 10,
+    backgroundColor: "#eef2ff",
+    borderWidth: 1,
+    borderColor: "#c7d2fe",
+  },
+  editReqBtnText: { fontSize: 12, fontWeight: "700", color: "#4338ca" },
+  deleteReqBtn: {
+    flex: 1,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 6,
+    paddingVertical: 8,
+    borderRadius: 10,
+    backgroundColor: "#fef2f2",
+    borderWidth: 1,
+    borderColor: "#fecaca",
+  },
+  deleteReqBtnText: { fontSize: 12, fontWeight: "700", color: "#dc2626" },
+  photoModalOverlay: {
+    flex: 1,
+    backgroundColor: "rgba(0,0,0,0.88)",
+    justifyContent: "center",
+    alignItems: "center",
+    padding: 16,
+  },
+  photoModalContainer: {
+    width: "100%",
+    maxHeight: "85%",
+    backgroundColor: "#0f172a",
+    borderRadius: 20,
+    overflow: "hidden",
+  },
+  photoModalHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    paddingHorizontal: 16,
+    paddingVertical: 12,
+    borderBottomWidth: 1,
+    borderBottomColor: "rgba(255,255,255,0.1)",
+  },
+  photoModalTitle: { fontSize: 13, fontWeight: "800", color: "#ffffff", flex: 1, marginRight: 8 },
+  photoModalCloseBtn: { padding: 6, borderRadius: 8, backgroundColor: "rgba(255,255,255,0.12)" },
+  photoModalBody: {
+    width: "100%",
+    height: 380,
+    backgroundColor: "#020617",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  photoModalImage: { width: "100%", height: "100%" },
+  photoModalNoImgText: { fontSize: 12, color: "#94a3b8" },
+  photoModalFooter: {
+    paddingVertical: 8,
+    paddingHorizontal: 14,
+    alignItems: "center",
+    borderTopWidth: 1,
+    borderTopColor: "rgba(255,255,255,0.08)",
+  },
+  photoModalHint: { fontSize: 11, color: "#94a3b8", fontWeight: "600" },
+  viewDetailsPill: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 2,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 8,
+    backgroundColor: "#eef2ff",
+  },
+  viewDetailsPillText: { fontSize: 11, fontWeight: "700", color: "#4f46e5" },
+  detailModalBox: {
+    backgroundColor: "#ffffff",
+    borderTopLeftRadius: 22,
+    borderTopRightRadius: 22,
+    padding: 18,
+    maxHeight: "86%",
+  },
+  detailScroll: { maxHeight: 460 },
+  detailStatusRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+    marginBottom: 12,
+    flexWrap: "wrap",
+  },
+  detailAmountGrid: {
+    flexDirection: "row",
+    gap: 10,
+    marginBottom: 12,
+  },
+  detailAmountCard: {
+    flex: 1,
+    backgroundColor: "#f8fafc",
+    borderWidth: 1,
+    borderColor: "#e2e8f0",
+    borderRadius: 12,
+    padding: 10,
+  },
+  detailAmountLabel: { fontSize: 10.5, fontWeight: "700", color: "#64748b" },
+  detailAmountValue: { fontSize: 15, fontWeight: "800", marginTop: 3 },
+  detailSection: {
+    backgroundColor: "#f8fafc",
+    borderWidth: 1,
+    borderColor: "#e2e8f0",
+    borderRadius: 12,
+    padding: 11,
+    marginBottom: 10,
+  },
+  detailSectionTitle: {
+    fontSize: 11,
+    fontWeight: "800",
+    color: "#475569",
+    textTransform: "uppercase",
+    letterSpacing: 0.4,
+    marginBottom: 6,
+  },
+  detailRow: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "flex-start",
+    gap: 10,
+    paddingVertical: 4,
+    borderBottomWidth: 1,
+    borderBottomColor: "#e2e8f0",
+  },
+  detailKey: { fontSize: 11.5, fontWeight: "600", color: "#64748b" },
+  detailVal: { fontSize: 11.5, fontWeight: "700", color: "#0f172a", flex: 1, textAlign: "right" },
+  detailParagraph: { fontSize: 12.5, color: "#1e293b", lineHeight: 18 },
+  detailStepCard: {
+    backgroundColor: "#ffffff",
+    borderWidth: 1,
+    borderColor: "#e2e8f0",
+    borderRadius: 10,
+    padding: 9,
+  },
+  detailStepHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+  },
+  detailStepLabel: { fontSize: 12, fontWeight: "800", color: "#0f172a" },
+  detailStepSub: { fontSize: 11, color: "#475569", marginTop: 4 },
+  detailStepRemark: { fontSize: 11, color: "#334155", marginTop: 3, fontStyle: "italic" },
+  detailModalFooter: {
+    flexDirection: "row",
+    alignItems: "center",
+    marginTop: 12,
+    paddingTop: 10,
+    borderTopWidth: 1,
+    borderTopColor: "#f1f5f9",
+  },
+  detailCloseBtn: {
+    flex: 1,
+    backgroundColor: "#f1f5f9",
+    borderRadius: 12,
+    paddingVertical: 12,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  detailCloseBtnText: { fontSize: 13, fontWeight: "800", color: "#334155" },
 });
 
 export default PettyCashWalletScreen;

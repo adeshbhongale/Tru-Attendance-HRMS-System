@@ -57,6 +57,10 @@ const ExpensePolicySchema = new mongoose.Schema({
   // initial value; seedExpenseMasters backfills policies created before this field existed.
   relativeStayPercent: { type: Number, default: 50, min: 0, max: 100 },
 
+  // Lodging Policy — Day Allowance: % of the 1-day lodging entitlement payable for a single-day
+  // Day Allowance claim (default 50 = half). Configurable per policy by Super / Company / HR Admin.
+  dayAllowancePercent: { type: Number, default: 50, min: 0, max: 100 },
+
   // Official Lodging Rules by employee count (1, 2, 3, 4+ engineers)
   lodgingRules: {
     singleEmployee: {
@@ -89,6 +93,22 @@ const ExpensePolicySchema = new mongoose.Schema({
     eCar: { type: Number, default: 1.75 },
   },
 
+  // Daily distance cap per conveyance vehicle (km/day; null = no cap). Distance above cap is excess.
+  conveyanceDailyKmLimits: {
+    twoWheeler: { type: Number, default: 150 },
+    car: { type: Number, default: null },
+    eBike: { type: Number, default: 150 },
+    eCar: { type: Number, default: null },
+  },
+
+  // Dynamic Local Conveyance vehicle options configured in Add/Edit Policy (rate ₹/km + optional daily km cap)
+  conveyanceOptions: [{
+    key: { type: String, required: true, trim: true },
+    label: { type: String, required: true, trim: true },
+    ratePerKm: { type: Number, default: 0, min: 0 },
+    maxKmPerDay: { type: Number, default: null },
+  }],
+
   // Local travel food not allowed
   localTravelFoodAllowed: { type: Boolean, default: false },
 
@@ -111,8 +131,19 @@ const ExpensePolicySchema = new mongoose.Schema({
     deadlineOverrideAllowed: { type: Boolean, default: true },
     // Super Admin switch to turn employee claim applications ON or OFF
     claimsEnabled: { type: Boolean, default: true },
+    // Super Admin switch: when false, skips Accounts Admin Step 1 approval (VP/CFO middle approvals still apply)
+    accountsApprovalRequired: { type: Boolean, default: true },
     // Max past days allowed for Normal claim date (default 2 = today + previous 2 days; null = no limit)
     normalClaimMaxPastDays: { type: Number, default: 2, min: 0, max: 365 },
+    // Levels exempt from Normal claim max past-days limit (undefined = default VP/CEO/BOD; array = explicit Super Admin selection)
+    normalClaimPastDaysExemptLevels: {
+      type: [{
+        levelId: { type: mongoose.Schema.Types.ObjectId, ref: 'Level', default: null },
+        name: { type: String, default: '', trim: true },
+        levelNumber: { type: Number, default: null },
+      }],
+      default: undefined,
+    },
   },
 
   // Bills / receipt proof rules

@@ -12,7 +12,7 @@ export async function getLivePhotoGeoTag() {
     if (status !== "granted") {
       Alert.alert(
         "Location Required",
-        "Location permission is required to geo-tag the live photo.",
+        "Location permission is required to geo-tag the uploaded photo.",
         [
           { text: "Cancel", style: "cancel" },
           { text: "Open Settings", onPress: () => Linking.openSettings().catch(() => {}) },

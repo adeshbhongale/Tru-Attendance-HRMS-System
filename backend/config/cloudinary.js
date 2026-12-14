@@ -93,12 +93,30 @@ const uploadToCloudinary = async (input, folder = 'hrms', options = {}) => {
   }
 
   try {
+    const buildRawPublicId = () => {
+      const extFromOpt = options.ext ? (options.ext.startsWith('.') ? options.ext : `.${options.ext}`) : '';
+      const extFromName = options.originalName ? path.extname(options.originalName) : '';
+      const ext = (extFromOpt || extFromName || '').toLowerCase();
+      const rawStem = options.originalName
+        ? path.basename(options.originalName, path.extname(options.originalName))
+        : 'document';
+      const safeStem = String(rawStem || 'document')
+        .replace(/[^\w\-]+/g, '_')
+        .replace(/^_+|_+$/g, '')
+        .slice(0, 60) || 'document';
+      return `${safeStem}_${Date.now()}_${Math.round(Math.random() * 1e6)}${ext}`;
+    };
+
     if (isBase64) {
       const dataUri = input.startsWith('data:') ? input : `data:image/jpeg;base64,${input}`;
-      const isRaw = options.resource_type === 'raw' || !dataUri.startsWith('data:image/');
+      const isRaw = options.resource_type === 'raw' ||
+        !dataUri.startsWith('data:image/') ||
+        Boolean(options.ext?.match(/\.(pdf|odt|ods|odp|doc|docx|xls|xlsx|txt|rtf|csv)$/i)) ||
+        Boolean(options.originalName?.toLowerCase().match(/\.(pdf|odt|ods|odp|doc|docx|xls|xlsx|txt|rtf|csv)$/i));
       const result = await cloudinary.uploader.upload(dataUri, {
         folder,
         resource_type: isRaw ? 'raw' : (options.resource_type || 'image'),
+        ...(isRaw ? { public_id: buildRawPublicId() } : {}),
         secure: true,
         quality: isRaw ? undefined : 'auto:good',
         fetch_format: isRaw ? undefined : 'auto',
@@ -119,6 +137,7 @@ const uploadToCloudinary = async (input, folder = 'hrms', options = {}) => {
         const streamOptions = {
           folder,
           resource_type: isRaw ? 'raw' : (options.resource_type || 'image'),
+          ...(isRaw ? { public_id: buildRawPublicId() } : {}),
           secure: true,
           quality: isRaw ? undefined : 'auto:good',
           fetch_format: isRaw ? undefined : 'auto',
@@ -194,6 +213,28 @@ const uploadProfileImage = async (base64Image, userId) => {
 };
 
 /**
+ * Delete a single asset from Cloudinary (supports raw PDFs and images).
+ * Throws on network/API failure so callers can keep MongoDB consistent.
+ */
+const deleteFromCloudinary = async (publicId, options = {}) => {
+  if (!publicId) throw new Error('publicId is required to delete from Cloudinary.');
+  if (!initCloudinary()) {
+    throw new Error('Cloudinary is not configured on server. Cannot delete file.');
+  }
+  const resourceType = options.resource_type || 'raw';
+  const result = await cloudinary.uploader.destroy(publicId, {
+    resource_type: resourceType,
+    type: options.type || 'upload',
+    invalidate: true,
+  });
+  const outcome = String(result?.result || '').toLowerCase();
+  if (outcome !== 'ok' && outcome !== 'not found') {
+    throw new Error(`Cloudinary delete returned unexpected result: ${result?.result || 'unknown'}`);
+  }
+  return result;
+};
+
+/**
  * Clear temporary demo files in Cloudinary storage folder (or local uploads).
  * CRITICAL SAFEGUARD: Never delete attendance selfies or employee profile photos!
  */
@@ -220,6 +261,7 @@ const clearCloudinaryStorage = async () => {
 module.exports = {
   cloudinary,
   uploadToCloudinary,
+  deleteFromCloudinary,
   uploadProfileImage,
   clearCloudinaryStorage,
   get useMock() {

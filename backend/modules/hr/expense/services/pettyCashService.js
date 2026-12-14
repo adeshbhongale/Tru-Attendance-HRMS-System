@@ -1,6 +1,10 @@
 const mongoose = require('mongoose');
-const { PettyCashWallet, PettyCashTransaction, PettyCashRequest, PettyCashReturnRequest } = require('../models/PettyCash');
+const { PettyCashWallet, PettyCashTransaction, PettyCashRequest, PettyCashReturnRequest, PettyCashConfig } = require('../models/PettyCash');
+const { EnhancedPettyCashCredit } = require('../models/EnhancedPettyCash');
 const access = require('./expenseAccess');
+const approvers = require('./approverService');
+const enhancedSvc = require('./enhancedPettyCashService');
+const claimNotifications = require('./claimNotifications');
 
 /**
  * Petty cash wallet service: the ONLY code that changes a wallet balance.
@@ -19,6 +23,12 @@ const access = require('./expenseAccess');
  */
 
 const toPaise = (rupees) => Math.round((Number(rupees) || 0) * 100);
+/** Convert rupee value to exact whole-rupee paise (multiples of 100 paise, half-up) so petty cash never accumulates floating-point decimals. */
+const toWholeRupeePaise = (rupees) => {
+  const n = Number(rupees);
+  if (!Number.isFinite(n)) return 0;
+  return (n >= 0 ? Math.floor(n + 0.5 + 1e-9) : -Math.floor(-n + 0.5 + 1e-9)) * 100;
+};
 const fromPaise = (paise) => Math.round(Number(paise) || 0) / 100;
 const oid = (v) => new mongoose.Types.ObjectId(String(v?._id || v));
 
@@ -341,7 +351,10 @@ async function postTransaction(p, session) {
 }
 
 // ─── Claim integration ───────────────────────────────────────────────────────
-const rupee = (paise) => `₹${fromPaise(paise).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+const rupee = (paise) => {
+  const v = Math.round(fromPaise(paise));
+  return `${v < 0 ? '-₹' : '₹'}${Math.abs(v).toLocaleString('en-IN', { maximumFractionDigits: 0 })}`;
+};
 const isFullPaymentClaim = (claim) => Boolean(claim?.fullPayment?.requested || claim?.requestFullPayment);
 
 /**
@@ -365,7 +378,7 @@ async function syncClaimDebit(claim, { session, req, deleted = false } = {}) {
   else if (access.isAccountsApproved(claim)) return null;
   else if (bs === 'PENDING') {
     const debitAmount = isFullPayment ? (claim.grandRequested ?? claim.grandAllowed) : claim.grandAllowed;
-    target = Math.max(0, toPaise(debitAmount));
+    target = Math.max(0, toWholeRupeePaise(debitAmount));
   }
   else return null;
 
@@ -441,7 +454,7 @@ async function creditClaimPayment(claim, { session, req } = {}) {
   const pc = claim.pettyCash || {};
   const debited = pc.debitedPaise || 0;
   if (debited <= 0 || (pc.creditedPaise || 0) > 0) return null;
-  const amountPaise = Math.min(toPaise(claim.paidAmount), debited);
+  const amountPaise = Math.min(toWholeRupeePaise(claim.paidAmount), debited);
   if (amountPaise <= 0) return null;
 
   const guard = await mongoose.model('ExpenseClaim').updateOne(
@@ -629,11 +642,601 @@ async function reverseTransaction({ companyId, txnId, reason, req }) {
     if (original.requestId) {
       await PettyCashRequest.updateOne({ _id: original.requestId }, { $set: { remarks: `Transfer/Credit reversed: ${reason}`.slice(0, 500) } }, { session: session || undefined });
     }
+    if (original.source === 'TOPUP_REQUEST' || original.source === 'TEAM_LEAD_ADVANCE_IN') {
+      await enhancedSvc.markCreditReversedByTxn(original._id, {
+        reason,
+        actorId: req?.user?._id || null,
+        actorName: req?.user?.name || 'Admin',
+        session,
+      });
+    }
     if (original.returnRequestId) {
       await PettyCashReturnRequest.updateOne({ _id: original.returnRequestId }, { $set: { reviewRemarks: `Return reversed: ${reason}`.slice(0, 500) } }, { session: session || undefined });
     }
     return { ...res, pairedReversal: pairedRes?.txn || null };
   });
+}
+
+const DEFAULT_PETTY_CASH_CONFIG = {
+  requireRmApproval: true,
+  requireVpApproval: true,
+  penaltyRatePercent: 10,
+  gracePeriodDays: 2,
+};
+
+async function getPettyCashConfig(companyId) {
+  if (!companyId) return { ...DEFAULT_PETTY_CASH_CONFIG };
+  const doc = await PettyCashConfig.findOne({ companyId: oid(companyId) }).lean();
+  if (!doc) return { ...DEFAULT_PETTY_CASH_CONFIG };
+  return {
+    requireRmApproval: doc.requireRmApproval !== undefined ? Boolean(doc.requireRmApproval) : true,
+    requireVpApproval: doc.requireVpApproval !== undefined ? Boolean(doc.requireVpApproval) : true,
+    penaltyRatePercent: Number.isFinite(Number(doc.penaltyRatePercent)) ? Number(doc.penaltyRatePercent) : 10,
+    gracePeriodDays: Number.isFinite(Number(doc.gracePeriodDays)) ? Number(doc.gracePeriodDays) : 2,
+    updatedAt: doc.updatedAt || null,
+    updatedByName: doc.updatedByName || '',
+  };
+}
+
+async function updatePettyCashConfig({ companyId, requireRmApproval, requireVpApproval, penaltyRatePercent, gracePeriodDays, req }) {
+  const current = await getPettyCashConfig(companyId);
+  const nextRm = requireRmApproval !== undefined ? Boolean(requireRmApproval) : current.requireRmApproval;
+  const nextVp = requireVpApproval !== undefined ? Boolean(requireVpApproval) : current.requireVpApproval;
+
+  let nextRate = current.penaltyRatePercent;
+  if (penaltyRatePercent !== undefined && penaltyRatePercent !== '') {
+    const n = Number(penaltyRatePercent);
+    if (!Number.isFinite(n) || n < 0 || n > 100) {
+      throw new PettyCashError(422, 'Daily penalty percentage must be between 0 and 100.');
+    }
+    nextRate = Math.round(n * 100) / 100;
+  }
+
+  let nextGrace = current.gracePeriodDays;
+  if (gracePeriodDays !== undefined && gracePeriodDays !== '') {
+    const n = Number(gracePeriodDays);
+    if (!Number.isFinite(n) || !Number.isInteger(n) || n < 0 || n > 60) {
+      throw new PettyCashError(422, 'Concession / grace period must be a whole number of days between 0 and 60.');
+    }
+    nextGrace = n;
+  }
+
+  const doc = await PettyCashConfig.findOneAndUpdate(
+    { companyId: oid(companyId) },
+    {
+      $set: {
+        requireRmApproval: nextRm,
+        requireVpApproval: nextVp,
+        penaltyRatePercent: nextRate,
+        gracePeriodDays: nextGrace,
+        updatedBy: req?.user?._id || null,
+        updatedByName: req?.user?.name || '',
+      },
+    },
+    { upsert: true, new: true, setDefaultsOnInsert: true }
+  ).lean();
+
+  return {
+    requireRmApproval: Boolean(doc.requireRmApproval),
+    requireVpApproval: Boolean(doc.requireVpApproval),
+    penaltyRatePercent: Number(doc.penaltyRatePercent),
+    gracePeriodDays: Number(doc.gracePeriodDays),
+    updatedAt: doc.updatedAt || null,
+    updatedByName: doc.updatedByName || '',
+  };
+}
+
+/**
+ * Resolve dynamic approval chain for Company Petty Cash Enhancement requests:
+ *   1. Reporting Manager (if requireRmApproval is ON)
+ *   2. Departmental VP (if requireVpApproval is ON)
+ *   -> then Accounts Admin.
+ * If both are ON and Reporting Manager and Departmental VP are the SAME user, collapse into a single approval
+ * (`sameRmAndVp: true`) so that user only sees ONE request and one click clears both stages.
+ */
+async function resolveCompanyEnhancementApprovalChain(employeeUserOrId, companyId) {
+  const User = require('../../../../models/User');
+  const cfg = await getPettyCashConfig(companyId);
+  if (!cfg.requireRmApproval && !cfg.requireVpApproval) {
+    return {
+      initialStatus: 'PENDING',
+      sameRmAndVp: false,
+      rmApproval: { status: 'NOT_REQUIRED' },
+      vpApproval: { status: 'NOT_REQUIRED' },
+    };
+  }
+
+  let emp = employeeUserOrId;
+  if (!emp || typeof emp !== 'object' || (!emp.reportsTo && !emp.approver && emp.department === undefined)) {
+    emp = await User.findById(oid(employeeUserOrId)).populate('levelRef').lean();
+  }
+  if (!emp) {
+    return {
+      initialStatus: 'PENDING',
+      sameRmAndVp: false,
+      rmApproval: { status: 'NOT_REQUIRED' },
+      vpApproval: { status: 'NOT_REQUIRED' },
+    };
+  }
+
+  const selfId = String(emp._id);
+  // If the requester is a VP/CEO with Cross-VP approvers configured, route directly to ALL their selected Cross-VPs (never self, never junior RM)
+  const selfCrossVpRes = await approvers.resolveSelfCrossVpApprovers(emp, companyId, [emp._id]).catch(() => null);
+  if (selfCrossVpRes?.approvers?.length > 0) {
+    const crossList = selfCrossVpRes.approvers;
+    const isMulti = crossList.length > 1;
+    return {
+      initialStatus: 'PENDING_VP_APPROVAL',
+      sameRmAndVp: false,
+      rmApproval: { status: 'NOT_REQUIRED' },
+      vpApproval: {
+        approver: crossList[0]._id,
+        approverName: isMulti ? crossList.map((v) => v.name || '').filter(Boolean).join(', ') : (crossList[0].name || ''),
+        approverRole: 'DEPARTMENTAL_VP',
+        status: 'PENDING',
+        approvers: isMulti
+          ? crossList.map((v, idx) => ({
+              approver: v._id,
+              approverName: v.name || '',
+              approverRole: 'DEPARTMENTAL_VP',
+              isPrimary: idx === 0,
+              status: 'PENDING',
+            }))
+          : [],
+      },
+    };
+  }
+
+  let rm = null;
+  if (cfg.requireRmApproval) {
+    const directRmId = emp.reportsTo?._id || emp.reportsTo || emp.approver?._id || emp.approver || null;
+    rm = await enhancedSvc.resolveReportingManagerForDefer(emp, companyId);
+    // Ignore generic company-admin UI-picker fallback unless explicitly configured as employee's reportsTo/approver
+    if (rm && (!directRmId || String(directRmId) !== String(rm._id))) {
+      const rmRole = String(rm.role || '').trim().toLowerCase();
+      const rmRoleCode = String(rm.roleCode || '').trim().toUpperCase();
+      if (
+        ['admin', 'company_admin', 'companyadmin', 'super_admin', 'superadmin'].includes(rmRole)
+        || ['ADMIN', 'COMPANY_ADMIN', 'COMPANYADMIN', 'SUPER_ADMIN', 'SUPERADMIN', 'TCCA1', 'TCSA1'].includes(rmRoleCode)
+      ) {
+        rm = null;
+      }
+    }
+  }
+
+  let vps = [];
+  let vpRole = 'DEPARTMENTAL_VP';
+  if (cfg.requireVpApproval) {
+    try {
+      const vpRes = await approvers.resolveDepartmentalVpApprover(emp, companyId, [emp._id]);
+      if (vpRes?.approver && vpRes.source !== 'REPORTING_MANAGER_FALLBACK') {
+        const rawList = Array.isArray(vpRes.approvers) && vpRes.approvers.length
+          ? vpRes.approvers
+          : [vpRes.approver];
+        vps = rawList.filter((u) => u && String(u._id) !== selfId);
+        vpRole = vpRes.approverRole || 'DEPARTMENTAL_VP';
+      }
+    } catch (_) {}
+
+    // Fallback: if no VP/CEO is configured in Office Setup yet, look for an active explicit VP user in same department/company
+    if (!vps.length) {
+      const cid = oid(companyId);
+      const vpCandidates = await User.find({
+        $or: [{ companyId: cid }, { company: cid }],
+        _id: { $ne: oid(emp._id) },
+        status: { $nin: ['INACTIVE', 'inactive', 'DISABLED', 'disabled', 'TERMINATED', 'terminated', 'SUSPENDED', 'suspended', 'LOCKED', 'locked'] },
+        $and: [{
+          $or: [
+            { role: { $in: ['vp', 'vice_president'] } },
+            { roleCode: { $in: ['VP', 'VICE_PRESIDENT'] } },
+          ],
+        }],
+      }).select('_id name department departmentId role roleCode').lean();
+      if (vpCandidates.length) {
+        const empDept = String(emp.department || '').trim().toLowerCase();
+        const matched = vpCandidates.find((u) => empDept && String(u.department || '').trim().toLowerCase() === empDept) || vpCandidates[0];
+        if (matched) vps = [matched];
+        vpRole = 'DEPARTMENTAL_VP';
+      }
+    }
+  }
+
+  const vp = vps[0] || null;
+  const hasRm = Boolean(rm && String(rm._id) !== selfId);
+  const hasVp = vps.length > 0;
+  const isMultiVp = vps.length > 1;
+  const buildVpApproval = (status) => ({
+    approver: vp._id,
+    approverName: isMultiVp ? vps.map((v) => v.name || '').filter(Boolean).join(', ') : (vp.name || ''),
+    approverRole: vpRole,
+    status,
+    approvers: isMultiVp
+      ? vps.map((v, idx) => ({
+          approver: v._id,
+          approverName: v.name || '',
+          approverRole: vpRole,
+          isPrimary: idx === 0,
+          status: 'PENDING',
+        }))
+      : [],
+  });
+
+  // Same user is both Reporting Manager and the ONLY Departmental VP -> show ONLY ONE approval request
+  if (hasRm && hasVp && !isMultiVp && String(rm._id) === String(vp._id)) {
+    return {
+      initialStatus: 'PENDING_RM_APPROVAL',
+      sameRmAndVp: true,
+      rmApproval: {
+        approver: rm._id,
+        approverName: rm.name || '',
+        approverRole: 'REPORTING_MANAGER',
+        status: 'PENDING',
+      },
+      vpApproval: buildVpApproval('NOT_REQUIRED'),
+    };
+  }
+
+  if (hasRm && hasVp) {
+    return {
+      initialStatus: 'PENDING_RM_APPROVAL',
+      sameRmAndVp: false,
+      rmApproval: {
+        approver: rm._id,
+        approverName: rm.name || '',
+        approverRole: 'REPORTING_MANAGER',
+        status: 'PENDING',
+      },
+      vpApproval: buildVpApproval('PENDING'),
+    };
+  }
+
+  if (hasRm) {
+    return {
+      initialStatus: 'PENDING_RM_APPROVAL',
+      sameRmAndVp: false,
+      rmApproval: {
+        approver: rm._id,
+        approverName: rm.name || '',
+        approverRole: 'REPORTING_MANAGER',
+        status: 'PENDING',
+      },
+      vpApproval: { status: 'NOT_REQUIRED' },
+    };
+  }
+
+  if (hasVp) {
+    return {
+      initialStatus: 'PENDING_VP_APPROVAL',
+      sameRmAndVp: false,
+      rmApproval: { status: 'NOT_REQUIRED' },
+      vpApproval: buildVpApproval('PENDING'),
+    };
+  }
+
+  return {
+    initialStatus: 'PENDING',
+    sameRmAndVp: false,
+    rmApproval: { status: 'NOT_REQUIRED' },
+    vpApproval: { status: 'NOT_REQUIRED' },
+  };
+}
+
+/**
+ * Approve or Reject a Company Enhancement Request at the Reporting Manager (Step 1) or Departmental VP (Step 2) stage.
+ * - Step 1 (RM) approved -> if sameRmAndVp or no VP required, moves directly to PENDING (Accounts Admin); else PENDING_VP_APPROVAL.
+ * - Step 2 (Dept. VP) approved -> moves to PENDING (Accounts Admin).
+ * - Rejected at either step -> REJECTED (never reaches Accounts Admin).
+ */
+async function decideEnhancementApproval({ companyId, requestId, approverUser, action, remarks = '', req = null }) {
+  const act = String(action || '').trim().toUpperCase();
+  if (act !== 'APPROVE' && act !== 'REJECT') {
+    throw new PettyCashError(422, 'Action must be APPROVE or REJECT.');
+  }
+  const cleanRemarks = String(remarks || '').trim().slice(0, 500);
+  if (act === 'REJECT' && cleanRemarks.length < 3) {
+    throw new PettyCashError(422, 'Please provide a reason for rejecting this enhancement request (at least 3 characters).');
+  }
+
+  const existing = await PettyCashRequest.findOne({ _id: oid(requestId), companyId: oid(companyId) })
+    .populate('employeeId', 'name employeeIdCode department designation')
+    .lean();
+  if (!existing) throw new PettyCashError(404, 'Enhancement request not found.');
+  if (existing.providerType === 'TEAM_LEAD') {
+    throw new PettyCashError(409, 'Team Lead advance requests are handled by the selected Team Lead.');
+  }
+  if (existing.status !== 'PENDING_RM_APPROVAL' && existing.status !== 'PENDING_VP_APPROVAL') {
+    throw new PettyCashError(409, 'This enhancement request is not awaiting Reporting Manager or Departmental VP approval.');
+  }
+
+  const stage = existing.status === 'PENDING_RM_APPROVAL' ? 'RM' : 'VP';
+  const stageObj = stage === 'RM' ? (existing.rmApproval || {}) : (existing.vpApproval || {});
+  const vpSlots = Array.isArray(existing.vpApproval?.approvers) ? existing.vpApproval.approvers : [];
+  const isMultiVp = stage === 'VP' && vpSlots.length > 1;
+  const uidStr = String(approverUser?._id || '');
+  const myPendingVpSlot = isMultiVp
+    ? vpSlots.find((s) => String(s?.approver?._id || s?.approver || '') === uidStr && String(s?.status || 'PENDING').toUpperCase() === 'PENDING')
+    : null;
+  const myAlreadyDecidedVpSlot = isMultiVp
+    ? vpSlots.find((s) => String(s?.approver?._id || s?.approver || '') === uidStr && String(s?.status || 'PENDING').toUpperCase() !== 'PENDING')
+    : null;
+  const isAssigned = isMultiVp
+    ? Boolean(myPendingVpSlot)
+    : Boolean(stageObj.approver && String(stageObj.approver) === uidStr);
+  const requesterIdStr = String(existing.employeeId?._id || existing.employeeId || '');
+  if (requesterIdStr && requesterIdStr === uidStr) {
+    throw new PettyCashError(403, 'You cannot approve or reject your own enhancement request.');
+  }
+  if (myAlreadyDecidedVpSlot && !myPendingVpSlot) {
+    throw new PettyCashError(409, 'You have already decided this enhancement request.');
+  }
+  const isAdminOverride = access.isSuperAdmin(approverUser) || access.isCompanyAdmin(approverUser);
+  if (!isAssigned && !isAdminOverride) {
+    throw new PettyCashError(
+      403,
+      stage === 'RM'
+        ? 'Only the assigned Reporting Manager can decide this enhancement request.'
+        : 'Only an assigned Departmental VP can decide this enhancement request.'
+    );
+  }
+
+  const now = new Date();
+  const deciderName = approverUser?.name || stageObj.approverName || (stage === 'RM' ? 'Reporting Manager' : 'Departmental VP');
+  const io = req?.app?.get?.('io') || null;
+  const empName = existing.employeeId?.name || 'Employee';
+
+  // Multi-VP Co-Approval at VP stage: ALL mapped VPs must approve before advancing to Accounts.
+  if (isMultiVp) {
+    if (act === 'REJECT') {
+      const rejQuery = { _id: existing._id, companyId: oid(companyId), status: 'PENDING_VP_APPROVAL' };
+      const rejSet = {
+        status: 'REJECTED',
+        reviewedBy: oid(approverUser._id),
+        reviewedByName: deciderName,
+        reviewedAt: now,
+        remarks: cleanRemarks,
+        'vpApproval.status': 'REJECTED',
+        'vpApproval.decidedBy': oid(approverUser._id),
+        'vpApproval.decidedByName': deciderName,
+        'vpApproval.decidedAt': now,
+        'vpApproval.remarks': cleanRemarks,
+      };
+      if (myPendingVpSlot) {
+        rejQuery['vpApproval.approvers'] = { $elemMatch: { approver: oid(approverUser._id), status: 'PENDING' } };
+        rejSet['vpApproval.approvers.$.status'] = 'REJECTED';
+        rejSet['vpApproval.approvers.$.decidedBy'] = oid(approverUser._id);
+        rejSet['vpApproval.approvers.$.decidedByName'] = deciderName;
+        rejSet['vpApproval.approvers.$.decidedAt'] = now;
+        rejSet['vpApproval.approvers.$.remarks'] = cleanRemarks;
+      }
+      const rejected = await PettyCashRequest.findOneAndUpdate(rejQuery, { $set: rejSet }, { new: true })
+        .populate('employeeId', 'name employeeIdCode department designation')
+        .lean();
+      if (!rejected) throw new PettyCashError(409, 'This enhancement request was already decided.');
+      await claimNotifications.notifyCompanyEnhancementRejected({
+        companyId,
+        requestDoc: rejected,
+        stageLabel: 'Departmental VP',
+        deciderName,
+        remarks: cleanRemarks,
+        io,
+      });
+      return { request: rejected, stage: 'VP', nextStatus: 'REJECTED' };
+    }
+
+    // APPROVE path for multi-VP
+    let currentDoc = existing;
+    if (myPendingVpSlot) {
+      const slotUpdated = await PettyCashRequest.findOneAndUpdate(
+        {
+          _id: existing._id,
+          companyId: oid(companyId),
+          status: 'PENDING_VP_APPROVAL',
+          'vpApproval.approvers': { $elemMatch: { approver: oid(approverUser._id), status: 'PENDING' } },
+        },
+        {
+          $set: {
+            'vpApproval.approvers.$.status': 'APPROVED',
+            'vpApproval.approvers.$.decidedBy': oid(approverUser._id),
+            'vpApproval.approvers.$.decidedByName': deciderName,
+            'vpApproval.approvers.$.decidedAt': now,
+            'vpApproval.approvers.$.remarks': cleanRemarks,
+          },
+        },
+        { new: true }
+      )
+        .populate('employeeId', 'name employeeIdCode department designation')
+        .lean();
+      if (!slotUpdated) throw new PettyCashError(409, 'This enhancement request was already decided.');
+      currentDoc = slotUpdated;
+
+      const updatedSlots = Array.isArray(currentDoc.vpApproval?.approvers) ? currentDoc.vpApproval.approvers : [];
+      const remainingPending = updatedSlots.filter((s) => String(s?.status || 'PENDING').toUpperCase() !== 'APPROVED');
+      if (remainingPending.length > 0) {
+        return { request: currentDoc, stage: 'VP', nextStatus: 'PENDING_VP_APPROVAL' };
+      }
+    }
+
+    // All mapped VPs have approved (or Admin override): atomically advance to PENDING (Accounts Admin)
+    const finalizedSlots = (currentDoc.vpApproval?.approvers || []).map((s) => {
+      if (String(s?.status || 'PENDING').toUpperCase() !== 'APPROVED') {
+        return {
+          ...s,
+          status: 'APPROVED',
+          decidedBy: oid(approverUser._id),
+          decidedByName: deciderName,
+          decidedAt: now,
+          remarks: cleanRemarks,
+        };
+      }
+      return s;
+    });
+    const combinedRemarks = finalizedSlots
+      .map((s) => (s.remarks ? `${s.approverName || 'VP'}: ${s.remarks}` : ''))
+      .filter(Boolean)
+      .join(' | ')
+      .slice(0, 500) || cleanRemarks;
+
+    const finalized = await PettyCashRequest.findOneAndUpdate(
+      { _id: existing._id, companyId: oid(companyId), status: 'PENDING_VP_APPROVAL' },
+      {
+        $set: {
+          status: 'PENDING',
+          'vpApproval.status': 'APPROVED',
+          'vpApproval.decidedBy': oid(approverUser._id),
+          'vpApproval.decidedByName': deciderName,
+          'vpApproval.decidedAt': now,
+          'vpApproval.remarks': combinedRemarks,
+          'vpApproval.approvers': finalizedSlots,
+        },
+      },
+      { new: true }
+    )
+      .populate('employeeId', 'name employeeIdCode department designation')
+      .lean();
+    if (!finalized) {
+      const latest = await PettyCashRequest.findOne({ _id: existing._id, companyId: oid(companyId) })
+        .populate('employeeId', 'name employeeIdCode department designation')
+        .lean();
+      return { request: latest || currentDoc, stage: 'VP', nextStatus: latest?.status || 'PENDING' };
+    }
+
+    const accountsIds = await enhancedSvc.getCompanyAccountsAdminIds(companyId);
+    await claimNotifications.notifyCompanyEnhancementReadyForAccounts({
+      companyId,
+      requestDoc: finalized,
+      employeeName: empName,
+      accountsAdminIds: accountsIds,
+      deciderName,
+      io,
+    });
+    return { request: finalized, stage: 'VP', nextStatus: 'PENDING' };
+  }
+
+  const setOp = {};
+  let nextStatus = existing.status;
+
+  if (act === 'REJECT') {
+    nextStatus = 'REJECTED';
+    setOp.status = 'REJECTED';
+    setOp.reviewedBy = oid(approverUser._id);
+    setOp.reviewedByName = deciderName;
+    setOp.reviewedAt = now;
+    setOp.remarks = cleanRemarks;
+    if (stage === 'RM') {
+      setOp['rmApproval.status'] = 'REJECTED';
+      setOp['rmApproval.decidedBy'] = oid(approverUser._id);
+      setOp['rmApproval.decidedByName'] = deciderName;
+      setOp['rmApproval.decidedAt'] = now;
+      setOp['rmApproval.remarks'] = cleanRemarks;
+    } else {
+      setOp['vpApproval.status'] = 'REJECTED';
+      setOp['vpApproval.decidedBy'] = oid(approverUser._id);
+      setOp['vpApproval.decidedByName'] = deciderName;
+      setOp['vpApproval.decidedAt'] = now;
+      setOp['vpApproval.remarks'] = cleanRemarks;
+    }
+  } else if (stage === 'RM') {
+    setOp['rmApproval.status'] = 'APPROVED';
+    setOp['rmApproval.decidedBy'] = oid(approverUser._id);
+    setOp['rmApproval.decidedByName'] = deciderName;
+    setOp['rmApproval.decidedAt'] = now;
+    setOp['rmApproval.remarks'] = cleanRemarks;
+
+    const needsSeparateVp = !existing.sameRmAndVp && existing.vpApproval?.status === 'PENDING' && existing.vpApproval?.approver;
+    if (needsSeparateVp) {
+      // If multi-VP is configured AND the RM is also one of the VPs, auto-approve RM's own VP slot so RM doesn't approve twice.
+      if (vpSlots.length > 1) {
+        const updatedSlots = vpSlots.map((s) => {
+          if (String(s?.approver?._id || s?.approver || '') === uidStr && String(s?.status || 'PENDING').toUpperCase() === 'PENDING') {
+            return {
+              ...s,
+              status: 'APPROVED',
+              decidedBy: oid(approverUser._id),
+              decidedByName: deciderName,
+              decidedAt: now,
+              remarks: cleanRemarks || 'Auto-approved (Reporting Manager is also assigned Dept. VP)',
+            };
+          }
+          return s;
+        });
+        setOp['vpApproval.approvers'] = updatedSlots;
+        const anyPendingVp = updatedSlots.some((s) => String(s?.status || 'PENDING').toUpperCase() !== 'APPROVED');
+        if (anyPendingVp) {
+          nextStatus = 'PENDING_VP_APPROVAL';
+          setOp.status = 'PENDING_VP_APPROVAL';
+        } else {
+          setOp['vpApproval.status'] = 'APPROVED';
+          setOp['vpApproval.decidedBy'] = oid(approverUser._id);
+          setOp['vpApproval.decidedByName'] = deciderName;
+          setOp['vpApproval.decidedAt'] = now;
+          setOp['vpApproval.remarks'] = cleanRemarks;
+          nextStatus = 'PENDING';
+          setOp.status = 'PENDING';
+        }
+      } else {
+        nextStatus = 'PENDING_VP_APPROVAL';
+        setOp.status = 'PENDING_VP_APPROVAL';
+      }
+    } else {
+      if (existing.sameRmAndVp) {
+        setOp['vpApproval.status'] = 'APPROVED';
+        setOp['vpApproval.decidedBy'] = oid(approverUser._id);
+        setOp['vpApproval.decidedByName'] = deciderName;
+        setOp['vpApproval.decidedAt'] = now;
+        setOp['vpApproval.remarks'] = cleanRemarks || 'Auto-approved (Reporting Manager & Dept. VP are same)';
+      }
+      nextStatus = 'PENDING';
+      setOp.status = 'PENDING';
+    }
+  } else {
+    setOp['vpApproval.status'] = 'APPROVED';
+    setOp['vpApproval.decidedBy'] = oid(approverUser._id);
+    setOp['vpApproval.decidedByName'] = deciderName;
+    setOp['vpApproval.decidedAt'] = now;
+    setOp['vpApproval.remarks'] = cleanRemarks;
+    nextStatus = 'PENDING';
+    setOp.status = 'PENDING';
+  }
+
+  const updated = await PettyCashRequest.findOneAndUpdate(
+    { _id: existing._id, companyId: oid(companyId), status: existing.status },
+    { $set: setOp },
+    { new: true }
+  )
+    .populate('employeeId', 'name employeeIdCode department designation')
+    .lean();
+  if (!updated) throw new PettyCashError(409, 'This enhancement request was already decided.');
+
+  if (act === 'REJECT') {
+    await claimNotifications.notifyCompanyEnhancementRejected({
+      companyId,
+      requestDoc: updated,
+      stageLabel: existing.sameRmAndVp ? 'Reporting Manager & Departmental VP' : (stage === 'RM' ? 'Reporting Manager' : 'Departmental VP'),
+      deciderName,
+      remarks: cleanRemarks,
+      io,
+    });
+  } else if (nextStatus === 'PENDING_VP_APPROVAL') {
+    await claimNotifications.notifyCompanyEnhancementVpRequested({
+      companyId,
+      requestDoc: updated,
+      employeeName: empName,
+      rmName: deciderName,
+      io,
+    });
+  } else if (nextStatus === 'PENDING') {
+    const accountsIds = await enhancedSvc.getCompanyAccountsAdminIds(companyId);
+    await claimNotifications.notifyCompanyEnhancementReadyForAccounts({
+      companyId,
+      requestDoc: updated,
+      employeeName: empName,
+      accountsAdminIds: accountsIds,
+      deciderName,
+      io,
+    });
+  }
+
+  return { request: updated, stage, nextStatus };
 }
 
 /** Credit an approved company top-up request (PENDING -> FULFILLED). */
@@ -644,6 +1247,12 @@ async function fulfilRequest({ companyId, requestId, approvedAmountPaise, remark
     throw new PettyCashError(409, 'Team Lead advance requests are handled by the assigned Team Lead, not Accounts Admin.');
   }
   if (request.status === 'FULFILLED') throw new PettyCashError(409, 'This request has already been credited.');
+  if (request.status === 'PENDING_RM_APPROVAL') {
+    throw new PettyCashError(409, 'This enhancement request is awaiting Reporting Manager approval before Accounts can process it.');
+  }
+  if (request.status === 'PENDING_VP_APPROVAL') {
+    throw new PettyCashError(409, 'This enhancement request is awaiting Departmental VP approval before Accounts can process it.');
+  }
   if (request.status !== 'PENDING') throw new PettyCashError(409, 'This request was already reviewed.');
   const amountPaise = approvedAmountPaise || request.requestedAmountPaise;
   await ensureWallet(companyId, request.employeeId);
@@ -675,7 +1284,29 @@ async function fulfilRequest({ companyId, requestId, approvedAmountPaise, remark
       remarks: request.reason, req, requireActive: true, autoEnable: true,
     }, session);
     await PettyCashRequest.updateOne({ _id: request._id }, { $set: { creditTxnId: res.txn._id } }, { session: session || undefined });
-    return { request: { ...updated.toObject(), creditTxnId: res.txn._id }, ...res };
+    const enhancedCredit = await enhancedSvc.recordEnhancedCredit({
+      companyId,
+      walletId: res.txn.walletId,
+      employeeId: request.employeeId,
+      sourceType: 'COMPANY_REQUEST',
+      requestId: request._id,
+      creditTxnId: res.txn._id,
+      creditedAt: now,
+      amountPaise,
+      actorId: req?.user?._id || null,
+      actorName: req?.user?.name || 'Accounts',
+      session,
+    });
+    return { request: { ...updated.toObject(), creditTxnId: res.txn._id }, enhancedCredit, ...res };
+  }).then((out) => {
+    claimNotifications.notifyEnhancedPettyCashCredited({
+      companyId,
+      employeeId: request.employeeId,
+      amountPaise,
+      creditId: out.enhancedCredit?._id || null,
+      io: req?.app?.get?.('io') || null,
+    }).catch(() => {});
+    return out;
   });
 }
 
@@ -713,7 +1344,9 @@ async function submitTeamLeadAdvance({ companyId, requestId, teamLeadId, approve
   if (existing.providerType !== 'TEAM_LEAD') {
     throw new PettyCashError(409, 'This request is routed to Company (Accounts), not a Team Lead.');
   }
-  if (String(existing.providerEmployeeId) !== String(teamLeadId)) {
+  const isSelectedTl = String(existing.providerEmployeeId) === String(teamLeadId);
+  const isAdminOverride = Boolean(req?.user && (access.isSuperAdmin(req.user) || access.isCompanyAdmin(req.user)));
+  if (!isSelectedTl && !isAdminOverride) {
     throw new PettyCashError(403, 'Only the selected Team Lead can respond to this request.');
   }
   if (existing.status !== 'PENDING') {
@@ -725,7 +1358,7 @@ async function submitTeamLeadAdvance({ companyId, requestId, teamLeadId, approve
   const cleanProofs = Array.isArray(proofs)
     ? proofs.map((p) => (typeof p === 'string' ? p.trim() : String(p?.url || p?.uri || '').trim())).filter(Boolean).slice(0, 10)
     : [];
-  if (!cleanProofs.length) {
+  if (!cleanProofs.length && !isAdminOverride) {
     throw new PettyCashError(422, 'At least one proof photo is required to send the advance.');
   }
   const cleanRemarks = String(remarks || '').trim();
@@ -733,20 +1366,20 @@ async function submitTeamLeadAdvance({ companyId, requestId, teamLeadId, approve
     throw new PettyCashError(422, 'Please enter a remark (at least 3 characters).');
   }
 
-  const { balancePaise, reservedPaise, availablePaise } = await getTeamLeadAvailableAdvance(companyId, teamLeadId, existing._id);
+  const { balancePaise, reservedPaise, availablePaise } = await getTeamLeadAvailableAdvance(companyId, existing.providerEmployeeId, existing._id);
   if (balancePaise <= 0) {
-    throw new PettyCashError(422, `Your petty cash balance is ${rupee(balancePaise)}. You cannot transfer an advance while your balance is zero or negative.`);
+    throw new PettyCashError(422, `Team Lead petty cash balance is ${rupee(balancePaise)}. Cannot transfer an advance while balance is zero or negative.`);
   }
   if (availablePaise <= 0) {
-    throw new PettyCashError(422, `Your available petty cash balance is ₹0.00 (${rupee(reservedPaise)} is awaiting employee acceptance).`);
+    throw new PettyCashError(422, `Team Lead available petty cash balance is ₹0 (${rupee(reservedPaise)} is awaiting employee acceptance).`);
   }
   if (approvedAmountPaise > availablePaise) {
-    throw new PettyCashError(422, `Transfer amount (${rupee(approvedAmountPaise)}) cannot exceed your available petty cash balance (${rupee(availablePaise)}) so your balance does not go negative.`);
+    throw new PettyCashError(422, `Transfer amount (${rupee(approvedAmountPaise)}) cannot exceed Team Lead available petty cash balance (${rupee(availablePaise)}) so balance does not go negative.`);
   }
 
   const now = new Date();
   const updated = await PettyCashRequest.findOneAndUpdate(
-    { _id: existing._id, status: 'PENDING', providerType: 'TEAM_LEAD', providerEmployeeId: oid(teamLeadId) },
+    { _id: existing._id, status: 'PENDING', providerType: 'TEAM_LEAD', providerEmployeeId: existing.providerEmployeeId },
     {
       $set: {
         status: 'AWAITING_EMPLOYEE_ACCEPTANCE',
@@ -773,7 +1406,9 @@ async function rejectTeamLeadAdvance({ companyId, requestId, teamLeadId, remarks
   if (existing.providerType !== 'TEAM_LEAD') {
     throw new PettyCashError(409, 'This request is routed to Company (Accounts), not a Team Lead.');
   }
-  if (String(existing.providerEmployeeId) !== String(teamLeadId)) {
+  const isSelectedTl = String(existing.providerEmployeeId) === String(teamLeadId);
+  const isAdminOverride = Boolean(req?.user && (access.isSuperAdmin(req.user) || access.isCompanyAdmin(req.user)));
+  if (!isSelectedTl && !isAdminOverride) {
     throw new PettyCashError(403, 'Only the selected Team Lead can reject this request.');
   }
   if (existing.status !== 'PENDING') {
@@ -785,7 +1420,7 @@ async function rejectTeamLeadAdvance({ companyId, requestId, teamLeadId, remarks
   }
   const now = new Date();
   const updated = await PettyCashRequest.findOneAndUpdate(
-    { _id: existing._id, status: 'PENDING', providerType: 'TEAM_LEAD', providerEmployeeId: oid(teamLeadId) },
+    { _id: existing._id, status: 'PENDING', providerType: 'TEAM_LEAD', providerEmployeeId: existing.providerEmployeeId },
     {
       $set: {
         status: 'REJECTED',
@@ -965,6 +1600,9 @@ async function createReturnRequest({
   recipientType = 'COMPANY',
   recipientEmployeeId = null,
   recipientEmployeeName = '',
+  enhancedCreditId = null,
+  employeeName = '',
+  io = null,
 }) {
   if (!Number.isInteger(requestedAmountPaise) || requestedAmountPaise <= 0) {
     throw new PettyCashError(422, 'Return amount must be greater than zero.');
@@ -977,49 +1615,236 @@ async function createReturnRequest({
     ? attachments
         .map((a) => (typeof a === 'string' ? a.trim() : String(a?.url || a?.uri || '').trim()))
         .filter(Boolean)
-        .slice(0, 10)
     : [];
   if (!cleanAttachments.length) {
     throw new PettyCashError(422, 'At least one payment proof photo is required to submit a return request.');
   }
+  if (cleanAttachments.length > 5) {
+    throw new PettyCashError(422, 'You can upload a maximum of 5 payment proof photos.');
+  }
   const cleanReason = String(reason || cleanRemarks).trim();
   const wallet = await ensureWallet(companyId, employeeId);
-  const { baseLimitPaise, balancePaise, excessPaise, reservedPaise, availablePaise, openCount } = await getAvailableForReturn(companyId, employeeId);
-  if (openCount >= 3) {
-    throw new PettyCashError(409, 'You already have 3 open return requests. Wait for them to be reviewed.');
+  const now = new Date();
+
+  // Enhanced petty cash & penalty rules apply ONLY for Company (Accounts) returns — never for Team Lead returns.
+  let enhancedCredit = null;
+  if (recipientType !== 'TEAM_LEAD') {
+    if (enhancedCreditId) {
+      enhancedCredit = await EnhancedPettyCashCredit.findOne({
+        _id: oid(enhancedCreditId),
+        companyId: oid(companyId),
+        employeeId: oid(employeeId),
+      }).lean();
+      if (!enhancedCredit) {
+        throw new PettyCashError(404, 'Enhanced petty cash record not found.');
+      }
+    } else {
+      // If employee has an active enhanced credit due for return, bind the Company return request to it
+      // so it returns the enhanced amount (even if wallet balance is negative) and pauses penalty during Accounts review.
+      enhancedCredit = await EnhancedPettyCashCredit.findOne({
+        companyId: oid(companyId),
+        employeeId: oid(employeeId),
+        sourceType: 'COMPANY_REQUEST',
+        status: 'RETURN_DUE',
+        outstandingAmountPaise: { $gt: 0 },
+        activeReturnRequestId: null,
+      }).sort({ returnDeadlineAt: 1, createdAt: 1 }).lean();
+    }
   }
-  if (balancePaise <= baseLimitPaise || excessPaise <= 0) {
-    throw new PettyCashError(
-      422,
-      `Return request is only allowed when your Petty Cash Balance (${rupee(balancePaise)}) is greater than your Base Limit (${rupee(baseLimitPaise)}).`
-    );
+
+  let enhPrincipalPaise = 0;
+  let enhPenaltyPaise = 0;
+  if (enhancedCredit) {
+    enhPrincipalPaise = enhancedCredit.outstandingAmountPaise || 0;
+    enhPenaltyPaise = enhancedSvc.getUnpaidPenaltyPaise(enhancedCredit);
+    const totalDuePaise = enhancedSvc.getEnhancedReturnTotalPaise(enhancedCredit);
+    if (enhancedCredit.status === 'RETURNED' || enhancedCredit.status === 'REVERSED' || !(totalDuePaise > 0)) {
+      throw new PettyCashError(409, 'This enhanced petty cash amount has already been fully returned.');
+    }
+    const existingPendingForCredit = await PettyCashReturnRequest.exists({
+      companyId: oid(companyId),
+      enhancedCreditId: enhancedCredit._id,
+      status: 'PENDING',
+      transactionId: null,
+    });
+    if (existingPendingForCredit) {
+      throw new PettyCashError(409, 'A return request for this enhanced petty cash is already pending with Accounts.');
+    }
+    // Enhanced petty cash return is always for the combined outstanding enhanced + unpaid penalty amount — NO wallet balance or Base Limit restriction (allowed even if balance goes below Base Limit or negative).
+    if (requestedAmountPaise !== totalDuePaise) {
+      const msg = enhPenaltyPaise > 0
+        ? `Return request must be for the complete combined enhanced petty cash + penalty amount (${rupee(totalDuePaise)} = ${rupee(enhPrincipalPaise)} enhanced + ${rupee(enhPenaltyPaise)} penalty).`
+        : `Return request must be for the complete outstanding enhanced petty cash amount (${rupee(totalDuePaise)}).`;
+      throw new PettyCashError(422, msg);
+    }
+  } else {
+    // Normal return requests allow returning any positive amount regardless of Base Limit or negative balance.
+    const { openCount } = await getAvailableForReturn(companyId, employeeId);
+    if (openCount >= 3) {
+      throw new PettyCashError(409, 'You already have 3 open return requests. Wait for them to be reviewed.');
+    }
   }
-  if (requestedAmountPaise > excessPaise) {
-    throw new PettyCashError(
-      422,
-      `Return amount (${rupee(requestedAmountPaise)}) cannot exceed the extra amount above your Base Limit (${rupee(excessPaise)} = ${rupee(balancePaise)} − ${rupee(baseLimitPaise)}).`
-    );
-  }
-  if (requestedAmountPaise > availablePaise) {
-    throw new PettyCashError(
-      422,
-      `Return amount (${rupee(requestedAmountPaise)}) exceeds available returnable excess (${rupee(availablePaise)}) after accounting for pending return requests (${rupee(reservedPaise)}).`
-    );
-  }
+
+  const isEnh = Boolean(enhancedCredit);
   const doc = await PettyCashReturnRequest.create({
     companyId: oid(companyId),
     walletId: wallet._id,
     employeeId: oid(employeeId),
-    recipientType: recipientType === 'TEAM_LEAD' ? 'TEAM_LEAD' : 'COMPANY',
-    recipientEmployeeId: recipientType === 'TEAM_LEAD' && recipientEmployeeId ? oid(recipientEmployeeId) : null,
-    recipientEmployeeName: recipientType === 'TEAM_LEAD' ? String(recipientEmployeeName || '').trim() : '',
+    recipientType: isEnh ? 'COMPANY' : (recipientType === 'TEAM_LEAD' ? 'TEAM_LEAD' : 'COMPANY'),
+    recipientEmployeeId: !isEnh && recipientType === 'TEAM_LEAD' && recipientEmployeeId ? oid(recipientEmployeeId) : null,
+    recipientEmployeeName: !isEnh && recipientType === 'TEAM_LEAD' ? String(recipientEmployeeName || '').trim() : '',
     requestedAmountPaise,
     reason: cleanReason.slice(0, 500),
     remarks: cleanRemarks.slice(0, 500),
     attachments: cleanAttachments,
     status: 'PENDING',
+    enhancedCreditId: isEnh ? enhancedCredit._id : null,
+    isEnhancedReturn: isEnh,
+    enhancedPrincipalPaise: isEnh ? enhPrincipalPaise : 0,
+    penaltyAmountPaise: isEnh ? enhPenaltyPaise : 0,
+    accountsReceivedAt: isEnh || recipientType !== 'TEAM_LEAD' ? now : null,
   });
-  return doc.toObject();
+  const plain = doc.toObject();
+  if (isEnh) {
+    await enhancedSvc.linkReturnRequestToEnhancedCredit({
+      companyId,
+      employeeId,
+      employeeName,
+      enhancedCreditId: enhancedCredit._id,
+      returnRequest: plain,
+      now,
+      io,
+    });
+  }
+  return plain;
+}
+
+/** Employee edits their own PENDING Return Request (before approval or rejection). */
+async function updateReturnRequest({
+  companyId,
+  employeeId,
+  returnRequestId,
+  requestedAmountPaise,
+  reason,
+  remarks,
+  attachments = [],
+  recipientType = 'COMPANY',
+  recipientEmployeeId = null,
+  recipientEmployeeName = '',
+}) {
+  const existing = await PettyCashReturnRequest.findOne({
+    _id: oid(returnRequestId),
+    companyId: oid(companyId),
+  }).lean();
+  if (!existing) throw new PettyCashError(404, 'Return request not found.');
+  if (String(existing.employeeId) !== String(employeeId)) {
+    throw new PettyCashError(403, 'You can only edit your own return requests.');
+  }
+  if (existing.status !== 'PENDING' || existing.transactionId) {
+    throw new PettyCashError(409, 'This return request has already been reviewed and cannot be edited.');
+  }
+  if (!Number.isInteger(requestedAmountPaise) || requestedAmountPaise <= 0) {
+    throw new PettyCashError(422, 'Return amount must be greater than zero.');
+  }
+  const cleanRemarks = String(remarks || reason || '').trim();
+  if (cleanRemarks.length < 3) {
+    throw new PettyCashError(422, 'Please provide a remark for returning petty cash (at least 3 characters).');
+  }
+  const cleanAttachments = Array.isArray(attachments)
+    ? attachments
+        .map((a) => (typeof a === 'string' ? a.trim() : String(a?.url || a?.uri || '').trim()))
+        .filter(Boolean)
+    : [];
+  if (!cleanAttachments.length) {
+    throw new PettyCashError(422, 'At least one payment proof photo is required to update a return request.');
+  }
+  if (cleanAttachments.length > 5) {
+    throw new PettyCashError(422, 'You can upload a maximum of 5 payment proof photos.');
+  }
+  const cleanReason = String(reason || cleanRemarks).trim();
+  const wallet = await ensureWallet(companyId, employeeId);
+  const linkedEnhCredit = existing.enhancedCreditId
+    ? await EnhancedPettyCashCredit.findById(existing.enhancedCreditId).lean()
+    : null;
+  let updPrincipalPaise = 0;
+  let updPenaltyPaise = 0;
+  if (linkedEnhCredit) {
+    updPrincipalPaise = linkedEnhCredit.outstandingAmountPaise || 0;
+    updPenaltyPaise = enhancedSvc.getUnpaidPenaltyPaise(linkedEnhCredit);
+    const totalDuePaise = enhancedSvc.getEnhancedReturnTotalPaise(linkedEnhCredit);
+    if (requestedAmountPaise !== totalDuePaise) {
+      const msg = updPenaltyPaise > 0
+        ? `Return request must be for the complete combined enhanced petty cash + penalty amount (${rupee(totalDuePaise)} = ${rupee(updPrincipalPaise)} enhanced + ${rupee(updPenaltyPaise)} penalty).`
+        : `Return request must be for the complete outstanding enhanced petty cash amount (${rupee(totalDuePaise)}).`;
+      throw new PettyCashError(422, msg);
+    }
+  }
+
+  const isLinkedEnh = Boolean(linkedEnhCredit);
+  const updated = await PettyCashReturnRequest.findOneAndUpdate(
+    {
+      _id: existing._id,
+      companyId: oid(companyId),
+      employeeId: oid(employeeId),
+      status: 'PENDING',
+      transactionId: null,
+    },
+    {
+      $set: {
+        recipientType: isLinkedEnh ? 'COMPANY' : (recipientType === 'TEAM_LEAD' ? 'TEAM_LEAD' : 'COMPANY'),
+        recipientEmployeeId: !isLinkedEnh && recipientType === 'TEAM_LEAD' && recipientEmployeeId ? oid(recipientEmployeeId) : null,
+        recipientEmployeeName: !isLinkedEnh && recipientType === 'TEAM_LEAD' ? String(recipientEmployeeName || '').trim() : '',
+        requestedAmountPaise,
+        enhancedPrincipalPaise: isLinkedEnh ? updPrincipalPaise : 0,
+        penaltyAmountPaise: isLinkedEnh ? updPenaltyPaise : 0,
+        reason: cleanReason.slice(0, 500),
+        remarks: cleanRemarks.slice(0, 500),
+        attachments: cleanAttachments,
+      },
+    },
+    { new: true }
+  )
+    .populate('recipientEmployeeId', 'name employeeIdCode department designation')
+    .lean();
+  if (!updated) {
+    throw new PettyCashError(409, 'This return request has already been reviewed and cannot be edited.');
+  }
+  return { returnRequest: updated, previous: existing };
+}
+
+/** Employee deletes their own PENDING Return Request (before approval or rejection). */
+async function deleteReturnRequest({ companyId, employeeId, returnRequestId }) {
+  const existing = await PettyCashReturnRequest.findOne({
+    _id: oid(returnRequestId),
+    companyId: oid(companyId),
+  }).lean();
+  if (!existing) throw new PettyCashError(404, 'Return request not found.');
+  if (String(existing.employeeId) !== String(employeeId)) {
+    throw new PettyCashError(403, 'You can only delete your own return requests.');
+  }
+  if (existing.status !== 'PENDING' || existing.transactionId) {
+    throw new PettyCashError(409, 'This return request has already been reviewed and cannot be deleted.');
+  }
+  const deleted = await PettyCashReturnRequest.findOneAndDelete({
+    _id: existing._id,
+    companyId: oid(companyId),
+    employeeId: oid(employeeId),
+    status: 'PENDING',
+    transactionId: null,
+  }).lean();
+  if (!deleted) {
+    throw new PettyCashError(409, 'This return request has already been reviewed and cannot be deleted.');
+  }
+  if (deleted.enhancedCreditId) {
+    await enhancedSvc.onEnhancedReturnRejectedOrDeleted({
+      returnRequest: deleted,
+      reason: 'Deleted by employee',
+      actorUser: null,
+      now: new Date(),
+      deleted: true,
+    });
+  }
+  return { deleted };
 }
 
 /**
@@ -1045,9 +1870,26 @@ async function approveReturnRequest({ companyId, returnRequestId, approvedAmount
     throw new PettyCashError(422, 'Please provide a remark for approving the return request (at least 3 characters).');
   }
 
-  const amountPaise = approvedAmountPaise !== undefined && approvedAmountPaise !== null
+  let amountPaise = approvedAmountPaise !== undefined && approvedAmountPaise !== null
     ? approvedAmountPaise
     : existing.requestedAmountPaise;
+  if (existing.enhancedCreditId) {
+    const linkedCredit = await EnhancedPettyCashCredit.findById(existing.enhancedCreditId).lean();
+    if (linkedCredit && linkedCredit.status !== 'RETURNED' && linkedCredit.status !== 'REVERSED') {
+      const expectedPaise = enhancedSvc.getEnhancedReturnTotalPaise(linkedCredit) || existing.requestedAmountPaise;
+      if (approvedAmountPaise !== undefined && approvedAmountPaise !== null && approvedAmountPaise !== expectedPaise) {
+        const enhPart = linkedCredit.outstandingAmountPaise || 0;
+        const penPart = enhancedSvc.getUnpaidPenaltyPaise(linkedCredit);
+        const msg = penPart > 0
+          ? `Enhanced return amount cannot be edited. Exact auto-fetched amount (${rupee(expectedPaise)} = ${rupee(enhPart)} enhanced + ${rupee(penPart)} penalty) must be approved.`
+          : `Enhanced return amount cannot be edited. Exact auto-fetched amount (${rupee(expectedPaise)}) must be approved.`;
+        throw new PettyCashError(422, msg);
+      }
+      amountPaise = expectedPaise;
+    } else if (approvedAmountPaise !== undefined && approvedAmountPaise !== null && approvedAmountPaise !== existing.requestedAmountPaise) {
+      throw new PettyCashError(422, `Enhanced return amount cannot be edited. Exact amount (${rupee(existing.requestedAmountPaise)}) must be approved.`);
+    }
+  }
   if (!Number.isInteger(amountPaise) || amountPaise <= 0) {
     throw new PettyCashError(422, 'Approved return amount must be greater than zero.');
   }
@@ -1097,7 +1939,19 @@ async function approveReturnRequest({ companyId, returnRequestId, approvedAmount
       { $set: { transactionId: res.txn._id, walletId: res.txn.walletId } },
       { session: session || undefined }
     );
-    return { returnRequest: { ...updated.toObject(), transactionId: res.txn._id, walletId: res.txn.walletId }, ...res };
+    let enhancedCredit = null;
+    if (existing.enhancedCreditId) {
+      enhancedCredit = await enhancedSvc.onEnhancedReturnApproved({
+        returnRequest: existing,
+        approvedAmountPaise: amountPaise,
+        txn: res.txn,
+        approverUser: req?.user || null,
+        now,
+        session,
+        io: req?.app?.get?.('io') || null,
+      });
+    }
+    return { returnRequest: { ...updated.toObject(), transactionId: res.txn._id, walletId: res.txn.walletId }, enhancedCredit, ...res };
   });
 }
 
@@ -1132,7 +1986,102 @@ async function rejectReturnRequest({ companyId, returnRequestId, reviewRemarks, 
     { new: true }
   ).lean();
   if (!updated) throw new PettyCashError(409, 'This return request was already reviewed.');
+  if (updated.enhancedCreditId) {
+    await enhancedSvc.onEnhancedReturnRejectedOrDeleted({
+      returnRequest: updated,
+      reason: cleanRemarks,
+      actorUser: req?.user || null,
+      now: new Date(),
+      deleted: false,
+    });
+  }
   return { returnRequest: updated };
+}
+
+/**
+ * Accounts Admin confirms receipt of an Enhanced Petty Cash return directly from the Enhanced Petty Cash screen.
+ * - If the employee already submitted a pending return request for this enhanced credit, approves that request
+ *   (so wallet balance is reduced ONCE via RETURN_REQ:${returnRequest._id}).
+ * - Otherwise posts a single idempotent PETTY_CASH_RETURN debit (ENH_RET_DIRECT:${credit._id}) without changing Base Limit.
+ */
+async function confirmEnhancedReturn({ companyId, enhancedCreditId, remarks, reference = '', req }) {
+  const cleanRemarks = String(remarks || '').trim();
+  if (cleanRemarks.length < 3) {
+    throw new PettyCashError(422, 'Please provide a confirmation remark (at least 3 characters).');
+  }
+  const credit = await EnhancedPettyCashCredit.findOne({
+    _id: oid(enhancedCreditId),
+    companyId: oid(companyId),
+  }).lean();
+  if (!credit) throw new PettyCashError(404, 'Enhanced petty cash record not found.');
+  const unpaidPenaltyPaise = enhancedSvc.getUnpaidPenaltyPaise(credit);
+  const totalDuePaise = enhancedSvc.getEnhancedReturnTotalPaise(credit);
+  if (credit.status === 'RETURNED' || !(totalDuePaise > 0)) {
+    throw new PettyCashError(409, 'This enhanced petty cash has already been fully returned.');
+  }
+  if (credit.status === 'REVERSED') {
+    throw new PettyCashError(409, 'This enhanced petty cash credit was reversed and cannot be returned.');
+  }
+
+  // If a pending return request exists for this credit, approve it so the wallet is never deducted twice
+  const pendingReq = credit.activeReturnRequestId
+    ? await PettyCashReturnRequest.findOne({
+        _id: credit.activeReturnRequestId,
+        companyId: oid(companyId),
+        status: 'PENDING',
+        transactionId: null,
+      }).lean()
+    : await PettyCashReturnRequest.findOne({
+        companyId: oid(companyId),
+        enhancedCreditId: credit._id,
+        status: 'PENDING',
+        transactionId: null,
+      }).lean();
+
+  if (pendingReq) {
+    return approveReturnRequest({
+      companyId,
+      returnRequestId: pendingReq._id,
+      approvedAmountPaise: totalDuePaise,
+      reviewRemarks: cleanRemarks,
+      reference,
+      req,
+    });
+  }
+
+  await ensureWallet(companyId, credit.employeeId);
+  const amountPaise = totalDuePaise;
+  const penaltyDesc = unpaidPenaltyPaise > 0
+    ? ` (${rupee(credit.outstandingAmountPaise)} enhanced + ${rupee(unpaidPenaltyPaise)} penalty)`
+    : '';
+  return runAtomic(async (session) => {
+    const now = new Date();
+    const res = await postTransaction({
+      companyId,
+      employeeId: credit.employeeId,
+      type: 'DEBIT',
+      direction: 'DR',
+      source: 'PETTY_CASH_RETURN',
+      transactionCategory: 'PETTY_CASH_RETURN',
+      amountPaise,
+      idempotencyKey: `ENH_RET_DIRECT:${credit._id}`,
+      paymentReference: String(reference || '').trim().slice(0, 100),
+      description: `Enhanced petty cash return confirmed by Accounts: ${rupee(amountPaise)}${penaltyDesc}.`,
+      remarks: cleanRemarks.slice(0, 500),
+      req,
+    }, session);
+
+    const updatedCredit = await enhancedSvc.onEnhancedReturnApproved({
+      returnRequest: { _id: credit._id, enhancedCreditId: credit._id },
+      approvedAmountPaise: amountPaise,
+      txn: res.txn,
+      approverUser: req?.user || null,
+      now,
+      session,
+      io: req?.app?.get?.('io') || null,
+    });
+    return { enhancedCredit: updatedCredit, ...res };
+  });
 }
 
 /**
@@ -1146,7 +2095,9 @@ async function approveTeamLeadReturnRequest({ companyId, returnRequestId, teamLe
   if (existing.recipientType !== 'TEAM_LEAD' || !existing.recipientEmployeeId) {
     throw new PettyCashError(409, 'This return request is routed to Company (Accounts), not a Team Lead.');
   }
-  if (String(existing.recipientEmployeeId) !== String(teamLeadId)) {
+  const isSelectedTl = String(existing.recipientEmployeeId) === String(teamLeadId);
+  const isAdminOverride = Boolean(req?.user && (access.isSuperAdmin(req.user) || access.isCompanyAdmin(req.user)));
+  if (!isSelectedTl && !isAdminOverride) {
     throw new PettyCashError(403, 'Only the selected Team Lead can accept this return request.');
   }
   if (existing.status === 'APPROVED' || existing.status === 'PROCESSED' || existing.transactionId) {
@@ -1174,7 +2125,8 @@ async function approveTeamLeadReturnRequest({ companyId, returnRequestId, teamLe
     User.findById(existing.recipientEmployeeId).select('name').lean(),
   ]);
   const empName = empUser?.name || 'Employee';
-  const tlName = tlUser?.name || req?.user?.name || existing.recipientEmployeeName || 'Team Lead';
+  const tlName = tlUser?.name || existing.recipientEmployeeName || 'Team Lead';
+  const reviewerName = isAdminOverride ? (req?.user?.name || 'Admin') : tlName;
 
   await ensureWallet(companyId, existing.employeeId);
   await ensureWallet(companyId, existing.recipientEmployeeId);
@@ -1189,7 +2141,7 @@ async function approveTeamLeadReturnRequest({ companyId, returnRequestId, teamLe
         _id: existing._id,
         companyId: oid(companyId),
         recipientType: 'TEAM_LEAD',
-        recipientEmployeeId: oid(teamLeadId),
+        recipientEmployeeId: existing.recipientEmployeeId,
         status: 'PENDING',
         transactionId: null,
       },
@@ -1199,11 +2151,11 @@ async function approveTeamLeadReturnRequest({ companyId, returnRequestId, teamLe
           approvedAmountPaise: amountPaise,
           processedAmountPaise: amountPaise,
           reviewedBy: oid(teamLeadId),
-          reviewedByName: tlName,
+          reviewedByName: reviewerName,
           reviewedAt: now,
           reviewRemarks: cleanRemarks.slice(0, 500),
           processedBy: oid(teamLeadId),
-          processedByName: tlName,
+          processedByName: reviewerName,
           processedAt: now,
           transactionId: debitTxnId,
           creditTxnId,
@@ -1275,7 +2227,9 @@ async function rejectTeamLeadReturnRequest({ companyId, returnRequestId, teamLea
   if (existing.recipientType !== 'TEAM_LEAD' || !existing.recipientEmployeeId) {
     throw new PettyCashError(409, 'This return request is routed to Company (Accounts), not a Team Lead.');
   }
-  if (String(existing.recipientEmployeeId) !== String(teamLeadId)) {
+  const isSelectedTl = String(existing.recipientEmployeeId) === String(teamLeadId);
+  const isAdminOverride = Boolean(req?.user && (access.isSuperAdmin(req.user) || access.isCompanyAdmin(req.user)));
+  if (!isSelectedTl && !isAdminOverride) {
     throw new PettyCashError(403, 'Only the selected Team Lead can reject this return request.');
   }
   if (existing.status === 'APPROVED' || existing.status === 'PROCESSED' || existing.transactionId) {
@@ -1289,7 +2243,7 @@ async function rejectTeamLeadReturnRequest({ companyId, returnRequestId, teamLea
     throw new PettyCashError(422, 'Please provide a reason for rejecting the return request (at least 3 characters).');
   }
   const updated = await PettyCashReturnRequest.findOneAndUpdate(
-    { _id: existing._id, status: 'PENDING', transactionId: null, recipientType: 'TEAM_LEAD', recipientEmployeeId: oid(teamLeadId) },
+    { _id: existing._id, status: 'PENDING', transactionId: null, recipientType: 'TEAM_LEAD', recipientEmployeeId: existing.recipientEmployeeId },
     {
       $set: {
         status: 'REJECTED',
@@ -1307,6 +2261,7 @@ async function rejectTeamLeadReturnRequest({ companyId, returnRequestId, teamLea
 
 module.exports = {
   toPaise,
+  toWholeRupeePaise,
   fromPaise,
   PettyCashError,
   runAtomic,
@@ -1327,6 +2282,10 @@ module.exports = {
   topUp,
   adjust,
   reverseTransaction,
+  getPettyCashConfig,
+  updatePettyCashConfig,
+  resolveCompanyEnhancementApprovalChain,
+  decideEnhancementApproval,
   fulfilRequest,
   getTeamLeadAvailableAdvance,
   submitTeamLeadAdvance,
@@ -1334,8 +2293,11 @@ module.exports = {
   acceptTeamLeadAdvance,
   getAvailableForReturn,
   createReturnRequest,
+  updateReturnRequest,
+  deleteReturnRequest,
   approveReturnRequest,
   rejectReturnRequest,
+  confirmEnhancedReturn,
   approveTeamLeadReturnRequest,
   rejectTeamLeadReturnRequest,
   ACTIVE_EMPLOYEE_FILTER,

@@ -43,15 +43,16 @@ import {
 import { SafeAreaView } from "react-native-safe-area-context";
 import api from "../../../../api/axios";
 import HRModuleFooter from "../../../../components/HRModuleFooter";
-import { resolveProofImageUrl } from "../../../../utils/imageUrl";
+import { openProofDocument, resolveProofImageUrl } from "../../../../utils/imageUrl";
 import expenseApi from "../api/expenseApi";
 import ExpenseHeader from "../components/ExpenseHeader";
+import PdfPreviewModal from "../components/PdfPreviewModal";
 import ZoomableImage from "../components/ZoomableImage";
 
 const formatINR = (n) => {
-  const v = Number(n || 0);
+  const v = Math.round(Number(n || 0));
   if (!Number.isFinite(v)) return "₹0";
-  return `₹${v.toLocaleString("en-IN", { minimumFractionDigits: v % 1 ? 2 : 0, maximumFractionDigits: 2 })}`;
+  return `${v < 0 ? "-₹" : "₹"}${Math.abs(v).toLocaleString("en-IN", { maximumFractionDigits: 0 })}`;
 };
 
 const getTravelModeIcon = (modeName = "", subtypeName = "") => {
@@ -191,31 +192,32 @@ const getClaimTypeInfo = (claim) => {
 };
 
 const normStr = (v) => String(v || "").trim().toLowerCase();
-const MANAGEMENT_ROLES = [
-  "management", "company_admin", "companyadmin", "admin",
-  "super_admin", "superadmin", "tcca1", "tcsa1", "tcmgt",
-  "tcdr1a", "tcdr2a", "vp", "avp", "general_manager", "director", "ceo"
-];
 
+// Approval-bypass check: ONLY CEO and Departmental VP / Vice President (strictly NEVER AVP or any other role)
 const isManagementFiler = (u) => {
   if (!u) return false;
   const role = normStr(u.role);
   const roleCode = String(u.roleCode || "").trim().toUpperCase();
-  if (MANAGEMENT_ROLES.some((t) => role === t || normStr(roleCode) === t)) return true;
   const desig = normStr(u.designation);
-  const dept = normStr(u.department);
-  const cat = String(u.levelRef?.category || u.effectiveCategory || u.category || "").trim().toUpperCase();
-  const deptAdminType = normStr(u.departmentAdminType || u.adminType);
-  if (cat === "MANAGEMENT") return true;
-  if (["management", "general_manager", "vp", "avp", "ceo", "director"].includes(role)) return true;
-  if (/^(TC(MN)|MANAGEMENT|TCMGT|VP|AVP|GM|CEO|TCCA|TCSA|TCDR|TCDI)/i.test(roleCode)) return true;
-  if (deptAdminType === "management") return true;
-  if (/^(management|executive|director|directors|board of directors|bod)$/i.test(dept) || /management/i.test(dept)) return true;
-  if (/(ceo|vp|vice president|general manager|president|chairman|director|^management$)/i.test(desig)) return true;
-  const resp = Array.isArray(u.responsibilityCodes)
-    ? u.responsibilityCodes
-    : (u.responsibilityCodes ? [String(u.responsibilityCodes)] : []);
-  if (resp.some((r) => String(r).toUpperCase().trim() === "MANAGEMENT_APPROVER")) return true;
+  const levelName = normStr(u.levelRef?.name || u.levelName);
+  const levelCode = String(u.levelRef?.code || u.levelCode || "").trim().toUpperCase();
+
+  const isAvp =
+    role === "avp" ||
+    /^AVP\b/i.test(roleCode) ||
+    /(^|[\s_\-/])(avp|assistant[\s_\-]*vice[\s_\-]*president|associate[\s_\-]*vice[\s_\-]*president|asst\.?[\s_\-]*vp|asst\.?[\s_\-]*vice[\s_\-]*president)($|[\s_\-/])/i.test(desig) ||
+    /(^|[\s_\-/])(avp|assistant[\s_\-]*vice[\s_\-]*president|associate[\s_\-]*vice[\s_\-]*president)($|[\s_\-/])/i.test(levelName) ||
+    /^AVP\b/i.test(levelCode);
+  if (isAvp) return false;
+
+  if (role === "ceo" || roleCode === "CEO" || /^CEO[\s_\-\d]/i.test(roleCode)) return true;
+  if (/(^|[\s_\-/])(ceo|chief[\s_\-]*executive[\s_\-]*officer)($|[\s_\-/])/i.test(desig)) return true;
+  if (/(^|[\s_\-/])ceo($|[\s_\-/])/i.test(levelName) || levelCode === "CEO") return true;
+
+  if (role === "vp" || role === "vice_president" || roleCode === "VP" || /^VP[\s_\-\d]/i.test(roleCode)) return true;
+  if (/(^|[\s_\-/])(vp|vice[\s_\-]*president)($|[\s_\-/])/i.test(desig)) return true;
+  if (/(^|[\s_\-/])(vp|vice[\s_\-]*president)($|[\s_\-/])/i.test(levelName) || levelCode === "VP") return true;
+
   return false;
 };
 
@@ -235,6 +237,25 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
     uri: "",
     title: "",
   });
+  const [pdfPreviewModal, setPdfPreviewModal] = useState({
+    visible: false,
+    documentId: null,
+    url: "",
+    name: "",
+    size: 0,
+  });
+
+  const openPdfInModal = (doc, fallbackName = "Document.pdf") => {
+    const resolved = resolveProofImageUrl(doc) || (typeof doc === "string" ? doc : doc?.url) || "";
+    if (!doc?.documentId && !resolved) return;
+    setPdfPreviewModal({
+      visible: true,
+      documentId: doc?.documentId || null,
+      url: resolved,
+      name: (typeof doc === "object" && doc?.name) || fallbackName,
+      size: (typeof doc === "object" && doc?.size) || 0,
+    });
+  };
   // Approver decision (Full Payment / Other expense): 'approve' | 'reject' | null
   const [decisionMode, setDecisionMode] = useState(null);
   const [decisionRemark, setDecisionRemark] = useState("");
@@ -247,7 +268,10 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
     if (downloadingPdf || !claim?._id) return;
     setActiveDownloadBtn(btnKey);
     try {
-      const filename = `Claim_${claim.claimNumber || claim.claimId || claim._id}.pdf`;
+      const safeRef = String(claim.claimNumber || claim.claimId || claim._id)
+        .replace(/[^\w.\-]+/g, "_")
+        .replace(/^_+|_+$/g, "") || String(claim._id);
+      const filename = `Claim_${safeRef}.pdf`;
 
       if (Platform.OS === "web" && typeof window !== "undefined" && window.document) {
         const doc = window.document;
@@ -264,31 +288,93 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
         Alert.alert("Success", "Claim PDF downloaded successfully.");
       } else {
         const { getSecureToken } = require("../../../../utils/secureStorage");
-        const FileSystem = require("expo-file-system/legacy");
         const token = await getSecureToken();
-        const baseUrl = api.defaults.baseURL || "";
-        const pdfUrl = `${baseUrl}/expense/claims/${encodeURIComponent(claim._id)}/pdf`;
-        const targetUri = `${FileSystem.cacheDirectory || ""}${filename}`;
-        const downloadRes = await FileSystem.downloadAsync(pdfUrl, targetUri, {
-          headers: token ? { Authorization: `Bearer ${token}` } : {},
-        });
-        if (downloadRes?.status && downloadRes.status !== 200) {
-          throw new Error("Unable to download claim PDF from server.");
+        const baseUrl = String(api.defaults.baseURL || "").replace(/\/+$/, "");
+        if (!baseUrl) {
+          throw new Error("Server URL is not configured.");
         }
-        if (Platform.OS === "android" && typeof FileSystem.getContentUriAsync === "function") {
+        const pdfUrl = `${baseUrl}/expense/claims/${encodeURIComponent(claim._id)}/pdf`;
+        const reqHeaders = {
+          Accept: "application/pdf",
+          "X-Client-Platform": "mobile",
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        };
+
+        let localUri = "";
+        let lastErr = null;
+        let serverHttpErr = null;
+
+        // 1. Primary (expo-file-system/legacy: 60s timeout + exact HTTP status & server error reading)
+        try {
+          const LegacyFS = require("expo-file-system/legacy");
+          const dir = LegacyFS?.cacheDirectory || LegacyFS?.documentDirectory || "";
+          if (dir && typeof LegacyFS.downloadAsync === "function") {
+            const targetUri = `${dir}${Date.now()}_${filename}`;
+            const downloadRes = await LegacyFS.downloadAsync(pdfUrl, targetUri, {
+              headers: reqHeaders,
+            });
+            if (downloadRes?.status && downloadRes.status !== 200) {
+              let serverMsg = `Unable to download claim PDF (HTTP ${downloadRes.status}).`;
+              try {
+                const errText = await LegacyFS.readAsStringAsync(downloadRes.uri);
+                const parsed = JSON.parse(errText);
+                if (parsed?.message) serverMsg = parsed.message;
+              } catch (_) {}
+              try {
+                await LegacyFS.deleteAsync(downloadRes.uri, { idempotent: true });
+              } catch (_) {}
+              serverHttpErr = new Error(serverMsg);
+            } else if (downloadRes?.uri) {
+              localUri = downloadRes.uri;
+            }
+          }
+        } catch (legacyErr) {
+          lastErr = legacyErr;
+        }
+
+        if (serverHttpErr) {
+          throw serverHttpErr;
+        }
+
+        // 2. Fallback (Expo SDK 57 modern FileSystem API when legacy native module is unavailable)
+        if (!localUri) {
           try {
-            const contentUri = await FileSystem.getContentUriAsync(downloadRes.uri);
-            await Linking.openURL(contentUri);
-            return;
-          } catch (_) {
-            // Fallback to Share sheet if no PDF viewer is installed
+            const ModernFS = require("expo-file-system");
+            const cacheDir = ModernFS?.Paths?.cache || ModernFS?.Paths?.document;
+            if (ModernFS?.File && typeof ModernFS.File.downloadFileAsync === "function" && cacheDir) {
+              const destFile = new ModernFS.File(cacheDir, `${Date.now()}_${filename}`);
+              const downloaded = await ModernFS.File.downloadFileAsync(pdfUrl, destFile, {
+                headers: reqHeaders,
+                idempotent: true,
+              });
+              if (downloaded?.uri) {
+                localUri = String(downloaded.uri).replace(/^file:\/(?!\/)/i, "file:///");
+              }
+            }
+          } catch (modernErr) {
+            lastErr = modernErr;
           }
         }
-        await Share.share({
-          url: downloadRes.uri,
-          title: filename,
-          message: filename,
-        });
+
+        if (!localUri) {
+          throw lastErr || new Error("Unable to download claim PDF from server.");
+        }
+
+        if (Platform.OS === "android") {
+          // Open immediately in the built-in PDF viewer (zoom, multi-page, Save to Downloads, Open in PDF App)
+          openPdfInModal({ url: localUri, name: filename }, filename);
+          return;
+        }
+
+        // iOS: Native share sheet supports Save to Files / AirDrop / Mail directly
+        try {
+          await Share.share({
+            url: localUri,
+            title: filename,
+          });
+        } catch (_) {
+          openPdfInModal({ url: localUri, name: filename }, filename);
+        }
       }
     } catch (err) {
       console.warn("PDF Download error:", err);
@@ -342,6 +428,13 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
 
   const handleSubmit = async () => {
     if (isSubmittingRef.current || submitting) return;
+    if (claim?.status === "DRAFT" && claim?.permissions?.draftDateExpired) {
+      Alert.alert(
+        "Submission Blocked",
+        claim.permissions.draftDateExpiredMessage || "This draft's claim date is beyond the allowed expense apply limit and cannot be submitted."
+      );
+      return;
+    }
     isSubmittingRef.current = true;
     setSubmitting(true);
     try {
@@ -398,12 +491,22 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
     closeDecision();
     if (res.data) setClaim(res.data);
     const sentToFinanceHead = approved && res.data?.status === "APPROVAL_PENDING" && res.data?.financeApproval?.status === "PENDING";
+    const awaitingOtherVps = approved && res.data?.status === "APPROVAL_PENDING" && !sentToFinanceHead;
+    const remainingVpNames = awaitingOtherVps && Array.isArray(res.data?.managerApproval?.approvers)
+      ? res.data.managerApproval.approvers
+          .filter((s) => String(s?.status || "PENDING").toUpperCase() !== "APPROVED")
+          .map((s) => s?.approver?.name || s?.approverName)
+          .filter(Boolean)
+          .join(", ")
+      : "";
     Alert.alert(
       approved ? "Approved" : "Rejected",
       approved
         ? (sentToFinanceHead
           ? `Claim approved and sent to ${res.data.financeApproval.approverName || "the CFO / Finance Head"} for 2nd approval.`
-          : "Claim approved and sent to Accounts.")
+          : awaitingOtherVps
+            ? `Claim approved by you.${remainingVpNames ? ` Awaiting approval from ${remainingVpNames}.` : " Awaiting remaining approver(s)."}`
+            : "Claim approved and sent to Accounts.")
         : "Claim rejected."
     );
     load(false);
@@ -481,7 +584,7 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
   const isDisbursedOrPaid = ["PAID", "DISBURSED"].includes(paymentUpper) ||
     ["PAID", "DISBURSED", "SETTLED", "FULLY_PAID"].includes(statusUpper);
 
-  const isAccountsApproved = statusUpper === "ACCOUNTS_APPROVED" || paymentUpper === "AWAITING_DISBURSEMENT" || String(claim.accountsApproval?.status || "").toUpperCase() === "APPROVED";
+  const isAccountsApproved = statusUpper === "ACCOUNTS_APPROVED" || statusUpper === "APPROVED" || paymentUpper === "AWAITING_DISBURSEMENT" || String(claim.accountsApproval?.status || "").toUpperCase() === "APPROVED";
 
   const isApprovedOrPaid = isDisbursedOrPaid || isAccountsApproved;
 
@@ -496,27 +599,34 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
 
   const maStatusUpper = String(claim.managerApproval?.status || "").toUpperCase();
   const maKindUpper = String(claim.managerApproval?.kind || "NONE").toUpperCase();
+  const isMgmtAutoSkip =
+    maKindUpper === "NONE" &&
+    String(claim.managerApproval?.remarks || "").toLowerCase().includes("not applicable for management");
   const faStatusUpper = String(claim.financeApproval?.status || "").toUpperCase();
   const isFirstApprovalDone = !isDraftOrRejected && Boolean(
     isAccountsApproved ||
     faStatusUpper === "PENDING" ||
     faStatusUpper === "APPROVED" ||
-    (maStatusUpper === "APPROVED" && (maKindUpper !== "NONE" || Boolean(claim.managerApproval?.decidedAt || claim.managerApproval?.approver))) ||
+    (maStatusUpper === "APPROVED" && !isMgmtAutoSkip && (maKindUpper !== "NONE" || Boolean(claim.managerApproval?.decidedAt || claim.managerApproval?.approver))) ||
     claim.permissions?.isFirstApprovalApproved
   );
 
-  // User can edit the claim only before the 1st applicable approval (Reporting Manager or Accounts) is approved, or when Draft/Rejected
-  const isEditable = isOwner && !isApprovedOrPaid && !isFirstApprovalDone && (claim.permissions?.canEdit !== false);
+  const isAccountsConfirmed = !isDisbursedOrPaid && !isDraftOrRejected && Boolean(
+    claim.accountsConfirmation?.confirmed || claim.permissions?.isAccountsConfirmed
+  );
+  const isConfirmationReverted = !isDisbursedOrPaid && !isDraftOrRejected && !isAccountsConfirmed && Boolean(
+    claim.accountsConfirmation?.revertedAt || claim.permissions?.isAccountsConfirmationReverted
+  );
+  const isRejectedStatus = ["REJECTED", "ACCOUNTS_REJECTED", "HR_REJECTED"].includes(statusUpper);
+  const isDraftStatus = ["DRAFT", "RETURNED"].includes(statusUpper);
 
-  // But CANNOT delete submitted claims - delete is strictly for DRAFT or rejected/cancelled
-  const isDeletable = isOwner && [
-    "DRAFT",
-    "REJECTED",
-    "ACCOUNTS_REJECTED",
-    "HR_REJECTED",
-    "RETURNED",
-    "CANCELLED",
-  ].includes(statusUpper);
+  // User can edit the claim until RM / Dept. VP / Accounts approves OR Accounts confirms for payment;
+  // If Accounts Admin explicitly reverts confirmation on a confirmed claim, user can edit it again.
+  // User can delete DRAFT claims at any time, and REJECTED claims.
+  const isEditable = isOwner && !isDisbursedOrPaid && !isAccountsConfirmed && (
+    isConfirmationReverted || (!isApprovedOrPaid && !isFirstApprovalDone)
+  ) && (claim.permissions?.canEdit !== false);
+  const isDeletable = isOwner && (isDraftStatus || isRejectedStatus) && !isApprovedOrPaid && (claim.permissions?.canDelete !== false);
 
   // Financial figures
   const reqAmt = claim.requestedAmount !== undefined ? claim.requestedAmount : (claim.grandRequested || claim.amount || 0);
@@ -543,6 +653,28 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
       const t = (it?.expenseType || "").toUpperCase().trim();
       return t === "CONVEYANCE" || t === "LOCAL_CONVEYANCE";
     })) return true;
+    return false;
+  })();
+
+  const isKmEntryObj = (e) => {
+    if (!e) return false;
+    const t = (e.expenseType || "").toUpperCase().trim();
+    if (t === "CONVEYANCE" || t === "LOCAL_CONVEYANCE") return true;
+    if (t === "TRAVEL" || t === "TRAVEL_EXPENSE") {
+      const wf = String(e.travelWorkflow || e.travel?.workflow || "").toUpperCase();
+      const sub = String(e.travelSubtypeCode || e.travel?.subtypeCode || "").toUpperCase();
+      return wf === "KM_RATE" || sub === "OWN_VEHICLE" || Number(e.distanceKm) > 0;
+    }
+    return false;
+  };
+
+  const isPureKmClaim = (() => {
+    if (isConveyanceClaim) return true;
+    const entries = Array.isArray(claim.entries) ? claim.entries : [];
+    if (entries.length > 0 && entries.every(isKmEntryObj)) return true;
+    const ecList = Array.isArray(claim.employeeClaims) ? claim.employeeClaims : [];
+    const items = ecList.flatMap((ec) => (Array.isArray(ec.items) ? ec.items : []));
+    if (items.length > 0 && items.every(isKmEntryObj)) return true;
     return false;
   })();
 
@@ -1198,8 +1330,8 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
     isManagementFiler(filerUser) ||
     isManagementFiler(filerFromClaim) ||
     (isOwner && isManagementFiler(currentUser)) ||
-    Boolean(claim.fullPayment?.decisionRemarks?.includes("not applicable for management")) ||
-    Boolean(claim.managerApproval?.remarks?.includes("not applicable for management"));
+    String(claim.fullPayment?.decisionRemarks || "").toLowerCase().includes("not applicable for management") ||
+    String(claim.managerApproval?.remarks || "").toLowerCase().includes("not applicable for management");
 
   const normalizeTypeCode = (v) => {
     const c = String(v || "").trim().toUpperCase();
@@ -1214,6 +1346,8 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
   const claimTypeCodes = Array.from(
     new Set(
       [
+        String(claim.claimMode || "").toUpperCase() === "LODGING" ? "LODGING" : "",
+        String(claim.claimMode || "").toUpperCase() === "LODGING" && (claim.includeFood || (Array.isArray(claim.foodEntries) && claim.foodEntries.length > 0)) ? "FOOD" : "",
         normalizeTypeCode(claim.claimType),
         normalizeTypeCode(claim.expenseType),
         ...combinedEntries.map((e) =>
@@ -1221,8 +1355,14 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
             ? "STOCK_PURCHASE"
             : normalizeTypeCode(e?.expenseType)
         ),
-      ].filter(Boolean)
+      ].filter((c) => Boolean(c) && c !== "COMBINE" && c !== "COMBINED")
     )
+  );
+  const VP_ONLY_FP_TYPES = new Set(["FOOD", "TRAVEL", "CONVEYANCE"]);
+  const isVpOnlyFullPayment = Boolean(
+    isFullPayment &&
+    claimTypeCodes.length > 0 &&
+    claimTypeCodes.every((code) => VP_ONLY_FP_TYPES.has(code))
   );
   const snapCfoCfg = claim.policySnapshot?.cfoApprovalConfig;
   const cfoCfgEnabled = snapCfoCfg ? snapCfoCfg.enabled !== false : true;
@@ -1232,21 +1372,41 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
     : ["STOCK_PURCHASE"];
   const isCfoApplicableByRule = Boolean(
     cfoCfgEnabled &&
-      ((isFullPayment && cfoCfgFullPayment) ||
+      ((isFullPayment && !isVpOnlyFullPayment && cfoCfgFullPayment) ||
         claimTypeCodes.some((code) => cfoCfgTypes.includes(code)))
   );
 
   // Priority: 1. Full Payment > 2. Configured Claim Type > 3. Other Claim
   const rawApprovalStatus = String(managerApproval.status || "").toUpperCase();
+  const mgrRoleUpper = String(managerApproval.approverRole || "").toUpperCase();
+  const firstApproverRoleLabel =
+    mgrRoleUpper === "DEPARTMENTAL_VP"
+      ? "Departmental VP"
+      : mgrRoleUpper === "CEO"
+        ? "CEO"
+        : mgrRoleUpper === "MANAGEMENT"
+          ? "Management"
+          : "Reporting Manager";
+  const hasActualExecutiveApproval = Boolean(
+    ["DEPARTMENTAL_VP", "CEO"].includes(mgrRoleUpper) ||
+    statusUpper === "APPROVAL_PENDING"
+  );
+  const effectiveClaimantManagement = !hasActualExecutiveApproval && isClaimantManagement;
   const financeApproval = claim.financeApproval || {};
   const financeStatusUpper = String(financeApproval.status || "").toUpperCase();
 
   // 2nd approval (CFO / Finance Head) for configured claims
-  const requiresSecondApproval = Boolean(
-    (!isClaimantManagement && isCfoApplicableByRule) ||
+  const hasFinanceRecord = Boolean(
     (financeStatusUpper && financeStatusUpper !== "NOT_REQUIRED") ||
     financeApproval.approver ||
     financeApproval.approverName
+  );
+  const cfoSkippedAfterStep1 =
+    !hasFinanceRecord &&
+    ["SUBMITTED", "ACCOUNTS_APPROVED", "APPROVED", "PAID", "DISBURSED", "SETTLED"].includes(statusUpper);
+  const requiresSecondApproval = Boolean(
+    hasFinanceRecord ||
+    (!effectiveClaimantManagement && !cfoSkippedAfterStep1 && isCfoApplicableByRule)
   );
 
   const isMgrExplicitlyNotRequired =
@@ -1272,7 +1432,7 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
       managerApproval.decidedAt ||
       managerApproval.remarks ||
       (isFullPayment && (statusUpper === "APPROVAL_PENDING" || claim.fullPayment?.status)) ||
-      (isClaimantManagement && (isFullPayment || hasOtherExpense || managerApproval.status))
+      (effectiveClaimantManagement && (isFullPayment || hasOtherExpense || managerApproval.status))
     )
   );
 
@@ -1294,7 +1454,7 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
     APPROVED: { label: "Approved", shortLabel: "Approved", color: "#059669", bg: "#d1fae5", border: "#a7f3d0" },
     REJECTED: { label: "Rejected", shortLabel: "Rejected", color: "#dc2626", bg: "#fee2e2", border: "#fecaca" },
   }[effectiveApprovalStatus] || { label: "Pending", shortLabel: "Pending", color: "#d97706", bg: "#fef3c7", border: "#fde68a" };
-  const canApprove = Boolean(claim.permissions?.canApprove);
+  const canApprove = Boolean(claim.permissions?.canApprove) && !isOwner;
 
   const showFinanceCard = Boolean(requiresSecondApproval && statusUpper !== "DRAFT");
   const isFinanceStage = statusUpper === "APPROVAL_PENDING" && financeStatusUpper === "PENDING";
@@ -1325,12 +1485,18 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
 
   // Accounts Admin Approval & Payment — shown for all submitted claims so full approval pipeline is visible
   const rawAccountsApprovalStatus = String(claim.accountsApproval?.status || "").toUpperCase();
+  const isAccountsApprovalSkipped = Boolean(
+    claim?.permissions?.accountsApprovalRequired === false || rawAccountsApprovalStatus === "NOT_REQUIRED"
+  );
+  const isAccountsStep1Approved = Boolean(
+    isAccountsApproved || rawAccountsApprovalStatus === "APPROVED"
+  );
   const isRejectedClaim = ["REJECTED", "HR_REJECTED", "ACCOUNTS_REJECTED", "CANCELLED"].includes(statusUpper) || paymentUpper === "REJECTED";
   const showAccountsCard = Boolean(statusUpper !== "DRAFT");
 
   const effectiveAccountsStatus = (() => {
     if (isDisbursedOrPaid) return "PAID";
-    if (isAccountsApproved || rawAccountsApprovalStatus === "APPROVED") return "APPROVED_PAYMENT_PENDING";
+    if (isAccountsStep1Approved) return "APPROVED_PAYMENT_PENDING";
     if (rawAccountsApprovalStatus === "REJECTED" || (isRejectedClaim && effectiveApprovalStatus !== "REJECTED" && effectiveFinanceStatus !== "REJECTED")) {
       return "REJECTED";
     }
@@ -1346,13 +1512,15 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
   const effectivePaymentStageStatus = (() => {
     if (isDisbursedOrPaid) return "PAID";
     if (isRejectedClaim) return "CANCELLED";
-    if (isAccountsApproved || rawAccountsApprovalStatus === "APPROVED") return "AWAITING_PAYMENT";
+    if (isAccountsStep1Approved || (isAccountsApprovalSkipped && statusUpper === "SUBMITTED")) return "AWAITING_PAYMENT";
     return "PENDING";
   })();
 
   const accountsStatusMeta = {
     WAITING_PRIOR: { label: "Pending (After Prior Approvals)", shortLabel: "Pending", color: "#64748b", bg: "#f1f5f9", border: "#cbd5e1" },
-    PENDING: { label: "Pending • Awaiting Accounts Approval", shortLabel: "Pending", color: "#d97706", bg: "#fef3c7", border: "#fde68a" },
+    PENDING: isAccountsApprovalSkipped && !isAccountsStep1Approved
+      ? { label: "Accounts Pending", shortLabel: "Accounts Pending", color: "#d97706", bg: "#fef3c7", border: "#fde68a" }
+      : { label: "Pending • Awaiting Accounts Approval", shortLabel: "Pending", color: "#d97706", bg: "#fef3c7", border: "#fde68a" },
     APPROVED_PAYMENT_PENDING: { label: "Approved • Payment Pending", shortLabel: "Approved • Payment Pending", color: "#2563eb", bg: "#dbeafe", border: "#bfdbfe" },
     PAID: { label: "Paid", shortLabel: "Paid", color: "#059669", bg: "#d1fae5", border: "#a7f3d0" },
     REJECTED: { label: "Rejected", shortLabel: "Rejected", color: "#dc2626", bg: "#fee2e2", border: "#fecaca" },
@@ -1396,6 +1564,38 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
           />
         }
       >
+        {isAccountsConfirmed ? (
+          <View
+            style={{
+              backgroundColor: "#fefce8",
+              borderColor: "#facc15",
+              borderWidth: 1.5,
+              borderRadius: 12,
+              paddingHorizontal: 12,
+              paddingVertical: 10,
+              marginBottom: 12,
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 8,
+            }}
+          >
+            <View
+              style={{
+                backgroundColor: "#facc15",
+                paddingHorizontal: 8,
+                paddingVertical: 3,
+                borderRadius: 999,
+              }}
+            >
+              <Text style={{ fontSize: 10, fontWeight: "800", color: "#713f12" }}>
+                Confirmed
+              </Text>
+            </View>
+            <Text style={{ flex: 1, fontSize: 12, fontWeight: "700", color: "#854d0e" }}>
+              Your claim is confirmed for payment, so you cannot edit the claim.
+            </Text>
+          </View>
+        ) : null}
 
         {/* ======================================================== */}
         {/* STEP 1: DATE (Claim Date OR Lodging Stay Dates)          */}
@@ -1724,6 +1924,12 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
                               entry.expenseType === "STOCK_PURCHASE" ||
                               (entry.expenseType === "OTHER" && (entry.otherSubType || "").toUpperCase() === "PURCHASE");
                             const isConveyance = entry.expenseType === "CONVEYANCE" || entry.expenseType === "LOCAL_CONVEYANCE";
+                            const isKmTravelEntry = (entry.expenseType === "TRAVEL" || entry.expenseType === "TRAVEL_EXPENSE") && (
+                              entry.travelWorkflow === "KM_RATE" ||
+                              String(entry.travelSubtypeCode || "").toUpperCase() === "OWN_VEHICLE" ||
+                              Number(entry.distanceKm) > 0
+                            );
+                            const isKmEntry = isConveyance || isKmTravelEntry;
                             const isLodgingEntry = entry.expenseType === "LODGING" || entry.expenseType === "LODGING_EXPENSE";
                             const isFoodEntry = entry.expenseType === "FOOD" || entry.expenseType === "FOOD_EXPENSE";
                             const entryIcon = (() => {
@@ -1746,11 +1952,17 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
                               ? `₹${entry.displayPolicyLimit ?? 0}`
                               : (isFoodEntry || isLodgingEntry)
                                 ? `₹${entry.policyLimit > 0 ? entry.policyLimit : (entry.allowedAmount ?? 0)}`
-                                : entry.expenseType === "TRAVEL"
-                                  ? (entry.limitDisplay || (entry.hasExcess ? `₹${entry.allowedAmount ?? 0}` : "Actuals (Fully Allowed)"))
-                                  : (isConveyance || entry.expenseType === "OTHER" || entry.expenseType === "STOCK_PURCHASE")
-                                    ? "Actuals (Fully Allowed)"
-                                    : (entry.limitDisplay || `₹${entry.allowedAmount ?? 0}`);
+                                : isKmEntry
+                                  ? (entry.hasExcess
+                                    ? (entry.limitDisplay && !String(entry.limitDisplay).toLowerCase().includes("actuals")
+                                      ? entry.limitDisplay
+                                      : `₹${entry.policyLimit > 0 ? entry.policyLimit : (entry.allowedAmount ?? 0)}`)
+                                    : "Actuals (Fully Allowed)")
+                                  : entry.expenseType === "TRAVEL"
+                                    ? (entry.limitDisplay || (entry.hasExcess ? `₹${entry.allowedAmount ?? 0}` : "Actuals (Fully Allowed)"))
+                                    : (entry.expenseType === "OTHER" || entry.expenseType === "STOCK_PURCHASE")
+                                      ? "Actuals (Fully Allowed)"
+                                      : (entry.limitDisplay || `₹${entry.allowedAmount ?? 0}`);
 
                             const entryTitleDetail = (() => {
                               if (entry.expenseType === "TRAVEL" && (entry.travelModeName || entry.travelModeCode)) {
@@ -1760,7 +1972,7 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
                                 return entry.vehicle === "twoWheeler" ? "2-Wheeler / Bike" :
                                   entry.vehicle === "car" ? "Car (4W)" :
                                     entry.vehicle === "eBike" ? "E-Bike" :
-                                      entry.vehicle === "eCar" ? "E-Car" : "Local Conveyance";
+                                      entry.vehicle === "eCar" ? "E-Car" : (entry.vehicle || "Local Conveyance");
                               }
                               if (isPurchase && entry.materialName) {
                                 return entry.materialName;
@@ -1875,7 +2087,7 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
                       </Text>
                     </View>
                   )}
-                  {entry.excessReason ? (
+                  {entry.excessReason && (!isKmTravelEntry || entry.hasExcess) ? (
                     <View style={styles.fieldRow}>
                       <Text style={styles.fieldLabel}>Policy Note: </Text>
                       <Text style={[styles.fieldValue, { color: "#b45309", flex: 1 }]}>
@@ -1933,7 +2145,19 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
                   {entry.formula ? (
                     <View style={styles.fieldRow}>
                       <Text style={styles.fieldLabel}>Calculation: </Text>
-                      <Text style={[styles.fieldValue, { color: "#4f46e5" }]}>{entry.formula}</Text>
+                      <Text style={[styles.fieldValue, { color: "#4f46e5" }]}>
+                        {!entry.hasExcess
+                          ? String(entry.formula).replace(/\s*\((?:Daily cap|Allowed limit):[^)]*\)/i, "").trim()
+                          : entry.formula}
+                      </Text>
+                    </View>
+                  ) : null}
+                  {entry.hasExcess && entry.limitDisplay && !String(entry.limitDisplay).toLowerCase().includes("actuals") ? (
+                    <View style={styles.fieldRow}>
+                      <Text style={styles.fieldLabel}>Allowed Limit: </Text>
+                      <Text style={[styles.fieldValue, { color: "#dc2626", fontWeight: "700" }]}>
+                        {entry.limitDisplay}
+                      </Text>
                     </View>
                   ) : null}
                 </>
@@ -1969,10 +2193,14 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
                   <Text style={styles.figureLabel}>CLAIMED</Text>
                   <Text style={styles.figureValue}>₹{entry.requestedAmount || 0}</Text>
                 </View>
-                <View style={styles.figureItem}>
-                  <Text style={[styles.figureLabel, { color: "#6366f1" }]}>POLICY LIMIT</Text>
-                  <Text style={[styles.figureValue, { color: "#4f46e5" }]}>{foodSafeLimit}</Text>
-                </View>
+                {(!isKmEntry || entry.hasExcess) ? (
+                  <View style={styles.figureItem}>
+                    <Text style={[styles.figureLabel, { color: "#6366f1" }]}>
+                      {isKmEntry ? "ALLOWED LIMIT" : "POLICY LIMIT"}
+                    </Text>
+                    <Text style={[styles.figureValue, { color: "#4f46e5" }]}>{foodSafeLimit}</Text>
+                  </View>
+                ) : null}
                 <View style={styles.figureItem}>
                   <Text style={[styles.figureLabel, { color: "#059669" }]}>ALLOWED</Text>
                   <Text style={[styles.figureValue, { color: "#059669" }]}>₹{entry.allowedAmount || 0}</Text>
@@ -2011,10 +2239,8 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
                         style={styles.detailAttCard}
                         activeOpacity={0.7}
                         onPress={() => {
-                          if (isPdf && previewUri) {
-                            Linking.openURL(previewUri).catch(() => {
-                              Alert.alert("Document", "Unable to open PDF preview.");
-                            });
+                          if (isPdf && (att.documentId || previewUri)) {
+                            openPdfInModal(att, proofTitle);
                           } else if (previewUri) {
                             setPhotoPreviewModal({
                               visible: true,
@@ -2061,6 +2287,7 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
                   {/* Vehicle / Number Plate Photos */}
                   {entry.numberPlatePhotos && entry.numberPlatePhotos.length > 0 && entry.numberPlatePhotos.map((p, pIdx) => {
                     const previewUri = resolveProofImageUrl(p);
+                    const isPdf = p.type === "application/pdf" || (p.name && p.name.toLowerCase().endsWith(".pdf"));
                     const title = p.name || `Entry #${entryNum} Vehicle Photo`;
                     return (
                       <TouchableOpacity
@@ -2068,12 +2295,18 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
                         style={[styles.detailAttCard, { backgroundColor: "#eff6ff", borderColor: "#bfdbfe" }]}
                         activeOpacity={0.7}
                         onPress={() => {
-                          if (previewUri) {
+                          if (isPdf && (p.documentId || previewUri)) {
+                            openPdfInModal(p, title);
+                          } else if (previewUri) {
                             setPhotoPreviewModal({ visible: true, uri: previewUri, title });
                           }
                         }}
                       >
-                        {previewUri ? (
+                        {isPdf ? (
+                          <View style={[styles.detailAttIconPlaceholder, { backgroundColor: "#fee2e2" }]}>
+                            <FileText size={16} color="#dc2626" />
+                          </View>
+                        ) : previewUri ? (
                           <Image source={{ uri: previewUri }} style={styles.detailAttThumb} resizeMode="cover" />
                         ) : (
                           <View style={[styles.detailAttIconPlaceholder, { backgroundColor: "#dbeafe" }]}>
@@ -2087,7 +2320,7 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
                               <Text style={{ fontSize: 8, fontWeight: "800", color: "#1d4ed8" }}>VEHICLE</Text>
                             </View>
                           </View>
-                          <Text style={styles.detailAttSub}>Vehicle / Number Plate Photo • Tap to view</Text>
+                          <Text style={styles.detailAttSub}>{isPdf ? "PDF Document • Tap to preview" : "Vehicle / Number Plate Photo • Tap to view"}</Text>
                         </View>
                         <View style={[styles.detailAttEyePill, { backgroundColor: "#dbeafe" }]}>
                           <Eye size={12} color="#1d4ed8" />
@@ -2100,6 +2333,7 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
                   {/* Start KM Photos */}
                   {entry.startKmPhotos && entry.startKmPhotos.length > 0 && entry.startKmPhotos.map((p, pIdx) => {
                     const previewUri = resolveProofImageUrl(p);
+                    const isPdf = p.type === "application/pdf" || (p.name && p.name.toLowerCase().endsWith(".pdf"));
                     const title = p.name || `Entry #${entryNum} Start KM Photo`;
                     return (
                       <TouchableOpacity
@@ -2107,12 +2341,18 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
                         style={[styles.detailAttCard, { backgroundColor: "#f0fdf4", borderColor: "#bbf7d0" }]}
                         activeOpacity={0.7}
                         onPress={() => {
-                          if (previewUri) {
+                          if (isPdf && (p.documentId || previewUri)) {
+                            openPdfInModal(p, title);
+                          } else if (previewUri) {
                             setPhotoPreviewModal({ visible: true, uri: previewUri, title });
                           }
                         }}
                       >
-                        {previewUri ? (
+                        {isPdf ? (
+                          <View style={[styles.detailAttIconPlaceholder, { backgroundColor: "#fee2e2" }]}>
+                            <FileText size={16} color="#dc2626" />
+                          </View>
+                        ) : previewUri ? (
                           <Image source={{ uri: previewUri }} style={styles.detailAttThumb} resizeMode="cover" />
                         ) : (
                           <View style={[styles.detailAttIconPlaceholder, { backgroundColor: "#dcfce7" }]}>
@@ -2126,7 +2366,7 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
                               <Text style={{ fontSize: 8, fontWeight: "800", color: "#15803d" }}>START KM</Text>
                             </View>
                           </View>
-                          <Text style={styles.detailAttSub}>Odometer Start Photo • Tap to view</Text>
+                          <Text style={styles.detailAttSub}>{isPdf ? "PDF Document • Tap to preview" : "Odometer Start Photo • Tap to view"}</Text>
                         </View>
                         <View style={[styles.detailAttEyePill, { backgroundColor: "#dcfce7" }]}>
                           <Eye size={12} color="#15803d" />
@@ -2139,6 +2379,7 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
                   {/* End KM Photos */}
                   {entry.endKmPhotos && entry.endKmPhotos.length > 0 && entry.endKmPhotos.map((p, pIdx) => {
                     const previewUri = resolveProofImageUrl(p);
+                    const isPdf = p.type === "application/pdf" || (p.name && p.name.toLowerCase().endsWith(".pdf"));
                     const title = p.name || `Entry #${entryNum} End KM Photo`;
                     return (
                       <TouchableOpacity
@@ -2146,12 +2387,18 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
                         style={[styles.detailAttCard, { backgroundColor: "#faf5ff", borderColor: "#e9d5ff" }]}
                         activeOpacity={0.7}
                         onPress={() => {
-                          if (previewUri) {
+                          if (isPdf && (p.documentId || previewUri)) {
+                            openPdfInModal(p, title);
+                          } else if (previewUri) {
                             setPhotoPreviewModal({ visible: true, uri: previewUri, title });
                           }
                         }}
                       >
-                        {previewUri ? (
+                        {isPdf ? (
+                          <View style={[styles.detailAttIconPlaceholder, { backgroundColor: "#fee2e2" }]}>
+                            <FileText size={16} color="#dc2626" />
+                          </View>
+                        ) : previewUri ? (
                           <Image source={{ uri: previewUri }} style={styles.detailAttThumb} resizeMode="cover" />
                         ) : (
                           <View style={[styles.detailAttIconPlaceholder, { backgroundColor: "#f3e8ff" }]}>
@@ -2165,7 +2412,7 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
                               <Text style={{ fontSize: 8, fontWeight: "800", color: "#7e22ce" }}>END KM</Text>
                             </View>
                           </View>
-                          <Text style={styles.detailAttSub}>Odometer End Photo • Tap to view</Text>
+                          <Text style={styles.detailAttSub}>{isPdf ? "PDF Document • Tap to preview" : "Odometer End Photo • Tap to view"}</Text>
                         </View>
                         <View style={[styles.detailAttEyePill, { backgroundColor: "#f3e8ff" }]}>
                           <Eye size={12} color="#7e22ce" />
@@ -2193,10 +2440,10 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
                             style={[styles.detailAttCard, { backgroundColor: "#fdf4ff", borderColor: "#f5d0fe" }]}
                             activeOpacity={0.7}
                             onPress={() => {
-                              if (!isImg && previewUri) {
-                                Linking.openURL(previewUri).catch(() => {
-                                  Alert.alert("Document", "Unable to open document.");
-                                });
+                              if (isPdf && (sr.documentId || previewUri)) {
+                                openPdfInModal(sr, srTitle);
+                              } else if (!isImg && previewUri) {
+                                openProofDocument(previewUri, srTitle);
                               } else if (previewUri) {
                                 setPhotoPreviewModal({ visible: true, uri: previewUri, title: srTitle });
                               }
@@ -2326,19 +2573,19 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
               <View style={styles.fieldRow}>
                 <Text style={styles.fieldLabel}>Approval Status: </Text>
                 <Text style={[styles.fieldValue, {
-                  color: isClaimantManagement
+                  color: effectiveClaimantManagement
                     ? "#059669"
                     : ((claim.fullPayment?.status === "APPROVED" || claim.fullPaymentApproved)
                       ? "#059669"
                       : (claim.fullPayment?.status === "REJECTED" ? "#dc2626" : "#d97706"))
                 }]}>
-                  {isClaimantManagement
+                  {effectiveClaimantManagement
                     ? "This approval is not applicable for management user."
                     : ((claim.fullPayment?.status === "APPROVED" || claim.fullPaymentApproved)
                       ? `APPROVED by ${claim.fullPayment?.decidedByName || "Accounts"}`
                       : (claim.fullPayment?.status === "REJECTED"
                         ? "REJECTED"
-                        : isFinanceStage ? "Awaiting 2nd approval (CFO / Finance Head)" : statusUpper === "APPROVAL_PENDING" ? "Awaiting Reporting Manager approval" : "Pending Review"))}
+                        : isFinanceStage ? "Awaiting 2nd approval (CFO / Finance Head)" : statusUpper === "APPROVAL_PENDING" ? `Awaiting ${firstApproverRoleLabel} approval` : "Pending Review"))}
                 </Text>
               </View>
 
@@ -2357,10 +2604,8 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
                         key={pIdx}
                         style={[styles.detailAttCard, { backgroundColor: "#ffffff" }]}
                         onPress={() => {
-                          if (isPdf && pUri) {
-                            Linking.openURL(pUri).catch(() => {
-                              Alert.alert("Document", "Unable to open full payment proof.");
-                            });
+                          if (isPdf && (p.documentId || pUri)) {
+                            openPdfInModal(p, proofTitle);
                           } else if (pUri) {
                             setPhotoPreviewModal({
                               visible: true,
@@ -2398,31 +2643,31 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
                 <Text style={{ fontSize: 13, fontWeight: "800", color: isManagementApproval ? "#5b21b6" : "#3730a3" }}>
                   {showFinanceCard ? "1st Approval: " : ""}
                   {isManagementApproval
-                    ? "Reporting Manager Approval (Full Payment)"
+                    ? `${firstApproverRoleLabel} Approval (Full Payment)`
                     : (hasStockPurchase
-                      ? "Reporting Manager Approval (Stock Purchase)"
-                      : `Reporting Manager Approval (${typeInfo?.name || "Other Expense"})`)}
+                      ? `${firstApproverRoleLabel} Approval (Stock Purchase)`
+                      : `${firstApproverRoleLabel} Approval (${typeInfo?.name || "Other Expense"})`)}
                 </Text>
               </View>
               <View style={{
                 paddingHorizontal: 8,
                 paddingVertical: 2,
                 borderRadius: 8,
-                backgroundColor: isClaimantManagement ? "#dcfce7" : approvalStatusMeta.bg,
+                backgroundColor: effectiveClaimantManagement ? "#dcfce7" : approvalStatusMeta.bg,
                 borderWidth: 1,
-                borderColor: isClaimantManagement ? "#a7f3d0" : approvalStatusMeta.border
+                borderColor: effectiveClaimantManagement ? "#a7f3d0" : approvalStatusMeta.border
               }}>
                 <Text style={{
                   fontSize: 10,
                   fontWeight: "800",
-                  color: isClaimantManagement ? "#059669" : approvalStatusMeta.color
+                  color: effectiveClaimantManagement ? "#059669" : approvalStatusMeta.color
                 }}>
-                  {isClaimantManagement ? "Not Applicable" : approvalStatusMeta.shortLabel}
+                  {effectiveClaimantManagement ? "Not Applicable" : approvalStatusMeta.shortLabel}
                 </Text>
               </View>
             </View>
 
-            {isClaimantManagement ? (
+            {effectiveClaimantManagement ? (
               <View style={styles.fieldRow}>
                 <Text style={styles.fieldLabel}>Approval Status: </Text>
                 <Text style={[styles.fieldValue, { color: "#059669", fontWeight: "700", flex: 1 }]}>
@@ -2432,7 +2677,7 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
             ) : (
               <>
                 <View style={styles.fieldRow}>
-                  <Text style={styles.fieldLabel}>Reporting Manager: </Text>
+                  <Text style={styles.fieldLabel}>{firstApproverRoleLabel}: </Text>
                   <View style={{ flex: 1 }}>
                     <Text style={[styles.fieldValue, { fontWeight: "800", color: "#0f172a" }]}>
                       {approverName}{approverCode}
@@ -2461,7 +2706,7 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
               </View>
             ) : null}
 
-            {(managerApproval.decidedAt || (isClaimantManagement && (claim.submittedAt || claim.createdAt))) ? (
+            {(managerApproval.decidedAt || (effectiveClaimantManagement && (claim.submittedAt || claim.createdAt))) ? (
               <View style={styles.fieldRow}>
                 <Text style={styles.fieldLabel}>Decided On: </Text>
                 <Text style={[styles.fieldValue, { fontWeight: "600" }]}>
@@ -2477,7 +2722,53 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
               </View>
             ) : null}
 
-            {canApprove && !isClaimantManagement && !isFinanceStage ? (
+            {Array.isArray(managerApproval.approvers) && managerApproval.approvers.length > 0 && (() => {
+              const slots = managerApproval.approvers;
+              const approvedCnt = slots.filter((s) => String(s?.status || "").toUpperCase() === "APPROVED").length;
+              return (
+                <View style={{ marginTop: 8, paddingTop: 8, borderTopWidth: 1, borderTopColor: "#e2e8f0", gap: 6 }}>
+                  <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+                    <Text style={{ fontSize: 11, fontWeight: "800", color: "#4338ca" }}>
+                      {slots.length > 1 ? `Cross-VP Co-Approvals (All ${slots.length} required)` : "Cross-VP Approval"}
+                    </Text>
+                    <View style={{ backgroundColor: "#eef2ff", paddingHorizontal: 7, paddingVertical: 2, borderRadius: 999 }}>
+                      <Text style={{ fontSize: 10, fontWeight: "800", color: "#4338ca" }}>
+                        {approvedCnt}/{slots.length} Approved
+                      </Text>
+                    </View>
+                  </View>
+                  {slots.map((slot, sIdx) => {
+                    const st = String(slot?.status || "PENDING").toUpperCase();
+                    const sObj = typeof slot?.approver === "object" && slot.approver ? slot.approver : null;
+                    const sName = sObj?.name || slot?.approverName || "Departmental VP";
+                    const bg = st === "APPROVED" ? "#ecfdf5" : st === "REJECTED" ? "#fef2f2" : "#fffbeb";
+                    const bd = st === "APPROVED" ? "#a7f3d0" : st === "REJECTED" ? "#fecaca" : "#fde68a";
+                    const fg = st === "APPROVED" ? "#047857" : st === "REJECTED" ? "#b91c1c" : "#b45309";
+                    return (
+                      <View
+                        key={`detail_vp_slot_${sIdx}`}
+                        style={{ backgroundColor: bg, borderColor: bd, borderWidth: 1, borderRadius: 8, padding: 8, gap: 2 }}
+                      >
+                        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                          <Text style={{ fontSize: 12, fontWeight: "800", color: "#0f172a", flex: 1 }}>
+                            {sName}{slot?.isPrimary ? " (Primary)" : ""}
+                          </Text>
+                          <Text style={{ fontSize: 10, fontWeight: "800", color: fg }}>{st}</Text>
+                        </View>
+                        {slot?.decidedAt ? (
+                          <Text style={{ fontSize: 10.5, color: "#64748b" }}>{formatDateTime(slot.decidedAt)}</Text>
+                        ) : null}
+                        {slot?.remarks ? (
+                          <Text style={{ fontSize: 11, color: "#334155" }}>Remark: {slot.remarks}</Text>
+                        ) : null}
+                      </View>
+                    );
+                  })}
+                </View>
+              );
+            })()}
+
+            {canApprove && !effectiveClaimantManagement && !isFinanceStage ? (
               <View style={styles.approvalBtnRow}>
                 <TouchableOpacity
                   style={[styles.approvalBtn, styles.approvalRejectBtn]}
@@ -2586,14 +2877,14 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
               ? claim.disbursement.paymentProofs
               : (claim.disbursement?.paymentProof?.url ? [claim.disbursement.paymentProof] : []));
           const paymentRemarkText = claim.disbursement?.remarks || (isDisbursedOrPaid ? claim.accountsRemarks : "");
-          const isAccDone = isAccountsApproved || isDisbursedOrPaid || rawAccountsApprovalStatus === "APPROVED";
+          const isAccDone = isAccountsStep1Approved || (!isAccountsApprovalSkipped && isDisbursedOrPaid);
 
           return (
             <View style={[
               styles.itemCard,
               isDisbursedOrPaid
                 ? { borderColor: "#a7f3d0", backgroundColor: "#ecfdf5" }
-                : isAccountsApproved
+                : isAccountsStep1Approved
                   ? { borderColor: "#bfdbfe", backgroundColor: "#eff6ff" }
                   : effectiveAccountsStatus === "REJECTED"
                     ? { borderColor: "#fecaca", backgroundColor: "#fef2f2" }
@@ -2601,15 +2892,17 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
             ]}>
               <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginBottom: 8 }}>
                 <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1 }}>
-                  {isAccDone ? (
+                  {isDisbursedOrPaid || isAccDone ? (
                     <CheckCircle2 size={16} color={isDisbursedOrPaid ? "#059669" : "#2563eb"} />
                   ) : effectiveAccountsStatus === "REJECTED" ? (
                     <XCircle size={16} color="#dc2626" />
                   ) : (
                     <Clock size={16} color="#d97706" />
                   )}
-                  <Text style={{ fontSize: 13, fontWeight: "800", color: isDisbursedOrPaid ? "#065f46" : isAccountsApproved ? "#1e40af" : effectiveAccountsStatus === "REJECTED" ? "#991b1b" : "#1e293b" }}>
-                    Accounts Admin Approval &amp; Payment
+                  <Text style={{ fontSize: 13, fontWeight: "800", color: isDisbursedOrPaid ? "#065f46" : isAccountsStep1Approved ? "#1e40af" : effectiveAccountsStatus === "REJECTED" ? "#991b1b" : "#1e293b" }}>
+                    {isAccountsApprovalSkipped && !isAccountsStep1Approved
+                      ? "Accounts Payment & Settlement"
+                      : "Accounts Admin Approval & Payment"}
                   </Text>
                 </View>
                 <View style={{
@@ -2764,11 +3057,9 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
                         style={[styles.detailAttCard, { backgroundColor: "#ffffff", borderColor: "#a7f3d0" }]}
                         activeOpacity={0.75}
                         onPress={() => {
-                          if (!pUri) return;
+                          if (!pf.documentId && !pUri) return;
                           if (isPdf) {
-                            Linking.openURL(pUri).catch(() => {
-                              Alert.alert("Document", "Unable to open PDF document.");
-                            });
+                            openPdfInModal(pf, pTitle);
                           } else {
                             setPhotoPreviewModal({
                               visible: true,
@@ -2815,12 +3106,16 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
               <Text style={styles.figureLabel}>CLAIMED</Text>
               <Text style={styles.figureValue}>₹{grandReq}</Text>
             </View>
-            <View style={styles.figureItem}>
-              <Text style={[styles.figureLabel, { color: "#6366f1" }]}>POLICY LIMIT</Text>
-              <Text style={[styles.figureValue, { color: "#4f46e5" }]}>
-                {(isFood || isLodging) ? `₹${grandLimit > 0 ? grandLimit : grandAllow}` : (grandLimit > 0 ? `₹${grandLimit}` : "Actuals")}
-              </Text>
-            </View>
+            {(!isPureKmClaim || hasExcess) ? (
+              <View style={styles.figureItem}>
+                <Text style={[styles.figureLabel, { color: "#6366f1" }]}>
+                  {isPureKmClaim ? "ALLOWED LIMIT" : "POLICY LIMIT"}
+                </Text>
+                <Text style={[styles.figureValue, { color: "#4f46e5" }]}>
+                  {(isFood || isLodging) ? `₹${grandLimit > 0 ? grandLimit : grandAllow}` : (grandLimit > 0 ? `₹${grandLimit}` : "Actuals")}
+                </Text>
+              </View>
+            ) : null}
             <View style={styles.figureItem}>
               <Text style={[styles.figureLabel, { color: "#059669" }]}>ALLOWED</Text>
               <Text style={[styles.figureValue, { color: "#059669" }]}>₹{grandAllow}</Text>
@@ -2895,9 +3190,16 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
           ) : (
             <View style={[styles.calcOutcomeBox, { backgroundColor: "#ffffff", borderColor: "#e2e8f0", marginTop: 4 }]}>
               <Text style={{ fontSize: 11, fontWeight: "700", color: "#1e293b", lineHeight: 16 }}>
-                💡 {claim.plainExplanation || (hasExcess
-                  ? `Policy limit is ₹${grandLimit} and claimed value is ₹${grandReq}. Therefore, ₹${grandAllow} is allowed and ₹${grandExc} is excess.`
-                  : `Claimed bill: ₹${grandReq}. All payment of ₹${grandAllow} is fully allowed.`)}
+                💡 {(() => {
+                  if (isPureKmClaim && !hasExcess) {
+                    const rawExpl = String(claim.plainExplanation || "").trim();
+                    if (rawExpl && !/limit|cap|km\/day/i.test(rawExpl)) return rawExpl;
+                    return `${isConveyanceClaim ? "Local conveyance" : "Claimed travel"} of ₹${grandReq} is fully allowed.`;
+                  }
+                  return claim.plainExplanation || (hasExcess
+                    ? `${isPureKmClaim ? "Allowed limit" : "Policy limit"} is ₹${grandLimit} and claimed value is ₹${grandReq}. Therefore, ₹${grandAllow} is allowed and ₹${grandExc} is excess.`
+                    : `Claimed bill: ₹${grandReq}. All payment of ₹${grandAllow} is fully allowed.`);
+                })()}
               </Text>
             </View>
           )}
@@ -2908,12 +3210,17 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
               <Text style={{ fontSize: 10, fontWeight: "800", color: "#64748b", textTransform: "uppercase" }}>
                 {appliedRules.length > 1 ? "Applied Rules by Type:" : "Applied Rule:"}
               </Text>
-              {appliedRules.map((r, rIdx) => (
-                <View key={rIdx} style={{ flexDirection: "row", alignItems: "flex-start", gap: 4 }}>
-                  <Text style={{ fontSize: 11, fontWeight: "800", color: "#0f172a" }}>• {r.title}:</Text>
-                  <Text style={{ fontSize: 11, fontWeight: "600", color: "#475569", flex: 1 }}>{r.formula}</Text>
-                </View>
-              ))}
+              {appliedRules.map((r, rIdx) => {
+                const displayFormula = (isPureKmClaim && !hasExcess)
+                  ? String(r.formula).replace(/\s*\((?:Daily cap|Allowed limit):[^)]*\)/i, "").trim()
+                  : r.formula;
+                return (
+                  <View key={rIdx} style={{ flexDirection: "row", alignItems: "flex-start", gap: 4 }}>
+                    <Text style={{ fontSize: 11, fontWeight: "800", color: "#0f172a" }}>• {r.title}:</Text>
+                    <Text style={{ fontSize: 11, fontWeight: "600", color: "#475569", flex: 1 }}>{displayFormula}</Text>
+                  </View>
+                );
+              })}
             </View>
           )}
         </View>
@@ -2948,10 +3255,10 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
                         style={styles.detailAttCard}
                         activeOpacity={0.7}
                         onPress={() => {
-                          if (!isImg && previewUri) {
-                            Linking.openURL(previewUri).catch(() => {
-                              Alert.alert("Document", "Unable to open document.");
-                            });
+                          if (isPdf && (doc.documentId || previewUri)) {
+                            openPdfInModal(doc, reportTitle);
+                          } else if (!isImg && previewUri) {
+                            openProofDocument(previewUri, reportTitle);
                           } else if (previewUri) {
                             setPhotoPreviewModal({
                               visible: true,
@@ -3016,10 +3323,10 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
                   : statusInfo.label.toUpperCase()}
             </Text>
           </View>
-          {showApprovalCard && !isClaimantManagement && statusUpper !== "DRAFT" ? (
+          {showApprovalCard && !effectiveClaimantManagement && statusUpper !== "DRAFT" ? (
             <View style={styles.statusRow}>
               <Text style={styles.statusLabel}>
-                {showFinanceCard ? "1st Approval (Reporting Manager)" : "Reporting Manager Approval"}
+                {showFinanceCard ? `1st Approval (${firstApproverRoleLabel})` : `${firstApproverRoleLabel} Approval`}
               </Text>
               <Text style={[styles.statusValue, { color: approvalStatusMeta.color }]}>
                 {approvalStatusMeta.shortLabel.toUpperCase()} by {approverName}
@@ -3034,7 +3341,7 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
               </Text>
             </View>
           ) : null}
-          {showAccountsCard ? (
+          {showAccountsCard && (!isAccountsApprovalSkipped || isAccountsStep1Approved) ? (
             <View style={styles.statusRow}>
               <Text style={styles.statusLabel}>Accounts Admin Approval</Text>
               <Text style={[styles.statusValue, { color: accountsStatusMeta.color }]}>
@@ -3079,6 +3386,14 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
               {claim.submittedAt ? formatDateTime(claim.submittedAt) : formatDateTime(claim.createdAt)}
             </Text>
           </View>
+          {claim.editedAt ? (
+            <View style={styles.statusRow}>
+              <Text style={styles.statusLabel}>Edited Date &amp; Time</Text>
+              <Text style={styles.statusValue}>
+                {formatDateTime(claim.editedAt)}
+              </Text>
+            </View>
+          ) : null}
         </View>
 
         {/* Workflow Journey Stepper */}
@@ -3097,7 +3412,7 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
             desc: `Submitted by ${submitterName}${submitterCode ? ` (${submitterCode})` : ""} on ${claim.submittedAt ? formatDateTime(claim.submittedAt) : formatDateTime(claim.createdAt)} for ${formatINR(grandReq)}.`,
           });
 
-          if (showApprovalCard && !isClaimantManagement) {
+          if (showApprovalCard && !effectiveClaimantManagement) {
             const firstDone = effectiveApprovalStatus === "APPROVED";
             const firstRej = effectiveApprovalStatus === "REJECTED";
             const fpRoutingDefault = isFullPayment && firstDone && fullPaymentProofs.length > 0
@@ -3107,7 +3422,7 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
             const firstDecidedTime = managerApproval.decidedAt || claim.fullPayment?.decidedAt || (firstDone ? claim.submittedAt : null);
             journeySteps.push({
               key: "first_approval",
-              title: `${showFinanceCard ? "1st Approval: " : ""}Reporting Manager${isFullPayment ? " (Full Payment)" : ""}`,
+              title: `${showFinanceCard ? "1st Approval: " : ""}${firstApproverRoleLabel}${isFullPayment ? " (Full Payment)" : ""}`,
               badgeLabel: firstDone ? "Approved" : firstRej ? "Rejected" : "Pending",
               badgeColor: firstDone ? "#059669" : firstRej ? "#dc2626" : "#d97706",
               badgeBg: firstDone ? "#d1fae5" : firstRej ? "#fee2e2" : "#fef3c7",
@@ -3146,51 +3461,68 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
           }
 
           const accDone =
-            isAccountsApproved ||
-            isDisbursedOrPaid ||
-            rawAccountsApprovalStatus === "APPROVED" ||
-            effectiveAccountsStatus === "APPROVED_PAYMENT_PENDING" ||
-            effectiveAccountsStatus === "PAID";
+            isAccountsStep1Approved ||
+            (!isAccountsApprovalSkipped && isDisbursedOrPaid) ||
+            effectiveAccountsStatus === "APPROVED_PAYMENT_PENDING";
           const accRej = effectiveAccountsStatus === "REJECTED";
           const accCancel = !showAccountsCard && isRejectedClaim;
           const accByName = claim.accountsApproval?.approvedByName || claim.accountsApproval?.approvedBy?.name || "Accounts Admin";
           const accByCode = claim.accountsApproval?.approvedBy?.employeeIdCode ? ` (${claim.accountsApproval.approvedBy.employeeIdCode})` : "";
-          journeySteps.push({
-            key: "accounts_approval",
-            title: "Accounts Admin Approval (Step 1)",
-            badgeLabel: accDone ? "Approved" : accRej ? "Rejected" : accCancel ? "Cancelled" : "Pending",
-            badgeColor: accDone ? "#059669" : accRej ? "#dc2626" : accCancel ? "#64748b" : "#d97706",
-            badgeBg: accDone ? "#d1fae5" : accRej ? "#fee2e2" : accCancel ? "#f1f5f9" : "#fef3c7",
-            badgeBorder: accDone ? "#a7f3d0" : accRej ? "#fecaca" : accCancel ? "#cbd5e1" : "#fde68a",
-            state: accDone ? "COMPLETED" : accRej ? "REJECTED" : statusUpper === "SUBMITTED" ? "ACTIVE" : "PENDING",
-            desc: accDone
-              ? `Verified & approved by ${accByName}${accByCode}${claim.accountsApproval?.approvedAt ? ` on ${formatDateTime(claim.accountsApproval.approvedAt)}` : ""}.${claim.accountsApproval?.remarks ? ` Remark: "${claim.accountsApproval.remarks}"` : ""}`
-              : accRej
-                ? `Rejected: ${claim.rejection?.reason || claim.rejectionReason || claim.accountsRemarks || claim.remarks || "Claim not eligible"}`
-                : accCancel
-                  ? "Cancelled due to rejection in prior approval stage."
-                  : statusUpper === "SUBMITTED"
-                    ? "Pending verification & approval by Accounts Admin."
-                    : "Pending (waiting for prior approval stages to complete).",
-          });
+          if (!isAccountsApprovalSkipped || isAccountsStep1Approved) {
+            journeySteps.push({
+              key: "accounts_approval",
+              title: "Accounts Admin Approval (Step 1)",
+              badgeLabel: accDone ? "Approved" : accRej ? "Rejected" : accCancel ? "Cancelled" : "Pending",
+              badgeColor: accDone ? "#059669" : accRej ? "#dc2626" : accCancel ? "#64748b" : "#d97706",
+              badgeBg: accDone ? "#d1fae5" : accRej ? "#fee2e2" : accCancel ? "#f1f5f9" : "#fef3c7",
+              badgeBorder: accDone ? "#a7f3d0" : accRej ? "#fecaca" : accCancel ? "#cbd5e1" : "#fde68a",
+              state: accDone ? "COMPLETED" : accRej ? "REJECTED" : statusUpper === "SUBMITTED" ? "ACTIVE" : "PENDING",
+              desc: accDone
+                ? `Verified & approved by ${accByName}${accByCode}${claim.accountsApproval?.approvedAt ? ` on ${formatDateTime(claim.accountsApproval.approvedAt)}` : ""}.${claim.accountsApproval?.remarks ? ` Remark: "${claim.accountsApproval.remarks}"` : ""}`
+                : accRej
+                  ? `Rejected: ${claim.rejection?.reason || claim.rejectionReason || claim.accountsRemarks || claim.remarks || "Claim not eligible"}`
+                  : accCancel
+                    ? "Cancelled due to rejection in prior approval stage."
+                    : statusUpper === "SUBMITTED"
+                      ? "Pending verification & approval by Accounts Admin."
+                      : "Pending (waiting for prior approval stages to complete).",
+            });
+          }
 
           const payDone = effectivePaymentStageStatus === "PAID";
           const payCancel = effectivePaymentStageStatus === "CANCELLED";
+          const isDirectPayFlow = isAccountsApprovalSkipped && !isAccountsStep1Approved;
           journeySteps.push({
             key: "payment_settlement",
-            title: "Payment & Settlement (Step 2)",
-            badgeLabel: payDone ? "Paid" : payCancel ? "Cancelled" : isAccountsApproved ? "Awaiting Payment" : "Pending",
-            badgeColor: payDone ? "#059669" : payCancel ? "#64748b" : isAccountsApproved ? "#2563eb" : "#d97706",
-            badgeBg: payDone ? "#d1fae5" : payCancel ? "#f1f5f9" : isAccountsApproved ? "#dbeafe" : "#fef3c7",
-            badgeBorder: payDone ? "#a7f3d0" : payCancel ? "#cbd5e1" : isAccountsApproved ? "#bfdbfe" : "#fde68a",
-            state: payDone ? "COMPLETED" : payCancel ? "REJECTED" : isAccountsApproved ? "ACTIVE" : "PENDING",
+            title: isDirectPayFlow ? "Accounts Payment & Settlement" : "Payment & Settlement (Step 2)",
+            badgeLabel: payDone
+              ? "Paid"
+              : accRej && isDirectPayFlow
+                ? "Rejected"
+                : payCancel
+                  ? "Cancelled"
+                  : isAccountsStep1Approved
+                    ? "Awaiting Payment"
+                    : isDirectPayFlow && statusUpper === "SUBMITTED"
+                      ? "Accounts Pending"
+                      : "Pending",
+            badgeColor: payDone ? "#059669" : (accRej && isDirectPayFlow) ? "#dc2626" : payCancel ? "#64748b" : isAccountsStep1Approved ? "#2563eb" : "#d97706",
+            badgeBg: payDone ? "#d1fae5" : (accRej && isDirectPayFlow) ? "#fee2e2" : payCancel ? "#f1f5f9" : isAccountsStep1Approved ? "#dbeafe" : "#fef3c7",
+            badgeBorder: payDone ? "#a7f3d0" : (accRej && isDirectPayFlow) ? "#fecaca" : payCancel ? "#cbd5e1" : isAccountsStep1Approved ? "#bfdbfe" : "#fde68a",
+            state: payDone ? "COMPLETED" : (payCancel || (accRej && isDirectPayFlow)) ? "REJECTED" : (isAccountsStep1Approved || (isDirectPayFlow && statusUpper === "SUBMITTED")) ? "ACTIVE" : "PENDING",
             desc: payDone
               ? `Paid ${formatINR(claim.paidAmount || claim.disbursement?.amount || payAmt)} via ${claim.paymentMethod || claim.disbursement?.paymentMethod || "Bank Transfer"}${claim.disbursedAt || claim.paymentDate ? ` on ${formatDateTime(claim.disbursedAt || claim.paymentDate)}` : ""}${claim.disbursement?.remarks || claim.accountsRemarks ? ` (${claim.disbursement?.remarks || claim.accountsRemarks})` : ""}.`
-              : payCancel
-                ? "Payment cancelled due to claim rejection."
-                : isAccountsApproved
-                  ? `Approved for ${formatINR(payAmt)} — awaiting disbursement & UTR recording by Accounts Admin.`
-                  : "Pending (awaiting Accounts Admin approval before payment).",
+              : accRej && isDirectPayFlow
+                ? `Rejected: ${claim.rejection?.reason || claim.rejectionReason || claim.accountsRemarks || claim.remarks || "Claim not eligible"}`
+                : payCancel
+                  ? "Payment cancelled due to claim rejection."
+                  : isAccountsStep1Approved
+                    ? `Approved for ${formatINR(payAmt)} — awaiting disbursement & UTR recording by Accounts Admin.`
+                    : isDirectPayFlow
+                      ? (statusUpper === "SUBMITTED"
+                        ? "Pending direct payment & settlement by Accounts Admin."
+                        : "Will be sent to Accounts Admin for direct payment after prior approvals complete.")
+                      : "Pending (awaiting Accounts Admin approval before payment).",
           });
 
           return (
@@ -3266,8 +3598,29 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
           </TouchableOpacity>
         </View>
 
-        {/* Action Buttons for editable claims (editable until approved, delete only for drafts/rejected) */}
-        {isEditable ? (
+        {/* Expired Draft Warning Banner */}
+        {claim.status === "DRAFT" && claim.permissions?.draftDateExpired ? (
+          <View
+            style={{
+              backgroundColor: "#fef2f2",
+              borderWidth: 1,
+              borderColor: "#fecaca",
+              borderRadius: 12,
+              padding: 12,
+              marginBottom: 10,
+            }}
+          >
+            <Text style={{ fontSize: 12.5, fontWeight: "800", color: "#991b1b" }}>
+              Draft Date Expired — Cannot Submit
+            </Text>
+            <Text style={{ fontSize: 11.5, color: "#b91c1c", marginTop: 3, lineHeight: 16 }}>
+              {claim.permissions.draftDateExpiredMessage || "This draft's claim date is beyond the allowed expense apply limit. Update the date or delete this draft."}
+            </Text>
+          </View>
+        ) : null}
+
+        {/* Action Buttons for editable/deletable claims (allowed until someone approves) */}
+        {isEditable || isDeletable ? (
           <View style={styles.actionRow}>
             {isDeletable ? (
               <TouchableOpacity
@@ -3280,28 +3633,33 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
               </TouchableOpacity>
             ) : null}
 
-            <TouchableOpacity
-              style={[styles.editBtn, !isDeletable && { flex: 1 }]}
-              onPress={() =>
-                navigation.navigate("CreateExpenseClaim", {
-                  claimId: claim._id,
-                  mode: isLodging ? "LODGING" : "NORMAL",
-                })
-              }
-            >
-              <Pencil size={17} color="#ffffff" />
-              <Text style={styles.editBtnText}>
-                {claim.status === "DRAFT"
-                  ? "Edit Draft"
-                  : ["SUBMITTED", "APPROVAL_PENDING", "HR_PENDING", "FULL_PAYMENT_PENDING", "ACCOUNTS_PENDING"].includes(statusUpper)
-                    ? "Edit Claim"
-                    : "Edit & Resubmit"}
-              </Text>
-            </TouchableOpacity>
+            {isEditable ? (
+              <TouchableOpacity
+                style={[styles.editBtn, !isDeletable && { flex: 1 }]}
+                onPress={() =>
+                  navigation.navigate("CreateExpenseClaim", {
+                    claimId: claim._id,
+                    mode: isLodging ? "LODGING" : "NORMAL",
+                  })
+                }
+              >
+                <Pencil size={17} color="#ffffff" />
+                <Text style={styles.editBtnText}>
+                  {claim.status === "DRAFT"
+                    ? "Edit Draft"
+                    : ["SUBMITTED", "APPROVAL_PENDING", "HR_PENDING", "FULL_PAYMENT_PENDING", "ACCOUNTS_PENDING", "ACCOUNTS_APPROVED"].includes(statusUpper)
+                      ? "Edit Claim"
+                      : "Edit & Resubmit"}
+                </Text>
+              </TouchableOpacity>
+            ) : null}
 
             {claim.status === "DRAFT" || claim.status === "RETURNED" || statusUpper === "REJECTED" || statusUpper === "HR_REJECTED" || statusUpper === "ACCOUNTS_REJECTED" ? (
               <TouchableOpacity
-                style={styles.submitBtn}
+                style={[
+                  styles.submitBtn,
+                  claim.status === "DRAFT" && claim.permissions?.draftDateExpired && { opacity: 0.45, backgroundColor: "#94a3b8" },
+                ]}
                 onPress={handleSubmit}
                 disabled={submitting}
               >
@@ -3361,6 +3719,16 @@ const ExpenseClaimDetailScreen = ({ navigation, route }) => {
           </View>
         </View>
       </Modal>
+
+      {/* In-App PDF Document Preview Modal */}
+      <PdfPreviewModal
+        visible={pdfPreviewModal.visible}
+        documentId={pdfPreviewModal.documentId}
+        url={pdfPreviewModal.url}
+        name={pdfPreviewModal.name}
+        size={pdfPreviewModal.size}
+        onClose={() => setPdfPreviewModal({ visible: false, documentId: null, url: "", name: "", size: 0 })}
+      />
 
       {/* Approver decision modal */}
       <Modal visible={!!decisionMode} transparent animationType="fade" onRequestClose={closeDecision}>

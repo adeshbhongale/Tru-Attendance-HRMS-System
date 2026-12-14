@@ -1,5 +1,6 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import DateTimePicker from "@react-native-community/datetimepicker";
+import * as DocumentPicker from "expo-document-picker";
 import * as ImagePicker from "expo-image-picker";
 import {
   AlertCircle,
@@ -57,11 +58,12 @@ import {
   View,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
-import { resolveProofImageUrl } from "../../../../utils/imageUrl";
+import { openProofDocument, resolveProofImageUrl } from "../../../../utils/imageUrl";
 import expenseApi, { newRequestId } from "../api/expenseApi";
 import { getLivePhotoGeoTag } from "../api/geoTag";
 import ZoomableImage from "../components/ZoomableImage";
 import ExpenseHeader from "../components/ExpenseHeader";
+import PdfPreviewModal from "../components/PdfPreviewModal";
 
 const NORMAL_EXPENSE_TYPES = [
   { code: "FOOD", name: "Food", icon: Receipt },
@@ -92,6 +94,47 @@ const DEFAULT_CONVEYANCE_RATES = {
   eCar: 1.75,
 };
 
+const DEFAULT_CONVEYANCE_DAILY_KM_LIMITS = {
+  twoWheeler: 150,
+  car: null,
+  eBike: 150,
+  eCar: null,
+};
+
+const pickConveyanceIcon = (keyOrLabel = "") => {
+  const s = String(keyOrLabel || "").toLowerCase();
+  if (/e[\s_-]?(bike|car|scooter)|electric|\bev\b/.test(s)) return Zap;
+  if (/bike|two[\s_-]?wheel|scooter|2w|cycle/.test(s)) return Bike;
+  if (/bus/.test(s)) return Bus;
+  if (/auto|taxi|cab/.test(s)) return CarTaxiFront;
+  return Car;
+};
+
+const normalizeDynamicConveyanceOptions = (rawList) => {
+  if (!Array.isArray(rawList) || rawList.length === 0) return null;
+  const out = rawList
+    .filter((o) => o && (o.key || o.label))
+    .map((o) => {
+      const key = String(o.key || o.label).trim();
+      const label = String(o.label || o.key).trim();
+      const rate = Number.isFinite(Number(o.ratePerKm)) ? Number(o.ratePerKm) : 0;
+      const cap = o.maxKmPerDay !== null && o.maxKmPerDay !== undefined && Number(o.maxKmPerDay) > 0
+        ? Number(o.maxKmPerDay)
+        : null;
+      return {
+        key,
+        code: key,
+        label,
+        shortLabel: label,
+        icon: pickConveyanceIcon(`${key} ${label}`),
+        defaultRate: rate,
+        ratePerKm: rate,
+        maxKmPerDay: cap,
+      };
+    });
+  return out.length > 0 ? out : null;
+};
+
 const KM_RATE_SUBTYPE_CODES = [
   "OWN_VEHICLE",
   "TWO_WHEELER_PETROL",
@@ -100,10 +143,16 @@ const KM_RATE_SUBTYPE_CODES = [
   "FOUR_WHEELER_EV",
 ];
 
-const isKmWorkflow = (subObj, entryObj) => {
+const isKmWorkflow = (subObj, entryObj, modeObj = null) => {
   if (subObj?.workflow === "KM_RATE") return true;
   const sCode = String(subObj?.code || entryObj?.travelSubtypeCode || "").toUpperCase();
   if (KM_RATE_SUBTYPE_CODES.includes(sCode)) return true;
+  if (!subObj && modeObj) {
+    const activeSubs = sanitizeTravelSubtypesList(modeObj.subtypes);
+    if (activeSubs.length === 0 && (modeObj.workflow === "KM_RATE" || Number(modeObj.ratePerKm) > 0)) {
+      return true;
+    }
+  }
   if (!subObj && entryObj?.travelWorkflow === "KM_RATE") return true;
   return false;
 };
@@ -158,10 +207,11 @@ const DEFAULT_DYNAMIC_TRAVEL_MODES = [
     name: "2-Wheeler Petrol",
     category: "VEHICLE",
     conveyanceRateKey: "twoWheeler",
+    maxKmPerDay: 150,
     requiresSubtype: true,
     subtypes: [
       { code: "COMPANY_VEHICLE", name: "Company Vehicle", workflow: "STANDARD" },
-      { code: "OWN_VEHICLE", name: "Own Vehicle", workflow: "KM_RATE", rateKey: "twoWheeler", conveyanceRateKey: "twoWheeler", ratePerKm: 3.5 },
+      { code: "OWN_VEHICLE", name: "Own Vehicle", workflow: "KM_RATE", rateKey: "twoWheeler", conveyanceRateKey: "twoWheeler", ratePerKm: 3.5, maxKmPerDay: 150 },
     ],
   },
   {
@@ -169,10 +219,11 @@ const DEFAULT_DYNAMIC_TRAVEL_MODES = [
     name: "2-Wheeler EV",
     category: "VEHICLE",
     conveyanceRateKey: "eBike",
+    maxKmPerDay: 150,
     requiresSubtype: true,
     subtypes: [
       { code: "COMPANY_VEHICLE", name: "Company Vehicle", workflow: "STANDARD" },
-      { code: "OWN_VEHICLE", name: "Own Vehicle", workflow: "KM_RATE", rateKey: "eBike", conveyanceRateKey: "eBike", ratePerKm: 1.0 },
+      { code: "OWN_VEHICLE", name: "Own Vehicle", workflow: "KM_RATE", rateKey: "eBike", conveyanceRateKey: "eBike", ratePerKm: 1.0, maxKmPerDay: 150 },
     ],
   },
   {
@@ -270,8 +321,9 @@ const nightsBetween = (fromStr, toStr) => {
 };
 
 const formatINR = (n) => {
-  const v = Number(n || 0);
-  return `₹${v.toLocaleString("en-IN", { minimumFractionDigits: v % 1 ? 2 : 0, maximumFractionDigits: 2 })}`;
+  const v = Math.round(Number(n || 0));
+  if (!Number.isFinite(v)) return "₹0";
+  return `${v < 0 ? "-₹" : "₹"}${Math.abs(v).toLocaleString("en-IN", { maximumFractionDigits: 0 })}`;
 };
 
 // Local Conveyance photo proofs (uploaded instead of bills)
@@ -281,11 +333,31 @@ const CONVEYANCE_PHOTO_FIELDS = [
   { field: "endKmPhotos", label: "End Kilometer Photo" },
 ];
 
+const formatAttachmentSize = (bytes) => {
+  const b = Number(bytes || 0);
+  if (!b || !Number.isFinite(b) || b <= 0) return "";
+  if (b >= 1048576) return `${(b / 1048576).toFixed(1)} MB`;
+  return `${Math.max(1, Math.round(b / 1024))} KB`;
+};
+
 /** Stored attachments -> form state items (edit mode). */
 const toUploadedPhotos = (list, prefix) =>
   (Array.isArray(list) ? list : []).map((r, i) => {
     const url = resolveProofImageUrl(r) || r.url || r.uri;
-    return { localId: `${prefix}_${r._id || i}`, uri: url, url, name: r.name || `Photo #${i + 1}`, type: r.type || "image/jpeg", size: r.size || 0, isUploading: false };
+    const isPdf = String(r.type || "").toLowerCase() === "application/pdf"
+      || String(r.name || url || "").toLowerCase().endsWith(".pdf");
+    return {
+      localId: `${prefix}_${r._id || i}`,
+      uri: url,
+      url,
+      publicId: r.publicId || "",
+      documentId: r.documentId || null,
+      name: r.name || (isPdf ? `Invoice #${i + 1}.pdf` : `Photo #${i + 1}`),
+      type: r.type || (isPdf ? "application/pdf" : "image/jpeg"),
+      size: r.size || 0,
+      isUploading: false,
+      uploadProgress: 100,
+    };
   });
 
 /** Form state items -> uploaded files only (payload). */
@@ -293,7 +365,14 @@ const toPayloadFiles = (list) =>
   (Array.isArray(list) ? list : [])
     .map((a) => {
       const finalUrl = a.url || (a.uri && !a.uri.startsWith("file://") && !a.uri.startsWith("content://") ? a.uri : "");
-      return { name: a.name, url: finalUrl, type: a.type, size: a.size };
+      return {
+        name: a.name,
+        url: finalUrl,
+        ...(a.publicId ? { publicId: a.publicId } : {}),
+        ...(a.documentId ? { documentId: a.documentId } : {}),
+        type: a.type,
+        size: a.size,
+      };
     })
     .filter((a) => a.url);
 
@@ -301,31 +380,32 @@ let cachedCurrentUser = null;
 let cachedEmployeesList = [];
 
 const normStr = (v) => String(v || "").trim().toLowerCase();
-const MANAGEMENT_ROLES = [
-  "management", "company_admin", "companyadmin", "admin",
-  "super_admin", "superadmin", "tcca1", "tcsa1", "tcmgt",
-  "tcdr1a", "tcdr2a", "vp", "avp", "general_manager", "director", "ceo"
-];
 
+// Approval-bypass check: ONLY CEO and Departmental VP / Vice President (strictly NEVER AVP or any other role)
 const isManagementFiler = (u) => {
   if (!u) return false;
   const role = normStr(u.role);
   const roleCode = String(u.roleCode || "").trim().toUpperCase();
-  if (MANAGEMENT_ROLES.some((t) => role === t || normStr(roleCode) === t)) return true;
   const desig = normStr(u.designation);
-  const dept = normStr(u.department);
-  const cat = String(u.levelRef?.category || u.effectiveCategory || u.category || "").trim().toUpperCase();
-  const deptAdminType = normStr(u.departmentAdminType || u.adminType);
-  if (cat === "MANAGEMENT") return true;
-  if (["management", "general_manager", "vp", "avp", "ceo", "director"].includes(role)) return true;
-  if (/^(TC(MN)|MANAGEMENT|TCMGT|VP|AVP|GM|CEO|TCCA|TCSA|TCDR|TCDI)/i.test(roleCode)) return true;
-  if (deptAdminType === "management") return true;
-  if (/^(management|executive|director|directors|board of directors|bod)$/i.test(dept) || /management/i.test(dept)) return true;
-  if (/(ceo|vp|vice president|general manager|president|chairman|director|^management$)/i.test(desig)) return true;
-  const resp = Array.isArray(u.responsibilityCodes)
-    ? u.responsibilityCodes
-    : (u.responsibilityCodes ? [String(u.responsibilityCodes)] : []);
-  if (resp.some((r) => String(r).toUpperCase().trim() === "MANAGEMENT_APPROVER")) return true;
+  const levelName = normStr(u.levelRef?.name || u.levelName);
+  const levelCode = String(u.levelRef?.code || u.levelCode || "").trim().toUpperCase();
+
+  const isAvp =
+    role === "avp" ||
+    /^AVP\b/i.test(roleCode) ||
+    /(^|[\s_\-/])(avp|assistant[\s_\-]*vice[\s_\-]*president|associate[\s_\-]*vice[\s_\-]*president|asst\.?[\s_\-]*vp|asst\.?[\s_\-]*vice[\s_\-]*president)($|[\s_\-/])/i.test(desig) ||
+    /(^|[\s_\-/])(avp|assistant[\s_\-]*vice[\s_\-]*president|associate[\s_\-]*vice[\s_\-]*president)($|[\s_\-/])/i.test(levelName) ||
+    /^AVP\b/i.test(levelCode);
+  if (isAvp) return false;
+
+  if (role === "ceo" || roleCode === "CEO" || /^CEO[\s_\-\d]/i.test(roleCode)) return true;
+  if (/(^|[\s_\-/])(ceo|chief[\s_\-]*executive[\s_\-]*officer)($|[\s_\-/])/i.test(desig)) return true;
+  if (/(^|[\s_\-/])ceo($|[\s_\-/])/i.test(levelName) || levelCode === "CEO") return true;
+
+  if (role === "vp" || role === "vice_president" || roleCode === "VP" || /^VP[\s_\-\d]/i.test(roleCode)) return true;
+  if (/(^|[\s_\-/])(vp|vice[\s_\-]*president)($|[\s_\-/])/i.test(desig)) return true;
+  if (/(^|[\s_\-/])(vp|vice[\s_\-]*president)($|[\s_\-/])/i.test(levelName) || levelCode === "VP") return true;
+
   return false;
 };
 
@@ -342,7 +422,9 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
   const isLodging = claimMode === "LODGING";
 
   const [currentUser, setCurrentUser] = useState(cachedCurrentUser);
-  const isCurrentUserManagement = isManagementFiler(currentUser);
+  const [serverBypassApproval, setServerBypassApproval] = useState(null);
+  const [selfCrossVpApprovers, setSelfCrossVpApprovers] = useState([]);
+  const isCurrentUserManagement = serverBypassApproval !== null ? serverBypassApproval : isManagementFiler(currentUser);
   const [employeesList, setEmployeesList] = useState(cachedEmployeesList);
   const [loadingEmployees, setLoadingEmployees] = useState(cachedEmployeesList.length === 0);
   const [citiesList, setCitiesList] = useState([]);
@@ -352,8 +434,9 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
   const [originalClaimDate, setOriginalClaimDate] = useState("");
   const [fromDate, setFromDate] = useState("");
   const [toDate, setToDate] = useState("");
-  const [activeDatePicker, setActiveDatePicker] = useState(null); // 'claimDate' | 'fromDate' | 'toDate'
+  const [activeDatePicker, setActiveDatePicker] = useState(null); // 'claimDate' | 'dayDate' | 'fromDate' | 'toDate'
   const [claimCalendarViewDate, setClaimCalendarViewDate] = useState(() => new Date());
+  const [galleryPickerSheet, setGalleryPickerSheet] = useState(null); // null | { kind: 'attachment'|'serviceReport', targetEntryIndex, targetField }
   const [claimsEnabled, setClaimsEnabled] = useState(true);
   const [normalClaimMaxPastDays, setNormalClaimMaxPastDays] = useState(2);
 
@@ -388,16 +471,24 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
   const [customerName, setCustomerName] = useState("");
   const [customerId, setCustomerId] = useState(null);
   const [destinationCity, setDestinationCity] = useState("");
+  const [isOtherCitySelected, setIsOtherCitySelected] = useState(false);
 
   // Normal Claim Top-Level Visit Option ('NO_VISIT' | 'VISIT') - no default, must be chosen by employee
   const [normalVisitType, setNormalVisitType] = useState("");
 
+  // Lodging Form Type ('DAY_ALLOWANCE' | 'LODGING') - first option in Lodging form, no default
+  const [lodgingType, setLodgingType] = useState("");
+  const isDayAllowance = isLodging && lodgingType === "DAY_ALLOWANCE";
+  const isLodgingTypeSelected = !isLodging || Boolean(lodgingType);
+
   // Lodging Stay Type ('IN_HOTEL' | 'WITH_RELATIVE') - no default, must be chosen by the employee
   const [stayType, setStayType] = useState("");
-  // Relative-stay % from the active Expense Policy (display only; amounts are calculated by the backend)
+  // Relative-stay & Day Allowance % from the active Expense Policy (display only; amounts are calculated by the backend)
   const [relativeStayPercent, setRelativeStayPercent] = useState(null);
+  const [dayAllowancePercent, setDayAllowancePercent] = useState(50);
   // With Relative: no amount is typed and no hotel bill is uploaded; the backend calculates the allowed amount
-  const isRelativeStay = isLodging && stayType === "WITH_RELATIVE";
+  // Day Allowance always follows the IN_HOTEL rule (never relative stay)
+  const isRelativeStay = isLodging && !isDayAllowance && stayType === "WITH_RELATIVE";
 
   // Expense Details (no default expenseType in Normal Claim mode; user selects from dropdown)
   const [expenseType, setExpenseType] = useState(isLodging ? "LODGING" : (isInitialOther ? "OTHER" : (route.params?.expenseType || "")));
@@ -438,8 +529,10 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
   const [serverErrors, setServerErrors] = useState([]);
   const [serverWarnings, setServerWarnings] = useState([]);
 
-  // Conveyance Rates (From Expense Management Policy)
+  // Conveyance Options, Rates & Daily KM Cap Limits (From Expense Management Policy)
+  const [conveyanceModesList, setConveyanceModesList] = useState(CONVEYANCE_MODES);
   const [conveyanceRates, setConveyanceRates] = useState(DEFAULT_CONVEYANCE_RATES);
+  const [conveyanceDailyKmLimits, setConveyanceDailyKmLimits] = useState(DEFAULT_CONVEYANCE_DAILY_KM_LIMITS);
 
   const getRateForMode = useCallback(
     (modeKey, rates = conveyanceRates) => {
@@ -448,9 +541,13 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
       if (val !== undefined && val !== null && !isNaN(Number(val))) {
         return Number(val);
       }
+      const opt = (conveyanceModesList || CONVEYANCE_MODES).find((m) => m.key === modeKey || m.code === modeKey);
+      if (opt && opt.ratePerKm !== undefined && !isNaN(Number(opt.ratePerKm))) {
+        return Number(opt.ratePerKm);
+      }
       return DEFAULT_CONVEYANCE_RATES[modeKey] ?? 3.5;
     },
-    [conveyanceRates]
+    [conveyanceRates, conveyanceModesList]
   );
 
   // Multi-entry for Normal Expense Form (supports multiple expense entries e.g. #1, #2, etc.)
@@ -548,7 +645,7 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
       if (!modeObj) return;
       const subs = sanitizeTravelSubtypesList(modeObj.subtypes);
       const autoSub = subs.length === 1 ? subs[0] : null;
-      const wf = autoSub && isKmWorkflow(autoSub, null) ? "KM_RATE" : "STANDARD";
+      const wf = isKmWorkflow(autoSub, null, modeObj) ? "KM_RATE" : "STANDARD";
       const rateKey = resolveSubtypeRateKey(modeObj, autoSub);
       const rate = wf === "KM_RATE"
         ? (Number(autoSub?.ratePerKm) > 0
@@ -613,7 +710,7 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
           const prevKm = parseFloat(cur.distanceKm);
           const nextDist = wf === "KM_RATE" && !isNaN(prevKm) && prevKm > 0 ? String(prevKm) : "";
           const nextAmt = wf === "KM_RATE" && !isNaN(prevKm) && prevKm > 0 && rate
-            ? String(Math.round(prevKm * Number(rate) * 100) / 100)
+            ? String(Math.round(prevKm * Number(rate)))
             : "";
 
           copy[idx] = {
@@ -669,7 +766,7 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
             getRateForMode(rateKey, conveyanceRates);
 
           const kmNum = parseFloat(cleanVal);
-          const calcAmt = !isNaN(kmNum) && kmNum > 0 ? String(Math.round(kmNum * rate * 100) / 100) : "";
+          const calcAmt = !isNaN(kmNum) && kmNum > 0 ? String(Math.round(kmNum * rate)) : "";
           copy[idx] = {
             ...cur,
             startKm: "",
@@ -695,7 +792,7 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
           const km = parseFloat(copy[idx].distanceKm);
           let calculatedAmt = "";
           if (!isNaN(km) && km > 0) {
-            calculatedAmt = String(Math.round(km * rate * 100) / 100);
+            calculatedAmt = String(Math.round(km * rate));
           }
           copy[idx] = {
             ...copy[idx],
@@ -724,7 +821,7 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
           const km = parseFloat(cleanKm);
           let calculatedAmt = "";
           if (!isNaN(km) && km > 0) {
-            calculatedAmt = String(Math.round(km * rate * 100) / 100);
+            calculatedAmt = String(Math.round(km * rate));
           }
           copy[idx] = {
             ...copy[idx],
@@ -834,7 +931,7 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
             const vMode = copy[idx].vehicle || "twoWheeler";
             const rate = getRateForMode(vMode, conveyanceRates);
             const km = parseFloat(copy[idx].distanceKm);
-            const calculatedAmt = (!isNaN(km) && km > 0) ? String(Math.round(km * rate * 100) / 100) : "";
+            const calculatedAmt = (!isNaN(km) && km > 0) ? String(Math.round(km * rate)) : "";
             copy[idx] = {
               ...copy[idx],
               expenseType: value,
@@ -1023,11 +1120,15 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
   // Service Report applies to Lodging claims, and to Normal claims ONLY when "Visit" is selected
   const needsServiceReport = isLodging || (!isLodging && normalVisitType === "VISIT");
 
-  // Reporting Manager (for OTHER / STOCK_PURCHASE claim type entry - resolved automatically from department hierarchy & payment limit rules)
+  // Reporting Manager / Departmental VP state (resolved automatically from authority matrix)
   const [reportingManagerApprover, setReportingManagerApprover] = useState(null); // { _id, name, designation, department, employeeIdCode }
   const [baseReportingManager, setBaseReportingManager] = useState(null);
   const [reportingManagerOptions, setReportingManagerOptions] = useState([]);
   const [loadingReportingManagers, setLoadingReportingManagers] = useState(false);
+  const [departmentalVpApprover, setDepartmentalVpApprover] = useState(null);
+  const [departmentalVpApprovers, setDepartmentalVpApprovers] = useState([]);
+  const [departmentalVpRoleLabel, setDepartmentalVpRoleLabel] = useState("Departmental VP");
+  const [loadingDepartmentalVp, setLoadingDepartmentalVp] = useState(false);
   const [approvalLimitRules, setApprovalLimitRules] = useState([]);
   const [serverDirectLimit, setServerDirectLimit] = useState(null);
 
@@ -1077,11 +1178,11 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
       const fdAmt = includeFood
         ? foodEntries.reduce((sum, fe) => sum + (parseFloat(fe.requestedAmount) || 0), 0)
         : 0;
-      return Math.round((lodgAmt + fdAmt) * 100) / 100;
+      return Math.round(lodgAmt + fdAmt);
     }
     return Math.round(
-      entries.reduce((sum, e) => sum + (parseFloat(e.requestedAmount) || 0), 0) * 100
-    ) / 100;
+      entries.reduce((sum, e) => sum + (parseFloat(e.requestedAmount) || 0), 0)
+    );
   }, [isLodging, isRelativeStay, requestedAmount, includeFood, foodEntries, entries]);
 
   // Direct-to-Accounts limit (in ₹) from configured approvalLimitRules:
@@ -1293,9 +1394,11 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
       return 99;
     };
 
-    const excludeSet = new Set(selectedEmployeeIds.map(String));
-    const selfEmp = employeesList.find(
-      (e) => String(e._id || e.id) === String(currentUser?._id || currentUser?.id || "")
+    const safeEmployees = Array.isArray(employeesList) ? employeesList.filter(Boolean) : [];
+    const safeRmOptions = Array.isArray(reportingManagerOptions) ? reportingManagerOptions.filter(Boolean) : [];
+    const excludeSet = new Set((Array.isArray(selectedEmployeeIds) ? selectedEmployeeIds : []).map(String));
+    const selfEmp = safeEmployees.find(
+      (e) => String(e._id || e.id || "") === String(currentUser?._id || currentUser?.id || "")
     );
     const mergedSelf = selfEmp
       ? {
@@ -1324,12 +1427,12 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
       ""
     );
 
-    const taggedUsers = taggedEmployeeIds
+    const taggedUsers = (Array.isArray(taggedEmployeeIds) ? taggedEmployeeIds : [])
       .map((tid) => {
         return (
-          employeesList.find((e) => String(e._id || e.id) === String(tid)) ||
-          reportingManagerOptions.find((o) => String(o._id || o.id) === String(tid)) ||
-          (baseReportingManager && String(baseReportingManager._id || baseReportingManager.id) === String(tid) ? baseReportingManager : null)
+          safeEmployees.find((e) => String(e._id || e.id || "") === String(tid)) ||
+          safeRmOptions.find((o) => String(o._id || o.id || "") === String(tid)) ||
+          (baseReportingManager && String(baseReportingManager._id || baseReportingManager.id || "") === String(tid) ? baseReportingManager : null)
         );
       })
       .filter(Boolean);
@@ -1379,7 +1482,7 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
       return false;
     };
 
-    const allCandidates = [...(baseReportingManager ? [baseReportingManager] : []), ...reportingManagerOptions];
+    const allCandidates = [...(baseReportingManager ? [baseReportingManager] : []), ...safeRmOptions];
     const seen = new Set();
     const uniqueCandidates = allCandidates.filter((u) => {
       const id = String(u?._id || u?.id || "");
@@ -1391,14 +1494,14 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
     // Direct assigned Reporting Manager (reportsTo / approver) when not tagged on the claim
     const directMgrDoc =
       !taggedManagerDoc && directMgrId && !excludeSet.has(directMgrId)
-        ? uniqueCandidates.find((u) => String(u._id || u.id) === directMgrId) ||
-          employeesList.find((e) => String(e._id || e.id) === directMgrId) ||
+        ? uniqueCandidates.find((u) => String(u._id || u.id || "") === directMgrId) ||
+          safeEmployees.find((e) => String(e._id || e.id || "") === directMgrId) ||
           null
         : null;
 
     // If the tagged user is the reporting manager / team lead and has a known reportsTo/approver, find that above manager
     const directAboveTaggedCandidates = taggedManagerAboveIds
-      .map((aid) => uniqueCandidates.find((u) => String(u._id || u.id) === aid) || employeesList.find((e) => String(e._id || e.id) === aid))
+      .map((aid) => uniqueCandidates.find((u) => String(u._id || u.id || "") === aid) || safeEmployees.find((e) => String(e._id || e.id || "") === aid))
       .filter((u) => u && !excludeSet.has(String(u._id || u.id || "")) && !isDisqualifiedByTag(u));
 
     const sameDeptCandidates = myDept
@@ -1434,9 +1537,6 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
     const validBaseMgr = baseReportingManager && !excludeSet.has(String(baseReportingManager._id || baseReportingManager.id || ""))
       ? (!isDisqualifiedByTag(baseReportingManager) ? baseReportingManager : null)
       : null;
-    const validCurrentApprover = reportingManagerApprover && !excludeSet.has(String(reportingManagerApprover._id || reportingManagerApprover.id || ""))
-      ? (!isDisqualifiedByTag(reportingManagerApprover) ? reportingManagerApprover : null)
-      : null;
 
     const chosenApprover = taggedManagerDoc
       ? (directAboveTaggedCandidates[0] ||
@@ -1448,7 +1548,6 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
       : (directMgrDoc ||
           sameDeptCandidates[0] ||
           validBaseMgr ||
-          validCurrentApprover ||
           uniqueCandidates[0] ||
           null);
 
@@ -1467,7 +1566,6 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
   }, [
     approvalLimitRules,
     baseReportingManager,
-    reportingManagerApprover,
     reportingManagerOptions,
     employeesList,
     currentUser,
@@ -1506,39 +1604,109 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
     return maxOtherOnlyEntryAmount > directAccountLimit;
   }, [isLodging, hasOtherEntry, hasStockPurchaseEntry, directAccountLimit, maxOtherOnlyEntryAmount]);
 
+  // Whether a Full Payment claim contains ONLY Food / Travel / Local Conveyance (Departmental VP only, NO CFO)
+  // vs combined with Lodging / Stock Purchase / Other (Departmental VP + CFO)
+  const isFullPaymentVpOnly = useMemo(() => {
+    if (!fullPaymentRequested) return false;
+    if (isLodging) return false;
+    const codes = entries
+      .map((e) => normalizeClaimTypeCode(e?.expenseType))
+      .filter((c) => Boolean(c) && c !== "COMBINE" && c !== "COMBINED");
+    if (codes.length === 0) return false;
+    return codes.every((c) => ["FOOD", "TRAVEL", "CONVEYANCE"].includes(c));
+  }, [fullPaymentRequested, isLodging, entries, normalizeClaimTypeCode]);
+
+  const fullPaymentNeedsCfo = Boolean(
+    fullPaymentRequested &&
+    cfoApprovalConfig?.enabled !== false &&
+    (!isFullPaymentVpOnly && cfoApprovalConfig?.applyOnFullPayment !== false)
+  );
+
+  // Whether the current claim uses Departmental VP authority (Full Payment or Stock Purchase)
+  const usesDepartmentalVpAuthority = Boolean(fullPaymentRequested || hasStockPurchaseEntry);
+
   // Computed approval kind & effective approver
-  // When OTHER / STOCK_PURCHASE amount is within directAccountLimit (and no full payment requested),
+  // When OTHER amount is within directAccountLimit (and no full payment / stock purchase),
   // approvalKind is NONE and the claim routes directly to Accounts Admin!
   const approvalKind = isCurrentUserManagement
     ? "NONE"
     : (fullPaymentRequested
       ? "FULL_PAYMENT"
       : (hasOtherEntryAboveLimit ? "OTHER_EXPENSE" : null));
+  const fullPaymentHierarchyRes = useMemo(
+    () => (usesDepartmentalVpAuthority && !isCurrentUserManagement ? resolveHierarchyManagerForAmount(totalClaimRequestedAmount) : { approver: null }),
+    [usesDepartmentalVpAuthority, isCurrentUserManagement, resolveHierarchyManagerForAmount, totalClaimRequestedAmount]
+  );
+
+  const otherEntryHierarchyRes = useMemo(
+    () => (hasOtherEntryAboveLimit && !usesDepartmentalVpAuthority && !isCurrentUserManagement ? resolveHierarchyManagerForAmount(maxOtherEntryAmount) : { approver: null }),
+    [hasOtherEntryAboveLimit, usesDepartmentalVpAuthority, isCurrentUserManagement, resolveHierarchyManagerForAmount, maxOtherEntryAmount]
+  );
+
   const approver = isCurrentUserManagement
     ? null
-    : (fullPaymentRequested
-      ? (resolveHierarchyManagerForAmount(totalClaimRequestedAmount).approver || reportingManagerApprover)
+    : (usesDepartmentalVpAuthority
+      ? (departmentalVpApprover || fullPaymentHierarchyRes.approver || reportingManagerApprover)
       : (hasOtherEntryAboveLimit
-        ? (resolveHierarchyManagerForAmount(maxOtherEntryAmount).approver || reportingManagerApprover)
+        ? (otherEntryHierarchyRes.approver || reportingManagerApprover)
         : null));
-  const approverLabel = "Reporting Manager";
+  const approverLabel = usesDepartmentalVpAuthority ? (departmentalVpRoleLabel || "Departmental VP") : "Reporting Manager";
 
-  // Fetch Reporting Managers when hasOtherEntry or fullPaymentRequested is active, or when tagged employees change
+  // Fetch Departmental VP (fallback Default VP -> CEO -> Reporting Manager; Cross-VPs if VP self-claim)
   useEffect(() => {
-    if ((!hasOtherEntry && !fullPaymentRequested) || isCurrentUserManagement) {
+    if (!usesDepartmentalVpAuthority || isCurrentUserManagement) {
+      setDepartmentalVpApprover(null);
+      setDepartmentalVpApprovers([]);
+      setDepartmentalVpRoleLabel("Departmental VP");
+      setLoadingDepartmentalVp(false);
+      return;
+    }
+    let alive = true;
+    setLoadingDepartmentalVp(true);
+    const kindParam = fullPaymentRequested ? "FULL_PAYMENT" : "OTHER_EXPENSE";
+    const relevantAmt = fullPaymentRequested ? totalClaimRequestedAmount : maxOtherEntryAmount;
+    expenseApi
+      .getApprovers(kindParam, "", relevantAmt > 0 ? relevantAmt : undefined, selectedEmployeeIds, "DEPARTMENTAL_VP")
+      .then((list) => {
+        if (!alive) return;
+        const vpApprover = list?.defaultApprover && typeof list.defaultApprover === "object" ? list.defaultApprover : null;
+        const vpList = Array.isArray(list?.defaultApprovers)
+          ? list.defaultApprovers.filter((u) => u && typeof u === "object")
+          : (vpApprover ? [vpApprover] : []);
+        const vpRoleLbl = String(
+          list?.defaultApproverRoleLabel || (list?.defaultApproverRole === "CEO" ? "CEO" : "Departmental VP")
+        );
+        setDepartmentalVpApprover(vpApprover);
+        setDepartmentalVpApprovers(vpList);
+        setDepartmentalVpRoleLabel(vpRoleLbl);
+        setLoadingDepartmentalVp(false);
+      })
+      .catch(() => {
+        if (alive) setLoadingDepartmentalVp(false);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [usesDepartmentalVpAuthority, fullPaymentRequested, isCurrentUserManagement, selectedEmployeeIdsKey]);
+
+  // Fetch Reporting Managers when hasOtherEntry is active, or when tagged employees change
+  // (Full Payment uses Departmental VP via the effect above, avoiding double fetches & state churn on toggle)
+  useEffect(() => {
+    if (!hasOtherEntry || isCurrentUserManagement) {
       setReportingManagerOptions([]);
       setReportingManagerApprover(null);
       setBaseReportingManager(null);
+      setLoadingReportingManagers(false);
       return;
     }
     let alive = true;
     setLoadingReportingManagers(true);
-    const relevantAmt = fullPaymentRequested ? totalClaimRequestedAmount : maxOtherEntryAmount;
+    const relevantAmt = maxOtherEntryAmount;
     expenseApi
-      .getApprovers("OTHER_EXPENSE", "", relevantAmt > 0 ? relevantAmt : undefined, selectedEmployeeIds)
+      .getApprovers("OTHER_EXPENSE", "", relevantAmt > 0 ? relevantAmt : undefined, selectedEmployeeIds, "REPORTING_MANAGER")
       .then((list) => {
         if (!alive) return;
-        const opts = Array.isArray(list) ? list : [];
+        const opts = Array.isArray(list) ? list.filter((o) => o && typeof o === "object") : [];
         setReportingManagerOptions(opts);
         if (Array.isArray(list?.approvalLimitRules) && list.approvalLimitRules.length > 0) {
           setApprovalLimitRules(list.approvalLimitRules);
@@ -1546,10 +1714,11 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
         if (list?.directLimit !== undefined && list?.directLimit !== null && Number(list.directLimit) > 0) {
           setServerDirectLimit(Number(list.directLimit));
         }
-        const excludeSet = new Set(selectedEmployeeIds.map(String));
+        const safeEmps = Array.isArray(employeesList) ? employeesList.filter(Boolean) : [];
+        const excludeSet = new Set((Array.isArray(selectedEmployeeIds) ? selectedEmployeeIds : []).map(String));
         const resolveDefault = () => {
-          const selfEmp = employeesList.find(
-            (e) => String(e._id || e.id) === String(currentUser?._id || currentUser?.id || "")
+          const selfEmp = safeEmps.find(
+            (e) => String(e._id || e.id || "") === String(currentUser?._id || currentUser?.id || "")
           );
           const myMgrId = String(
             currentUser?.reportsTo?._id ||
@@ -1561,7 +1730,7 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
             ""
           );
           if (!taggedEmployeeIds.length && myMgrId && !excludeSet.has(myMgrId)) {
-            const directMatch = opts.find((o) => String(o._id) === myMgrId);
+            const directMatch = opts.find((o) => String(o._id || o.id || "") === myMgrId);
             if (directMatch) return directMatch;
           }
           if (list?.defaultApprover && list.defaultApprover._id && !excludeSet.has(String(list.defaultApprover._id))) {
@@ -1570,7 +1739,7 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
           const myDept = String(currentUser?.department || selfEmp?.department || "").trim().toLowerCase();
           if (myDept) {
             const deptMatches = opts.filter(
-              (o) => String(o.department || "").trim().toLowerCase() === myDept && !excludeSet.has(String(o._id))
+              (o) => String(o.department || "").trim().toLowerCase() === myDept && !excludeSet.has(String(o._id || o.id || ""))
             );
             if (deptMatches.length > 0) {
               const tlMatch = deptMatches.find((o) =>
@@ -1579,7 +1748,7 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
               return tlMatch || deptMatches[0];
             }
           }
-          return opts.find((o) => !excludeSet.has(String(o._id))) || opts[0] || null;
+          return opts.find((o) => !excludeSet.has(String(o._id || o.id || ""))) || opts[0] || null;
         };
         const defMgr = resolveDefault();
         setBaseReportingManager(defMgr);
@@ -1592,22 +1761,21 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
     return () => {
       alive = false;
     };
-  }, [hasOtherEntry, fullPaymentRequested, currentUser, isCurrentUserManagement, selectedEmployeeIdsKey]);
+  }, [hasOtherEntry, currentUser, isCurrentUserManagement, selectedEmployeeIdsKey]);
 
   // Dynamically update reportingManagerApprover whenever amount or tagged employees change
   useEffect(() => {
-    if ((!hasOtherEntry && !fullPaymentRequested) || isCurrentUserManagement) return;
-    const relevantAmt = fullPaymentRequested ? totalClaimRequestedAmount : maxOtherEntryAmount;
-    const res = resolveHierarchyManagerForAmount(relevantAmt);
-    if (res.approver && String(res.approver._id || "") !== String(reportingManagerApprover?._id || "")) {
+    if (!hasOtherEntry || isCurrentUserManagement) return;
+    const res = resolveHierarchyManagerForAmount(maxOtherEntryAmount);
+    const nextId = String(res?.approver?._id || res?.approver?.id || "");
+    const curId = String(reportingManagerApprover?._id || reportingManagerApprover?.id || "");
+    if (res?.approver && nextId && nextId !== curId) {
       setReportingManagerApprover(res.approver);
     }
   }, [
     hasOtherEntry,
-    fullPaymentRequested,
     isCurrentUserManagement,
     maxOtherEntryAmount,
-    totalClaimRequestedAmount,
     approvalLimitRules,
     reportingManagerOptions,
     baseReportingManager,
@@ -1619,8 +1787,36 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
   const [activeModal, setActiveModal] = useState(null); // { kind: 'employee' | 'city' | 'customer', targetSlot?: number }
   const [searchModalQuery, setSearchModalQuery] = useState("");
   const [photoPreviewModal, setPhotoPreviewModal] = useState({ visible: false, uri: "", title: "" });
+  const [pdfPreviewModal, setPdfPreviewModal] = useState({
+    visible: false,
+    documentId: null,
+    url: "",
+    name: "",
+    size: 0,
+  });
+
+  const openPdfInModal = useCallback((doc, fallbackName = "Document.pdf") => {
+    if (!doc) return;
+    if (doc.isUploading) {
+      Alert.alert("Uploading", "Please wait until the PDF finishes uploading.");
+      return;
+    }
+    const resolved = resolveProofImageUrl(doc) || doc.url || doc.uri || "";
+    if (!doc.documentId && !resolved) return;
+    setPdfPreviewModal({
+      visible: true,
+      documentId: doc.documentId || null,
+      url: resolved,
+      name: doc.name || fallbackName,
+      size: doc.size || 0,
+    });
+  }, []);
 
   const submissionRequestId = useRef(newRequestId());
+  const inFlightSubmitRef = useRef(false);
+  const createdClaimIdRef = useRef(null);
+  const submittedSuccessfullyRef = useRef(false);
+  const [hasSubmittedClaim, setHasSubmittedClaim] = useState(false);
   const scrollViewRef = useRef(null);
 
   // Lodging Nights (To Date - From Date) & Food Inclusive Days (To Date - From Date + 1)
@@ -1683,7 +1879,7 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                         String(s.code || "").toUpperCase() === effectiveSubCode
                     ) || null
                   : (activeSubs.length === 1 ? activeSubs[0] : null);
-              const nextWf = isKmWorkflow(matchedSub, ent) ? "KM_RATE" : "STANDARD";
+              const nextWf = isKmWorkflow(matchedSub, ent, matchedMode) ? "KM_RATE" : "STANDARD";
               const nextRateKey = resolveSubtypeRateKey(matchedMode, matchedSub || { code: effectiveSubCode, name: ent.travelSubtypeName });
               const nextRate = nextWf === "KM_RATE"
                 ? (Number(matchedSub?.ratePerKm) > 0
@@ -1718,6 +1914,24 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
             ...cfg.conveyanceRates,
           }));
         }
+        if (cfg.conveyanceDailyKmLimits) {
+          setConveyanceDailyKmLimits((prev) => ({
+            ...prev,
+            ...cfg.conveyanceDailyKmLimits,
+          }));
+        }
+        const dynConv = normalizeDynamicConveyanceOptions(cfg.conveyanceOptions);
+        if (dynConv) {
+          setConveyanceModesList(dynConv);
+          const extraRates = {};
+          const extraCaps = {};
+          dynConv.forEach((o) => {
+            extraRates[o.key] = o.ratePerKm;
+            extraCaps[o.key] = o.maxKmPerDay;
+          });
+          setConveyanceRates((prev) => ({ ...prev, ...extraRates }));
+          setConveyanceDailyKmLimits((prev) => ({ ...prev, ...extraCaps }));
+        }
       })
       .catch(() => {});
     return () => {
@@ -1729,7 +1943,7 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
   const hasFoodEntryInNormal = !isLodging && entries.some((e) => e.expenseType === "FOOD");
   useEffect(() => {
     const shouldFetch =
-      (isLodging && includeFood && fromDate && toDate && toDate > fromDate && destinationCity.trim()) ||
+      (isLodging && includeFood && fromDate && toDate && (isDayAllowance ? toDate >= fromDate : toDate > fromDate) && destinationCity.trim()) ||
       (!isLodging && hasFoodEntryInNormal && claimDate && destinationCity.trim());
     if (!shouldFetch) {
       setFoodEntitlementInfo({ loading: false, data: null });
@@ -1772,6 +1986,7 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
     };
   }, [
     isLodging,
+    isDayAllowance,
     includeFood,
     hasFoodEntryInNormal,
     fromDate,
@@ -1874,28 +2089,42 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
 
     const init = async () => {
       try {
-        const [cities, , pol, fetchedTypes] = await Promise.all([
+        const [cities, , pol, fetchedTypes, cfgRes] = await Promise.all([
           expenseApi.getCities(),
           expenseApi.searchCustomers(),
           expenseApi.getActivePolicy().catch(() => null),
           expenseApi.getTypes().catch(() => []),
+          expenseApi.getClaimConfig(isLodging ? "LODGING" : "NORMAL").catch(() => null),
         ]);
 
         if (isMounted) {
+          if (cfgRes?.success && cfgRes?.data && typeof cfgRes.data.shouldBypassApproval === "boolean") {
+            setServerBypassApproval(cfgRes.data.shouldBypassApproval);
+          }
+          if (cfgRes?.success && Array.isArray(cfgRes?.data?.leadership?.crossVpApprovers)) {
+            setSelfCrossVpApprovers(cfgRes.data.leadership.crossVpApprovers.filter((u) => u && typeof u === "object"));
+          }
           setCitiesList(cities || []);
           if (Array.isArray(fetchedTypes) && fetchedTypes.length > 0) {
             setDynamicExpenseTypes(fetchedTypes);
           }
           // Do not auto-set default destinationCity - employee must choose
-          if (pol) {
-            setClaimsEnabled(pol?.claimRules?.claimsEnabled !== false);
-            const rawMaxPast = pol?.claimRules?.normalClaimMaxPastDays;
+          // Prefer getClaimConfig's per-user claimRules (includes Exempt Levels evaluation for Normal & Day Allowance)
+          const effectiveClaimRules = cfgRes?.data?.claimRules
+            ? { ...(pol?.claimRules || {}), ...cfgRes.data.claimRules }
+            : (pol?.claimRules || null);
+          if (effectiveClaimRules) {
+            setClaimsEnabled(effectiveClaimRules.claimsEnabled !== false);
+            const rawMaxPast = effectiveClaimRules.normalClaimMaxPastDays;
             if (rawMaxPast === null) {
               setNormalClaimMaxPastDays(null);
             } else if (rawMaxPast !== undefined && Number.isInteger(Number(rawMaxPast)) && Number(rawMaxPast) >= 0) {
               setNormalClaimMaxPastDays(Number(rawMaxPast));
             }
+          }
+          if (pol) {
             setRelativeStayPercent(typeof pol.relativeStayPercent === "number" ? pol.relativeStayPercent : null);
+            setDayAllowancePercent(typeof pol.dayAllowancePercent === "number" ? pol.dayAllowancePercent : 50);
             if (Array.isArray(pol.approvalLimitRules)) {
               setApprovalLimitRules(pol.approvalLimitRules);
             }
@@ -1919,22 +2148,41 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                   : ["STOCK_PURCHASE"],
               });
             }
-            if (pol.conveyanceRates) {
-              const newRates = {
-                twoWheeler: pol.conveyanceRates.twoWheeler !== undefined && pol.conveyanceRates.twoWheeler !== null ? Number(pol.conveyanceRates.twoWheeler) : 3.5,
-                car: pol.conveyanceRates.car !== undefined && pol.conveyanceRates.car !== null ? Number(pol.conveyanceRates.car) : 5.0,
-                eBike: pol.conveyanceRates.eBike !== undefined && pol.conveyanceRates.eBike !== null ? Number(pol.conveyanceRates.eBike) : 1.0,
-                eCar: pol.conveyanceRates.eCar !== undefined && pol.conveyanceRates.eCar !== null ? Number(pol.conveyanceRates.eCar) : 1.75,
+            const dynConvFromPol = normalizeDynamicConveyanceOptions(pol.conveyanceOptions);
+            if (dynConvFromPol) {
+              setConveyanceModesList(dynConvFromPol);
+            }
+            if (pol.conveyanceDailyKmLimits || dynConvFromPol) {
+              const nextCaps = {
+                twoWheeler: pol.conveyanceDailyKmLimits?.twoWheeler ?? null,
+                car: pol.conveyanceDailyKmLimits?.car ?? null,
+                eBike: pol.conveyanceDailyKmLimits?.eBike ?? null,
+                eCar: pol.conveyanceDailyKmLimits?.eCar ?? null,
               };
+              if (dynConvFromPol) {
+                dynConvFromPol.forEach((o) => { nextCaps[o.key] = o.maxKmPerDay; });
+              }
+              setConveyanceDailyKmLimits(nextCaps);
+            }
+            if (pol.conveyanceRates || dynConvFromPol) {
+              const newRates = {
+                twoWheeler: pol.conveyanceRates?.twoWheeler !== undefined && pol.conveyanceRates?.twoWheeler !== null ? Number(pol.conveyanceRates.twoWheeler) : 3.5,
+                car: pol.conveyanceRates?.car !== undefined && pol.conveyanceRates?.car !== null ? Number(pol.conveyanceRates.car) : 5.0,
+                eBike: pol.conveyanceRates?.eBike !== undefined && pol.conveyanceRates?.eBike !== null ? Number(pol.conveyanceRates.eBike) : 1.0,
+                eCar: pol.conveyanceRates?.eCar !== undefined && pol.conveyanceRates?.eCar !== null ? Number(pol.conveyanceRates.eCar) : 1.75,
+              };
+              if (dynConvFromPol) {
+                dynConvFromPol.forEach((o) => { newRates[o.key] = o.ratePerKm; });
+              }
               setConveyanceRates(newRates);
               setEntries((prev) =>
                 prev.map((e) => {
                   if (e.expenseType === "CONVEYANCE") {
-                    const vMode = e.vehicle || "twoWheeler";
+                    const vMode = e.vehicle || (dynConvFromPol?.[0]?.key || "twoWheeler");
                     const rate = newRates[vMode] ?? (vMode === "car" ? 5.0 : vMode === "twoWheeler" ? 3.5 : vMode === "eBike" ? 1.0 : 1.75);
                     const km = parseFloat(e.distanceKm);
                     if (!isNaN(km) && km > 0) {
-                      return { ...e, requestedAmount: String(Math.round(km * rate * 100) / 100) };
+                      return { ...e, requestedAmount: String(Math.round(km * rate)) };
                     }
                   }
                   return e;
@@ -1960,6 +2208,7 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
               "HR_PENDING",
               "FULL_PAYMENT_PENDING",
               "ACCOUNTS_PENDING",
+              "ACCOUNTS_APPROVED",
               "HR_APPROVED",
               "APPROVED",
             ].includes(st);
@@ -1975,9 +2224,16 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
               setClaimDate(origDateStr);
               setOriginalClaimDate(origDateStr);
             }
-            if (c.fromDate) setFromDate(String(c.fromDate).slice(0, 10));
+            if (c.fromDate) {
+              const origFromStr = String(c.fromDate).slice(0, 10);
+              setFromDate(origFromStr);
+              if (mode === "LODGING" && c.lodgingType === "DAY_ALLOWANCE") {
+                setOriginalClaimDate(origFromStr);
+              }
+            }
             if (c.toDate) setToDate(String(c.toDate).slice(0, 10));
-            setStayType(mode === "LODGING" && ["IN_HOTEL", "WITH_RELATIVE"].includes(c.stayType) ? c.stayType : "");
+            setLodgingType(mode === "LODGING" ? (c.lodgingType === "DAY_ALLOWANCE" ? "DAY_ALLOWANCE" : "LODGING") : "");
+            setStayType(mode === "LODGING" && c.lodgingType !== "DAY_ALLOWANCE" && ["IN_HOTEL", "WITH_RELATIVE"].includes(c.stayType) ? c.stayType : "");
 
             const empCount = c.numberOfEmployees || c.employeeCount || (c.employeeClaims ? c.employeeClaims.length : 1);
             setNumberOfEmployees(empCount);
@@ -1987,7 +2243,15 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
             if (c.customerId || c.trip?.customerId) setCustomerId(c.customerId || c.trip?.customerId);
 
             const destCity = c.destinationCity || c.trip?.destination || "";
-            if (destCity) setDestinationCity(destCity);
+            if (destCity) {
+              setDestinationCity(destCity);
+              const inMaster = (cities || []).some(
+                (ct) =>
+                  String(ct.city || "").trim().toLowerCase() === destCity.trim().toLowerCase() &&
+                  String(ct.city || "").trim().toLowerCase() !== "other"
+              );
+              setIsOtherCitySelected(!inMaster);
+            }
 
             const hasVisitFlag =
               c.visitType === "VISIT" ||
@@ -2441,6 +2705,17 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
     setActiveModal(null);
   };
 
+  const handleRemoveEmployeeSlot = (slotIdx) => {
+    if (slotIdx <= 0) return; // Primary / Myself (#1) cannot be removed
+    setEmployeeSelections((prev) => {
+      if (slotIdx >= prev.length || prev.length <= 1) return prev;
+      const next = prev.filter((_, i) => i !== slotIdx);
+      setNumberOfEmployees(Math.max(1, next.length));
+      return next;
+    });
+    setPreviewData(null);
+  };
+
   // Multiple Bill Proof & Supporting Document Pickers (max 7 images per entry, max 15 MB per image; no whole-claim image limit)
   const MAX_IMAGES_PER_ENTRY = 7;
   const MAX_IMAGE_SIZE_MB = 15;
@@ -2455,8 +2730,17 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
     return 0;
   };
 
-  const handlePickAttachment = async (useCamera = false, _legacyFullPayment = false, targetEntryIndex = null, targetField = "attachments") => {
+  const handlePickAttachment = async (source = false, _legacyFullPayment = false, targetEntryIndex = null, targetField = "attachments") => {
     try {
+      // Tapping the Gallery button opens a quick chooser: Photo Gallery OR PDF Invoice/Document
+      if (source === false) {
+        setGalleryPickerSheet({ kind: "attachment", targetEntryIndex, targetField });
+        return;
+      }
+
+      const useCamera = source === true || source === "camera";
+      const usePdfPicker = source === "pdf";
+
       let currentEntryCount = 0;
       if (targetField === "food_attachments" && typeof targetEntryIndex === "number") {
         currentEntryCount = (foodEntries[targetEntryIndex]?.attachments || []).length;
@@ -2472,11 +2756,11 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
       }
       const remainingSlots = Math.max(0, MAX_IMAGES_PER_ENTRY - currentEntryCount);
       if (remainingSlots <= 0) {
-        Alert.alert("Image Limit Reached", `You can upload a maximum of ${MAX_IMAGES_PER_ENTRY} images per entry.`);
+        Alert.alert("File Limit Reached", `You can upload a maximum of ${MAX_IMAGES_PER_ENTRY} files per entry.`);
         return;
       }
 
-      let result;
+      let rawAssets = [];
       let geoTag = null;
       if (useCamera) {
         const { status } = await ImagePicker.requestCameraPermissionsAsync();
@@ -2491,34 +2775,62 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
           );
           return;
         }
-        result = await ImagePicker.launchCameraAsync({
+        const result = await ImagePicker.launchCameraAsync({
           mediaTypes: ["images"],
           quality: 0.6,
           base64: true,
         });
         if (result.canceled || !result.assets || !result.assets.length) return;
+        rawAssets = result.assets;
         // Geo-tag the live photo (stamped on the image by the server on upload)
         geoTag = await getLivePhotoGeoTag();
         if (!geoTag) return;
+      } else if (usePdfPicker) {
+        const result = await DocumentPicker.getDocumentAsync({
+          type: ["application/pdf", "image/*"],
+          multiple: true,
+          copyToCacheDirectory: true,
+        });
+        if (result.canceled || !result.assets || !result.assets.length) return;
+        rawAssets = result.assets.map((a) => {
+          const name = a.name || a.fileName || `Invoice_${Date.now()}.pdf`;
+          const isPdf = String(a.mimeType || "").toLowerCase() === "application/pdf" || name.toLowerCase().endsWith(".pdf");
+          return {
+            ...a,
+            fileName: name,
+            mimeType: isPdf ? "application/pdf" : (a.mimeType || "image/jpeg"),
+            fileSize: a.size || a.fileSize || 0,
+          };
+        });
+        const hasAnyImage = rawAssets.some((a) => !String(a.mimeType || "").toLowerCase().includes("pdf") && !String(a.fileName || "").toLowerCase().endsWith(".pdf"));
+        if (hasAnyImage) {
+          geoTag = await getLivePhotoGeoTag();
+          if (!geoTag) return;
+        }
       } else {
         // Android system Photo Picker requires no runtime media library permissions
-        result = await ImagePicker.launchImageLibraryAsync({
+        const result = await ImagePicker.launchImageLibraryAsync({
           mediaTypes: ["images"],
           quality: 0.6,
           allowsMultipleSelection: true,
           selectionLimit: remainingSlots,
           base64: true,
         });
+        if (result.canceled || !result.assets || !result.assets.length) return;
+        rawAssets = result.assets;
+        // Geo-tag gallery photos as well (stamped on the image by the server on upload)
+        geoTag = await getLivePhotoGeoTag();
+        if (!geoTag) return;
       }
 
-      if (result.canceled || !result.assets || !result.assets.length) return;
+      if (!rawAssets || !rawAssets.length) return;
 
       const oversizedNames = [];
       const sizedAssets = [];
-      for (const a of result.assets) {
+      for (const a of rawAssets) {
         const sz = getAssetSizeBytes(a);
         if (sz > MAX_IMAGE_SIZE_BYTES) {
-          oversizedNames.push(a.fileName || "Image");
+          oversizedNames.push(a.fileName || a.name || "File");
         } else {
           sizedAssets.push(a);
         }
@@ -2529,43 +2841,29 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
       if (oversizedNames.length > 0 || trimmedCount > 0) {
         const msgs = [];
         if (oversizedNames.length > 0) {
-          msgs.push(`Maximum allowed image size is ${MAX_IMAGE_SIZE_MB} MB (${oversizedNames.join(", ")} skipped).`);
+          msgs.push(`Maximum allowed file size is ${MAX_IMAGE_SIZE_MB} MB (${oversizedNames.join(", ")} skipped).`);
         }
         if (trimmedCount > 0) {
-          msgs.push(`Maximum ${MAX_IMAGES_PER_ENTRY} images allowed per entry (${trimmedCount} extra skipped).`);
+          msgs.push(`Maximum ${MAX_IMAGES_PER_ENTRY} files allowed per entry (${trimmedCount} extra skipped).`);
         }
-        Alert.alert("Some Images Not Added", msgs.join("\n"));
+        Alert.alert("Some Files Not Added", msgs.join("\n"));
       }
       if (!validAssets.length) return;
 
-      setPreviewData(null);
-      setUploadingProof(true);
+      const existingListForDup =
+        targetField === "food_attachments" && typeof targetEntryIndex === "number"
+          ? (foodEntries[targetEntryIndex]?.attachments || [])
+          : typeof targetEntryIndex === "number"
+            ? (entries[targetEntryIndex]?.[targetField] || [])
+            : attachments;
 
-      for (const asset of validAssets) {
-        const tempId = `proof_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-        const fileName = asset.fileName || `Bill_${Date.now()}.jpg`;
-
-        const newFile = {
-          localId: tempId,
-          uri: asset.uri,
-          url: "", // Not yet uploaded to server; will be set when upload succeeds
-          name: fileName,
-          type: asset.mimeType || "image/jpeg",
-          size: asset.fileSize || 0,
-          isUploading: true,
-          uploadFailed: false,
-          ...(geoTag ? { geoTag } : {}),
-        };
-
+      const patchTargetList = (updater) => {
         if (targetField === "food_attachments" && typeof targetEntryIndex === "number") {
           setFoodEntries((prev) => {
             const copy = [...prev];
             if (copy[targetEntryIndex]) {
-              const currentList = copy[targetEntryIndex].attachments || [];
-              copy[targetEntryIndex] = {
-                ...copy[targetEntryIndex],
-                attachments: [...currentList, newFile],
-              };
+              const list = copy[targetEntryIndex].attachments || [];
+              copy[targetEntryIndex] = { ...copy[targetEntryIndex], attachments: updater(list) };
             }
             return copy;
           });
@@ -2573,19 +2871,67 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
           setEntries((prev) => {
             const copy = [...prev];
             if (copy[targetEntryIndex]) {
-              const currentList = copy[targetEntryIndex][targetField] || [];
-              copy[targetEntryIndex] = {
-                ...copy[targetEntryIndex],
-                [targetField]: [...currentList, newFile],
-              };
+              const list = copy[targetEntryIndex][targetField] || [];
+              copy[targetEntryIndex] = { ...copy[targetEntryIndex], [targetField]: updater(list) };
             }
             return copy;
           });
         } else {
-          setAttachments((prev) => [...prev, newFile]);
+          setAttachments((prev) => updater(prev));
         }
+      };
 
-        // Upload in background to Cloudinary / storage
+      const duplicateNames = [];
+      const dedupedAssets = [];
+      for (const a of validAssets) {
+        const aName = a.fileName || a.name || "";
+        const aSize = a.fileSize || a.size || 0;
+        const alreadyPresent = [...existingListForDup, ...dedupedAssets].some(
+          (ex) => aName && aSize > 0 && ex.name === aName && Number(ex.size || ex.fileSize || 0) === aSize && !ex.uploadFailed
+        );
+        if (alreadyPresent) duplicateNames.push(aName);
+        else dedupedAssets.push(a);
+      }
+      if (duplicateNames.length > 0) {
+        Alert.alert("Duplicate File Skipped", `${duplicateNames.join(", ")} is already attached or uploading.`);
+      }
+      if (!dedupedAssets.length) return;
+
+      setPreviewData(null);
+      setUploadingProof(true);
+
+      for (const asset of dedupedAssets) {
+        const tempId = `proof_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+        const clientUploadId = newRequestId();
+        const rawAssetName = asset.fileName || asset.name || "";
+        const isPdfAsset =
+          String(asset.mimeType || "").toLowerCase() === "application/pdf" ||
+          rawAssetName.toLowerCase().endsWith(".pdf");
+        const fileName = rawAssetName || (isPdfAsset ? `Invoice_${Date.now()}.pdf` : `Bill_${Date.now()}.jpg`);
+        const fileMime = isPdfAsset ? "application/pdf" : (asset.mimeType || "image/jpeg");
+        const assetGeoTag = isPdfAsset ? null : geoTag;
+
+        const newFile = {
+          localId: tempId,
+          clientUploadId,
+          uri: asset.uri,
+          localUri: asset.uri,
+          fileObj: asset.file || null,
+          url: "", // Not yet uploaded to server; will be set when upload succeeds
+          publicId: "",
+          documentId: null,
+          name: fileName,
+          type: fileMime,
+          size: asset.fileSize || asset.size || 0,
+          isUploading: true,
+          uploadProgress: 0,
+          uploadFailed: false,
+          ...(assetGeoTag ? { geoTag: assetGeoTag } : {}),
+        };
+
+        patchTargetList((list) => [...list, newFile]);
+
+        // Upload in background to Cloudinary / storage with progress & idempotency key
         (async () => {
           try {
             const uploadPurpose = "receipt";
@@ -2593,123 +2939,63 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
               {
                 uri: asset.uri,
                 name: fileName,
-                type: asset.mimeType || "image/jpeg",
+                type: fileMime,
                 file: asset.file,
-                base64: asset.base64,
-                geoTag,
+                base64: isPdfAsset ? null : asset.base64,
+                geoTag: assetGeoTag,
+                clientUploadId,
+                relatedModule: "EXPENSE_CLAIM",
+                relatedClaimId: editClaimId || createdClaimIdRef.current || undefined,
               },
-              null,
+              (pct) => {
+                patchTargetList((list) =>
+                  list.map((item) => (item.localId === tempId ? { ...item, uploadProgress: pct } : item))
+                );
+              },
               uploadPurpose
             );
             if (upRes.success && upRes.data?.url) {
               const finalUrl = resolveProofImageUrl(upRes.data.url) || upRes.data.url;
-              if (targetField === "food_attachments" && typeof targetEntryIndex === "number") {
-                setFoodEntries((prev) => {
-                  const copy = [...prev];
-                  if (copy[targetEntryIndex]) {
-                    const list = copy[targetEntryIndex].attachments || [];
-                    copy[targetEntryIndex] = {
-                      ...copy[targetEntryIndex],
-                      attachments: list.map((item) =>
-                        item.localId === tempId
-                          ? { ...item, url: finalUrl, uri: finalUrl, isUploading: false, uploadFailed: false }
-                          : item
-                      ),
-                    };
-                  }
-                  return copy;
-                });
-              } else if (typeof targetEntryIndex === "number") {
-                setEntries((prev) => {
-                  const copy = [...prev];
-                  if (copy[targetEntryIndex]) {
-                    const list = copy[targetEntryIndex][targetField] || [];
-                    copy[targetEntryIndex] = {
-                      ...copy[targetEntryIndex],
-                      [targetField]: list.map((item) =>
-                        item.localId === tempId
-                          ? { ...item, url: finalUrl, uri: finalUrl, isUploading: false, uploadFailed: false }
-                          : item
-                      ),
-                    };
-                  }
-                  return copy;
-                });
-              } else {
-                setAttachments((prev) =>
-                  prev.map((item) =>
-                    item.localId === tempId
-                      ? { ...item, url: finalUrl, uri: finalUrl, isUploading: false, uploadFailed: false }
-                      : item
-                  )
-                );
-              }
+              const finalName = upRes.data.name || fileName;
+              const finalType = upRes.data.type || fileMime;
+              const finalSize = upRes.data.size || newFile.size;
+              patchTargetList((list) =>
+                list.map((item) =>
+                  item.localId === tempId
+                    ? {
+                        ...item,
+                        url: finalUrl,
+                        uri: finalUrl,
+                        publicId: upRes.data.publicId || "",
+                        documentId: upRes.data.documentId || null,
+                        name: finalName,
+                        type: finalType,
+                        size: finalSize,
+                        isUploading: false,
+                        uploadProgress: 100,
+                        uploadFailed: false,
+                      }
+                    : item
+                )
+              );
             } else {
               console.warn("Upload response failed:", upRes);
-              const failUpdate = (item) =>
-                item.localId === tempId ? { ...item, isUploading: false, uploadFailed: true, url: "" } : item;
-              if (targetField === "food_attachments" && typeof targetEntryIndex === "number") {
-                setFoodEntries((prev) => {
-                  const copy = [...prev];
-                  if (copy[targetEntryIndex]) {
-                    const list = copy[targetEntryIndex].attachments || [];
-                    copy[targetEntryIndex] = {
-                      ...copy[targetEntryIndex],
-                      attachments: list.map(failUpdate),
-                    };
-                  }
-                  return copy;
-                });
-              } else if (typeof targetEntryIndex === "number") {
-                setEntries((prev) => {
-                  const copy = [...prev];
-                  if (copy[targetEntryIndex]) {
-                    const list = copy[targetEntryIndex][targetField] || [];
-                    copy[targetEntryIndex] = {
-                      ...copy[targetEntryIndex],
-                      [targetField]: list.map(failUpdate),
-                    };
-                  }
-                  return copy;
-                });
-              } else {
-                setAttachments((prev) => prev.map(failUpdate));
-              }
-              const errMsg = upRes?.message || "Please check your internet connection and re-upload.";
+              patchTargetList((list) =>
+                list.map((item) =>
+                  item.localId === tempId ? { ...item, isUploading: false, uploadProgress: 0, uploadFailed: true, url: "" } : item
+                )
+              );
+              const errMsg = upRes?.message || "Please check your internet connection and tap Retry.";
               Alert.alert("Upload Failed", `Could not upload "${fileName}" to storage.\n\n${errMsg}`);
             }
           } catch (e) {
             console.warn("Upload error:", e);
-            const failUpdate = (item) =>
-              item.localId === tempId ? { ...item, isUploading: false, uploadFailed: true, url: "" } : item;
-            if (targetField === "food_attachments" && typeof targetEntryIndex === "number") {
-              setFoodEntries((prev) => {
-                const copy = [...prev];
-                if (copy[targetEntryIndex]) {
-                  const list = copy[targetEntryIndex].attachments || [];
-                  copy[targetEntryIndex] = {
-                    ...copy[targetEntryIndex],
-                    attachments: list.map(failUpdate),
-                  };
-                }
-                return copy;
-              });
-            } else if (typeof targetEntryIndex === "number") {
-              setEntries((prev) => {
-                const copy = [...prev];
-                if (copy[targetEntryIndex]) {
-                  const list = copy[targetEntryIndex][targetField] || [];
-                  copy[targetEntryIndex] = {
-                    ...copy[targetEntryIndex],
-                    [targetField]: list.map(failUpdate),
-                  };
-                }
-                return copy;
-              });
-            } else {
-              setAttachments((prev) => prev.map(failUpdate));
-            }
-            Alert.alert("Internet Connection Error", `Could not upload "${fileName}". Please check your internet connection and try again.`);
+            patchTargetList((list) =>
+              list.map((item) =>
+                item.localId === tempId ? { ...item, isUploading: false, uploadProgress: 0, uploadFailed: true, url: "" } : item
+              )
+            );
+            Alert.alert("Internet Connection Error", `Could not upload "${fileName}". Please check your internet connection and tap Retry.`);
           }
         })();
       }
@@ -2720,13 +3006,95 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
     }
   };
 
+  const retryAttachmentUpload = async (item, targetEntryIndex = null, targetField = "attachments") => {
+    if (!item || item.isUploading || !item.localUri) return;
+    const tempId = item.localId;
+    const clientUploadId = item.clientUploadId || newRequestId();
+    const patchTarget = (updater) => {
+      if (targetField === "food_attachments" && typeof targetEntryIndex === "number") {
+        setFoodEntries((prev) => {
+          const copy = [...prev];
+          if (copy[targetEntryIndex]) {
+            copy[targetEntryIndex] = { ...copy[targetEntryIndex], attachments: updater(copy[targetEntryIndex].attachments || []) };
+          }
+          return copy;
+        });
+      } else if (typeof targetEntryIndex === "number") {
+        setEntries((prev) => {
+          const copy = [...prev];
+          if (copy[targetEntryIndex]) {
+            copy[targetEntryIndex] = { ...copy[targetEntryIndex], [targetField]: updater(copy[targetEntryIndex][targetField] || []) };
+          }
+          return copy;
+        });
+      } else {
+        setAttachments((prev) => updater(prev));
+      }
+    };
+    patchTarget((list) =>
+      list.map((x) => (x.localId === tempId ? { ...x, isUploading: true, uploadFailed: false, uploadProgress: 0, clientUploadId } : x))
+    );
+    try {
+      const upRes = await expenseApi.uploadFile(
+        {
+          uri: item.localUri,
+          name: item.name,
+          type: item.type,
+          file: item.fileObj || undefined,
+          geoTag: item.geoTag || null,
+          clientUploadId,
+          relatedModule: "EXPENSE_CLAIM",
+          relatedClaimId: editClaimId || createdClaimIdRef.current || undefined,
+        },
+        (pct) => {
+          patchTarget((list) => list.map((x) => (x.localId === tempId ? { ...x, uploadProgress: pct } : x)));
+        },
+        "receipt"
+      );
+      if (upRes.success && upRes.data?.url) {
+        const finalUrl = resolveProofImageUrl(upRes.data.url) || upRes.data.url;
+        patchTarget((list) =>
+          list.map((x) =>
+            x.localId === tempId
+              ? {
+                  ...x,
+                  url: finalUrl,
+                  uri: finalUrl,
+                  publicId: upRes.data.publicId || "",
+                  documentId: upRes.data.documentId || null,
+                  name: upRes.data.name || x.name,
+                  type: upRes.data.type || x.type,
+                  size: upRes.data.size || x.size,
+                  isUploading: false,
+                  uploadProgress: 100,
+                  uploadFailed: false,
+                }
+              : x
+          )
+        );
+      } else {
+        patchTarget((list) => list.map((x) => (x.localId === tempId ? { ...x, isUploading: false, uploadFailed: true, uploadProgress: 0 } : x)));
+        Alert.alert("Retry Failed", upRes?.message || "Please check your connection and try again.");
+      }
+    } catch {
+      patchTarget((list) => list.map((x) => (x.localId === tempId ? { ...x, isUploading: false, uploadFailed: true, uploadProgress: 0 } : x)));
+      Alert.alert("Retry Failed", "Could not upload file. Please check your internet connection.");
+    }
+  };
+
   const removeAttachment = (attIdx, _legacyFullPayment = false, targetEntryIndex = null, targetField = "attachments") => {
     setPreviewData(null);
+    const cleanupDoc = (removed) => {
+      if (!editClaimId && removed?.documentId) {
+        expenseApi.deleteDocument(removed.documentId).catch(() => {});
+      }
+    };
     if (targetField === "food_attachments" && typeof targetEntryIndex === "number") {
       setFoodEntries((prev) => {
         const copy = [...prev];
         if (copy[targetEntryIndex]) {
           const list = copy[targetEntryIndex].attachments || [];
+          cleanupDoc(list[attIdx]);
           copy[targetEntryIndex] = {
             ...copy[targetEntryIndex],
             attachments: list.filter((_, i) => i !== attIdx),
@@ -2739,6 +3107,7 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
         const copy = [...prev];
         if (copy[targetEntryIndex]) {
           const list = copy[targetEntryIndex][targetField] || [];
+          cleanupDoc(list[attIdx]);
           copy[targetEntryIndex] = {
             ...copy[targetEntryIndex],
             [targetField]: list.filter((_, i) => i !== attIdx),
@@ -2747,13 +3116,21 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
         return copy;
       });
     } else {
-      setAttachments((prev) => prev.filter((_, i) => i !== attIdx));
+      setAttachments((prev) => {
+        cleanupDoc(prev[attIdx]);
+        return prev.filter((_, i) => i !== attIdx);
+      });
     }
   };
 
   // Service Report Document & Live Photo Pickers (Compulsory for Lodging claims & Local Conveyance visits)
   const handlePickServiceReport = async (sourceType = "camera", targetEntryIndex = null) => {
     try {
+      if (sourceType === "gallery") {
+        setGalleryPickerSheet({ kind: "serviceReport", targetEntryIndex, targetField: "serviceReports" });
+        return;
+      }
+
       let assets = [];
       if (sourceType === "camera") {
         const { status } = await ImagePicker.requestCameraPermissionsAsync();
@@ -2785,7 +3162,7 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
           base64: a.base64,
           geoTag,
         }));
-      } else if (sourceType === "gallery") {
+      } else if (sourceType === "gallery_direct") {
         // Android system Photo Picker requires no runtime media library permissions
         const result = await ImagePicker.launchImageLibraryAsync({
           mediaTypes: ["images"],
@@ -2794,13 +3171,45 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
           base64: true,
         });
         if (result.canceled || !result.assets || !result.assets.length) return;
+        // Geo-tag gallery photos as well (stamped on the image by the server on upload)
+        const geoTag = await getLivePhotoGeoTag();
+        if (!geoTag) return;
         assets = result.assets.map((a) => ({
           uri: a.uri,
           name: a.fileName || `Service_Report_Img_${Date.now()}.jpg`,
           type: a.mimeType || "image/jpeg",
           size: a.fileSize || 0,
           base64: a.base64,
+          geoTag,
         }));
+      } else if (sourceType === "pdf") {
+        const result = await DocumentPicker.getDocumentAsync({
+          type: ["application/pdf", "image/*"],
+          multiple: true,
+          copyToCacheDirectory: true,
+        });
+        if (result.canceled || !result.assets || !result.assets.length) return;
+        const hasAnyImage = result.assets.some(
+          (a) => !String(a.mimeType || "").toLowerCase().includes("pdf") && !String(a.name || "").toLowerCase().endsWith(".pdf")
+        );
+        let geoTag = null;
+        if (hasAnyImage) {
+          geoTag = await getLivePhotoGeoTag();
+          if (!geoTag) return;
+        }
+        assets = result.assets.map((a) => {
+          const name = a.name || `Service_Report_${Date.now()}.pdf`;
+          const isPdf = String(a.mimeType || "").toLowerCase() === "application/pdf" || name.toLowerCase().endsWith(".pdf");
+          return {
+            uri: a.uri,
+            name,
+            type: isPdf ? "application/pdf" : (a.mimeType || "image/jpeg"),
+            size: a.size || 0,
+            file: a.file,
+            base64: null,
+            geoTag: isPdf ? null : geoTag,
+          };
+        });
       }
 
       if (!assets || assets.length === 0) return;
@@ -2824,34 +3233,45 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
 
       for (const asset of validSrAssets) {
         const tempId = `sr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+        const clientUploadId = newRequestId();
         const newFile = {
           localId: tempId,
+          clientUploadId,
           uri: asset.uri,
+          localUri: asset.uri,
+          fileObj: asset.file || null,
           url: "",
+          publicId: "",
+          documentId: null,
           name: asset.name,
           type: asset.type,
           size: asset.size,
           isUploading: true,
+          uploadProgress: 0,
           uploadFailed: false,
           ...(asset.geoTag ? { geoTag: asset.geoTag } : {}),
         };
 
-        if (typeof targetEntryIndex === "number") {
-          setEntries((prev) => {
-            const copy = [...prev];
-            if (copy[targetEntryIndex]) {
-              const cur = copy[targetEntryIndex].serviceReports || [];
-              copy[targetEntryIndex] = {
-                ...copy[targetEntryIndex],
-                serviceReports: [...cur, newFile],
-              };
-            }
-            return copy;
-          });
-        }
-        setServiceReports((prev) => [...prev, newFile]);
+        const patchSr = (updater) => {
+          setServiceReports((prev) => updater(prev));
+          if (typeof targetEntryIndex === "number") {
+            setEntries((prev) => {
+              const copy = [...prev];
+              if (copy[targetEntryIndex]) {
+                const cur = copy[targetEntryIndex].serviceReports || [];
+                copy[targetEntryIndex] = {
+                  ...copy[targetEntryIndex],
+                  serviceReports: updater(cur),
+                };
+              }
+              return copy;
+            });
+          }
+        };
 
-        // Upload in background to storage
+        patchSr((cur) => [...cur, newFile]);
+
+        // Upload in background to storage with progress & idempotency
         (async () => {
           try {
             const upRes = await expenseApi.uploadFile(
@@ -2862,71 +3282,54 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                 file: asset.file,
                 base64: asset.base64,
                 geoTag: asset.geoTag || null,
+                clientUploadId,
+                relatedModule: "SERVICE_REPORT",
+                relatedClaimId: editClaimId || createdClaimIdRef.current || undefined,
               },
-              null,
+              (pct) => {
+                patchSr((cur) => cur.map((item) => (item.localId === tempId ? { ...item, uploadProgress: pct } : item)));
+              },
               "serviceReport"
             );
             if (upRes.success && upRes.data?.url) {
               const finalUrl = resolveProofImageUrl(upRes.data.url) || upRes.data.url;
-              const succUpdate = (item) =>
-                item.localId === tempId
-                  ? { ...item, url: finalUrl, uri: finalUrl, isUploading: false, uploadFailed: false }
-                  : item;
-
-              setServiceReports((prev) => prev.map(succUpdate));
-              if (typeof targetEntryIndex === "number") {
-                setEntries((prev) => {
-                  const copy = [...prev];
-                  if (copy[targetEntryIndex]) {
-                    const cur = copy[targetEntryIndex].serviceReports || [];
-                    copy[targetEntryIndex] = {
-                      ...copy[targetEntryIndex],
-                      serviceReports: cur.map(succUpdate),
-                    };
-                  }
-                  return copy;
-                });
-              }
+              const finalName = upRes.data.name || asset.name;
+              const finalType = upRes.data.type || asset.type;
+              patchSr((cur) =>
+                cur.map((item) =>
+                  item.localId === tempId
+                    ? {
+                        ...item,
+                        url: finalUrl,
+                        uri: finalUrl,
+                        publicId: upRes.data.publicId || "",
+                        documentId: upRes.data.documentId || null,
+                        name: finalName,
+                        type: finalType,
+                        size: upRes.data.size || item.size,
+                        isUploading: false,
+                        uploadProgress: 100,
+                        uploadFailed: false,
+                      }
+                    : item
+                )
+              );
             } else {
-              const failUpdate = (item) =>
-                item.localId === tempId ? { ...item, isUploading: false, uploadFailed: true, url: "" } : item;
-
-              setServiceReports((prev) => prev.map(failUpdate));
-              if (typeof targetEntryIndex === "number") {
-                setEntries((prev) => {
-                  const copy = [...prev];
-                  if (copy[targetEntryIndex]) {
-                    const cur = copy[targetEntryIndex].serviceReports || [];
-                    copy[targetEntryIndex] = {
-                      ...copy[targetEntryIndex],
-                      serviceReports: cur.map(failUpdate),
-                    };
-                  }
-                  return copy;
-                });
-              }
-              const errMsg = upRes?.message || "Please check your internet connection and re-upload.";
+              patchSr((cur) =>
+                cur.map((item) =>
+                  item.localId === tempId ? { ...item, isUploading: false, uploadProgress: 0, uploadFailed: true, url: "" } : item
+                )
+              );
+              const errMsg = upRes?.message || "Please check your internet connection and tap Retry.";
               Alert.alert("Upload Failed", `Could not upload "${asset.name}".\n\n${errMsg}`);
             }
           } catch {
-            const errUpdate = (item) =>
-              item.localId === tempId ? { ...item, isUploading: false, uploadFailed: true, url: "" } : item;
-
-            setServiceReports((prev) => prev.map(errUpdate));
-            if (typeof targetEntryIndex === "number") {
-              setEntries((prev) => {
-                const copy = [...prev];
-                if (copy[targetEntryIndex]) {
-                  const cur = copy[targetEntryIndex].serviceReports || [];
-                  copy[targetEntryIndex] = {
-                    ...copy[targetEntryIndex],
-                    serviceReports: cur.map(errUpdate),
-                  };
-                }
-                return copy;
-              });
-            }
-            Alert.alert("Internet Connection Error", `Could not upload "${asset.name}". Please check your internet connection and try again.`);
+            patchSr((cur) =>
+              cur.map((item) =>
+                item.localId === tempId ? { ...item, isUploading: false, uploadProgress: 0, uploadFailed: true, url: "" } : item
+              )
+            );
+            Alert.alert("Internet Connection Error", `Could not upload "${asset.name}". Please check your internet connection and tap Retry.`);
           }
         })();
       }
@@ -2937,13 +3340,80 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
     }
   };
 
+  const retryServiceReportUpload = async (item) => {
+    if (!item || item.isUploading || !item.localUri) return;
+    const tempId = item.localId;
+    const clientUploadId = item.clientUploadId || newRequestId();
+    const patchAll = (updater) => {
+      setServiceReports((prev) => updater(prev));
+      setEntries((prev) =>
+        prev.map((ent) =>
+          Array.isArray(ent.serviceReports) && ent.serviceReports.some((x) => x.localId === tempId)
+            ? { ...ent, serviceReports: updater(ent.serviceReports) }
+            : ent
+        )
+      );
+    };
+    patchAll((cur) => cur.map((x) => (x.localId === tempId ? { ...x, isUploading: true, uploadFailed: false, uploadProgress: 0, clientUploadId } : x)));
+    try {
+      const upRes = await expenseApi.uploadFile(
+        {
+          uri: item.localUri,
+          name: item.name,
+          type: item.type,
+          file: item.fileObj || undefined,
+          geoTag: item.geoTag || null,
+          clientUploadId,
+          relatedModule: "SERVICE_REPORT",
+          relatedClaimId: editClaimId || createdClaimIdRef.current || undefined,
+        },
+        (pct) => patchAll((cur) => cur.map((x) => (x.localId === tempId ? { ...x, uploadProgress: pct } : x))),
+        "serviceReport"
+      );
+      if (upRes.success && upRes.data?.url) {
+        const finalUrl = resolveProofImageUrl(upRes.data.url) || upRes.data.url;
+        patchAll((cur) =>
+          cur.map((x) =>
+            x.localId === tempId
+              ? {
+                  ...x,
+                  url: finalUrl,
+                  uri: finalUrl,
+                  publicId: upRes.data.publicId || "",
+                  documentId: upRes.data.documentId || null,
+                  name: upRes.data.name || x.name,
+                  type: upRes.data.type || x.type,
+                  size: upRes.data.size || x.size,
+                  isUploading: false,
+                  uploadProgress: 100,
+                  uploadFailed: false,
+                }
+              : x
+          )
+        );
+      } else {
+        patchAll((cur) => cur.map((x) => (x.localId === tempId ? { ...x, isUploading: false, uploadFailed: true, uploadProgress: 0 } : x)));
+        Alert.alert("Retry Failed", upRes?.message || "Please check your connection and try again.");
+      }
+    } catch {
+      patchAll((cur) => cur.map((x) => (x.localId === tempId ? { ...x, isUploading: false, uploadFailed: true, uploadProgress: 0 } : x)));
+      Alert.alert("Retry Failed", "Could not upload service report. Please check your internet connection.");
+    }
+  };
+
   const removeServiceReport = (reportIdx, targetEntryIndex = null) => {
     setPreviewData(null);
+    const cleanupDoc = (removed) => {
+      if (!editClaimId && removed?.documentId) {
+        expenseApi.deleteDocument(removed.documentId).catch(() => {});
+      }
+    };
     if (typeof targetEntryIndex === "number") {
       setEntries((prev) => {
         const copy = [...prev];
         if (copy[targetEntryIndex]) {
           const removed = (copy[targetEntryIndex].serviceReports || [])[reportIdx];
+          cleanupDoc(removed);
           copy[targetEntryIndex] = {
             ...copy[targetEntryIndex],
             serviceReports: (copy[targetEntryIndex].serviceReports || []).filter((_, i) => i !== reportIdx),
@@ -2955,8 +3425,30 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
         return copy;
       });
     } else {
-      setServiceReports((prev) => prev.filter((_, i) => i !== reportIdx));
+      setServiceReports((prev) => {
+        cleanupDoc(prev[reportIdx]);
+        return prev.filter((_, i) => i !== reportIdx);
+      });
     }
+  };
+
+  const handleSelectLodgingType = (value) => {
+    setLodgingType(value);
+    if (value === "DAY_ALLOWANCE") {
+      const minNormalStr = getMinNormalClaimDateStr();
+      const allowExistingOrig = Boolean(editClaimId && (isEditingSubmittedClaim || isEditingRejectedClaim) && fromDate && fromDate === originalClaimDate);
+      if (fromDate && minNormalStr && fromDate < minNormalStr && !allowExistingOrig) {
+        setFromDate("");
+        setToDate("");
+      } else if (fromDate) {
+        setToDate(fromDate);
+      }
+    } else if (value === "LODGING") {
+      if (fromDate && toDate && toDate === fromDate) {
+        setToDate("");
+      }
+    }
+    if (previewData) setPreviewData(null);
   };
 
   const handleSelectStayType = (value) => {
@@ -2968,30 +3460,27 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
   // Build Payload
   const buildPayload = useCallback(
     (isFinalSubmit = false) => {
-      let totalAmt = (isRelativeStay || (isLodging && lodgingNights === 0)) ? 0 : (parseFloat(requestedAmount) || 0);
+      let totalAmt = (isRelativeStay || (isLodging && !isDayAllowance && lodgingNights === 0)) ? 0 : (parseFloat(requestedAmount) || 0);
       let cleanEntries = [];
 
-      const lodgingOrGlobalReports = (needsServiceReport ? serviceReports : [])
-        .map((s) => {
-          const finalUrl = s.url || (s.uri && !s.uri.startsWith("file://") && !s.uri.startsWith("content://") ? s.uri : "");
-          return { name: s.name, url: finalUrl, type: s.type, size: s.size };
-        })
-        .filter((s) => s.url);
+      const lodgingOrGlobalReports = toPayloadFiles(needsServiceReport ? serviceReports : []);
       const cleanServiceReports = needsServiceReport ? lodgingOrGlobalReports : [];
 
       if (!isLodging) {
         cleanEntries = entries.map((e) => {
-          const entryAtts = (e.attachments || [])
-            .map((a) => {
-              const finalUrl = a.url || (a.uri && !a.uri.startsWith("file://") && !a.uri.startsWith("content://") ? a.uri : "");
-              return { name: a.name, url: finalUrl, type: a.type, size: a.size };
-            })
-            .filter((a) => a.url);
+          const entryAtts = toPayloadFiles(e.attachments || []);
           const isOther = e.expenseType === "OTHER";
           const isStockPurchase = e.expenseType === "STOCK_PURCHASE";
           const isConv = e.expenseType === "CONVEYANCE";
           const isTravel = e.expenseType === "TRAVEL";
-          const isTravelKm = isTravel && isKmWorkflow(null, e);
+          const matchedTravelMode = isTravel
+            ? (travelModes || []).find(
+                (m) =>
+                  (m._id && String(m._id) === String(e.travelModeId)) ||
+                  String(m.code || "").toUpperCase() === String(e.travelModeCode || "").toUpperCase()
+              )
+            : null;
+          const isTravelKm = isTravel && isKmWorkflow(null, e, matchedTravelMode);
           const isKmEntry = isConv || isTravelKm;
           const sendAtts = isKmEntry ? [] : entryAtts; // no bills/proofs for KM-rate entries
           const isVisit = !isLodging ? normalVisitType === "VISIT" : false;
@@ -3043,12 +3532,7 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
         : [];
 
       const allEntryReceipts = cleanEntries.flatMap((e) => e.receipts || []);
-      const lodgingReceipts = attachments
-        .map((a) => {
-          const finalUrl = a.url || (a.uri && !a.uri.startsWith("file://") && !a.uri.startsWith("content://") ? a.uri : "");
-          return { name: a.name, url: finalUrl, type: a.type, size: a.size };
-        })
-        .filter((a) => a.url);
+      const lodgingReceipts = toPayloadFiles(attachments);
 
       const isAllKm = cleanEntries.length > 0 && cleanEntries.every(
         (e) => e.expenseType === "CONVEYANCE" || (e.expenseType === "TRAVEL" && e.travelWorkflow === "KM_RATE")
@@ -3074,8 +3558,9 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
         .filter(Boolean);
 
       const payload = {
-        claimId: editClaimId || undefined,
+        claimId: editClaimId || createdClaimIdRef.current || undefined,
         requestId: submissionRequestId.current,
+        clientRequestId: submissionRequestId.current,
         claimMode,
         visitType: isLodging ? undefined : normalVisitType,
         isVisit: isLodging ? undefined : normalVisitType === "VISIT",
@@ -3101,32 +3586,33 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
         approverId: isCurrentUserManagement
           ? undefined
           : (fullPaymentRequested
-            ? ((approver && approver._id)
-              ? String(approver._id)
-              : (reportingManagerApprover ? String(reportingManagerApprover._id) : undefined))
+            ? ((approver && (approver._id || approver.id))
+              ? String(approver._id || approver.id)
+              : (reportingManagerApprover && (reportingManagerApprover._id || reportingManagerApprover.id) ? String(reportingManagerApprover._id || reportingManagerApprover.id) : undefined))
             : (hasOtherEntryAboveLimit
-              ? ((approver && approver._id)
-                ? String(approver._id)
-                : (reportingManagerApprover ? String(reportingManagerApprover._id) : undefined))
+              ? ((approver && (approver._id || approver.id))
+                ? String(approver._id || approver.id)
+                : (reportingManagerApprover && (reportingManagerApprover._id || reportingManagerApprover.id) ? String(reportingManagerApprover._id || reportingManagerApprover.id) : undefined))
               : undefined)),
         reportingManagerId: isCurrentUserManagement
           ? undefined
           : ((fullPaymentRequested || hasOtherEntryAboveLimit)
-            ? ((approver && approver._id)
-              ? String(approver._id)
-              : (reportingManagerApprover ? String(reportingManagerApprover._id) : undefined))
+            ? ((approver && (approver._id || approver.id))
+              ? String(approver._id || approver.id)
+              : (reportingManagerApprover && (reportingManagerApprover._id || reportingManagerApprover.id) ? String(reportingManagerApprover._id || reportingManagerApprover.id) : undefined))
             : undefined),
         submit: isFinalSubmit,
       };
 
       if (isLodging) {
+        payload.lodgingType = lodgingType || "LODGING";
         payload.fromDate = fromDate;
-        payload.toDate = toDate;
-        payload.stayType = stayType;
-        payload.lodgingNights = lodgingNights;
-        payload.foodDays = foodDays;
-        payload.numberOfNights = lodgingNights;
-        payload.numberOfDays = foodDays;
+        payload.toDate = isDayAllowance ? fromDate : toDate;
+        payload.stayType = isDayAllowance ? "IN_HOTEL" : stayType;
+        payload.lodgingNights = isDayAllowance ? 0 : lodgingNights;
+        payload.foodDays = isDayAllowance ? (fromDate ? 1 : 0) : foodDays;
+        payload.numberOfNights = isDayAllowance ? 0 : lodgingNights;
+        payload.numberOfDays = isDayAllowance ? (fromDate ? 1 : 0) : foodDays;
         payload.includeFood = includeFood;
         payload.foodEntries = includeFood ? cleanFoodEntries : [];
       } else {
@@ -3139,6 +3625,8 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
       editClaimId,
       claimMode,
       isLodging,
+      lodgingType,
+      isDayAllowance,
       normalVisitType,
       claimDate,
       fromDate,
@@ -3176,11 +3664,11 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
   // Lodging Allowed Amount: fetch the server-calculated allowed amount for 1 to multiple employees based on nights (both In Hotel and At Relative)
   const [relativeAllowed, setRelativeAllowed] = useState({ loading: false, amount: null, policyLimit: null, perDay: null, days: null, percent: null, error: "" });
   const relativeAllowedKey = isLodging
-    ? [stayType || "IN_HOTEL", fromDate, toDate, destinationCity.trim(), numberOfEmployees, employeeSelections.slice(0, numberOfEmployees).map((e) => (e.employeeId && typeof e.employeeId === "object" ? e.employeeId._id : e.employeeId) || "").join(",")].join("|")
+    ? [lodgingType || "", isDayAllowance ? "IN_HOTEL" : (stayType || "IN_HOTEL"), fromDate, isDayAllowance ? fromDate : toDate, destinationCity.trim(), numberOfEmployees, employeeSelections.slice(0, numberOfEmployees).map((e) => (e.employeeId && typeof e.employeeId === "object" ? e.employeeId._id : e.employeeId) || "").join(",")].join("|")
     : "";
   useEffect(() => {
     if (!isLodging) return undefined;
-    const ready = fromDate && toDate && toDate > fromDate && destinationCity.trim() &&
+    const ready = Boolean(lodgingType) && fromDate && (isDayAllowance ? true : (toDate && toDate > fromDate)) && destinationCity.trim() &&
       employeeSelections.length >= numberOfEmployees &&
       employeeSelections.slice(0, numberOfEmployees).every((e, idx) => (idx === 0 ? (e.employeeId || currentUser) : e.employeeId));
     if (!ready) {
@@ -3194,7 +3682,7 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
         const basePayload = buildPayload(false);
         const previewPayload = {
           ...basePayload,
-          stayType: stayType || "IN_HOTEL",
+          stayType: isDayAllowance ? "IN_HOTEL" : (stayType || "IN_HOTEL"),
           requestedAmount: isRelativeStay ? 0 : (Number(basePayload.requestedAmount) > 0 ? Number(basePayload.requestedAmount) : 1),
         };
         const res = await expenseApi.previewClaim(previewPayload);
@@ -3203,13 +3691,13 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
         const limitVal = d?.lodgingSummary?.policyLimit ?? d?.grandPolicyLimit ?? d?.lodgingSummary?.allowed ?? d?.standardAllowedAmount ?? d?.allowedAmount;
         if (res?.success && d && limitVal !== null && limitVal !== undefined) {
           const totalLimit = Number(limitVal || 0);
-          const nightsCnt = Number(d.lodgingNights ?? d.numberOfNights ?? d.numberOfDays ?? lodgingNights) || 1;
+          const nightsCnt = isDayAllowance ? 1 : (Number(d.lodgingNights ?? d.numberOfNights ?? d.numberOfDays ?? lodgingNights) || 1);
           const perNightVal = nightsCnt > 0 ? Math.round((totalLimit / nightsCnt) * 100) / 100 : totalLimit;
           setRelativeAllowed({
             loading: false,
             amount: Number(isRelativeStay ? (d.lodgingSummary?.allowed ?? d.lodgingSummary?.allowedAmount ?? totalLimit) : totalLimit),
             policyLimit: totalLimit,
-            percent: d.relativeStayPercent,
+            percent: isDayAllowance ? (d.dayAllowancePercent ?? dayAllowancePercent) : d.relativeStayPercent,
             perDay: perNightVal,
             days: nightsCnt,
             error: "",
@@ -3252,6 +3740,7 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
       : "";
     return [
       isLodging ? "L" : "N",
+      lodgingType,
       claimDate,
       fromDate,
       toDate,
@@ -3267,6 +3756,7 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
     ].join("~");
   }, [
     isLodging,
+    lodgingType,
     claimDate,
     fromDate,
     toDate,
@@ -3284,9 +3774,9 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
   useEffect(() => {
     const hasValidAmount = isLodging
       ? Boolean(
+          lodgingType &&
           fromDate &&
-          toDate &&
-          toDate > fromDate &&
+          (isDayAllowance ? true : (toDate && toDate > fromDate)) &&
           ((!isRelativeStay && parseFloat(requestedAmount) > 0) ||
             (includeFood && foodEntries.some((fe) => parseFloat(fe.requestedAmount) > 0)))
         )
@@ -3348,7 +3838,7 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
   }, [excessCheckKey]);
 
   // Helper to verify if all required (*) fields are currently filled
-  const isAllRequiredFilled = useCallback(() => {
+  const isAllRequiredFilled = useCallback(({ skipFullPaymentReason = false } = {}) => {
     const now = new Date();
     const todayY = now.getFullYear();
     const todayM = String(now.getMonth() + 1).padStart(2, "0");
@@ -3356,10 +3846,17 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
     const todayStr = `${todayY}-${todayM}-${todayD}`;
 
     if (isLodging) {
-      if (!fromDate || !toDate || fromDate > todayStr || toDate > todayStr || toDate <= fromDate) return false;
-      if (!stayType) return false;
+      if (!lodgingType) return false;
+      if (isDayAllowance) {
+        const minNormalStr = getMinNormalClaimDateStr();
+        const allowExistingOriginalDate = Boolean(editClaimId && (isEditingSubmittedClaim || isEditingRejectedClaim) && fromDate === originalClaimDate);
+        if (!fromDate || fromDate > todayStr || (minNormalStr && fromDate < minNormalStr && !allowExistingOriginalDate)) return false;
+      } else {
+        if (!fromDate || !toDate || fromDate > todayStr || toDate > todayStr || toDate <= fromDate) return false;
+        if (lodgingNights < 1) return false;
+      }
+      if (!isDayAllowance && !stayType) return false;
       if (!expenseType) return false;
-      if (lodgingNights < 1) return false;
       const amt = parseFloat(requestedAmount);
       if (!isRelativeStay && (isNaN(amt) || amt <= 0)) return false;
       if (!remark || !remark.trim() || remark.trim().length < 5) return false;
@@ -3371,6 +3868,8 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
           return (
             isNaN(fAmt) ||
             fAmt <= 0 ||
+            !fe.remark ||
+            !fe.remark.trim() ||
             !fe.attachments ||
             fe.attachments.length === 0 ||
             fe.attachments.some((a) => a.isUploading)
@@ -3381,7 +3880,8 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
       if (!serviceReports || serviceReports.length === 0 || serviceReports.some((s) => s.isUploading)) return false;
     } else {
       const minNormalStr = getMinNormalClaimDateStr();
-      if (!claimDate || claimDate > todayStr || (minNormalStr && claimDate < minNormalStr && !(editClaimId && claimDate === originalClaimDate))) return false;
+      const allowExistingOriginalDate = Boolean(editClaimId && (isEditingSubmittedClaim || isEditingRejectedClaim) && claimDate === originalClaimDate);
+      if (!claimDate || claimDate > todayStr || (minNormalStr && claimDate < minNormalStr && !allowExistingOriginalDate)) return false;
       if (!normalVisitType) return false;
       if (!entries || entries.length === 0) return false;
       const anyInvalid = entries.some((ent) => {
@@ -3412,7 +3912,7 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
             ? matchedMode.subtypes.filter((s) => s.isActive !== false)
             : [];
           if (activeSubs.length > 0 && !ent.travelSubtypeId && !ent.travelSubtypeCode) return true;
-          const isKmRate = isKmWorkflow(null, ent);
+          const isKmRate = isKmWorkflow(null, ent, matchedMode);
           if (isKmRate) {
             const km = parseFloat(ent.distanceKm);
             const amt = parseFloat(ent.requestedAmount);
@@ -3463,13 +3963,15 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
     });
     if (missingSlot) return false;
 
-    if (fullPaymentRequested) {
+    if (fullPaymentRequested && !skipFullPaymentReason) {
       if (!fullPaymentReason || !fullPaymentReason.trim() || fullPaymentReason.trim().length < 5) return false;
     }
 
     return true;
   }, [
     isLodging,
+    lodgingType,
+    isDayAllowance,
     normalVisitType,
     fromDate,
     toDate,
@@ -3499,10 +4001,14 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
     fullPaymentReason,
     claimsEnabled,
     normalClaimMaxPastDays,
+    editClaimId,
+    originalClaimDate,
+    isEditingSubmittedClaim,
+    isEditingRejectedClaim,
   ]);
 
   // Validation: Strictly validates that all required (*) fields are filled before previewing calculation, saving draft, or submitting
-  const validateForm = () => {
+  const validateForm = ({ skipFullPaymentReason = false } = {}) => {
     if (!claimsEnabled) {
       Alert.alert("Claims Temporarily Off", "Expense claim applications are currently turned off. Please try again later.");
       return false;
@@ -3514,30 +4020,54 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
     const todayStr = `${todayY}-${todayM}-${todayD}`;
 
     if (isLodging) {
-      if (!fromDate || !toDate) {
-        Alert.alert("Required Field: Dates", "Please select From Date and To Date for lodging stay.");
+      if (!lodgingType) {
+        Alert.alert("Required Field: Lodging Option", "Please choose either Day Allowance or Lodging Claim.");
         return false;
       }
-      if (fromDate > todayStr) {
-        Alert.alert("Invalid Date", "From Date cannot be a future date.");
-        return false;
+      if (isDayAllowance) {
+        if (!fromDate) {
+          Alert.alert("Required Field: Date", "Please select the Date for Day Allowance.");
+          return false;
+        }
+        if (fromDate > todayStr) {
+          Alert.alert("Invalid Date", "Date cannot be a future date.");
+          return false;
+        }
+        const minNormalStr = getMinNormalClaimDateStr();
+        const allowExistingOriginalDate = Boolean(editClaimId && (isEditingSubmittedClaim || isEditingRejectedClaim) && fromDate === originalClaimDate);
+        if (minNormalStr && fromDate < minNormalStr && !allowExistingOriginalDate) {
+          const dayMsg = normalClaimMaxPastDays === 0
+            ? "For a Day Allowance claim, you can only select today's date."
+            : `For a Day Allowance claim, you can only select a date within the previous ${normalClaimMaxPastDays} day${normalClaimMaxPastDays === 1 ? "" : "s"}.`;
+          Alert.alert("Invalid Date", dayMsg);
+          return false;
+        }
+      } else {
+        if (!fromDate || !toDate) {
+          Alert.alert("Required Field: Dates", "Please select From Date and To Date for lodging stay.");
+          return false;
+        }
+        if (fromDate > todayStr) {
+          Alert.alert("Invalid Date", "From Date cannot be a future date.");
+          return false;
+        }
+        if (toDate > todayStr) {
+          Alert.alert("Invalid Date", "To Date cannot be a future date.");
+          return false;
+        }
+        if (toDate === fromDate) {
+          Alert.alert(
+            "Invalid Date Range",
+            "From Date and To Date cannot be the same date. Please select a To Date after From Date."
+          );
+          return false;
+        }
+        if (toDate < fromDate) {
+          Alert.alert("Invalid Dates", "To Date cannot be earlier than From Date.");
+          return false;
+        }
       }
-      if (toDate > todayStr) {
-        Alert.alert("Invalid Date", "To Date cannot be a future date.");
-        return false;
-      }
-      if (toDate === fromDate) {
-        Alert.alert(
-          "Invalid Date Range",
-          "From Date and To Date cannot be the same date. Please select a To Date after From Date."
-        );
-        return false;
-      }
-      if (toDate < fromDate) {
-        Alert.alert("Invalid Dates", "To Date cannot be earlier than From Date.");
-        return false;
-      }
-      if (!stayType) {
+      if (!isDayAllowance && !stayType) {
         Alert.alert("Required Field: Stay Type", "Please select the Stay Type: In Hotel or At Relative.");
         return false;
       }
@@ -3551,7 +4081,8 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
         return false;
       }
       const minNormalStr = getMinNormalClaimDateStr();
-      if (minNormalStr && claimDate < minNormalStr && !(editClaimId && claimDate === originalClaimDate)) {
+      const allowExistingOriginalDate = Boolean(editClaimId && (isEditingSubmittedClaim || isEditingRejectedClaim) && claimDate === originalClaimDate);
+      if (minNormalStr && claimDate < minNormalStr && !allowExistingOriginalDate) {
         const dayMsg = normalClaimMaxPastDays === 0
           ? "For a normal claim, you can only select today's date."
           : `For a normal claim, you can only select a date within the previous ${normalClaimMaxPastDays} day${normalClaimMaxPastDays === 1 ? "" : "s"}.`;
@@ -3595,7 +4126,7 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
         Alert.alert("Required Field: Expense Type", "Please select the Expense Type.");
         return false;
       }
-      if (lodgingNights < 1) {
+      if (!isDayAllowance && lodgingNights < 1) {
         Alert.alert(
           "Invalid Date Range",
           "From Date and To Date cannot be the same date. Please select a To Date after From Date."
@@ -3630,6 +4161,10 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
           const fAmt = parseFloat(fe.requestedAmount);
           if (isNaN(fAmt) || fAmt <= 0) {
             Alert.alert("Required Field: Food Amount", `Please enter a valid Food Amount greater than ₹0 for Food Entry #${fNum}.`);
+            return false;
+          }
+          if (!fe.remark || !fe.remark.trim()) {
+            Alert.alert("Required Field: Food Remark", `Please enter a remark for Food Entry #${fNum}.`);
             return false;
           }
           if (!fe.attachments || fe.attachments.length === 0) {
@@ -3689,7 +4224,7 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
             Alert.alert("Required Field: Subtype", `Please select a Travel Subtype / Vehicle Type for Expense Details #${entryNum}.`);
             return false;
           }
-          const isKmRate = isKmWorkflow(null, ent);
+          const isKmRate = isKmWorkflow(null, ent, matchedMode);
           if (isKmRate) {
             const km = parseFloat(ent.distanceKm);
             if (isNaN(km) || km <= 0) {
@@ -3775,7 +4310,7 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
       return false;
     }
 
-    if (fullPaymentRequested) {
+    if (fullPaymentRequested && !skipFullPaymentReason) {
       if (!fullPaymentReason || !fullPaymentReason.trim()) {
         Alert.alert("Required Field: Full Payment", "Please provide the reason for full payment.");
         return false;
@@ -3792,8 +4327,8 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
   const handlePreview = async () => {
     if (previewing || savingDraft || submitting) return;
 
-    // Validate all required calculation parameters before calculating preview
-    if (!validateForm()) {
+    // Validate required calculation parameters before calculating preview (skip full payment reason on calculate)
+    if (!validateForm({ skipFullPaymentReason: true })) {
       setPreviewData(null);
       return;
     }
@@ -3816,8 +4351,14 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
           setFullPaymentRequested(false);
           setFullPaymentReason("");
         }
+        const previewErrors = (res.data.errors || []).filter(
+          (e) =>
+            e?.field !== "fullPayment.reason" &&
+            e?.code !== "FULL_PAYMENT_REASON_REQUIRED" &&
+            e?.code !== "FULL_PAYMENT_REASON_TOO_SHORT"
+        );
         setPreviewData(res.data);
-        setServerErrors(res.data.errors || []);
+        setServerErrors(previewErrors);
         setServerWarnings(res.data.warnings || []);
         setTimeout(() => {
           scrollViewRef.current?.scrollToEnd({ animated: true });
@@ -3837,36 +4378,41 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
   };
 
   const handleSaveDraft = async () => {
-    if (savingDraft || submitting || previewing) return;
+    if (inFlightSubmitRef.current || submittedSuccessfullyRef.current || savingDraft || submitting || previewing) return;
 
     // Save Draft skips all * required fields, upload, and typing restrictions;
     // full validation applies when submitting (or updating an already-submitted claim).
     if (isEditingSubmittedClaim && !validateForm()) return;
 
+    inFlightSubmitRef.current = true;
     setSavingDraft(true);
     setServerErrors([]);
 
     try {
+      const targetClaimId = editClaimId || createdClaimIdRef.current;
       const payload = buildPayload(isEditingSubmittedClaim ? true : false);
       let res;
-      if (editClaimId) {
-        res = await expenseApi.updateClaim(editClaimId, payload);
+      if (targetClaimId) {
+        res = await expenseApi.updateClaim(targetClaimId, payload);
       } else {
         res = await expenseApi.createClaim(payload);
       }
 
       if (res && res.success && res.data) {
+        if (!targetClaimId && res.data._id) {
+          createdClaimIdRef.current = res.data._id;
+        }
         const claimNum = res.data.claimNumber || res.data.claimId || res.data._id || "";
         const title = isEditingRejectedClaim
           ? "Claim Saved as Draft"
           : isEditingSubmittedClaim
             ? "Claim Updated"
-            : (editClaimId ? "Draft Updated" : "Claim Saved as Draft");
+            : (targetClaimId ? "Draft Updated" : "Claim Saved as Draft");
         const body = isEditingRejectedClaim
           ? `Rejected claim saved as draft.\n\nClaim #: ${claimNum}\nTotal Amount: ${formatINR(res.data.grandRequested || requestedAmount)}`
           : isEditingSubmittedClaim
             ? `Submitted claim updated successfully.\n\nClaim #: ${claimNum}\nTotal Amount: ${formatINR(res.data.grandRequested || requestedAmount)}`
-            : `Draft claim ${editClaimId ? "updated" : "saved"} successfully.\n\nClaim #: ${claimNum}\nTotal Amount: ${formatINR(res.data.grandRequested || requestedAmount)}`;
+            : `Draft claim ${targetClaimId ? "updated" : "saved"} successfully.\n\nClaim #: ${claimNum}\nTotal Amount: ${formatINR(res.data.grandRequested || requestedAmount)}`;
         Alert.alert(
           title,
           body,
@@ -3884,17 +4430,115 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
       } else {
         const msg = res?.message || (res?.errors && res.errors[0]?.message) || (isEditingSubmittedClaim ? "Unable to update claim." : "Unable to save draft.");
         if (res?.errors) setServerErrors(res.errors);
-        Alert.alert(isEditingSubmittedClaim ? "Update Failed" : (editClaimId ? "Update Failed" : "Draft Failed"), msg);
+        Alert.alert(isEditingSubmittedClaim ? "Update Failed" : (targetClaimId ? "Update Failed" : "Draft Failed"), msg);
       }
     } catch (err) {
       Alert.alert("Error", err.message || (isEditingSubmittedClaim ? "Failed to update claim. Please check your network connection." : "Failed to save draft. Please check your network connection."));
     } finally {
+      inFlightSubmitRef.current = false;
       setSavingDraft(false);
     }
   };
 
+  // Enhanced Petty Cash mandatory Return/Defer popup state (STRICTLY Lodging Claim form only — never Normal Claim)
+  const [pendingEnhancedCredits, setPendingEnhancedCredits] = useState([]);
+  const [enhancedDecisionModalVisible, setEnhancedDecisionModalVisible] = useState(false);
+  const [enhancedDecisionChoice, setEnhancedDecisionChoice] = useState(""); // "RETURN" | "DEFER"
+  const [enhancedDeferReason, setEnhancedDeferReason] = useState("");
+
+  useEffect(() => {
+    if (!isLodging) {
+      setPendingEnhancedCredits([]);
+      setEnhancedDecisionModalVisible(false);
+      return;
+    }
+    let active = true;
+    expenseApi.getMyEnhancedPettyCash().then((res) => {
+      if (!active) return;
+      if (res?.success && res?.data?.requiresDecision && Array.isArray(res.data.requiresDecisionCredits)) {
+        setPendingEnhancedCredits(res.data.requiresDecisionCredits);
+      } else {
+        setPendingEnhancedCredits([]);
+      }
+    }).catch(() => {});
+    return () => { active = false; };
+  }, [isLodging]);
+
+  const executeSubmitClaim = async (enhancedDecisionOverride = null) => {
+    if (inFlightSubmitRef.current || submittedSuccessfullyRef.current || submitting || savingDraft || previewing) return;
+
+    inFlightSubmitRef.current = true;
+    setSubmitting(true);
+    setServerErrors([]);
+
+    try {
+      const targetClaimId = editClaimId || createdClaimIdRef.current;
+      const payload = buildPayload(true);
+      if (isLodging && enhancedDecisionOverride) {
+        payload.enhancedPettyCashDecision = enhancedDecisionOverride;
+      }
+      let res;
+      if (targetClaimId) {
+        res = await expenseApi.updateClaim(targetClaimId, payload);
+      } else {
+        res = await expenseApi.createClaim(payload);
+      }
+
+      if (res && res.success && res.data) {
+        setEnhancedDecisionModalVisible(false);
+        setPendingEnhancedCredits([]);
+        submittedSuccessfullyRef.current = true;
+        setHasSubmittedClaim(true);
+        if (!targetClaimId && res.data._id) {
+          createdClaimIdRef.current = res.data._id;
+        }
+        const decisionNote = isLodging && enhancedDecisionOverride?.action === "RETURN"
+          ? "\nYour Choice: RETURN — Enhanced Petty Cash return is scheduled (2-day return window starts after Accounts marks this Lodging Claim Paid. You can also return anytime from Petty Cash Wallet even if your balance goes below Base Limit or negative)."
+          : isLodging && enhancedDecisionOverride?.action === "DEFER"
+            ? "\nYour Choice: DEFER — Defer request sent to your Reporting Manager for approval."
+            : "";
+        Alert.alert(
+          isEditingRejectedClaim
+            ? "Claim Resubmitted Successfully!"
+            : isEditingSubmittedClaim
+              ? "Claim Updated Successfully!"
+              : "Claim Submitted Successfully!",
+          `Claim ID: ${res.data.claimNumber || res.data.claimId || res.data._id || ""}\nStatus: ${res.data.status || "SUBMITTED"}${res.data.pettyCashSummary?.walletBalance !== undefined ? `\nPetty Cash Balance: ${formatINR(res.data.pettyCashSummary.walletBalance)}` : ""}${decisionNote}`,
+          [
+            {
+              text: "Go to My Claims",
+              onPress: () => navigation.navigate("ExpenseDashboard"),
+            },
+          ],
+          { cancelable: false }
+        );
+      } else {
+        // Backend enforcement fallback: if Lodging Claim needs mandatory Enhanced Petty Cash decision, open mandatory popup
+        const errCode = res?.errors?.[0]?.code;
+        if (isLodging && errCode === "ENHANCED_PETTY_CASH_DECISION_REQUIRED") {
+          const creditsFromServer = res?.errors?.[0]?.pendingEnhancedCredits;
+          if (Array.isArray(creditsFromServer) && creditsFromServer.length > 0) {
+            setPendingEnhancedCredits(creditsFromServer);
+          }
+          setEnhancedDecisionChoice("");
+          setEnhancedDeferReason("");
+          setEnhancedDecisionModalVisible(true);
+          return;
+        }
+        const msg = res?.message || (res?.errors && res.errors[0]?.message) || (isEditingSubmittedClaim ? "Unable to update claim." : "Unable to submit claim.");
+        if (res?.errors) setServerErrors(res.errors);
+        Alert.alert(isEditingRejectedClaim ? "Resubmission Failed" : isEditingSubmittedClaim ? "Update Failed" : "Submission Failed", msg);
+      }
+    } catch {
+      Alert.alert("Network Failure", "Unable to reach server. Please check your connection and try again.");
+    } finally {
+      inFlightSubmitRef.current = false;
+      setSubmitting(false);
+    }
+  };
+
   const handleSubmit = async () => {
-    if (submitting || savingDraft || previewing) return;
+    if (inFlightSubmitRef.current || submittedSuccessfullyRef.current || submitting || savingDraft || previewing) return;
 
     if (!validateForm()) return;
 
@@ -3907,43 +4551,42 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
       return;
     }
 
-    setSubmitting(true);
-    setServerErrors([]);
+    // Mandatory Return/Defer popup ONLY for Lodging Claim submission (NEVER for Normal Claim form)
+    if (isLodging && !isEditingSubmittedClaim) {
+      let credits = pendingEnhancedCredits;
+      try {
+        const enhRes = await expenseApi.getMyEnhancedPettyCash();
+        if (enhRes?.success && enhRes?.data?.requiresDecision && Array.isArray(enhRes.data.requiresDecisionCredits)) {
+          credits = enhRes.data.requiresDecisionCredits;
+          setPendingEnhancedCredits(credits);
+        } else if (enhRes?.success) {
+          credits = [];
+          setPendingEnhancedCredits([]);
+        }
+      } catch (_) {}
 
-    try {
-      const payload = buildPayload(true);
-      let res;
-      if (editClaimId) {
-        res = await expenseApi.updateClaim(editClaimId, payload);
-      } else {
-        res = await expenseApi.createClaim(payload);
+      if (credits && credits.length > 0) {
+        setEnhancedDecisionChoice("");
+        setEnhancedDeferReason("");
+        setEnhancedDecisionModalVisible(true);
+        return;
       }
-
-      if (res && res.success && res.data) {
-        Alert.alert(
-          isEditingRejectedClaim
-            ? "Claim Resubmitted Successfully!"
-            : isEditingSubmittedClaim
-              ? "Claim Updated Successfully!"
-              : "Claim Submitted Successfully!",
-          `Claim ID: ${res.data.claimNumber || res.data.claimId || res.data._id || ""}\nStatus: ${res.data.status || "SUBMITTED"}${res.data.pettyCashSummary?.walletBalance !== undefined ? `\nPetty Cash Balance: ${res.data.pettyCashSummary.walletBalance < 0 ? "-₹" : "₹"}${Math.abs(res.data.pettyCashSummary.walletBalance).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` : ""}`,
-          [
-            {
-              text: "Go to My Claims",
-              onPress: () => navigation.navigate("ExpenseDashboard"),
-            },
-          ]
-        );
-      } else {
-        const msg = res?.message || (res?.errors && res.errors[0]?.message) || (isEditingSubmittedClaim ? "Unable to update claim." : "Unable to submit claim.");
-        if (res?.errors) setServerErrors(res.errors);
-        Alert.alert(isEditingRejectedClaim ? "Resubmission Failed" : isEditingSubmittedClaim ? "Update Failed" : "Submission Failed", msg);
-      }
-    } catch {
-      Alert.alert("Network Failure", "Unable to reach server. Please check your connection and try again.");
-    } finally {
-      setSubmitting(false);
     }
+
+    await executeSubmitClaim(null);
+  };
+
+  const handleConfirmEnhancedDecision = async () => {
+    if (enhancedDecisionChoice !== "RETURN" && enhancedDecisionChoice !== "DEFER") {
+      Alert.alert("Selection Required", "Please select either Return or Defer to proceed.");
+      return;
+    }
+    const decisionPayload = {
+      action: enhancedDecisionChoice,
+      reason: enhancedDecisionChoice === "DEFER" ? enhancedDeferReason.trim() : "",
+      creditIds: pendingEnhancedCredits.map((c) => c._id),
+    };
+    await executeSubmitClaim(decisionPayload);
   };
 
 
@@ -4018,13 +4661,118 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
           ) : null}
 
           {/* ======================================================== */}
+          {/* LODGING FIRST OPTION: 1. Day Allowance | 2. Lodging Claim */}
+          {/* ======================================================== */}
+          {isLodging && (
+            <>
+              <Text style={styles.sectionTitle}>
+                Choose Claim Type <Text style={styles.reqStar}>*</Text>
+              </Text>
+              <View style={styles.itemCard}>
+                <View style={styles.inputLabelRow}>
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                    <BedDouble size={15} color="#4338ca" />
+                    <Text style={styles.inputLabel}>
+                      Select Option <Text style={styles.reqStar}>*</Text>
+                    </Text>
+                  </View>
+                </View>
+                <View style={styles.visitToggleRow}>
+                  <TouchableOpacity
+                    style={[
+                      styles.visitOptionBtn,
+                      lodgingType === "DAY_ALLOWANCE" && styles.visitOptionBtnActiveVisit,
+                    ]}
+                    activeOpacity={0.75}
+                    onPress={() => handleSelectLodgingType("DAY_ALLOWANCE")}
+                    accessibilityRole="radio"
+                    accessibilityState={{ selected: lodgingType === "DAY_ALLOWANCE" }}
+                  >
+                    <View style={styles.visitRadioDotOuter}>
+                      {lodgingType === "DAY_ALLOWANCE" && <View style={styles.visitRadioDotInnerVisit} />}
+                    </View>
+                    <Calendar size={18} color={lodgingType === "DAY_ALLOWANCE" ? "#4f46e5" : "#94a3b8"} />
+                    <View style={{ flex: 1 }}>
+                      <Text style={[styles.visitOptionTitle, lodgingType === "DAY_ALLOWANCE" && styles.visitOptionTitleActiveVisit]}>
+                        1. Day Allowance
+                      </Text>
+                      <Text style={styles.visitOptionSub}>1 day • {dayAllowancePercent}% lodging limit</Text>
+                    </View>
+                  </TouchableOpacity>
+                  <TouchableOpacity
+                    style={[
+                      styles.visitOptionBtn,
+                      lodgingType === "LODGING" && styles.visitOptionBtnActiveVisit,
+                    ]}
+                    activeOpacity={0.75}
+                    onPress={() => handleSelectLodgingType("LODGING")}
+                    accessibilityRole="radio"
+                    accessibilityState={{ selected: lodgingType === "LODGING" }}
+                  >
+                    <View style={styles.visitRadioDotOuter}>
+                      {lodgingType === "LODGING" && <View style={styles.visitRadioDotInnerVisit} />}
+                    </View>
+                    <BedDouble size={18} color={lodgingType === "LODGING" ? "#4f46e5" : "#94a3b8"} />
+                    <View style={{ flex: 1 }}>
+                      <Text style={[styles.visitOptionTitle, lodgingType === "LODGING" && styles.visitOptionTitleActiveVisit]}>
+                        2. Lodging Claim
+                      </Text>
+                      <Text style={styles.visitOptionSub}>From & To date stay claim</Text>
+                    </View>
+                  </TouchableOpacity>
+                </View>
+                {!lodgingType && (
+                  <Text style={styles.visitSectionHint}>Please choose Day Allowance or Lodging Claim to continue.</Text>
+                )}
+              </View>
+            </>
+          )}
+
+          {isLodgingTypeSelected && (
+          <>
+          {/* ======================================================== */}
           {/* STEP 1: DATE (Claim Date OR From Date -> To Date)        */}
           {/* ======================================================== */}
           <Text style={styles.sectionTitle}>
-            1. {isLodging ? "Lodging Stay Dates" : "Claim Date"} <Text style={styles.reqStar}>*</Text>
+            1. {isLodging ? (isDayAllowance ? "Day Allowance Date" : "Lodging Stay Dates") : "Claim Date"} <Text style={styles.reqStar}>*</Text>
           </Text>
 
           {isLodging ? (
+            isDayAllowance ? (
+              <View style={styles.itemCard}>
+                <Text style={styles.inputLabel}>
+                  Date <Text style={styles.reqStar}>*</Text>
+                </Text>
+                <TouchableOpacity
+                  style={styles.datePickerBtn}
+                  onPress={() => {
+                    if (fromDate) {
+                      const [ry, rm, rd] = String(fromDate).split("-").map(Number);
+                      const parsed = ry && rm && rd ? new Date(ry, rm - 1, rd) : new Date();
+                      setClaimCalendarViewDate(!isNaN(parsed.getTime()) ? parsed : new Date());
+                    } else {
+                      setClaimCalendarViewDate(new Date());
+                    }
+                    setActiveDatePicker("dayDate");
+                  }}
+                >
+                  <Calendar size={16} color="#4f46e5" />
+                  <Text style={[styles.datePickerBtnText, !fromDate && { color: "#94a3b8" }]}>
+                    {fromDate || "Select Date"}
+                  </Text>
+                </TouchableOpacity>
+                {fromDate ? (
+                  <View style={{ marginTop: 10, paddingTop: 10, borderTopWidth: 1, borderTopColor: "#f1f5f9", flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 6 }}>
+                    <Text style={{ fontSize: 12, fontWeight: "700", color: "#4338ca" }}>
+                      Day Allowance: 1 Day ({dayAllowancePercent}% lodging limit)
+                    </Text>
+                    <Text style={{ fontSize: 12, fontWeight: "700", color: "#059669" }}>
+                      Food: 1 Day
+                    </Text>
+                  </View>
+                ) : null}
+              </View>
+            ) : (
             <View style={styles.itemCard}>
               <View style={{ flexDirection: "row", gap: 10 }}>
                 <View style={{ flex: 1 }}>
@@ -4068,6 +4816,7 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                 </View>
               ) : null}
             </View>
+            )
           ) : (
             <View style={styles.itemCard}>
               <Text style={styles.inputLabel}>
@@ -4094,8 +4843,8 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
             </View>
           )}
 
-          {/* Lodging Stay Type (required, no default selection) */}
-          {isLodging && (
+          {/* Lodging Stay Type (standard Lodging Claim only — Day Allowance always uses In Hotel rule) */}
+          {isLodging && !isDayAllowance && (
             <View style={styles.itemCard}>
               <View style={styles.inputLabelRow}>
                 <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
@@ -4155,9 +4904,9 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
             </View>
           )}
 
-          {/* Leaves-Style Custom Calendar Modal for Normal Claim Date (only today + previous 2 days enabled) */}
+          {/* Leaves-Style Custom Calendar Modal for Normal Claim Date & Day Allowance Date (only today + previous 2 days enabled) */}
           <Modal
-            visible={activeDatePicker === "claimDate"}
+            visible={activeDatePicker === "claimDate" || activeDatePicker === "dayDate"}
             transparent
             animationType="fade"
             onRequestClose={() => setActiveDatePicker(null)}
@@ -4192,9 +4941,10 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
               const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
               const minNormalDate = getMinNormalClaimDate();
 
+              const activeDateValue = activeDatePicker === "dayDate" ? fromDate : claimDate;
               let selectedDateObj = null;
-              if (claimDate) {
-                const [sy, sm, sd] = String(claimDate).split("-").map(Number);
+              if (activeDateValue) {
+                const [sy, sm, sd] = String(activeDateValue).split("-").map(Number);
                 if (sy && sm && sd) {
                   const p = new Date(sy, sm - 1, sd);
                   if (!isNaN(p.getTime())) selectedDateObj = p;
@@ -4236,7 +4986,7 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                     <View style={{ backgroundColor: "#4f46e5", paddingHorizontal: 20, paddingTop: 18, paddingBottom: 16 }}>
                       <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
                         <Text style={{ fontSize: 10, fontWeight: "bold", color: "rgba(255,255,255,0.75)", letterSpacing: 1.5 }}>
-                          SELECT CLAIM DATE
+                          {activeDatePicker === "dayDate" ? "SELECT DAY ALLOWANCE DATE" : "SELECT CLAIM DATE"}
                         </Text>
                         <TouchableOpacity
                           onPress={() => setActiveDatePicker(null)}
@@ -4384,7 +5134,13 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                                   const y = cellDate.getFullYear();
                                   const m = String(cellDate.getMonth() + 1).padStart(2, "0");
                                   const d = String(cellDate.getDate()).padStart(2, "0");
-                                  setClaimDate(`${y}-${m}-${d}`);
+                                  const pickedIso = `${y}-${m}-${d}`;
+                                  if (activeDatePicker === "dayDate") {
+                                    setFromDate(pickedIso);
+                                    setToDate(pickedIso);
+                                  } else {
+                                    setClaimDate(pickedIso);
+                                  }
                                   setPreviewData(null);
                                   setActiveDatePicker(null);
                                 }}
@@ -4481,14 +5237,14 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
           </Modal>
 
           {/* Native DateTimePicker (Lodging From / To Date) */}
-          {activeDatePicker && activeDatePicker !== "claimDate" ? (
+          {activeDatePicker && activeDatePicker !== "claimDate" && activeDatePicker !== "dayDate" ? (
             <DateTimePicker
               value={
                 (() => {
                   const raw =
                     activeDatePicker === "claimDate"
                       ? claimDate
-                      : activeDatePicker === "fromDate"
+                      : activeDatePicker === "fromDate" || activeDatePicker === "dayDate"
                         ? fromDate
                         : toDate;
                   if (raw) {
@@ -4511,7 +5267,7 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
               display={Platform.OS === "ios" ? "spinner" : "default"}
               minimumDate={
                 (() => {
-                  if (activeDatePicker === "claimDate") {
+                  if (activeDatePicker === "claimDate" || activeDatePicker === "dayDate") {
                     return getMinNormalClaimDate() || undefined;
                   }
                   if (activeDatePicker === "toDate" && fromDate) {
@@ -4556,6 +5312,17 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                       return;
                     }
                     setClaimDate(iso);
+                  } else if (picker === "dayDate") {
+                    const minNormalStr = getMinNormalClaimDateStr();
+                    if (minNormalStr && iso < minNormalStr) {
+                      const dayMsg = normalClaimMaxPastDays === 0
+                        ? "For a Day Allowance claim, you can only select today's date."
+                        : `For a Day Allowance claim, you can only select a date within the previous ${normalClaimMaxPastDays} day${normalClaimMaxPastDays === 1 ? "" : "s"}.`;
+                      Alert.alert("Invalid Date", dayMsg);
+                      return;
+                    }
+                    setFromDate(iso);
+                    setToDate(iso);
                   } else if (picker === "fromDate") {
                     setFromDate(iso);
                     if (toDate && iso === toDate) {
@@ -4665,43 +5432,63 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                 </View>
               </View>
             ) : (
-              // Slot 2+: Additional employees - selectable/changeable by tapping
-              <TouchableOpacity
-                key={idx}
-                activeOpacity={0.7}
-                style={styles.employeeSlotCard}
-                onPress={() => {
-                  setSearchModalQuery("");
-                  setActiveModal({ kind: "employee", targetSlot: idx });
-                }}
-              >
-                <View style={styles.slotAvatar}>
-                  <Text style={styles.slotAvatarText}>#{idx + 1}</Text>
-                </View>
-                <View style={{ flex: 1 }}>
-                  <Text style={styles.slotLabel}>
-                    Employee #{idx + 1} <Text style={styles.reqStar}>*</Text>
-                  </Text>
-                  <Text
-                    style={[
-                      styles.slotName,
-                      !sel.employeeId && { color: "#64748b", fontWeight: "600" },
-                    ]}
-                  >
-                    {sel.label || "Tap to select employee"}
-                  </Text>
-                  {sel.designation ? (
-                    <Text style={styles.slotMeta}>
-                      {sel.designation}{sel.department ? ` · ${sel.department}` : ""}
+              // Slot 2+: Additional employees - selectable/changeable by tapping, removable via icon
+              <View key={idx} style={styles.employeeSlotCard}>
+                <TouchableOpacity
+                  activeOpacity={0.7}
+                  style={{ flex: 1, flexDirection: "row", alignItems: "center" }}
+                  onPress={() => {
+                    setSearchModalQuery("");
+                    setActiveModal({ kind: "employee", targetSlot: idx });
+                  }}
+                >
+                  <View style={styles.slotAvatar}>
+                    <Text style={styles.slotAvatarText}>#{idx + 1}</Text>
+                  </View>
+                  <View style={{ flex: 1 }}>
+                    <Text style={styles.slotLabel}>
+                      Employee #{idx + 1} <Text style={styles.reqStar}>*</Text>
                     </Text>
-                  ) : null}
-                </View>
-                <View style={styles.changeEmpBtn}>
-                  <Text style={styles.changeEmpBtnText}>
-                    {sel.employeeId ? "Change" : "Select"}
-                  </Text>
-                </View>
-              </TouchableOpacity>
+                    <Text
+                      style={[
+                        styles.slotName,
+                        !sel.employeeId && { color: "#64748b", fontWeight: "600" },
+                      ]}
+                    >
+                      {sel.label || "Tap to select employee"}
+                    </Text>
+                    {sel.designation ? (
+                      <Text style={styles.slotMeta}>
+                        {sel.designation}{sel.department ? ` · ${sel.department}` : ""}
+                      </Text>
+                    ) : null}
+                  </View>
+                  <View style={styles.changeEmpBtn}>
+                    <Text style={styles.changeEmpBtnText}>
+                      {sel.employeeId ? "Change" : "Select"}
+                    </Text>
+                  </View>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={{
+                    marginLeft: 8,
+                    width: 32,
+                    height: 32,
+                    borderRadius: 8,
+                    backgroundColor: "#fef2f2",
+                    borderWidth: 1,
+                    borderColor: "#fecaca",
+                    alignItems: "center",
+                    justifyContent: "center",
+                  }}
+                  activeOpacity={0.7}
+                  onPress={() => handleRemoveEmployeeSlot(idx)}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Remove Employee #${idx + 1}`}
+                >
+                  <Trash2 size={15} color="#dc2626" />
+                </TouchableOpacity>
+              </View>
             );
           })}
 
@@ -4743,11 +5530,29 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                 }}
               >
                 <MapPin size={16} color="#4f46e5" />
-                <Text style={[styles.datePickerBtnText, !destinationCity && { color: "#94a3b8" }]}>
-                  {destinationCity || "Select City"}
+                <Text style={[styles.datePickerBtnText, !(isOtherCitySelected || destinationCity) && { color: "#94a3b8" }]}>
+                  {isOtherCitySelected ? "Other" : (destinationCity || "Select City")}
                 </Text>
                 <ChevronDown size={14} color="#64748b" style={{ marginLeft: "auto" }} />
               </TouchableOpacity>
+              {isOtherCitySelected && (
+                <View style={{ marginTop: 10 }}>
+                  <Text style={styles.inputLabel}>
+                    Enter City Name <Text style={styles.reqStar}>*</Text>
+                  </Text>
+                  <TextInput
+                    style={styles.textInput}
+                    placeholder="Type city name..."
+                    placeholderTextColor="#94a3b8"
+                    autoCapitalize="words"
+                    value={destinationCity}
+                    onChangeText={(t) => {
+                      setDestinationCity(t);
+                      if (previewData) setPreviewData(null);
+                    }}
+                  />
+                </View>
+              )}
             </View>
           </View>
 
@@ -4918,13 +5723,17 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                   </Text>
                   <View style={styles.entryCountBadge}>
                     <Text style={styles.entryCountBadgeText}>
-                      {lodgingNights} Night{lodgingNights === 1 ? "" : "s"}
+                      {isDayAllowance ? `1 Day • ${dayAllowancePercent}% Limit` : `${lodgingNights} Night${lodgingNights === 1 ? "" : "s"}`}
                     </Text>
                   </View>
                 </View>
                 <View style={styles.datePickerBtn}>
                   <BedDouble size={16} color="#4f46e5" />
-                  <Text style={styles.datePickerBtnText}>{isRelativeStay ? "Lodging (Stay At Relative)" : "Lodging (Hotel Stay)"}</Text>
+                  <Text style={styles.datePickerBtnText}>
+                    {isDayAllowance
+                      ? "Day Allowance (Hotel Stay)"
+                      : (isRelativeStay ? "Lodging (Stay At Relative)" : "Lodging (Hotel Stay)")}
+                  </Text>
                 </View>
               </View>
 
@@ -4944,8 +5753,12 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                     {relativeAllowed.error
                       ? relativeAllowed.error
                       : relativeAllowed.amount !== null
-                        ? `Stay at relative: ${relativeAllowed.percent}% of your lodging entitlement for ${lodgingNights} night${lodgingNights === 1 ? "" : "s"}. No amount entry or hotel bill needed.`
-                        : "Select stay dates, employees and destination city to see the allowed amount."}
+                        ? (isDayAllowance
+                          ? `Day Allowance (stay at relative): ${relativeAllowed.percent ?? 50}% of your 1-day lodging entitlement for this city. No amount entry or hotel bill needed.`
+                          : `Stay at relative: ${relativeAllowed.percent}% of your lodging entitlement for ${lodgingNights} night${lodgingNights === 1 ? "" : "s"}. No amount entry or hotel bill needed.`)
+                        : (isDayAllowance
+                          ? "Select date, employees and destination city to see the allowed amount."
+                          : "Select stay dates, employees and destination city to see the allowed amount.")}
                   </Text>
                 </View>
               ) : (
@@ -4953,16 +5766,16 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
               {/* Pay's Value / Amount */}
               <View style={styles.fieldBlock}>
                 <Text style={styles.inputLabel}>
-                  Lodging Amount (₹) <Text style={styles.reqStar}>*</Text>
+                  {isDayAllowance ? "Day Allowance / Lodging Amount (₹)" : "Lodging Amount (₹)"} <Text style={styles.reqStar}>*</Text>
                 </Text>
                 <TextInput
                   style={[styles.textInput, { fontSize: 16, fontWeight: "800", color: "#0f172a" }]}
-                  placeholder="₹ 0.00"
+                  placeholder="₹ 0"
                   placeholderTextColor="#94a3b8"
-                  keyboardType="numeric"
+                  keyboardType="number-pad"
                   value={requestedAmount}
                   onChangeText={(t) => {
-                    setRequestedAmount(t.replace(/[^0-9.]/g, ""));
+                    setRequestedAmount(t.replace(/[^0-9]/g, ""));
                     if (previewData) setPreviewData(null);
                   }}
                 />
@@ -4979,7 +5792,9 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                     const excessAmt = typedAmt > limitAmt ? Math.round((typedAmt - limitAmt) * 100) / 100 : 0;
                     return (
                       <Text style={{ fontSize: 11, color: excessAmt > 0 ? "#d97706" : "#059669", marginTop: 5, fontWeight: "700" }}>
-                        Allowed Amount: {formatINR(limitAmt)} ({formatINR(perNightAmt)}/night × {nightsCnt} night{nightsCnt === 1 ? "" : "s"} • {numberOfEmployees} {numberOfEmployees === 1 ? "Employee" : "Employees"})
+                        {isDayAllowance
+                          ? `Allowed Amount: ${formatINR(limitAmt)} (Day Allowance: ${relativeAllowed.percent ?? dayAllowancePercent}% of 1-day limit • ${numberOfEmployees} ${numberOfEmployees === 1 ? "Employee" : "Employees"})`
+                          : `Allowed Amount: ${formatINR(limitAmt)} (${formatINR(perNightAmt)}/night × ${nightsCnt} night${nightsCnt === 1 ? "" : "s"} • ${numberOfEmployees} ${numberOfEmployees === 1 ? "Employee" : "Employees"})`}
                         {excessAmt > 0 ? ` • Excess: ${formatINR(excessAmt)}` : ""}
                       </Text>
                     );
@@ -4990,7 +5805,9 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                   </Text>
                 ) : (
                   <Text style={{ fontSize: 11, color: "#64748b", marginTop: 5 }}>
-                    Select stay dates, employees and destination city to see allowed amount.
+                    {isDayAllowance
+                      ? "Select date, employees and destination city to see allowed amount."
+                      : "Select stay dates, employees and destination city to see allowed amount."}
                   </Text>
                 )}
               </View>
@@ -5018,6 +5835,110 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                   }}
                 />
               </View>
+
+              {/* Hotel Bills / Receipt Proof (Day Allowance or Lodging In Hotel only — hidden for Stay At Relative) */}
+              {(isDayAllowance || stayType === "IN_HOTEL") && (
+                <View style={[styles.fieldBlock, { marginTop: 14, paddingTop: 14, borderTopWidth: 1, borderTopColor: "#f1f5f9" }]}>
+                  <View style={styles.inputLabelRow}>
+                    <Text style={styles.inputLabel}>
+                      Hotel Bills / Receipt Proof <Text style={styles.reqStar}>* (Compulsory)</Text>
+                    </Text>
+                    {attachments.length > 0 ? (
+                      <View style={styles.badgeSuccess}>
+                        <CheckCircle2 size={12} color="#059669" />
+                        <Text style={styles.badgeSuccessText}>{attachments.length} Attached</Text>
+                      </View>
+                    ) : (
+                      <View style={styles.badgeCompulsory}>
+                        <AlertCircle size={12} color="#dc2626" />
+                        <Text style={styles.badgeCompulsoryText}>Required</Text>
+                      </View>
+                    )}
+                  </View>
+
+                  <View style={styles.attachBtnRow}>
+                    <TouchableOpacity
+                      style={[styles.attachBtn, attachments.length === 0 && styles.attachBtnRequired]}
+                      onPress={() => handlePickAttachment(true, false)}
+                      disabled={uploadingProof}
+                    >
+                      <Camera size={14} color="#4f46e5" />
+                      <Text style={styles.attachBtnText}>Camera</Text>
+                    </TouchableOpacity>
+
+                    <TouchableOpacity
+                      style={[styles.attachBtn, attachments.length === 0 && styles.attachBtnRequired]}
+                      onPress={() => handlePickAttachment(false, false)}
+                      disabled={uploadingProof}
+                    >
+                      <ImageIcon size={14} color="#4f46e5" />
+                      <Text style={styles.attachBtnText}>Gallery / PDF</Text>
+                    </TouchableOpacity>
+                  </View>
+
+                  {/* Uploaded Attachments Gallery */}
+                  {attachments.map((att, attIdx) => {
+                    const resolvedPreview = resolveProofImageUrl(att) || resolveProofImageUrl(att.uri) || att.uri;
+                    const isPdf = att.type === "application/pdf" || (att.name && att.name.toLowerCase().endsWith(".pdf"));
+                    return (
+                      <View key={attIdx} style={styles.attachCard}>
+                        <TouchableOpacity
+                          style={styles.attachCardBody}
+                          activeOpacity={0.7}
+                          onPress={() => {
+                            if (att.uploadFailed) {
+                              retryAttachmentUpload(att, null, "attachments");
+                            } else if (isPdf && (att.documentId || resolvedPreview)) {
+                              openPdfInModal(att, `Proof_${attIdx + 1}.pdf`);
+                            } else if (resolvedPreview) {
+                              setPhotoPreviewModal({
+                                visible: true,
+                                uri: resolvedPreview,
+                                title: att.name || `Proof #${attIdx + 1}`,
+                              });
+                            }
+                          }}
+                        >
+                          {isPdf ? (
+                            <View style={styles.attachIconPlaceholder}>
+                              <FileText size={20} color="#dc2626" />
+                            </View>
+                          ) : resolvedPreview ? (
+                            <Image source={{ uri: resolvedPreview }} style={styles.attachThumb} resizeMode="cover" />
+                          ) : (
+                            <View style={styles.attachIconPlaceholder}>
+                              <FileCheck size={16} color="#059669" />
+                            </View>
+                          )}
+                          <View style={{ flex: 1, marginLeft: 8 }}>
+                            <Text style={styles.attachCardName} numberOfLines={1}>
+                              {att.name || `Proof #${attIdx + 1}`}
+                            </Text>
+                            <Text style={styles.attachCardSub}>
+                              {att.isUploading
+                                ? `Uploading${att.uploadProgress ? ` ${att.uploadProgress}%` : "..."}`
+                                : att.uploadFailed
+                                  ? "Upload failed • Tap to Retry"
+                                  : `${isPdf ? "PDF" : "Image"}${att.size ? ` • ${formatAttachmentSize(att.size)}` : ""} • Tap to preview`}
+                            </Text>
+                          </View>
+                          <View style={styles.previewEyePill}>
+                            <Eye size={12} color="#4f46e5" />
+                            <Text style={styles.previewEyeText}>View</Text>
+                          </View>
+                        </TouchableOpacity>
+
+                        <TouchableOpacity
+                          style={styles.attachDeleteBtn}
+                          onPress={() => removeAttachment(attIdx, false)}
+                        >
+                          <Trash2 size={14} color="#dc2626" />
+                        </TouchableOpacity>
+                      </View>
+                    );
+                  })}
+                </View>
+              )}
             </View>
 
             {/* Optional Food Claim Section within Lodging Form (Multiplier Entries) */}
@@ -5047,7 +5968,9 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                     </View>
                   </View>
                   <Text style={styles.fullPaymentRadioSub}>
-                    Claim food allowance for the shared date range ({foodDays} inclusive calendar day{foodDays === 1 ? "" : "s"}). You can add multiple food entries.
+                    {isDayAllowance
+                      ? "Claim food allowance for the selected date (1 day, same daily food rule). You can add multiple food entries."
+                      : `Claim food allowance for the shared date range (${foodDays} inclusive calendar day${foodDays === 1 ? "" : "s"}). You can add multiple food entries.`}
                   </Text>
                 </View>
               </TouchableOpacity>
@@ -5145,22 +6068,28 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                         </Text>
                         <TextInput
                           style={[styles.textInput, { fontSize: 15, fontWeight: "800", color: "#0f172a", backgroundColor: "#ffffff" }]}
-                          placeholder="₹ 0.00"
+                          placeholder="₹ 0"
                           placeholderTextColor="#94a3b8"
-                          keyboardType="numeric"
+                          keyboardType="number-pad"
                           value={fEntry.requestedAmount}
                           onChangeText={(t) =>
-                            handleUpdateFoodEntry(fIdx, "requestedAmount", t.replace(/[^0-9.]/g, ""))
+                            handleUpdateFoodEntry(fIdx, "requestedAmount", t.replace(/[^0-9]/g, ""))
                           }
                         />
                       </View>
 
                       <View style={styles.fieldBlock}>
-                        <Text style={styles.inputLabel}>Food Remark (Optional)</Text>
+                        <View style={styles.inputLabelRow}>
+                          <Text style={styles.inputLabel}>
+                            Food Remark <Text style={styles.reqStar}>*</Text>
+                          </Text>
+                          <Text style={styles.charCounter}>{String(fEntry.remark || "").length} / 300</Text>
+                        </View>
                         <TextInput
                           style={[styles.textInput, { backgroundColor: "#ffffff" }]}
                           placeholder="e.g. Breakfast / Lunch / Dinner bill"
                           placeholderTextColor="#94a3b8"
+                          maxLength={300}
                           value={fEntry.remark || ""}
                           onChangeText={(t) => handleUpdateFoodEntry(fIdx, "remark", t)}
                         />
@@ -5199,7 +6128,7 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                             disabled={uploadingProof}
                           >
                             <ImageIcon size={14} color="#4f46e5" />
-                            <Text style={styles.attachBtnText}>Gallery</Text>
+                            <Text style={styles.attachBtnText}>Gallery / PDF</Text>
                           </TouchableOpacity>
                         </View>
 
@@ -5212,10 +6141,10 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                                 style={styles.attachCardBody}
                                 activeOpacity={0.7}
                                 onPress={() => {
-                                  if (isPdf && resolvedPreview) {
-                                    Linking.openURL(resolvedPreview).catch(() => {
-                                      Alert.alert("Document", "Unable to open document.");
-                                    });
+                                  if (att.uploadFailed) {
+                                    retryAttachmentUpload(att, fIdx, "food_attachments");
+                                  } else if (isPdf && (att.documentId || resolvedPreview)) {
+                                    openPdfInModal(att, `Food_Proof_${attIdx + 1}.pdf`);
                                   } else if (resolvedPreview) {
                                     setPhotoPreviewModal({
                                       visible: true,
@@ -5241,7 +6170,11 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                                     {att.name || `Food Proof #${attIdx + 1}`}
                                   </Text>
                                   <Text style={styles.attachCardSub}>
-                                    {att.isUploading ? "Uploading..." : att.uploadFailed ? "Upload failed • Retry" : "Tap to preview"}
+                                    {att.isUploading
+                                      ? `Uploading${att.uploadProgress ? ` ${att.uploadProgress}%` : "..."}`
+                                      : att.uploadFailed
+                                        ? "Upload failed • Tap to Retry"
+                                        : `${isPdf ? "PDF" : "Image"}${att.size ? ` • ${formatAttachmentSize(att.size)}` : ""} • Tap to preview`}
                                   </Text>
                                 </View>
                               </TouchableOpacity>
@@ -5382,13 +6315,14 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
 
                         {/* Travel Mode Dropdown UI */}
                         {(() => {
-                          const selectedVehicle = entry.vehicle || "twoWheeler";
+                          const modesSource = conveyanceModesList.length > 0 ? conveyanceModesList : CONVEYANCE_MODES;
+                          const selectedVehicle = entry.vehicle || modesSource[0]?.key || "twoWheeler";
                           const matchedMode =
-                            CONVEYANCE_MODES.find(
+                            modesSource.find(
                               (m) => m.key === selectedVehicle || m.code === selectedVehicle
-                            ) || CONVEYANCE_MODES[0];
+                            ) || modesSource[0];
                           const appliedRate = getRateForMode(matchedMode.key, conveyanceRates);
-                          const ModeIcon = matchedMode.icon;
+                          const ModeIcon = matchedMode.icon || Car;
 
                           return (
                             <TouchableOpacity
@@ -5435,6 +6369,19 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                               <Text style={styles.kmUnitBadgeText}>KM</Text>
                             </View>
                           </View>
+                          {(() => {
+                            const vKey = entry.vehicle || "twoWheeler";
+                            const capKm = Number(conveyanceDailyKmLimits?.[vKey] || 0);
+                            if (!(capKm > 0)) return null;
+                            const typedKm = parseFloat(entry.distanceKm);
+                            const overKm = !isNaN(typedKm) && typedKm > capKm ? Math.round((typedKm - capKm) * 100) / 100 : 0;
+                            if (!(overKm > 0)) return null;
+                            return (
+                              <Text style={{ marginTop: 6, fontSize: 11, fontWeight: "600", color: "#dc2626" }}>
+                                {`Allowed limit is ${capKm} km/day — ${overKm} km above the limit will be charged as excess.`}
+                              </Text>
+                            );
+                          })()}
                         </View>
 
                         {/* Photo uploads: 1. Number Plate, 2. Start KM, 3. End KM (odometer) */}
@@ -5474,22 +6421,33 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                                   disabled={uploadingProof}
                                 >
                                   <ImageIcon size={14} color="#4f46e5" />
-                                  <Text style={styles.attachBtnText}>Gallery</Text>
+                                  <Text style={styles.attachBtnText}>Gallery / PDF</Text>
                                 </TouchableOpacity>
                               </View>
 
                               {photos.map((ph, phIdx) => {
                                 const preview = resolveProofImageUrl(ph) || resolveProofImageUrl(ph.uri) || ph.uri;
+                                const isPdf = ph.type === "application/pdf" || (ph.name && ph.name.toLowerCase().endsWith(".pdf"));
                                 return (
                                   <View key={ph.localId || phIdx} style={styles.attachCard}>
                                     <TouchableOpacity
                                       style={styles.attachCardBody}
                                       activeOpacity={0.7}
                                       onPress={() => {
-                                        if (preview) setPhotoPreviewModal({ visible: true, uri: preview, title: ph.name || label });
+                                        if (ph.uploadFailed) {
+                                          retryAttachmentUpload(ph, idx, field);
+                                        } else if (isPdf && (ph.documentId || preview)) {
+                                          openPdfInModal(ph, `${label}.pdf`);
+                                        } else if (preview) {
+                                          setPhotoPreviewModal({ visible: true, uri: preview, title: ph.name || label });
+                                        }
                                       }}
                                     >
-                                      {preview ? (
+                                      {isPdf ? (
+                                        <View style={[styles.attachIconPlaceholder, { backgroundColor: "#fee2e2" }]}>
+                                          <FileText size={20} color="#dc2626" />
+                                        </View>
+                                      ) : preview ? (
                                         <Image source={{ uri: preview }} style={styles.attachThumb} resizeMode="cover" />
                                       ) : (
                                         <View style={styles.attachIconPlaceholder}>
@@ -5501,7 +6459,11 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                                           {ph.name || label}
                                         </Text>
                                         <Text style={styles.attachCardSub}>
-                                          {ph.isUploading ? "Uploading..." : ph.uploadFailed ? "Upload failed • Retry" : "Tap to preview"}
+                                          {ph.isUploading
+                                            ? `Uploading${ph.uploadProgress ? ` ${ph.uploadProgress}%` : "..."}`
+                                            : ph.uploadFailed
+                                              ? "Upload failed • Tap to Retry"
+                                              : `${isPdf ? "PDF" : "Image"}${ph.size ? ` • ${formatAttachmentSize(ph.size)}` : ""} • Tap to preview`}
                                         </Text>
                                       </View>
                                       <View style={styles.previewEyePill}>
@@ -5524,12 +6486,13 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
 
                         {/* Conveyance Calculation Result Card */}
                         {(() => {
-                          const selectedVehicle = entry.vehicle || "twoWheeler";
-                          const matchedMode = CONVEYANCE_MODES.find((m) => m.key === selectedVehicle) || CONVEYANCE_MODES[0];
+                          const modesSource = conveyanceModesList.length > 0 ? conveyanceModesList : CONVEYANCE_MODES;
+                          const selectedVehicle = entry.vehicle || modesSource[0]?.key || "twoWheeler";
+                          const matchedMode = modesSource.find((m) => m.key === selectedVehicle) || modesSource[0];
                           const appliedRate = getRateForMode(matchedMode.key, conveyanceRates);
                           const kmVal = parseFloat(entry.distanceKm);
                           const hasValidKm = !isNaN(kmVal) && kmVal > 0;
-                          const calculatedAmt = hasValidKm ? Math.round(kmVal * appliedRate * 100) / 100 : 0;
+                          const calculatedAmt = hasValidKm ? Math.round(kmVal * appliedRate) : 0;
 
                           return (
                             <View style={styles.calcResultBox}>
@@ -5548,7 +6511,7 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                                   {hasValidKm ? `${kmVal} KM × ₹${appliedRate}/km (${matchedMode.shortLabel})` : `0 KM × ₹${appliedRate}/km (${matchedMode.shortLabel})`}
                                 </Text>
                                 <Text style={styles.calcAmountBig}>
-                                  ₹{calculatedAmt.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                                  ₹{calculatedAmt.toLocaleString("en-IN", { maximumFractionDigits: 0 })}
                                 </Text>
                               </View>
 
@@ -5569,7 +6532,7 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                         const selectedSub = activeSubs.find(
                           (s) => String(s.code || "").toUpperCase() === String(entry.travelSubtypeCode || "").toUpperCase()
                         );
-                        const wf = isKmWorkflow(selectedSub, entry) ? "KM_RATE" : "STANDARD";
+                        const wf = isKmWorkflow(selectedSub, entry, selectedMode) ? "KM_RATE" : "STANDARD";
                         const rateKey = resolveSubtypeRateKey(selectedMode, selectedSub || { code: entry.travelSubtypeCode, name: entry.travelSubtypeName });
                         const appliedRate = Number(
                           (Number(selectedSub?.ratePerKm) > 0 ? selectedSub.ratePerKm : null) ??
@@ -5578,9 +6541,10 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                           entry.ratePerKm ??
                           0
                         );
-                        const subEntStatus = selectedSub?.entitlement?.status;
-                        const isNotEntitled = selectedSub?.entitled === false || subEntStatus === "NOT_ENTITLED";
-                        const maxCap = selectedSub?.entitlement?.maxAmount ?? selectedSub?.maxAllowed;
+                        const entTarget = activeSubs.length > 0 ? selectedSub : selectedMode;
+                        const subEntStatus = entTarget?.entitlement?.status;
+                        const isNotEntitled = entTarget?.entitled === false || subEntStatus === "NOT_ENTITLED";
+                        const maxCap = entTarget?.entitlement?.maxAmount ?? entTarget?.maxAllowed;
                         const ModeIcon = getTravelModeIconComponent(selectedMode?.code || selectedMode?.name || entry.travelModeCode || entry.travelModeName);
                         const SubtypeIcon = getTravelModeIconComponent(selectedSub?.code || selectedSub?.name || entry.travelSubtypeCode || entry.travelSubtypeName || selectedMode?.code || entry.travelModeCode);
 
@@ -5607,7 +6571,16 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                                 >
                                   {selectedMode?.name || entry.travelModeName || "Select Travel Mode"}
                                 </Text>
-                                <ChevronDown size={14} color="#64748b" style={{ marginLeft: "auto" }} />
+                                {activeSubs.length === 0 && wf === "KM_RATE" && appliedRate > 0 ? (
+                                  <View style={[styles.modeRatePill, { marginLeft: "auto", marginRight: 8 }]}>
+                                    <Text style={styles.modeRatePillText}>₹{appliedRate}/km</Text>
+                                  </View>
+                                ) : null}
+                                <ChevronDown
+                                  size={14}
+                                  color="#64748b"
+                                  style={activeSubs.length === 0 && wf === "KM_RATE" && appliedRate > 0 ? undefined : { marginLeft: "auto" }}
+                                />
                               </TouchableOpacity>
                             </View>
 
@@ -5648,14 +6621,14 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                             )}
 
                             {/* Level Entitlement Status Banner */}
-                            {selectedSub && isNotEntitled && (
+                            {entTarget && isNotEntitled && (
                               <View style={{ backgroundColor: "#fef2f2", borderColor: "#fecaca", borderWidth: 1, borderRadius: 8, padding: 8, marginTop: 8 }}>
                                 <Text style={{ fontSize: 11, fontWeight: "700", color: "#991b1b" }}>
                                   ⚠️ Not in your Level Entitlement: You may still submit this claim, and the claimed amount will be recorded as Excess (Allowed = ₹0).
                                 </Text>
                               </View>
                             )}
-                            {selectedSub && !isNotEntitled && maxCap !== null && maxCap !== undefined && (
+                            {entTarget && !isNotEntitled && maxCap !== null && maxCap !== undefined && (
                               <View style={{ backgroundColor: "#eff6ff", borderColor: "#bfdbfe", borderWidth: 1, borderRadius: 8, padding: 8, marginTop: 8 }}>
                                 <Text style={{ fontSize: 11, fontWeight: "600", color: "#1e40af" }}>
                                   Level Entitlement Cap: {formatINR(maxCap)} (any amount above cap is Excess).
@@ -5687,6 +6660,21 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                                       <Text style={styles.kmUnitBadgeText}>KM</Text>
                                     </View>
                                   </View>
+                                  {(() => {
+                                    const subCap = selectedSub?.maxKmPerDay !== undefined ? selectedSub.maxKmPerDay : selectedMode?.maxKmPerDay;
+                                    const rKey = rateKey || resolveSubtypeRateKey(selectedMode, selectedSub);
+                                    const fallbackCap = subCap !== undefined ? subCap : (rKey ? conveyanceDailyKmLimits?.[rKey] : null);
+                                    const capKm = Number(fallbackCap || 0);
+                                    if (!(capKm > 0)) return null;
+                                    const typedKm = parseFloat(entry.distanceKm);
+                                    const overKm = !isNaN(typedKm) && typedKm > capKm ? Math.round((typedKm - capKm) * 100) / 100 : 0;
+                                    if (!(overKm > 0)) return null;
+                                    return (
+                                      <Text style={{ marginTop: 6, fontSize: 11, fontWeight: "600", color: "#dc2626" }}>
+                                        {`Allowed limit is ${capKm} km/day — ${overKm} km above the limit will be charged as excess.`}
+                                      </Text>
+                                    );
+                                  })()}
                                 </View>
 
                                 {/* Photo uploads: 1. Vehicle Photo, 2. Start Odometer, 3. End Odometer */}
@@ -5726,22 +6714,33 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                                           disabled={uploadingProof}
                                         >
                                           <ImageIcon size={14} color="#4f46e5" />
-                                          <Text style={styles.attachBtnText}>Gallery</Text>
+                                          <Text style={styles.attachBtnText}>Gallery / PDF</Text>
                                         </TouchableOpacity>
                                       </View>
 
                                       {photos.map((ph, phIdx) => {
                                         const preview = resolveProofImageUrl(ph) || resolveProofImageUrl(ph.uri) || ph.uri;
+                                        const isPdf = ph.type === "application/pdf" || (ph.name && ph.name.toLowerCase().endsWith(".pdf"));
                                         return (
                                           <View key={ph.localId || phIdx} style={styles.attachCard}>
                                             <TouchableOpacity
                                               style={styles.attachCardBody}
                                               activeOpacity={0.7}
                                               onPress={() => {
-                                                if (preview) setPhotoPreviewModal({ visible: true, uri: preview, title: ph.name || label });
+                                                if (ph.uploadFailed) {
+                                                  retryAttachmentUpload(ph, idx, field);
+                                                } else if (isPdf && (ph.documentId || preview)) {
+                                                  openPdfInModal(ph, `${label}.pdf`);
+                                                } else if (preview) {
+                                                  setPhotoPreviewModal({ visible: true, uri: preview, title: ph.name || label });
+                                                }
                                               }}
                                             >
-                                              {preview ? (
+                                              {isPdf ? (
+                                                <View style={[styles.attachIconPlaceholder, { backgroundColor: "#fee2e2" }]}>
+                                                  <FileText size={20} color="#dc2626" />
+                                                </View>
+                                              ) : preview ? (
                                                 <Image source={{ uri: preview }} style={styles.attachThumb} resizeMode="cover" />
                                               ) : (
                                                 <View style={styles.attachIconPlaceholder}>
@@ -5753,7 +6752,11 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                                                   {ph.name || label}
                                                 </Text>
                                                 <Text style={styles.attachCardSub}>
-                                                  {ph.isUploading ? "Uploading..." : ph.uploadFailed ? "Upload failed • Retry" : "Tap to preview"}
+                                                  {ph.isUploading
+                                                    ? `Uploading${ph.uploadProgress ? ` ${ph.uploadProgress}%` : "..."}`
+                                                    : ph.uploadFailed
+                                                      ? "Upload failed • Tap to Retry"
+                                                      : `${isPdf ? "PDF" : "Image"}${ph.size ? ` • ${formatAttachmentSize(ph.size)}` : ""} • Tap to preview`}
                                                 </Text>
                                               </View>
                                             </TouchableOpacity>
@@ -5775,7 +6778,7 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                                   <View style={styles.calcResultTop}>
                                     <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
                                       <Calculator size={15} color="#4338ca" />
-                                      <Text style={styles.calcResultTitle}>{selectedSub?.name || "Vehicle"} Calculation</Text>
+                                      <Text style={styles.calcResultTitle}>{selectedSub?.name || selectedMode?.name || "Vehicle"} Calculation</Text>
                                     </View>
                                     <View style={styles.calcResultTag}>
                                       <Text style={styles.calcResultTagText}>Auto-calculated</Text>
@@ -5806,12 +6809,12 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                                 </Text>
                                 <TextInput
                                   style={[styles.textInput, { fontSize: 16, fontWeight: "800", color: "#0f172a", backgroundColor: "#ffffff" }]}
-                                  placeholder="₹ 0.00"
+                                  placeholder="₹ 0"
                                   placeholderTextColor="#94a3b8"
-                                  keyboardType="numeric"
+                                  keyboardType="number-pad"
                                   value={entry.requestedAmount}
                                   onChangeText={(t) => {
-                                    handleUpdateEntry(idx, "requestedAmount", t.replace(/[^0-9.]/g, ""));
+                                    handleUpdateEntry(idx, "requestedAmount", t.replace(/[^0-9]/g, ""));
                                   }}
                                 />
                               </View>
@@ -5858,12 +6861,12 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                         </Text>
                         <TextInput
                           style={[styles.textInput, { fontSize: 16, fontWeight: "800", color: "#0f172a" }]}
-                          placeholder="₹ 0.00"
+                          placeholder="₹ 0"
                           placeholderTextColor="#94a3b8"
-                          keyboardType="numeric"
+                          keyboardType="number-pad"
                           value={entry.requestedAmount}
                           onChangeText={(t) => {
-                            handleUpdateEntry(idx, "requestedAmount", t.replace(/[^0-9.]/g, ""));
+                            handleUpdateEntry(idx, "requestedAmount", t.replace(/[^0-9]/g, ""));
                           }}
                         />
                         {isTypePayLimitApplicable(entry.expenseType) &&
@@ -5936,7 +6939,7 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                             disabled={uploadingProof}
                           >
                             <ImageIcon size={14} color="#4f46e5" />
-                            <Text style={styles.attachBtnText}>Gallery</Text>
+                            <Text style={styles.attachBtnText}>Gallery / PDF</Text>
                           </TouchableOpacity>
                         </View>
 
@@ -5950,10 +6953,10 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                                 style={styles.attachCardBody}
                                 activeOpacity={0.7}
                                 onPress={() => {
-                                  if (isPdf && resolvedPreview) {
-                                    Linking.openURL(resolvedPreview).catch(() => {
-                                      Alert.alert("Document", "Unable to open document.");
-                                    });
+                                  if (att.uploadFailed) {
+                                    retryAttachmentUpload(att, idx, "attachments");
+                                  } else if (isPdf && (att.documentId || resolvedPreview)) {
+                                    openPdfInModal(att, `Entry_${entryNum}_Proof_${attIdx + 1}.pdf`);
                                   } else if (resolvedPreview) {
                                     setPhotoPreviewModal({
                                       visible: true,
@@ -5979,7 +6982,11 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                                     {att.name || `Proof #${attIdx + 1}`}
                                   </Text>
                                   <Text style={styles.attachCardSub}>
-                                    {att.isUploading ? "Uploading..." : att.uploadFailed ? "Upload failed • Retry" : isPdf ? "PDF Document • Tap to open" : "Tap to preview"}
+                                    {att.isUploading
+                                      ? `Uploading${att.uploadProgress ? ` ${att.uploadProgress}%` : "..."}`
+                                      : att.uploadFailed
+                                        ? "Upload failed • Tap to Retry"
+                                        : `${isPdf ? "PDF" : "Image"}${att.size ? ` • ${formatAttachmentSize(att.size)}` : ""} • Tap to preview`}
                                   </Text>
                                 </View>
                                 <View style={styles.previewEyePill}>
@@ -6057,20 +7064,30 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                           );
                         }
 
+                        const isStockPurchaseItem = entry.expenseType === "STOCK_PURCHASE";
                         const entryRes = resolveHierarchyManagerForAmount(effectiveOtherAmt);
-                        const resolvedMgr = entryRes.approver || reportingManagerApprover;
-                        const isEscalated = entryRes.isEscalated || entryRes.isTagEscalated;
-                        const badgeText = entryRes.isTagEscalated
-                          ? "Above Reporting Manager"
-                          : isStockEntry
-                            ? (entry.expenseType === "STOCK_PURCHASE" ? "Stock Purchase Approval" : "1st + CFO Approval Required")
-                            : hasLimitConfigured
-                              ? `Above ₹${Number(directAccountLimit).toLocaleString("en-IN")} · Approval Required`
-                              : "Reporting Manager Approval";
+                        const resolvedMgr = isStockPurchaseItem
+                          ? (departmentalVpApprover || entryRes.approver || reportingManagerApprover)
+                          : (entryRes.approver || reportingManagerApprover);
+                        const entryAuthorityLabel = isStockPurchaseItem
+                          ? (departmentalVpRoleLabel || "Departmental VP")
+                          : "Reporting Manager";
+                        const isEscalated = isStockPurchaseItem
+                          ? entryAuthorityLabel === "CEO"
+                          : (entryRes.isEscalated || entryRes.isTagEscalated);
+                        const badgeText = isStockPurchaseItem
+                          ? (entryAuthorityLabel === "CEO" ? "Escalated to CEO + CFO" : "Departmental VP + CFO")
+                          : entryRes.isTagEscalated
+                            ? "Above Reporting Manager"
+                            : isStockEntry
+                              ? "1st + CFO Approval Required"
+                              : hasLimitConfigured
+                                ? `Above ₹${Number(directAccountLimit).toLocaleString("en-IN")} · Approval Required`
+                                : "Reporting Manager Approval";
                         return (
                           <View style={[styles.fieldBlock, { marginTop: 14, paddingTop: 14, borderTopWidth: 1, borderTopColor: "#f1f5f9" }]}>
                             <View style={styles.inputLabelRow}>
-                              <Text style={styles.inputLabel}>Reporting Manager</Text>
+                              <Text style={styles.inputLabel}>{entryAuthorityLabel}</Text>
                               <View style={[styles.badgeSuccess, isEscalated && { backgroundColor: "#fef3c7", borderColor: "#fde68a" }]}>
                                 <CheckCircle2 size={12} color={isEscalated ? "#d97706" : "#059669"} />
                                 <Text style={[styles.badgeSuccessText, isEscalated && { color: "#b45309" }]}>{badgeText}</Text>
@@ -6080,11 +7097,11 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                               <ShieldCheck size={16} color={isEscalated ? "#d97706" : "#4f46e5"} />
                               <View style={{ flex: 1, marginLeft: 8 }}>
                                 <Text style={[styles.selectorText, { color: "#0f172a", fontWeight: "700" }]} numberOfLines={1}>
-                                  {loadingReportingManagers
-                                    ? "Loading Reporting Manager..."
+                                  {(isStockPurchaseItem ? loadingDepartmentalVp : loadingReportingManagers)
+                                    ? `Loading ${entryAuthorityLabel}...`
                                     : resolvedMgr
                                       ? `${resolvedMgr.name}${resolvedMgr.employeeIdCode ? ` (${resolvedMgr.employeeIdCode})` : ""}`
-                                      : (currentUser?.reportsTo?.name || currentUser?.reportingManager || currentUser?.approverName || "Assigned Reporting Manager")}
+                                      : (isStockPurchaseItem ? `Assigned ${entryAuthorityLabel}` : (currentUser?.reportsTo?.name || currentUser?.reportingManager || currentUser?.approverName || "Assigned Reporting Manager"))}
                                 </Text>
                                 {resolvedMgr && (resolvedMgr.designation || resolvedMgr.department) ? (
                                   <Text style={{ fontSize: 11, color: "#64748b", marginTop: 2 }} numberOfLines={1}>
@@ -6094,13 +7111,15 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                               </View>
                             </View>
                             <Text style={styles.fullPaymentRadioSub}>
-                              {entryRes.isTagEscalated
-                                ? `${hasLimitConfigured ? `Limit is ₹${Number(directAccountLimit).toLocaleString("en-IN")} — above ₹${Number(directAccountLimit).toLocaleString("en-IN")} pay goes for approval. ` : ""}Because ${entryRes.tagEscalatedFrom || "a Team Lead / Reporting Manager"} is tagged in this claim, this request automatically routes to the above-level Reporting Manager (${resolvedMgr?.name || "higher authority"}). ${isStockEntry ? "After 1st approval, it goes to CFO / Finance Head for 2nd approval, then Accounts." : "After approval it goes to Accounts."}`
-                                : hasLimitConfigured
-                                  ? `Limit is ₹${Number(directAccountLimit).toLocaleString("en-IN")} — above ₹${Number(directAccountLimit).toLocaleString("en-IN")} pay goes to your Reporting Manager (${resolvedMgr?.name || "Reporting Manager"}) for approval. After approval it goes to Accounts.`
-                                  : isStockEntry
-                                    ? `${foundType?.name || "This"} claim automatically routes to your Reporting Manager (1st approval) and then CFO / Finance Head (2nd approval) before Accounts.`
-                                    : `${foundType?.name || "This"} expense automatically routes to your Reporting Manager based on your department hierarchy. After approval it goes to Accounts.`}
+                              {isStockPurchaseItem
+                                ? `Stock Item Purchase automatically routes to ${entryAuthorityLabel} (1st approval) and then CFO / Finance Head (2nd approval) before Accounts.`
+                                : entryRes.isTagEscalated
+                                  ? `${hasLimitConfigured ? `Limit is ₹${Number(directAccountLimit).toLocaleString("en-IN")} — above ₹${Number(directAccountLimit).toLocaleString("en-IN")} pay goes for approval. ` : ""}Because ${entryRes.tagEscalatedFrom || "a Team Lead / Reporting Manager"} is tagged in this claim, this request automatically routes to the above-level Reporting Manager (${resolvedMgr?.name || "higher authority"}). ${isStockEntry ? "After 1st approval, it goes to CFO / Finance Head for 2nd approval, then Accounts." : "After approval it goes to Accounts."}`
+                                  : hasLimitConfigured
+                                    ? `Limit is ₹${Number(directAccountLimit).toLocaleString("en-IN")} — above ₹${Number(directAccountLimit).toLocaleString("en-IN")} pay goes to your Reporting Manager (${resolvedMgr?.name || "Reporting Manager"}) for approval. After approval it goes to Accounts.`
+                                    : isStockEntry
+                                      ? `${foundType?.name || "This"} claim automatically routes to your Reporting Manager (1st approval) and then CFO / Finance Head (2nd approval) before Accounts.`
+                                      : `${foundType?.name || "This"} expense automatically routes to your Reporting Manager based on your department hierarchy. After approval it goes to Accounts.`}
                             </Text>
                           </View>
                         );
@@ -6124,111 +7143,11 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
             </>
           )}
 
-          {/* Bills / Receipt Proof (Lodging only) + Service Report (Lodging & Normal, hidden when all entries are Local Conveyance or Other expense) */}
-          {(needsServiceReport || isLodging) && (
+          {/* Service Report (Lodging & Normal Visit; Hotel Bills moved above Food section for Lodging) */}
+          {needsServiceReport && (
             <View style={styles.itemCard}>
-              {isLodging && !isRelativeStay && lodgingNights > 0 && (
-                <View style={styles.fieldBlock}>
-                  <View style={styles.inputLabelRow}>
-                    <Text style={styles.inputLabel}>
-                      Hotel Bills / Receipt Proof <Text style={styles.reqStar}>* (Compulsory)</Text>
-                    </Text>
-                    {attachments.length > 0 ? (
-                      <View style={styles.badgeSuccess}>
-                        <CheckCircle2 size={12} color="#059669" />
-                        <Text style={styles.badgeSuccessText}>{attachments.length} Attached</Text>
-                      </View>
-                    ) : (
-                      <View style={styles.badgeCompulsory}>
-                        <AlertCircle size={12} color="#dc2626" />
-                        <Text style={styles.badgeCompulsoryText}>Required</Text>
-                      </View>
-                    )}
-                  </View>
-
-                  <View style={styles.attachBtnRow}>
-                    <TouchableOpacity
-                      style={[styles.attachBtn, attachments.length === 0 && styles.attachBtnRequired]}
-                      onPress={() => handlePickAttachment(true, false)}
-                      disabled={uploadingProof}
-                    >
-                      <Camera size={14} color="#4f46e5" />
-                      <Text style={styles.attachBtnText}>Camera</Text>
-                    </TouchableOpacity>
-
-                    <TouchableOpacity
-                      style={[styles.attachBtn, attachments.length === 0 && styles.attachBtnRequired]}
-                      onPress={() => handlePickAttachment(false, false)}
-                      disabled={uploadingProof}
-                    >
-                      <ImageIcon size={14} color="#4f46e5" />
-                      <Text style={styles.attachBtnText}>Gallery</Text>
-                    </TouchableOpacity>
-                  </View>
-
-                  {/* Uploaded Attachments Gallery */}
-                  {attachments.map((att, attIdx) => {
-                    const resolvedPreview = resolveProofImageUrl(att) || resolveProofImageUrl(att.uri) || att.uri;
-                    const isPdf = att.type === "application/pdf" || (att.name && att.name.toLowerCase().endsWith(".pdf"));
-                    return (
-                      <View key={attIdx} style={styles.attachCard}>
-                        <TouchableOpacity
-                          style={styles.attachCardBody}
-                          activeOpacity={0.7}
-                          onPress={() => {
-                            if (isPdf && resolvedPreview) {
-                              Linking.openURL(resolvedPreview).catch(() => {
-                                Alert.alert("Document", "Unable to open document.");
-                              });
-                            } else if (resolvedPreview) {
-                              setPhotoPreviewModal({
-                                visible: true,
-                                uri: resolvedPreview,
-                                title: att.name || `Proof #${attIdx + 1}`,
-                              });
-                            }
-                          }}
-                        >
-                          {isPdf ? (
-                            <View style={styles.attachIconPlaceholder}>
-                              <FileText size={20} color="#dc2626" />
-                            </View>
-                          ) : resolvedPreview ? (
-                            <Image source={{ uri: resolvedPreview }} style={styles.attachThumb} resizeMode="cover" />
-                          ) : (
-                            <View style={styles.attachIconPlaceholder}>
-                              <FileCheck size={16} color="#059669" />
-                            </View>
-                          )}
-                          <View style={{ flex: 1, marginLeft: 8 }}>
-                            <Text style={styles.attachCardName} numberOfLines={1}>
-                              {att.name || `Proof #${attIdx + 1}`}
-                            </Text>
-                            <Text style={styles.attachCardSub}>
-                              {att.isUploading ? "Uploading..." : att.uploadFailed ? "Upload failed • Retry" : isPdf ? "PDF Document • Tap to open" : "Tap to preview"}
-                            </Text>
-                          </View>
-                          <View style={styles.previewEyePill}>
-                            <Eye size={12} color="#4f46e5" />
-                            <Text style={styles.previewEyeText}>View</Text>
-                          </View>
-                        </TouchableOpacity>
-
-                        <TouchableOpacity
-                          style={styles.attachDeleteBtn}
-                          onPress={() => removeAttachment(attIdx, false)}
-                        >
-                          <Trash2 size={14} color="#dc2626" />
-                        </TouchableOpacity>
-                      </View>
-                    );
-                  })}
-                </View>
-              )}
-
               {/* Service Report (* Required) (Multiple Upload) - for Lodging, standard Normal entries, or Visit Local Conveyance */}
-              {needsServiceReport && (
-                <View style={[styles.fieldBlock, isLodging && !isRelativeStay && { marginTop: 18, paddingTop: 16, borderTopWidth: 1, borderTopColor: "#f1f5f9" }]}>
+              <View style={styles.fieldBlock}>
                   <View style={styles.inputLabelRow}>
                     <Text style={styles.inputLabel}>
                       Service Report <Text style={styles.reqStar}>* (Compulsory)</Text>
@@ -6267,7 +7186,7 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                       disabled={uploadingServiceReport}
                     >
                       <ImageIcon size={14} color="#4f46e5" />
-                      <Text style={styles.attachBtnText} numberOfLines={1}>Gallery</Text>
+                      <Text style={styles.attachBtnText} numberOfLines={1}>Gallery / PDF</Text>
                     </TouchableOpacity>
                   </View>
 
@@ -6283,10 +7202,12 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                           style={styles.attachCardBody}
                           activeOpacity={0.7}
                           onPress={() => {
-                            if (!isImg && resolvedPreview) {
-                              Linking.openURL(resolvedPreview).catch(() => {
-                                Alert.alert("Document", "Unable to open document.");
-                              });
+                            if (sr.uploadFailed) {
+                              retryServiceReportUpload(sr);
+                            } else if (isPdf && (sr.documentId || resolvedPreview)) {
+                              openPdfInModal(sr, `Service_Report_${srIdx + 1}.pdf`);
+                            } else if (!isImg && resolvedPreview) {
+                              openProofDocument(resolvedPreview, sr.name || `Service_Report_${srIdx + 1}.pdf`);
                             } else if (resolvedPreview) {
                               setPhotoPreviewModal({
                                 visible: true,
@@ -6309,15 +7230,15 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                             </Text>
                             <Text style={styles.attachCardSub}>
                               {sr.isUploading
-                                ? "Uploading..."
+                                ? `Uploading${sr.uploadProgress ? ` ${sr.uploadProgress}%` : "..."}`
                                 : sr.uploadFailed
-                                  ? "Upload failed • Retry"
+                                  ? "Upload failed • Tap to Retry"
                                   : isImg
-                                    ? "Image • Tap to preview"
+                                    ? `Image${sr.size ? ` • ${formatAttachmentSize(sr.size)}` : ""} • Tap to preview`
                                     : isOdf
-                                      ? "ODF Document • Tap to open"
+                                      ? `ODF Document${sr.size ? ` • ${formatAttachmentSize(sr.size)}` : ""} • Tap to open`
                                       : isPdf
-                                        ? "PDF Document • Tap to open"
+                                        ? `PDF${sr.size ? ` • ${formatAttachmentSize(sr.size)}` : ""} • Tap to preview`
                                         : "Document • Tap to open"}
                             </Text>
                           </View>
@@ -6337,14 +7258,13 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                     );
                   })}
                 </View>
-              )}
             </View>
           )}
 
           {/* ======================================================== */}
           {/* STEP 6: LIVE CALCULATION & PREVIEW BREAKDOWN             */}
           {/* ======================================================== */}
-          {previewData && isAllRequiredFilled() ? (
+          {previewData && isAllRequiredFilled({ skipFullPaymentReason: true }) ? (
             <View style={styles.previewContainer}>
               <View style={styles.previewHeaderCard}>
                 <View style={styles.previewHeaderRow}>
@@ -6355,7 +7275,9 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                     <Text style={styles.previewMainTitle}>Policy Entitlement Breakdown</Text>
                     <Text style={styles.previewSubTitle}>
                       {isLodging
-                        ? `Lodging (${previewData.lodgingNights ?? lodgingNights} Night${(previewData.lodgingNights ?? lodgingNights) === 1 ? "" : "s"}${includeFood ? ` · ${previewData.foodDays ?? foodDays} Food Day${(previewData.foodDays ?? foodDays) === 1 ? "" : "s"}` : ""})`
+                        ? (isDayAllowance
+                          ? `Day Allowance (1 Day · ${previewData.dayAllowancePercent ?? dayAllowancePercent}% Limit${includeFood ? ` · ${previewData.foodDays ?? 1} Food Day` : ""})`
+                          : `Lodging (${previewData.lodgingNights ?? lodgingNights} Night${(previewData.lodgingNights ?? lodgingNights) === 1 ? "" : "s"}${includeFood ? ` · ${previewData.foodDays ?? foodDays} Food Day${(previewData.foodDays ?? foodDays) === 1 ? "" : "s"}` : ""})`)
                         : entries.length > 1
                           ? `${entries.length} Expense Entries (${entries.map((e) => availableNormalExpenseTypes.find((t) => t.code === e.expenseType)?.name || e.expenseType).join(", ")})`
                           : `${availableNormalExpenseTypes.find((t) => t.code === (entries[0]?.expenseType || expenseType))?.name || expenseType} Claim`} · {destinationCity} (Class {previewData.destinationClass || "A"})
@@ -6364,77 +7286,97 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                 </View>
 
                 {/* Grand Summary Grid - Policy Limit, Claimed, Allowed, Excess */}
-                <View style={styles.grandSummaryGrid}>
-                  <View style={styles.grandSummaryCol}>
-                    <Text style={styles.grandSummaryLabel}>Policy Limit</Text>
-                    <Text style={styles.grandSummaryValLimit} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.75}>
-                      {formatINR(
-                        (previewData.grandPolicyLimit !== undefined && previewData.grandPolicyLimit > 0)
-                          ? previewData.grandPolicyLimit
-                          : (previewData.policyLimit !== undefined && previewData.policyLimit > 0)
-                            ? previewData.policyLimit
-                            : (previewData.standardAllowedAmount !== undefined
+                {(() => {
+                  const isKmRateEntry = (e) =>
+                    e.expenseType === "CONVEYANCE" ||
+                    (e.expenseType === "TRAVEL" && (
+                      e.travelWorkflow === "KM_RATE" ||
+                      String(e.travelSubtypeCode || "").toUpperCase() === "OWN_VEHICLE" ||
+                      Number(e.distanceKm) > 0
+                    ));
+                  const isPureKmClaim = !isLodging && entries.length > 0 && entries.every(isKmRateEntry);
+                  const stdExc = Number(
+                    previewData.standardExcessAmount !== undefined
+                      ? previewData.standardExcessAmount
+                      : (previewData.excessAmount || 0)
+                  );
+                  const hideKmLimit = isPureKmClaim && !(stdExc > 0);
+                  const limitVal = (previewData.grandPolicyLimit !== undefined && previewData.grandPolicyLimit > 0)
+                    ? previewData.grandPolicyLimit
+                    : (previewData.policyLimit !== undefined && previewData.policyLimit > 0)
+                      ? previewData.policyLimit
+                      : (previewData.standardAllowedAmount !== undefined
+                        ? previewData.standardAllowedAmount
+                        : (previewData.allowedAmount || 0));
+                  return (
+                    <View style={styles.grandSummaryGrid}>
+                      {!hideKmLimit ? (
+                        <>
+                          <View style={styles.grandSummaryCol}>
+                            <Text style={styles.grandSummaryLabel}>
+                              {isPureKmClaim ? "Allowed Limit" : "Policy Limit"}
+                            </Text>
+                            <Text style={styles.grandSummaryValLimit} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.75}>
+                              {formatINR(limitVal)}
+                            </Text>
+                          </View>
+                          <View style={styles.grandSummaryDivider} />
+                        </>
+                      ) : null}
+                      <View style={styles.grandSummaryCol}>
+                        <Text style={styles.grandSummaryLabel}>Claimed</Text>
+                        <Text style={styles.grandSummaryValClaimed} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.75}>
+                          {formatINR(previewData.requestedAmount || requestedAmount)}
+                        </Text>
+                      </View>
+                      <View style={styles.grandSummaryDivider} />
+                      <View style={styles.grandSummaryCol}>
+                        <Text style={styles.grandSummaryLabel}>Allowed</Text>
+                        <Text style={styles.grandSummaryValAllowed} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.75}>
+                          {formatINR(
+                            previewData.standardAllowedAmount !== undefined
                               ? previewData.standardAllowedAmount
-                              : (previewData.allowedAmount || 0))
-                      )}
-                    </Text>
-                  </View>
-                  <View style={styles.grandSummaryDivider} />
-                  <View style={styles.grandSummaryCol}>
-                    <Text style={styles.grandSummaryLabel}>Claimed</Text>
-                    <Text style={styles.grandSummaryValClaimed} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.75}>
-                      {formatINR(previewData.requestedAmount || requestedAmount)}
-                    </Text>
-                  </View>
-                  <View style={styles.grandSummaryDivider} />
-                  <View style={styles.grandSummaryCol}>
-                    <Text style={styles.grandSummaryLabel}>Allowed</Text>
-                    <Text style={styles.grandSummaryValAllowed} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.75}>
-                      {formatINR(
-                        previewData.standardAllowedAmount !== undefined
-                          ? previewData.standardAllowedAmount
-                          : previewData.allowedAmount
-                      )}
-                    </Text>
-                  </View>
-                  <View style={styles.grandSummaryDivider} />
-                  <View style={styles.grandSummaryCol}>
-                    <Text style={styles.grandSummaryLabel}>Excess</Text>
-                    <Text
-                      style={[
-                        styles.grandSummaryValClaimed,
-                        {
-                          color:
-                            Number(
-                              previewData.standardExcessAmount !== undefined
-                                ? previewData.standardExcessAmount
-                                : (previewData.excessAmount || 0)
-                            ) > 0
-                              ? "#f87171"
-                              : "#94a3b8",
-                        },
-                      ]}
-                      numberOfLines={1}
-                      adjustsFontSizeToFit
-                      minimumFontScale={0.75}
-                    >
-                      {formatINR(
-                        previewData.standardExcessAmount !== undefined
-                          ? previewData.standardExcessAmount
-                          : (previewData.excessAmount || 0)
-                      )}
-                    </Text>
-                  </View>
-                </View>
+                              : previewData.allowedAmount
+                          )}
+                        </Text>
+                      </View>
+                      <View style={styles.grandSummaryDivider} />
+                      <View style={styles.grandSummaryCol}>
+                        <Text style={styles.grandSummaryLabel}>Excess</Text>
+                        <Text
+                          style={[
+                            styles.grandSummaryValClaimed,
+                            { color: stdExc > 0 ? "#f87171" : "#94a3b8" },
+                          ]}
+                          numberOfLines={1}
+                          adjustsFontSizeToFit
+                          minimumFontScale={0.75}
+                        >
+                          {formatINR(stdExc)}
+                        </Text>
+                      </View>
+                    </View>
+                  );
+                })()}
               </View>
 
               {/* Plain Language Explanation & Applied Rule */}
               {(() => {
+                const isKmRateEntry = (e) =>
+                  e.expenseType === "CONVEYANCE" ||
+                  (e.expenseType === "TRAVEL" && (
+                    e.travelWorkflow === "KM_RATE" ||
+                    String(e.travelSubtypeCode || "").toUpperCase() === "OWN_VEHICLE" ||
+                    Number(e.distanceKm) > 0
+                  ));
+                const isPureConveyance = !isLodging && entries.length > 0 && entries.every((e) => e.expenseType === "CONVEYANCE");
+                const isPureKmClaim = !isLodging && entries.length > 0 && entries.every(isKmRateEntry);
                 const dispExcess = Number(
                   previewData.standardExcessAmount !== undefined
                     ? previewData.standardExcessAmount
                     : (previewData.excessAmount || 0)
                 );
+                const hideKmLimit = isPureKmClaim && !(dispExcess > 0);
                 const dispAllowed = previewData.standardAllowedAmount !== undefined
                   ? previewData.standardAllowedAmount
                   : previewData.allowedAmount;
@@ -6443,11 +7385,21 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                   : (previewData.policyLimit !== undefined && previewData.policyLimit > 0)
                     ? previewData.policyLimit
                     : dispAllowed;
-                const dispExplanation = previewData.standardExplanation || previewData.explanation || (
-                  dispExcess > 0
-                    ? `Policy limit is ${formatINR(dispLimit)} and your claimed bill is ${formatINR(previewData.requestedAmount || requestedAmount)}. Therefore, ${formatINR(dispAllowed)} is allowed and ${formatINR(dispExcess)} is excess beyond policy limit.`
-                    : `Policy limit is ${formatINR(dispLimit)}. Your claimed bill of ${formatINR(previewData.requestedAmount || requestedAmount)} is within your limit. 100% fully allowed.`
-                );
+                const rawExpl = previewData.standardExplanation || previewData.explanation || "";
+                const dispExplanation = hideKmLimit
+                  ? (rawExpl && !/limit|cap|km\/day/i.test(rawExpl)
+                    ? rawExpl
+                    : `${isPureConveyance ? "Local conveyance" : "Claimed travel"} of ${formatINR(previewData.requestedAmount || requestedAmount)} is fully allowed.`)
+                  : (rawExpl || (
+                    dispExcess > 0
+                      ? `${isPureKmClaim ? "Allowed limit" : "Policy limit"} is ${formatINR(dispLimit)} and your claimed ${isPureKmClaim ? "amount" : "bill"} is ${formatINR(previewData.requestedAmount || requestedAmount)}. Therefore, ${formatINR(dispAllowed)} is allowed and ${formatINR(dispExcess)} is excess beyond ${isPureKmClaim ? "the allowed limit" : "policy limit"}.`
+                      : `Policy limit is ${formatINR(dispLimit)}. Your claimed bill of ${formatINR(previewData.requestedAmount || requestedAmount)} is within your limit. 100% fully allowed.`
+                  ));
+                const dispFormula = previewData.formula
+                  ? (hideKmLimit
+                    ? String(previewData.formula).replace(/\s*\((?:Daily cap|Allowed limit):[^)]*\)/i, "").trim()
+                    : previewData.formula)
+                  : "";
 
                 return (
                   <View style={[
@@ -6465,10 +7417,10 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                     }}>
                       💡 {dispExplanation}
                     </Text>
-                    {previewData.formula ? (
+                    {dispFormula ? (
                       <View style={{ marginTop: 6, paddingTop: 6, borderTopWidth: 1, borderTopColor: "rgba(0,0,0,0.06)" }}>
                         <Text style={{ fontSize: 11, color: "#64748b", fontWeight: "700" }}>
-                          Applied Rule: <Text style={{ fontWeight: "500", color: "#334155" }}>{previewData.formula}</Text>
+                          Applied Rule: <Text style={{ fontWeight: "500", color: "#334155" }}>{dispFormula}</Text>
                         </Text>
                       </View>
                     ) : null}
@@ -6529,7 +7481,7 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                     <Text style={styles.fullPaymentNoticeText}>
                       {isCurrentUserManagement
                         ? `Because you are a Management user, approval is not applicable for full payment and the full amount of ${formatINR(previewData.requestedAmount || requestedAmount)} routes directly to Accounts.`
-                        : `Because you requested full payment, the full amount of ${formatINR(previewData.requestedAmount || requestedAmount)} becomes payable once ${approver?.name || "your Reporting Manager"} approves it.`}
+                        : `Because you requested full payment, the full amount of ${formatINR(previewData.requestedAmount || requestedAmount)} becomes payable once ${approver?.name || `your ${approverLabel}`}${fullPaymentNeedsCfo ? " and CFO" : ""} approves it.`}
                     </Text>
                   </View>
                 </View>
@@ -6598,16 +7550,32 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                   </View>
                 ) : (
                   (() => {
-                    const fpRes = resolveHierarchyManagerForAmount(totalClaimRequestedAmount);
-                    const resolvedMgr = fpRes.approver || reportingManagerApprover;
-                    const isEscalated = fpRes.isEscalated || fpRes.isTagEscalated;
-                    const badgeText = fpRes.isTagEscalated
-                      ? "Above Reporting Manager"
-                      : "Reporting Manager Approval";
+                    const resolvedMgr = departmentalVpApprover || fullPaymentHierarchyRes?.approver || reportingManagerApprover;
+                    const fpRoleLabel = departmentalVpRoleLabel || "Departmental VP";
+                    const isEscalated = fpRoleLabel === "CEO";
+                    const hasMultipleVps = Array.isArray(departmentalVpApprovers) && departmentalVpApprovers.length > 1;
+                    const badgeText = fullPaymentNeedsCfo
+                      ? `${fpRoleLabel} + CFO`
+                      : `${fpRoleLabel} Only`;
+                    const mgrName = resolvedMgr?.name ? String(resolvedMgr.name) : "";
+                    const mgrCode = resolvedMgr?.employeeIdCode ? String(resolvedMgr.employeeIdCode) : "";
+                    const mgrDesig = typeof resolvedMgr?.designation === "object"
+                      ? String(resolvedMgr?.designation?.name || "")
+                      : String(resolvedMgr?.designation || "");
+                    const mgrDept = typeof resolvedMgr?.department === "object"
+                      ? String(resolvedMgr?.department?.name || "")
+                      : String(resolvedMgr?.department || "");
+                    const mgrSubline = [mgrDesig, mgrDept].filter(Boolean).join(" · ");
+                    const multiVpText = hasMultipleVps
+                      ? departmentalVpApprovers
+                          .map((v) => `${String(v?.name || "")}${v?.employeeIdCode ? ` (${String(v.employeeIdCode)})` : ""}`)
+                          .filter(Boolean)
+                          .join(" + ")
+                      : "";
                     return (
                       <View style={[styles.fieldBlock, { marginTop: 14 }]}>
                         <View style={styles.inputLabelRow}>
-                          <Text style={styles.inputLabel}>Reporting Manager</Text>
+                          <Text style={styles.inputLabel}>{hasMultipleVps ? "Approver VP(s)" : fpRoleLabel}</Text>
                           <View style={[styles.badgeSuccess, isEscalated && { backgroundColor: "#fef3c7", borderColor: "#fde68a" }]}>
                             <CheckCircle2 size={12} color={isEscalated ? "#d97706" : "#059669"} />
                             <Text style={[styles.badgeSuccessText, isEscalated && { color: "#b45309" }]}>{badgeText}</Text>
@@ -6616,24 +7584,26 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                         <View style={[styles.selectorBox, { backgroundColor: "#f8fafc", borderColor: isEscalated ? "#fcd34d" : "#cbd5e1" }]}>
                           <ShieldCheck size={16} color={isEscalated ? "#d97706" : "#4f46e5"} />
                           <View style={{ flex: 1, marginLeft: 8 }}>
-                            <Text style={[styles.selectorText, { color: "#0f172a", fontWeight: "700" }]} numberOfLines={1}>
-                              {loadingReportingManagers
-                                ? "Loading Reporting Manager..."
-                                : resolvedMgr
-                                  ? `${resolvedMgr.name}${resolvedMgr.employeeIdCode ? ` (${resolvedMgr.employeeIdCode})` : ""}`
-                                  : (currentUser?.reportsTo?.name || currentUser?.reportingManager || currentUser?.approverName || "Assigned Reporting Manager")}
+                            <Text style={[styles.selectorText, { color: "#0f172a", fontWeight: "700" }]} numberOfLines={hasMultipleVps ? 2 : 1}>
+                              {loadingDepartmentalVp
+                                ? `Loading ${fpRoleLabel}...`
+                                : hasMultipleVps
+                                  ? `All ${departmentalVpApprovers.length} must approve: ${multiVpText}`
+                                  : mgrName
+                                    ? `${mgrName}${mgrCode ? ` (${mgrCode})` : ""}`
+                                    : `Assigned ${fpRoleLabel}`}
                             </Text>
-                            {resolvedMgr && (resolvedMgr.designation || resolvedMgr.department) ? (
+                            {!loadingDepartmentalVp && !hasMultipleVps && mgrSubline ? (
                               <Text style={{ fontSize: 11, color: "#64748b", marginTop: 2 }} numberOfLines={1}>
-                                {[resolvedMgr.designation, resolvedMgr.department].filter(Boolean).join(" · ")}
+                                {mgrSubline}
                               </Text>
                             ) : null}
                           </View>
                         </View>
                         <Text style={styles.fullPaymentRadioSub}>
-                          {fpRes.isTagEscalated
-                            ? `Because ${fpRes.tagEscalatedFrom || "a Team Lead / Reporting Manager"} is tagged in this claim, this full payment request automatically routes to the above-level Reporting Manager (${resolvedMgr?.name || "higher authority"}).${cfoApprovalConfig?.enabled !== false && cfoApprovalConfig?.applyOnFullPayment !== false ? " After 1st approval, it goes to CFO / Finance Head for 2nd approval, then Accounts." : " After approval it goes to Accounts."}`
-                            : `Your full payment request automatically routes to your Reporting Manager based on your department hierarchy.${cfoApprovalConfig?.enabled !== false && cfoApprovalConfig?.applyOnFullPayment !== false ? " After 1st approval, it goes to CFO / Finance Head for 2nd approval, then Accounts." : " After approval it goes to Accounts."}`}
+                          {fullPaymentNeedsCfo
+                            ? `Your full payment request automatically routes to ${fpRoleLabel} (1st approval) and then CFO / Finance Head (2nd approval) before Accounts.`
+                            : `Your ${isFullPaymentVpOnly ? "Food / Travel / Local Conveyance " : ""}full payment request automatically routes to ${fpRoleLabel} only (no CFO approval required) before Accounts.`}
                         </Text>
                       </View>
                     );
@@ -6644,6 +7614,61 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
           </View>
           </>
           )}
+          {/* Cross-VP Approval Visibility Card (for Dept. VPs with configured Cross-VP approvers) */}
+          {Array.isArray(selfCrossVpApprovers) && selfCrossVpApprovers.length > 0 && (
+            <View style={[styles.itemCard, { marginTop: 12, backgroundColor: "#f8faff", borderColor: "#c7d2fe" }]}>
+              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginBottom: 6 }}>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                  <ShieldCheck size={15} color="#4338ca" />
+                  <Text style={{ fontSize: 12, fontWeight: "800", color: "#312e81" }}>
+                    Cross-VP Approval Required ({selfCrossVpApprovers.length})
+                  </Text>
+                </View>
+                <View style={{ backgroundColor: "#eef2ff", paddingHorizontal: 7, paddingVertical: 2, borderRadius: 999 }}>
+                  <Text style={{ fontSize: 9.5, fontWeight: "800", color: "#4338ca" }}>
+                    {selfCrossVpApprovers.length > 1 ? `All ${selfCrossVpApprovers.length} must approve` : "1 VP Approval"}
+                  </Text>
+                </View>
+              </View>
+              <Text style={{ fontSize: 11, color: "#475569", marginBottom: 8 }}>
+                Your claim will be sent to the following VP(s) for approval before moving to Accounts:
+              </Text>
+              <View style={{ gap: 6 }}>
+                {selfCrossVpApprovers.map((vp, vIdx) => (
+                  <View
+                    key={`self_xvp_${vp._id || vIdx}`}
+                    style={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      backgroundColor: "#ffffff",
+                      borderWidth: 1,
+                      borderColor: "#e0e7ff",
+                      borderRadius: 10,
+                      paddingHorizontal: 10,
+                      paddingVertical: 7,
+                    }}
+                  >
+                    <View style={{ flex: 1 }}>
+                      <Text style={{ fontSize: 12, fontWeight: "800", color: "#0f172a" }} numberOfLines={1}>
+                        {vIdx + 1}. {String(vp.name || "Dept. VP")}
+                        {vp.employeeIdCode ? ` (${String(vp.employeeIdCode)})` : ""}
+                      </Text>
+                      {(vp.designation || vp.department) ? (
+                        <Text style={{ fontSize: 10.5, color: "#64748b", marginTop: 1 }} numberOfLines={1}>
+                          {[vp.designation, vp.department].filter(Boolean).join(" · ")}
+                        </Text>
+                      ) : null}
+                    </View>
+                    <View style={{ backgroundColor: "#fef3c7", paddingHorizontal: 7, paddingVertical: 2.5, borderRadius: 6 }}>
+                      <Text style={{ fontSize: 9.5, fontWeight: "800", color: "#b45309" }}>Approver VP</Text>
+                    </View>
+                  </View>
+                ))}
+              </View>
+            </View>
+          )}
+
           {/* ======================================================== */}
           {/* BOTTOM ACTIONS: CALCULATE, SAVE DRAFT & SUBMIT CLAIM     */}
           {/* ======================================================== */}
@@ -6689,9 +7714,9 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
               ) : null}
 
               <TouchableOpacity
-                style={[styles.submitBtn, !previewData && { opacity: 0.55 }]}
+                style={[styles.submitBtn, (!previewData || hasSubmittedClaim) && { opacity: 0.55 }]}
                 onPress={handleSubmit}
-                disabled={savingDraft || submitting || previewing}
+                disabled={savingDraft || submitting || previewing || hasSubmittedClaim}
               >
                 {submitting ? (
                   <ActivityIndicator size="small" color="#ffffff" />
@@ -6706,8 +7731,213 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
               </TouchableOpacity>
             </View>
           </View>
+          </>
+          )}
         </ScrollView>
       </KeyboardAvoidingView>
+
+      {/* Mandatory Non-Dismissible Enhanced Petty Cash Return/Defer Modal (LODGING ONLY — never shown on Normal Claim) */}
+      {isLodging && (
+        <Modal
+          visible={enhancedDecisionModalVisible}
+          transparent
+          animationType="fade"
+          onRequestClose={() => {}}
+        >
+          <View style={styles.modalOverlay}>
+            <View style={[styles.modalCard, { maxHeight: "88%" }]}>
+              <Text style={[styles.modalTitle, { color: "#0f172a", marginBottom: 6 }]}>
+                Do you want to return the Enhanced Petty Cash?
+              </Text>
+              <Text style={{ fontSize: 12, color: "#475569", lineHeight: 17, marginBottom: 12 }}>
+                You have outstanding Enhanced Petty Cash that must be decided before submitting this Lodging Claim. You must choose either Return or Defer.
+              </Text>
+
+              <View style={{ backgroundColor: "#fffbeb", borderWidth: 1, borderColor: "#fde68a", borderRadius: 10, padding: 10, marginBottom: 12 }}>
+                <Text style={{ fontSize: 11, fontWeight: "800", color: "#92400e", marginBottom: 4 }}>
+                  Outstanding Enhanced Petty Cash ({pendingEnhancedCredits.length})
+                </Text>
+                {(() => {
+                  const totalPrincipal = pendingEnhancedCredits.reduce((s, c) => s + Number(c.outstandingAmount || 0), 0);
+                  const totalUnpaidPenalty = pendingEnhancedCredits.reduce(
+                    (s, c) => s + Number(c.unpaidPenalty ?? Math.max(0, Number(c.totalPenalty || 0) - Number(c.penaltyPaid || 0))),
+                    0
+                  );
+                  const grandTotal = pendingEnhancedCredits.reduce(
+                    (s, c) => s + Number(c.totalReturnableAmount ?? (Number(c.outstandingAmount || 0) + Number(c.unpaidPenalty ?? Math.max(0, Number(c.totalPenalty || 0) - Number(c.penaltyPaid || 0))))),
+                    0
+                  );
+                  return (
+                    <>
+                      {pendingEnhancedCredits.map((c) => {
+                        const pen = Number(c.unpaidPenalty ?? Math.max(0, Number(c.totalPenalty || 0) - Number(c.penaltyPaid || 0)));
+                        const rowTotal = Number(c.totalReturnableAmount ?? (Number(c.outstandingAmount || 0) + pen));
+                        return (
+                          <View key={String(c._id)} style={{ paddingVertical: 3 }}>
+                            <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
+                              <Text style={{ fontSize: 11, color: "#78350f", flex: 1 }}>
+                                Credited {c.creditedAt ? new Date(c.creditedAt).toLocaleDateString("en-IN", { day: "2-digit", month: "short", year: "numeric" }) : ""}
+                                {c.status === "DEFERRED" ? " (Previously Deferred)" : ""}
+                              </Text>
+                              <Text style={{ fontSize: 13, fontWeight: "800", color: "#92400e" }}>
+                                {formatINR(rowTotal)}
+                              </Text>
+                            </View>
+                            {pen > 0 && (
+                              <Text style={{ fontSize: 10, color: "#b91c1c", fontWeight: "700", marginTop: 1 }}>
+                                Enhanced {formatINR(c.outstandingAmount)} + Penalty {formatINR(pen)}
+                              </Text>
+                            )}
+                          </View>
+                        );
+                      })}
+                      <View style={{ borderTopWidth: 1, borderTopColor: "#fde68a", marginTop: 6, paddingTop: 6, flexDirection: "row", justifyContent: "space-between" }}>
+                        <Text style={{ fontSize: 12, fontWeight: "800", color: "#78350f" }}>
+                          {totalUnpaidPenalty > 0 ? "Total Returnable (Incl. Penalty)" : "Total to Decide"}
+                        </Text>
+                        <Text style={{ fontSize: 14, fontWeight: "900", color: totalUnpaidPenalty > 0 ? "#dc2626" : "#b45309" }}>
+                          {formatINR(grandTotal)}
+                        </Text>
+                      </View>
+                      {totalUnpaidPenalty > 0 && (
+                        <Text style={{ fontSize: 10, color: "#991b1b", fontWeight: "700", marginTop: 2 }}>
+                          Includes Enhanced {formatINR(totalPrincipal)} + Total Penalty {formatINR(totalUnpaidPenalty)}.
+                        </Text>
+                      )}
+                    </>
+                  );
+                })()}
+              </View>
+
+              <TouchableOpacity
+                activeOpacity={0.8}
+                onPress={() => setEnhancedDecisionChoice("RETURN")}
+                style={{
+                  borderWidth: 1.5,
+                  borderColor: enhancedDecisionChoice === "RETURN" ? "#059669" : "#e2e8f0",
+                  backgroundColor: enhancedDecisionChoice === "RETURN" ? "#ecfdf5" : "#ffffff",
+                  borderRadius: 12,
+                  padding: 12,
+                  marginBottom: 10,
+                }}
+              >
+                <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
+                  <Text style={{ fontSize: 14, fontWeight: "800", color: enhancedDecisionChoice === "RETURN" ? "#065f46" : "#0f172a" }}>
+                    1. Return
+                  </Text>
+                  {enhancedDecisionChoice === "RETURN" && (
+                    <View style={{ backgroundColor: "#059669", paddingHorizontal: 8, paddingVertical: 2, borderRadius: 999 }}>
+                      <Text style={{ fontSize: 10, fontWeight: "800", color: "#ffffff" }}>✓ SELECTED</Text>
+                    </View>
+                  )}
+                </View>
+                <Text style={{ fontSize: 11, color: "#475569", marginTop: 3, lineHeight: 16 }}>
+                  Return the complete enhanced petty cash (plus any overdue daily penalty, if applied) within 2 days after Accounts marks this Lodging Claim as Paid. Allowed even if your petty cash balance goes below Base Limit or negative.
+                </Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                activeOpacity={0.8}
+                onPress={() => setEnhancedDecisionChoice("DEFER")}
+                style={{
+                  borderWidth: 1.5,
+                  borderColor: enhancedDecisionChoice === "DEFER" ? "#4f46e5" : "#e2e8f0",
+                  backgroundColor: enhancedDecisionChoice === "DEFER" ? "#eef2ff" : "#ffffff",
+                  borderRadius: 12,
+                  padding: 12,
+                  marginBottom: 10,
+                }}
+              >
+                <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
+                  <Text style={{ fontSize: 14, fontWeight: "800", color: enhancedDecisionChoice === "DEFER" ? "#3730a3" : "#0f172a" }}>
+                    2. Defer
+                  </Text>
+                  {enhancedDecisionChoice === "DEFER" && (
+                    <View style={{ backgroundColor: "#4f46e5", paddingHorizontal: 8, paddingVertical: 2, borderRadius: 999 }}>
+                      <Text style={{ fontSize: 10, fontWeight: "800", color: "#ffffff" }}>✓ SELECTED</Text>
+                    </View>
+                  )}
+                </View>
+                <Text style={{ fontSize: 11, color: "#475569", marginTop: 3, lineHeight: 16 }}>
+                  Send a defer request to your Reporting Manager for approval. If rejected, you must return the full amount within 2 days.
+                </Text>
+              </TouchableOpacity>
+
+              {enhancedDecisionChoice === "DEFER" && (
+                <TextInput
+                  style={[styles.textInput, { minHeight: 58, textAlignVertical: "top", marginBottom: 10 }]}
+                  placeholder="Reason for deferring return (optional)"
+                  placeholderTextColor="#94a3b8"
+                  value={enhancedDeferReason}
+                  onChangeText={setEnhancedDeferReason}
+                  multiline
+                  maxLength={500}
+                />
+              )}
+
+              {enhancedDecisionChoice ? (
+                <View
+                  style={{
+                    backgroundColor: enhancedDecisionChoice === "RETURN" ? "#d1fae5" : "#e0e7ff",
+                    borderWidth: 1,
+                    borderColor: enhancedDecisionChoice === "RETURN" ? "#6ee7b7" : "#a5b4fc",
+                    borderRadius: 10,
+                    padding: 9,
+                    marginBottom: 8,
+                  }}
+                >
+                  <Text
+                    style={{
+                      fontSize: 11.5,
+                      fontWeight: "800",
+                      color: enhancedDecisionChoice === "RETURN" ? "#065f46" : "#3730a3",
+                    }}
+                  >
+                    Your Choice: {enhancedDecisionChoice === "RETURN" ? "RETURN" : "DEFER"}
+                  </Text>
+                  <Text
+                    style={{
+                      fontSize: 10.5,
+                      color: enhancedDecisionChoice === "RETURN" ? "#047857" : "#4338ca",
+                      marginTop: 2,
+                      lineHeight: 15,
+                    }}
+                  >
+                    {enhancedDecisionChoice === "RETURN"
+                      ? "You chose to Return this Enhanced Petty Cash to the company. You can submit the return from Petty Cash Wallet anytime (without Base Limit / negative balance restriction)."
+                      : "You chose to Defer this Enhanced Petty Cash return. A defer request will be sent to your Reporting Manager for approval."}
+                  </Text>
+                </View>
+              ) : null}
+
+              <TouchableOpacity
+                activeOpacity={0.85}
+                disabled={!enhancedDecisionChoice || submitting}
+                onPress={handleConfirmEnhancedDecision}
+                style={{
+                  backgroundColor: !enhancedDecisionChoice ? "#cbd5e1" : (enhancedDecisionChoice === "RETURN" ? "#059669" : "#4f46e5"),
+                  borderRadius: 12,
+                  paddingVertical: 13,
+                  alignItems: "center",
+                  marginTop: 4,
+                }}
+              >
+                {submitting ? (
+                  <ActivityIndicator size="small" color="#ffffff" />
+                ) : (
+                  <Text style={{ color: "#ffffff", fontSize: 14, fontWeight: "800" }}>
+                    {enhancedDecisionChoice === "RETURN"
+                      ? "Confirm Return & Submit Lodging Claim"
+                      : enhancedDecisionChoice === "DEFER"
+                        ? "Send Defer Request & Submit Lodging Claim"
+                        : "Select Return or Defer"}
+                  </Text>
+                )}
+              </TouchableOpacity>
+            </View>
+          </View>
+        </Modal>
+      )}
 
       {/* Modal for Employee / City / Count Selection */}
       <Modal
@@ -6807,7 +8037,9 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                         <Text style={styles.modalItemSubtext}>
                           {activeSubCount > 0
                             ? `${activeSubCount} subtype${activeSubCount === 1 ? "" : "s"} (${activeModeSubs.map((s) => s.name).join(", ")})`
-                            : "Standard Travel Mode (No subtype selection required)"}
+                            : (mode.workflow === "KM_RATE" || Number(mode.ratePerKm) > 0)
+                              ? `KM × Rate · ₹${Number(mode.ratePerKm)}/km`
+                              : "Standard Travel Mode (No subtype selection required)"}
                         </Text>
                       </View>
                       {isSelected && <CheckCircle2 size={16} color="#4f46e5" style={{ marginLeft: 8 }} />}
@@ -6897,8 +8129,8 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                   });
                 })()
               ) : activeModal?.kind === "conveyanceMode" ? (
-                CONVEYANCE_MODES.map((mode) => {
-                  const Icon = mode.icon;
+                (conveyanceModesList.length > 0 ? conveyanceModesList : CONVEYANCE_MODES).map((mode) => {
+                  const Icon = mode.icon || Car;
                   const targetIdx =
                     typeof activeModal?.targetEntryIndex === "number"
                       ? activeModal.targetEntryIndex
@@ -6937,7 +8169,7 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                             {mode.label}
                           </Text>
                           <Text style={styles.modalItemSubtext}>
-                            Petrol / vehicle rate: ₹{rate}/km
+                            Rate: ₹{rate}/km
                           </Text>
                         </View>
                         <View style={[styles.modeRatePill, isSelected && styles.modeRatePillActive]}>
@@ -6995,29 +8227,62 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
                   );
                 })
               ) : activeModal?.kind === "city" ? (
-                citiesList
-                  .filter((c) =>
-                    String(c.city || "").toLowerCase().includes(searchModalQuery.toLowerCase())
-                  )
-                  .map((c) => (
-                    <TouchableOpacity
-                      key={c._id || c.city}
-                      style={styles.modalItem}
-                      onPress={() => {
-                        setDestinationCity(c.city);
-                        setPreviewData(null);
-                        setActiveModal(null);
-                      }}
-                    >
-                      <View style={{ flex: 1 }}>
-                        <Text style={styles.modalItemText}>{c.city}</Text>
-                        <Text style={styles.modalItemSubtext}>Class {c.cityClass || "C"}</Text>
-                      </View>
-                      {destinationCity === c.city && (
-                        <CheckCircle2 size={16} color="#4f46e5" />
-                      )}
-                    </TouchableOpacity>
-                  ))
+                <>
+                  {citiesList
+                    .filter((c) => {
+                      const cname = String(c.city || "").trim();
+                      if (!cname || cname.toLowerCase() === "other") return false;
+                      return cname.toLowerCase().includes(searchModalQuery.toLowerCase());
+                    })
+                    .map((c) => (
+                      <TouchableOpacity
+                        key={c._id || c.city}
+                        style={styles.modalItem}
+                        onPress={() => {
+                          setIsOtherCitySelected(false);
+                          setDestinationCity(c.city);
+                          setPreviewData(null);
+                          setActiveModal(null);
+                        }}
+                      >
+                        <View style={{ flex: 1 }}>
+                          <Text style={styles.modalItemText}>{c.city}</Text>
+                          <Text style={styles.modalItemSubtext}>Class {c.cityClass || "C"}</Text>
+                        </View>
+                        {!isOtherCitySelected && destinationCity === c.city && (
+                          <CheckCircle2 size={16} color="#4f46e5" />
+                        )}
+                      </TouchableOpacity>
+                    ))}
+                  <TouchableOpacity
+                    key="__other_city__"
+                    style={styles.modalItem}
+                    onPress={() => {
+                      const typed = (searchModalQuery || "").trim();
+                      const wasPreset = !isOtherCitySelected && citiesList.some(
+                        (ct) => String(ct.city || "").trim().toLowerCase() === String(destinationCity || "").trim().toLowerCase()
+                      );
+                      setIsOtherCitySelected(true);
+                      if (typed && typed.toLowerCase() !== "other") {
+                        setDestinationCity(typed);
+                      } else if (wasPreset) {
+                        setDestinationCity("");
+                      }
+                      setPreviewData(null);
+                      setActiveModal(null);
+                    }}
+                  >
+                    <View style={{ flex: 1 }}>
+                      <Text style={[styles.modalItemText, isOtherCitySelected && { color: "#4f46e5", fontWeight: "800" }]}>
+                        Other
+                      </Text>
+                      <Text style={styles.modalItemSubtext}>Type custom city name (Class C)</Text>
+                    </View>
+                    {isOtherCitySelected && (
+                      <CheckCircle2 size={16} color="#4f46e5" />
+                    )}
+                  </TouchableOpacity>
+                </>
               ) : activeModal?.kind === "count" ? (
                 COUNT_OPTIONS.map((opt) => (
                   <TouchableOpacity
@@ -7148,6 +8413,135 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
             </View>
           </View>
         </View>
+      </Modal>
+
+      {/* In-App PDF Document Preview Modal */}
+      <PdfPreviewModal
+        visible={pdfPreviewModal.visible}
+        documentId={pdfPreviewModal.documentId}
+        url={pdfPreviewModal.url}
+        name={pdfPreviewModal.name}
+        size={pdfPreviewModal.size}
+        onClose={() => setPdfPreviewModal({ visible: false, documentId: null, url: "", name: "", size: 0 })}
+      />
+
+      {/* Gallery / PDF Picker Sheet Modal */}
+      <Modal
+        visible={Boolean(galleryPickerSheet)}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setGalleryPickerSheet(null)}
+      >
+        <TouchableOpacity
+          style={{ flex: 1, backgroundColor: "rgba(15,23,42,0.5)", justifyContent: "flex-end" }}
+          activeOpacity={1}
+          onPress={() => setGalleryPickerSheet(null)}
+        >
+          <TouchableOpacity
+            activeOpacity={1}
+            style={{
+              backgroundColor: "#ffffff",
+              borderTopLeftRadius: 22,
+              borderTopRightRadius: 22,
+              paddingHorizontal: 18,
+              paddingTop: 12,
+              paddingBottom: 28,
+            }}
+          >
+            <View style={{ width: 42, height: 4, borderRadius: 99, backgroundColor: "#cbd5e1", alignSelf: "center", marginBottom: 14 }} />
+            <Text style={{ fontSize: 16, fontWeight: "800", color: "#0f172a", marginBottom: 4 }}>
+              Upload Bill / Invoice
+            </Text>
+            <Text style={{ fontSize: 12, color: "#64748b", marginBottom: 14 }}>
+              Choose photos from Gallery or upload a PDF invoice directly (original PDF preserved).
+            </Text>
+
+            <TouchableOpacity
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 12,
+                paddingVertical: 13,
+                paddingHorizontal: 14,
+                borderRadius: 14,
+                backgroundColor: "#f8fafc",
+                borderWidth: 1,
+                borderColor: "#e2e8f0",
+                marginBottom: 10,
+              }}
+              activeOpacity={0.75}
+              onPress={() => {
+                const sheet = galleryPickerSheet;
+                setGalleryPickerSheet(null);
+                if (!sheet) return;
+                setTimeout(() => {
+                  if (sheet.kind === "serviceReport") {
+                    handlePickServiceReport("gallery_direct", sheet.targetEntryIndex);
+                  } else {
+                    handlePickAttachment("gallery", false, sheet.targetEntryIndex, sheet.targetField);
+                  }
+                }, 150);
+              }}
+            >
+              <View style={{ width: 40, height: 40, borderRadius: 12, backgroundColor: "#eef2ff", alignItems: "center", justifyContent: "center" }}>
+                <ImageIcon size={20} color="#4f46e5" />
+              </View>
+              <View style={{ flex: 1 }}>
+                <Text style={{ fontSize: 14, fontWeight: "800", color: "#0f172a" }}>Photo Gallery</Text>
+                <Text style={{ fontSize: 11.5, color: "#64748b", marginTop: 1 }}>Select one or more bill photos</Text>
+              </View>
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 12,
+                paddingVertical: 13,
+                paddingHorizontal: 14,
+                borderRadius: 14,
+                backgroundColor: "#fff5f5",
+                borderWidth: 1,
+                borderColor: "#fecaca",
+                marginBottom: 14,
+              }}
+              activeOpacity={0.75}
+              onPress={() => {
+                const sheet = galleryPickerSheet;
+                setGalleryPickerSheet(null);
+                if (!sheet) return;
+                setTimeout(() => {
+                  if (sheet.kind === "serviceReport") {
+                    handlePickServiceReport("pdf", sheet.targetEntryIndex);
+                  } else {
+                    handlePickAttachment("pdf", false, sheet.targetEntryIndex, sheet.targetField);
+                  }
+                }, 150);
+              }}
+            >
+              <View style={{ width: 40, height: 40, borderRadius: 12, backgroundColor: "#fee2e2", alignItems: "center", justifyContent: "center" }}>
+                <FileText size={20} color="#dc2626" />
+              </View>
+              <View style={{ flex: 1 }}>
+                <Text style={{ fontSize: 14, fontWeight: "800", color: "#0f172a" }}>Upload PDF Document</Text>
+                <Text style={{ fontSize: 11.5, color: "#64748b", marginTop: 1 }}>Select PDF invoice or receipt (keeps original .pdf)</Text>
+              </View>
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              style={{
+                height: 46,
+                borderRadius: 12,
+                backgroundColor: "#f1f5f9",
+                alignItems: "center",
+                justifyContent: "center",
+              }}
+              onPress={() => setGalleryPickerSheet(null)}
+            >
+              <Text style={{ fontSize: 14, fontWeight: "800", color: "#475569" }}>Cancel</Text>
+            </TouchableOpacity>
+          </TouchableOpacity>
+        </TouchableOpacity>
       </Modal>
     </SafeAreaView>
   );
@@ -7792,7 +9186,7 @@ const styles = StyleSheet.create({
   },
   fullPaymentRadioCircleActive: { backgroundColor: "#4f46e5" },
   radioDot: { width: 6, height: 6, borderRadius: 3, backgroundColor: "#ffffff" },
-  fullPaymentRadioTitle: { fontSize: 15, fontWeight: "800", color: "#f30909ff" },
+  fullPaymentRadioTitle: { fontSize: 15, fontWeight: "800", color: "#dc2626" },
   fullPaymentRadioSub: { fontSize: 11, color: "#64748b", marginTop: 1 },
 
   // Preview Breakdown

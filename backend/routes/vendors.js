@@ -7,11 +7,18 @@ const {
   deleteVendor,
   uploadVendorDocument,
 } = require('../controllers/vendors');
+const {
+  getTallyVendorDiff,
+  syncVendorsFromTally,
+} = require('../controllers/tallyVendorSync');
 
 const router = express.Router();
 const { protect, authorize } = require('../middleware/auth');
 
 router.use(protect);
+
+router.get('/tally-sync/diff', authorize('admin'), getTallyVendorDiff);
+router.post('/tally-sync/apply', authorize('admin'), syncVendorsFromTally);
 
 router.post('/upload-document', uploadVendorDocument);
 

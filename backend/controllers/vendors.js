@@ -1,7 +1,79 @@
+const mongoose = require('mongoose');
 const Vendor = require('../models/Vendor');
 const { uploadToCloudinary } = require('../config/cloudinary');
 
-// @desc    Get all vendors
+const STATS_CACHE_TTL_MS = 60 * 1000;
+const vendorStatsCache = new Map();
+
+const SLIM_VENDOR_SELECT = [
+  '_id vendorName companyName vendorCode creditPeriod deliveryPeriod email phone mobile contactPerson address gstin industry isActive createdAt',
+  'registeredOffice.addressLine1 registeredOffice.addressLine2 registeredOffice.area registeredOffice.city registeredOffice.state registeredOffice.pincode registeredOffice.country',
+  'primaryContact.contactPerson primaryContact.mobileNumber primaryContact.email',
+  'financialInfo.gstNumber financialInfo.panNumber',
+  'tallySync.alias tallySync.gstRegistrationType tallySync.openingBalance tallySync.closingBalance tallySync.guid',
+].join(' ');
+
+function escapeRegex(str) {
+  return String(str || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function invalidateVendorCache(companyId) {
+  if (!companyId) {
+    vendorStatsCache.clear();
+    return;
+  }
+  const cid = String(companyId);
+  vendorStatsCache.delete(`${cid}|all`);
+  vendorStatsCache.delete(`${cid}|emp`);
+}
+
+async function getVendorSummaryStats(companyId, isEmployeeOnly = false) {
+  const key = `${String(companyId)}|${isEmployeeOnly ? 'emp' : 'all'}`;
+  const cached = vendorStatsCache.get(key);
+  if (cached && Date.now() - cached.ts < STATS_CACHE_TTL_MS) {
+    return cached.value;
+  }
+
+  const matchCompanyId =
+    typeof companyId === 'string' && mongoose.Types.ObjectId.isValid(companyId)
+      ? new mongoose.Types.ObjectId(companyId)
+      : companyId;
+
+  const matchStage = { companyId: matchCompanyId };
+  if (isEmployeeOnly) matchStage.isActive = true;
+
+  const [agg] = await Vendor.aggregate([
+    { $match: matchStage },
+    {
+      $project: {
+        matCount: { $size: { $ifNull: ['$materialsSupplied', []] } },
+        city: { $trim: { input: { $ifNull: ['$registeredOffice.city', ''] } } },
+        state: { $trim: { input: { $ifNull: ['$registeredOffice.state', ''] } } },
+      },
+    },
+    {
+      $group: {
+        _id: null,
+        totalVendors: { $sum: 1 },
+        totalMaterials: { $sum: '$matCount' },
+        cities: { $addToSet: '$city' },
+        states: { $addToSet: '$state' },
+      },
+    },
+  ]);
+
+  const nonEmptyCities = (agg?.cities || []).filter(Boolean);
+  const nonEmptyStates = (agg?.states || []).filter(Boolean);
+  const value = {
+    totalVendors: agg?.totalVendors || 0,
+    totalMaterials: agg?.totalMaterials || 0,
+    uniqueLocations: nonEmptyCities.length > 0 ? nonEmptyCities.length : nonEmptyStates.length,
+  };
+  vendorStatsCache.set(key, { ts: Date.now(), value });
+  return value;
+}
+
+// @desc    Get all vendors (supports fast server-side pagination via view=slim / view=export)
 // @route   GET /api/vendors
 // @access  Private
 exports.getVendors = async (req, res) => {
@@ -11,58 +83,92 @@ exports.getVendors = async (req, res) => {
       isActive,
       industry,
       state,
+      view = '',
+      includeStats = '',
       page = 1,
       limit = 500
     } = req.query;
 
-    const query = { companyId: req.tenant.companyId };
+    const companyId = req.tenant.companyId;
+    const isEmployeeOnly = Boolean(req.user && req.user.role === 'employee');
+    const query = { companyId };
 
-    if (req.user && req.user.role === 'employee') {
+    if (isEmployeeOnly) {
       query.isActive = true;
     } else if (isActive !== undefined) {
       query.isActive = isActive === 'true';
     }
 
-    if (industry) query.industry = { $regex: industry, $options: 'i' };
-    if (state) query['registeredOffice.state'] = { $regex: state, $options: 'i' };
+    if (industry) query.industry = { $regex: escapeRegex(industry), $options: 'i' };
+    if (state) query['registeredOffice.state'] = { $regex: escapeRegex(state), $options: 'i' };
 
-    if (search) {
+    if (search && search.trim()) {
+      const q = escapeRegex(search.trim());
       query.$or = [
-        { vendorName: { $regex: search, $options: 'i' } },
-        { vendorCode: { $regex: search, $options: 'i' } },
-        { companyName: { $regex: search, $options: 'i' } },
-        { contactPerson: { $regex: search, $options: 'i' } },
-        { email: { $regex: search, $options: 'i' } },
-        { phone: { $regex: search, $options: 'i' } },
-        { 'financialInfo.gstNumber': { $regex: search, $options: 'i' } },
-        { 'financialInfo.panNumber': { $regex: search, $options: 'i' } },
-        { 'financialInfo.msmeNumber': { $regex: search, $options: 'i' } },
-        { 'primaryContact.contactPerson': { $regex: search, $options: 'i' } },
-        { 'registeredOffice.city': { $regex: search, $options: 'i' } },
-        { 'registeredOffice.state': { $regex: search, $options: 'i' } },
-        { 'products.productName': { $regex: search, $options: 'i' } },
-        { 'products.productCode': { $regex: search, $options: 'i' } },
+        { vendorName: { $regex: q, $options: 'i' } },
+        { vendorCode: { $regex: q, $options: 'i' } },
+        { companyName: { $regex: q, $options: 'i' } },
+        { 'tallySync.alias': { $regex: q, $options: 'i' } },
+        { contactPerson: { $regex: q, $options: 'i' } },
+        { email: { $regex: q, $options: 'i' } },
+        { phone: { $regex: q, $options: 'i' } },
+        { mobile: { $regex: q, $options: 'i' } },
+        { address: { $regex: q, $options: 'i' } },
+        { gstin: { $regex: q, $options: 'i' } },
+        { industry: { $regex: q, $options: 'i' } },
+        { 'financialInfo.gstNumber': { $regex: q, $options: 'i' } },
+        { 'financialInfo.panNumber': { $regex: q, $options: 'i' } },
+        { 'financialInfo.msmeNumber': { $regex: q, $options: 'i' } },
+        { 'primaryContact.contactPerson': { $regex: q, $options: 'i' } },
+        { 'primaryContact.mobileNumber': { $regex: q, $options: 'i' } },
+        { 'primaryContact.email': { $regex: q, $options: 'i' } },
+        { 'registeredOffice.addressLine1': { $regex: q, $options: 'i' } },
+        { 'registeredOffice.addressLine2': { $regex: q, $options: 'i' } },
+        { 'registeredOffice.area': { $regex: q, $options: 'i' } },
+        { 'registeredOffice.city': { $regex: q, $options: 'i' } },
+        { 'registeredOffice.state': { $regex: q, $options: 'i' } },
+        { 'registeredOffice.pincode': { $regex: q, $options: 'i' } },
+        { 'products.productName': { $regex: q, $options: 'i' } },
+        { 'products.productCode': { $regex: q, $options: 'i' } },
       ];
     }
 
-    const skip = (page - 1) * limit;
+    const pageNum = Math.max(1, parseInt(page, 10) || 1);
+    const limitNum = Math.min(5000, Math.max(1, parseInt(limit, 10) || 500));
+    const skip = (pageNum - 1) * limitNum;
 
-    const total = await Vendor.countDocuments(query);
-    const vendors = await Vendor.find(query)
-      .populate('materialsSupplied.material', 'name code category uom barcode')
+    const isSlimOrExport = view === 'slim' || view === 'export';
+    let findQuery = Vendor.find(query)
       .sort({ createdAt: -1 })
       .skip(skip)
-      .limit(Number(limit));
+      .limit(limitNum);
 
-    res.status(200).json({
+    if (isSlimOrExport) {
+      findQuery = findQuery.select(SLIM_VENDOR_SELECT).batchSize(Math.min(limitNum, 2000)).lean();
+    } else {
+      findQuery = findQuery
+        .populate('materialsSupplied.material', 'name code category uom barcode')
+        .lean();
+    }
+
+    const tasks = [Vendor.countDocuments(query), findQuery];
+    if (includeStats === '1') {
+      tasks.push(getVendorSummaryStats(companyId, isEmployeeOnly));
+    }
+
+    const [total, vendors, stats] = await Promise.all(tasks);
+
+    return res.status(200).json({
       success: true,
       total,
-      page: Number(page),
-      limit: Number(limit),
+      page: pageNum,
+      limit: limitNum,
+      totalPages: Math.max(1, Math.ceil(total / limitNum)),
+      ...(stats ? { stats } : {}),
       data: vendors,
     });
   } catch (error) {
-    res.status(400).json({ success: false, message: error.message });
+    return res.status(400).json({ success: false, message: error.message });
   }
 };
 
@@ -72,13 +178,14 @@ exports.getVendors = async (req, res) => {
 exports.getVendorById = async (req, res) => {
   try {
     const vendor = await Vendor.findOne({ _id: req.params.id, companyId: req.tenant.companyId })
-      .populate('materialsSupplied.material', 'name code category uom barcode');
+      .populate('materialsSupplied.material', 'name code category uom barcode')
+      .lean();
     if (!vendor) {
       return res.status(404).json({ success: false, message: 'Vendor not found' });
     }
-    res.status(200).json({ success: true, data: vendor });
+    return res.status(200).json({ success: true, data: vendor });
   } catch (error) {
-    res.status(400).json({ success: false, message: error.message });
+    return res.status(400).json({ success: false, message: error.message });
   }
 };
 
@@ -145,12 +252,13 @@ exports.createVendor = async (req, res) => {
     };
 
     const vendor = await Vendor.create(vendorData);
-    res.status(201).json({ success: true, data: vendor });
+    invalidateVendorCache(req.tenant.companyId);
+    return res.status(201).json({ success: true, data: vendor });
   } catch (error) {
     if (error.code === 11000) {
       return res.status(400).json({ success: false, message: 'Vendor code must be unique' });
     }
-    res.status(400).json({ success: false, message: error.message });
+    return res.status(400).json({ success: false, message: error.message });
   }
 };
 
@@ -159,7 +267,7 @@ exports.createVendor = async (req, res) => {
 // @access  Private
 exports.updateVendor = async (req, res) => {
   try {
-    let vendor = await Vendor.findOne({ _id: req.params.id, companyId: req.tenant.companyId });
+    let vendor = await Vendor.findOne({ _id: req.params.id, companyId: req.tenant.companyId }).select('_id').lean();
     if (!vendor) {
       return res.status(404).json({ success: false, message: 'Vendor not found' });
     }
@@ -191,9 +299,10 @@ exports.updateVendor = async (req, res) => {
       runValidators: true,
     });
 
-    res.status(200).json({ success: true, data: vendor });
+    invalidateVendorCache(req.tenant.companyId);
+    return res.status(200).json({ success: true, data: vendor });
   } catch (error) {
-    res.status(400).json({ success: false, message: error.message });
+    return res.status(400).json({ success: false, message: error.message });
   }
 };
 
@@ -202,15 +311,16 @@ exports.updateVendor = async (req, res) => {
 // @access  Private
 exports.deleteVendor = async (req, res) => {
   try {
-    const vendor = await Vendor.findOne({ _id: req.params.id, companyId: req.tenant.companyId });
+    const vendor = await Vendor.findOne({ _id: req.params.id, companyId: req.tenant.companyId }).select('_id').lean();
     if (!vendor) {
       return res.status(404).json({ success: false, message: 'Vendor not found' });
     }
 
     await Vendor.deleteOne({ _id: req.params.id, companyId: req.tenant.companyId });
-    res.status(200).json({ success: true, data: {} });
+    invalidateVendorCache(req.tenant.companyId);
+    return res.status(200).json({ success: true, data: {} });
   } catch (error) {
-    res.status(400).json({ success: false, message: error.message });
+    return res.status(400).json({ success: false, message: error.message });
   }
 };
 
@@ -229,13 +339,15 @@ exports.uploadVendorDocument = async (req, res) => {
       return res.status(500).json({ success: false, message: 'Cloudinary upload failed' });
     }
 
-    res.status(200).json({
+    return res.status(200).json({
       success: true,
       url: uploadRes.url,
       publicId: uploadRes.publicId,
       docType: docType || 'Document'
     });
   } catch (error) {
-    res.status(500).json({ success: false, message: error.message });
+    return res.status(500).json({ success: false, message: error.message });
   }
 };
+
+exports.invalidateVendorCache = invalidateVendorCache;

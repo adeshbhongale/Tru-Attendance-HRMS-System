@@ -33,7 +33,6 @@ import LeaveTypes from './pages/LeaveTypes';
 import Login from './pages/Login';
 import MaterialMovementAudit from './pages/MaterialMovementAudit';
 import MaterialMovementDashboardPage from './pages/MaterialMovementDashboardPage';
-import Materials from './pages/Materials';
 import OrgChart from './pages/OrgChart';
 import PayrollPage from './pages/PayrollPage';
 import PendingApprovals from './pages/PendingApprovals';
@@ -51,6 +50,7 @@ import Vendors from './pages/Vendors';
 import WeekOffs from './pages/WeekOffs';
 import WorkingPlaces from './pages/WorkingPlaces';
 import StoreConfiguration from './pages/StoreConfiguration';
+import TallyConfiguration from './pages/TallyConfiguration';
 
 // Notifications System
 import AdminNotifications from './pages/notifications/AdminNotifications';
@@ -85,12 +85,12 @@ const AppContent = () => {
   const canAccessRolePermissions = isSuperAdmin || isCompanyAdmin;
   const canAccessMobileControl = isSuperAdmin || isCompanyAdmin;
   const canAccessStoreConfig = isSuperAdmin || isCompanyAdmin || isStoreAdmin;
+  const canAccessTallyConfig = isSuperAdmin || isCompanyAdmin || isStoreAdmin || isAccountAdmin;
 
   // Master Data & Material Movement routes (Blocked for HR Admin)
   const canAccessCustomers = isSuperAdmin || isCompanyAdmin || isAccountAdmin;
   const canAccessVendors = isSuperAdmin || isCompanyAdmin || isStoreAdmin || isAccountAdmin;
   const canAccessProducts = isSuperAdmin || isCompanyAdmin || isStoreAdmin || isAccountAdmin;
-  const canAccessMaterials = isSuperAdmin || isCompanyAdmin || isStoreAdmin || isAccountAdmin;
   const canAccessMMActivityLog = isSuperAdmin || isCompanyAdmin || isStoreAdmin;
   const canAccessMaterialMovement = isSuperAdmin || isCompanyAdmin || isStoreAdmin;
   const canAccessAdminNotifications = (isSuperAdmin || isCompanyAdmin || isHRAdmin) && !isAccountAdmin && !isStoreAdmin;
@@ -212,6 +212,7 @@ const AppContent = () => {
             <Route path="/role-permissions" element={isAuthenticated ? (canAccessRolePermissions ? <RolePermissions /> : <Navigate to="/" />) : <Navigate to="/login" />} />
             <Route path="/super-admin-console" element={isAuthenticated ? (isSuperAdmin ? <SuperAdminConsole /> : <Navigate to="/" />) : <Navigate to="/login" />} />
             <Route path="/store-configuration" element={isAuthenticated ? (canAccessStoreConfig ? <StoreConfiguration /> : <Navigate to="/" />) : <Navigate to="/login" />} />
+            <Route path="/tally-configuration" element={isAuthenticated ? (canAccessTallyConfig ? <TallyConfiguration /> : <Navigate to="/" />) : <Navigate to="/login" />} />
             <Route path="/mobile-app-control" element={isAuthenticated ? (canAccessMobileControl ? <MobileAppControl /> : <Navigate to="/" />) : <Navigate to="/login" />} />
             <Route path="/admin-console" element={isAuthenticated ? (canAccessAdminConsole ? <AdminConsole /> : <Navigate to="/" />) : <Navigate to="/login" />} />
             <Route path="/org-chart" element={isAuthenticated ? <OrgChart /> : <Navigate to="/login" />} />
@@ -226,7 +227,7 @@ const AppContent = () => {
             <Route path="/customers" element={isAuthenticated ? (canAccessCustomers ? <Customers /> : <Navigate to="/" />) : <Navigate to="/login" />} />
             <Route path="/vendors" element={isAuthenticated ? (canAccessVendors ? <Vendors /> : <Navigate to="/" />) : <Navigate to="/login" />} />
             <Route path="/products" element={isAuthenticated ? (canAccessProducts ? <Products /> : <Navigate to="/" />) : <Navigate to="/login" />} />
-            <Route path="/materials" element={isAuthenticated ? (canAccessMaterials ? <Materials /> : <Navigate to="/" />) : <Navigate to="/login" />} />
+            <Route path="/materials" element={<Navigate to="/products" replace />} />
             <Route path="/material-activity-log" element={isAuthenticated ? (canAccessMMActivityLog ? <MaterialMovementAudit /> : <Navigate to="/" />) : <Navigate to="/login" />} />
             <Route path="/visits-dashboard" element={isAuthenticated ? <CustomerVisitDashboard /> : <Navigate to="/login" />} />
             <Route path="/visits-reports" element={isAuthenticated ? <CustomerVisitReports /> : <Navigate to="/login" />} />

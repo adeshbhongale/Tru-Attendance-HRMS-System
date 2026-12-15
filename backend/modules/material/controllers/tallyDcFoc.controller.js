@@ -2,6 +2,7 @@ const axios = require('axios');
 const xml2js = require('xml2js');
 const Barcode = require('../models/Barcode');
 const tallyController = require('./tally.controller');
+const { resolveTallyConfig } = require('../../../services/tallyConfigService');
 
 const cleanTallyXml = (xmlInput) => {
   if (typeof xmlInput !== 'string') {
@@ -18,7 +19,8 @@ const cleanTallyXml = (xmlInput) => {
 
 exports.getTallyCustomers = async (req, res) => {
   try {
-    const liveTallyUrl = process.env.TALLY_LIVE_URL || 'http://localhost:9000';
+    const tallyCfg = await resolveTallyConfig(req.tenant?.companyId);
+    const liveTallyUrl = tallyCfg.tallyUrl;
 
     // 1. Fetch active company
     const COMP_QUERY = `
@@ -46,8 +48,9 @@ exports.getTallyCustomers = async (req, res) => {
       </BODY>
     </ENVELOPE>`;
 
-    let companyName = '';
-    try {
+    let companyName = tallyCfg.companyName || '';
+    if (!companyName) {
+      try {
       const compResponse = await axios.post(liveTallyUrl, COMP_QUERY, {
         headers: { 'Content-Type': 'text/xml' },
         timeout: 2000
@@ -67,8 +70,9 @@ exports.getTallyCustomers = async (req, res) => {
           }
         }
       }
-    } catch (err) {
-      console.warn('Tally connection timed out or offline while fetching active company. Using mock company.');
+      } catch (err) {
+        console.warn('Tally connection timed out or offline while fetching active company. Using mock company.');
+      }
     }
 
     if (!companyName) {
@@ -164,7 +168,8 @@ exports.getTallyCustomers = async (req, res) => {
 };
 
 exports.postTallyDeliveryNote = async (barcodeStr, customerName, documentNumber, voucherDate, companyId = null) => {
-  const liveTallyUrl = process.env.TALLY_LIVE_URL || 'http://localhost:9000';
+  const tallyCfg = await resolveTallyConfig(companyId);
+  const liveTallyUrl = tallyCfg.tallyUrl;
 
   // 1. Fetch active company
   const COMP_QUERY = `
@@ -192,8 +197,9 @@ exports.postTallyDeliveryNote = async (barcodeStr, customerName, documentNumber,
     </BODY>
   </ENVELOPE>`;
 
-  let companyName = '';
-  try {
+  let companyName = tallyCfg.companyName || '';
+  if (!companyName) {
+    try {
     const compResponse = await axios.post(liveTallyUrl, COMP_QUERY, {
       headers: { 'Content-Type': 'text/xml' },
       timeout: 2000
@@ -213,8 +219,9 @@ exports.postTallyDeliveryNote = async (barcodeStr, customerName, documentNumber,
         }
       }
     }
-  } catch (err) {
-    console.warn('Tally connection timed out or offline while fetching active company for Delivery Note.');
+    } catch (err) {
+      console.warn('Tally connection timed out or offline while fetching active company for Delivery Note.');
+    }
   }
 
   if (!companyName) {

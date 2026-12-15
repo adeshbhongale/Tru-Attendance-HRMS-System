@@ -181,6 +181,20 @@ const CustomerSchema = new mongoose.Schema({
   // 8. Production Module (Customer -> Production Section -> Sub Section -> Installed Products)
   productionSections: [ProductionSectionSchema],
 
+  // 9. Tally Sync Metadata (One-way pull tracking; ERP-only sections stay untouched)
+  tallySync: {
+    guid: { type: String, trim: true },
+    masterId: { type: String, trim: true },
+    alterId: { type: Number },
+    ledgerName: { type: String, trim: true },
+    alias: { type: String, trim: true },
+    groupName: { type: String, trim: true },
+    gstRegistrationType: { type: String, trim: true },
+    openingBalance: { type: Number },
+    closingBalance: { type: Number },
+    lastSyncedAt: { type: Date },
+  },
+
   createdBy: {
     type: mongoose.Schema.ObjectId,
     ref: 'User',
@@ -194,6 +208,9 @@ const CustomerSchema = new mongoose.Schema({
   timestamps: true,
 });
 
+CustomerSchema.index({ companyId: 1, createdAt: -1 });
+CustomerSchema.index({ companyId: 1, customerName: 1 });
 CustomerSchema.index({ companyId: 1, customerCode: 1 }, { unique: true });
+CustomerSchema.index({ companyId: 1, 'tallySync.guid': 1 }, { sparse: true });
 
 module.exports = mongoose.model('Customer', CustomerSchema);

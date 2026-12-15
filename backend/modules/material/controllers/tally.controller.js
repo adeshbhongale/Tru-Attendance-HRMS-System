@@ -1,5 +1,6 @@
 const axios = require('axios');
 const xml2js = require('xml2js');
+const { resolveTallyConfig, buildPeriodStaticVars } = require('../../../services/tallyConfigService');
 
 // XML Query to find the active company in Tally Prime
 const COMPANY_QUERY_XML = `
@@ -64,11 +65,12 @@ function formatTallyDate(inputDate) {
 exports.formatTallyDate = formatTallyDate;
 
 // XML Request to export Stock Item Name, Units, Closing Balance, Opening Balance, Opening Rate, and Closing Rate from Tally Prime
-const buildLiveStockXML = (companyName) => {
+const buildLiveStockXML = (companyName, svFromDate = '', svToDate = '') => {
   const escapedCompanyName = companyName
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;');
+  const periodVars = buildPeriodStaticVars(svFromDate, svToDate);
 
   return `
   <ENVELOPE>
@@ -82,7 +84,7 @@ const buildLiveStockXML = (companyName) => {
       <DESC>
         <STATICVARIABLES>
           <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
-          <SVCURRENTCOMPANY>${escapedCompanyName}</SVCURRENTCOMPANY>
+          <SVCURRENTCOMPANY>${escapedCompanyName}</SVCURRENTCOMPANY>${periodVars}
         </STATICVARIABLES>
         <TDL>
           <TDLMESSAGE>
@@ -99,11 +101,12 @@ const buildLiveStockXML = (companyName) => {
 
 exports.getLiveInventory = async (req, res) => {
   const { search = '' } = req.query;
-  const liveTallyUrl = process.env.TALLY_LIVE_URL || 'http://localhost:9000';
+  const tallyCfg = await resolveTallyConfig(req.tenant?.companyId);
+  const liveTallyUrl = tallyCfg.tallyUrl;
 
   try {
     // 1. Check active companies first
-    let companyName = null;
+    let companyName = tallyCfg.companyName || null;
     try {
       const compResponse = await axios.post(liveTallyUrl, COMPANY_QUERY_XML, {
         headers: { 'Content-Type': 'application/xml' },
@@ -114,14 +117,23 @@ exports.getLiveInventory = async (req, res) => {
       const result = await parser.parseStringPromise(compResponse.data);
 
       const rawCompanies = result?.ENVELOPE?.BODY?.DATA?.COLLECTION?.COMPANY;
-      if (rawCompanies) {
-        const companies = Array.isArray(rawCompanies) ? rawCompanies : [rawCompanies];
-        if (companies.length > 0 && companies[0]) {
-          const comp = companies[0];
-          companyName = typeof comp.NAME === 'string'
-            ? comp.NAME
-            : comp.NAME?._ || comp.NAME?.$?.NAME;
+      const companies = rawCompanies ? (Array.isArray(rawCompanies) ? rawCompanies : [rawCompanies]) : [];
+      const openNames = companies
+        .map((comp) => (typeof comp?.NAME === 'string' ? comp.NAME : comp?.NAME?._ || comp?.$?.NAME || '').trim())
+        .filter(Boolean);
+
+      if (tallyCfg.companyName) {
+        const matched = openNames.find((n) => n.toLowerCase() === tallyCfg.companyName.toLowerCase());
+        if (!matched) {
+          return res.json({
+            success: false,
+            materials: [],
+            message: `Configured Tally company "${tallyCfg.companyName}" is not open in Tally (currently open: ${openNames.join(', ') || 'none'}).`
+          });
         }
+        companyName = matched;
+      } else if (openNames.length > 0) {
+        companyName = openNames[0];
       }
     } catch (err) {
       console.error('Tally active company query failed:', err.message);
@@ -141,7 +153,7 @@ exports.getLiveInventory = async (req, res) => {
     }
 
     // 2. Query stock items from Tally Prime (with active company or direct collection)
-    const xmlPayload = companyName ? buildLiveStockXML(companyName.trim()) : `
+    const xmlPayload = companyName ? buildLiveStockXML(companyName.trim(), tallyCfg.svFromDate, tallyCfg.svToDate) : `
     <ENVELOPE>
       <HEADER>
         <VERSION>1</VERSION>
@@ -294,7 +306,8 @@ exports.getLiveInventory = async (req, res) => {
 
 exports.createTallyStockJournal = async (transactionId, destinationGodown, materials, voucherDate) => {
   try {
-    const liveTallyUrl = process.env.TALLY_LIVE_URL || 'http://localhost:9000';
+    const tallyCfg = await resolveTallyConfig();
+    const liveTallyUrl = tallyCfg.tallyUrl;
     if (!liveTallyUrl) return;
 
     // 1. Fetch active company
@@ -331,8 +344,8 @@ exports.createTallyStockJournal = async (transactionId, destinationGodown, mater
     const parser = new xml2js.Parser({ explicitArray: false });
     const parsedComp = await parser.parseStringPromise(compResponse.data);
     const activeCompanyObj = parsedComp?.ENVELOPE?.BODY?.DATA?.COLLECTION?.COMPANY;
-    let companyName = '';
-    if (activeCompanyObj) {
+    let companyName = tallyCfg.companyName || '';
+    if (!companyName && activeCompanyObj) {
       if (typeof activeCompanyObj === 'string') {
         companyName = activeCompanyObj;
       } else if (typeof activeCompanyObj === 'object') {
@@ -571,7 +584,8 @@ exports.createTallyStockJournal = async (transactionId, destinationGodown, mater
  */
 exports.createTallyGodownTransfer = async (narrationId, flowType, sourceGodown, destinationGodown, materials, voucherDate) => {
   try {
-    const liveTallyUrl = process.env.TALLY_LIVE_URL || 'http://localhost:9000';
+    const tallyCfg = await resolveTallyConfig();
+    const liveTallyUrl = tallyCfg.tallyUrl;
     if (!liveTallyUrl) return;
 
     // 1. Fetch active company
@@ -608,8 +622,8 @@ exports.createTallyGodownTransfer = async (narrationId, flowType, sourceGodown, 
     const parser = new xml2js.Parser({ explicitArray: false });
     const parsedComp = await parser.parseStringPromise(compResponse.data);
     const activeCompanyObj = parsedComp?.ENVELOPE?.BODY?.DATA?.COLLECTION?.COMPANY;
-    let companyName = '';
-    if (activeCompanyObj) {
+    let companyName = tallyCfg.companyName || '';
+    if (!companyName && activeCompanyObj) {
       if (typeof activeCompanyObj === 'string') {
         companyName = activeCompanyObj;
       } else if (typeof activeCompanyObj === 'object') {
@@ -911,7 +925,8 @@ const resolveTallyItemName = async (inputName) => {
   const cleanInput = inputName.trim().toLowerCase();
 
   try {
-    const liveTallyUrl = process.env.TALLY_LIVE_URL || 'http://localhost:9000';
+    const tallyCfg = await resolveTallyConfig();
+    const liveTallyUrl = tallyCfg.tallyUrl;
     if (!liveTallyUrl) return { name: inputName, unit: 'pcs' };
 
     // 1. Fetch active company name
@@ -948,8 +963,8 @@ const resolveTallyItemName = async (inputName) => {
     const parser = new xml2js.Parser({ explicitArray: false, ignoreAttrs: false });
     const parsedComp = await parser.parseStringPromise(compResponse.data);
     const activeCompanyObj = parsedComp?.ENVELOPE?.BODY?.DATA?.COLLECTION?.COMPANY;
-    let companyName = '';
-    if (activeCompanyObj) {
+    let companyName = tallyCfg.companyName || '';
+    if (!companyName && activeCompanyObj) {
       if (typeof activeCompanyObj === 'string') {
         companyName = activeCompanyObj;
       } else if (typeof activeCompanyObj === 'object') {
@@ -1054,7 +1069,8 @@ exports.resolveTallyItemName = resolveTallyItemName;
 
 const ensureTallyGodownExists = async (companyName, godownName) => {
   if (!godownName || godownName === 'GOKUL SHIRGAON' || godownName === 'Main Location') return;
-  const liveTallyUrl = process.env.TALLY_LIVE_URL || 'http://localhost:9000';
+  const tallyCfg = await resolveTallyConfig();
+    const liveTallyUrl = tallyCfg.tallyUrl;
   if (!liveTallyUrl) return;
 
   const esc = (str) => (str || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
@@ -1124,7 +1140,8 @@ const resolveTallyGodownName = async (inputGodown, companyName) => {
   }
 
   try {
-    const liveTallyUrl = process.env.TALLY_LIVE_URL || 'http://localhost:9000';
+    const tallyCfg = await resolveTallyConfig();
+    const liveTallyUrl = tallyCfg.tallyUrl;
     if (!liveTallyUrl) return cleanInput;
 
     const query = `
@@ -1213,7 +1230,8 @@ exports.resolveTallyGodownName = resolveTallyGodownName;
 
 exports.createTallySplitStockJournal = async (splitId, parentBc, newBcDoc, parentMaterial, requesterGodown, parentGodown, voucherDate) => {
   try {
-    const liveTallyUrl = process.env.TALLY_LIVE_URL || 'http://localhost:9000';
+    const tallyCfg = await resolveTallyConfig();
+    const liveTallyUrl = tallyCfg.tallyUrl;
     if (!liveTallyUrl) return;
 
     // 1. Fetch active company
@@ -1250,8 +1268,8 @@ exports.createTallySplitStockJournal = async (splitId, parentBc, newBcDoc, paren
     const parser = new xml2js.Parser({ explicitArray: false });
     const parsedComp = await parser.parseStringPromise(compResponse.data);
     const activeCompanyObj = parsedComp?.ENVELOPE?.BODY?.DATA?.COLLECTION?.COMPANY;
-    let companyName = '';
-    if (activeCompanyObj) {
+    let companyName = tallyCfg.companyName || '';
+    if (!companyName && activeCompanyObj) {
       if (typeof activeCompanyObj === 'string') {
         companyName = activeCompanyObj;
       } else if (typeof activeCompanyObj === 'object') {
@@ -1481,7 +1499,8 @@ exports.createTallySplitStockJournal = async (splitId, parentBc, newBcDoc, paren
 
 exports.createTallyMergeStockJournal = async (mergeId, mergeBarcodeDocs, parentBc, materialInfo, requesterGodown, voucherDate) => {
   try {
-    const liveTallyUrl = process.env.TALLY_LIVE_URL || 'http://localhost:9000';
+    const tallyCfg = await resolveTallyConfig();
+    const liveTallyUrl = tallyCfg.tallyUrl;
     if (!liveTallyUrl) return;
 
     // 1. Fetch active company
@@ -1518,8 +1537,8 @@ exports.createTallyMergeStockJournal = async (mergeId, mergeBarcodeDocs, parentB
     const parser = new xml2js.Parser({ explicitArray: false });
     const parsedComp = await parser.parseStringPromise(compResponse.data);
     const activeCompanyObj = parsedComp?.ENVELOPE?.BODY?.DATA?.COLLECTION?.COMPANY;
-    let companyName = '';
-    if (activeCompanyObj) {
+    let companyName = tallyCfg.companyName || '';
+    if (!companyName && activeCompanyObj) {
       if (typeof activeCompanyObj === 'string') {
         companyName = activeCompanyObj;
       } else if (typeof activeCompanyObj === 'object') {
@@ -1749,7 +1768,8 @@ exports.createTallyMergeStockJournal = async (mergeId, mergeBarcodeDocs, parentB
  */
 exports.getBarcodeTallyDetails = async (barcodeStr) => {
   try {
-    const liveTallyUrl = process.env.TALLY_LIVE_URL || 'http://localhost:9000';
+    const tallyCfg = await resolveTallyConfig();
+    const liveTallyUrl = tallyCfg.tallyUrl;
     if (!liveTallyUrl) return null;
 
     // 1. Fetch active company
@@ -1786,8 +1806,8 @@ exports.getBarcodeTallyDetails = async (barcodeStr) => {
     const parser = new xml2js.Parser({ explicitArray: false, ignoreAttrs: false });
     const parsedComp = await parser.parseStringPromise(compResponse.data);
     const activeCompanyObj = parsedComp?.ENVELOPE?.BODY?.DATA?.COLLECTION?.COMPANY;
-    let companyName = '';
-    if (activeCompanyObj) {
+    let companyName = tallyCfg.companyName || '';
+    if (!companyName && activeCompanyObj) {
       if (typeof activeCompanyObj === 'string') {
         companyName = activeCompanyObj;
       } else if (typeof activeCompanyObj === 'object') {
@@ -1990,7 +2010,8 @@ exports.getBarcodeTallyDetails = async (barcodeStr) => {
  */
 exports.createTallyExchangeStockJournal = async (exchangeId, oldBc, newBcDoc, parentMaterial, employeeGodown, voucherDate) => {
   try {
-    const liveTallyUrl = process.env.TALLY_LIVE_URL || 'http://localhost:9000';
+    const tallyCfg = await resolveTallyConfig();
+    const liveTallyUrl = tallyCfg.tallyUrl;
     if (!liveTallyUrl) return;
 
     // 1. Fetch active company
@@ -2027,8 +2048,8 @@ exports.createTallyExchangeStockJournal = async (exchangeId, oldBc, newBcDoc, pa
     const parser = new xml2js.Parser({ explicitArray: false });
     const parsedComp = await parser.parseStringPromise(compResponse.data);
     const activeCompanyObj = parsedComp?.ENVELOPE?.BODY?.DATA?.COLLECTION?.COMPANY;
-    let companyName = '';
-    if (activeCompanyObj) {
+    let companyName = tallyCfg.companyName || '';
+    if (!companyName && activeCompanyObj) {
       if (typeof activeCompanyObj === 'string') {
         companyName = activeCompanyObj;
       } else if (typeof activeCompanyObj === 'object') {

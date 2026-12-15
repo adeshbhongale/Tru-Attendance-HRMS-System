@@ -1,6 +1,7 @@
 import { AnimatePresence, motion } from 'framer-motion';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
+import * as XLSX from 'xlsx';
 import {
   Building2,
   CheckCircle,
@@ -9,6 +10,7 @@ import {
   CreditCard,
   Download,
   Edit2,
+  FileSpreadsheet,
   FileText,
   Layers,
   Loader2,
@@ -24,19 +26,42 @@ import {
   Wrench,
   X
 } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import toast from 'react-hot-toast';
 import api from '../api/axios';
+import TallyCustomerSyncBox from '../components/TallyCustomerSyncBox';
+
+const generateCustomerCode = () => `CUST-${Math.floor(10000 + Math.random() * 90000)}`;
 
 const Customers = () => {
   const [customers, setCustomers] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [exporting, setExporting] = useState(false);
   const [showExportDropdown, setShowExportDropdown] = useState(false);
   const exportDropdownRef = useRef(null);
 
-  // Search and Filter States
+  // Server-side pagination & stats state
   const [searchQuery, setSearchQuery] = useState('');
-  const [filterIndustry, setFilterIndustry] = useState('All');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
+  const [currentPage, setCurrentPage] = useState(1);
+  const [totalFiltered, setTotalFiltered] = useState(0);
+  const [totalPages, setTotalPages] = useState(1);
+  const [stats, setStats] = useState({ totalCustomers: 0, totalSections: 0, totalMachines: 0 });
+  const [reloadToken, setReloadToken] = useState(0);
+  const itemsPerPage = 10;
+  const pageCacheRef = useRef(new Map());
+  const cacheVersionRef = useRef(0);
+  const prefetchingRef = useRef(new Set());
+  const viewReqIdRef = useRef(0);
+  const editReqIdRef = useRef(0);
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   // Enterprise View Customer Details Modal State (Centered & Extra Large)
   const [viewCustomer, setViewCustomer] = useState(null);
@@ -49,9 +74,6 @@ const Customers = () => {
   const [saving, setSaving] = useState(false);
   const [uploadingDoc, setUploadingDoc] = useState({});
   const [deleteConfirm, setDeleteConfirm] = useState({ show: false, id: null });
-
-  const [currentPage, setCurrentPage] = useState(1);
-  const itemsPerPage = 10;
 
   // Product Master catalog for picker
   const [productMasterList, setProductMasterList] = useState([]);
@@ -122,28 +144,163 @@ const Customers = () => {
     isActive: true
   });
 
+  // Debounce search query before querying server
   useEffect(() => {
-    fetchCustomers();
+    const trimmed = searchQuery.trim();
+    const timer = setTimeout(() => {
+      const cached = pageCacheRef.current.get(`${trimmed}|1`);
+      if (cached) {
+        setCustomers(cached.data);
+        setTotalFiltered(cached.total);
+        setTotalPages(cached.totalPages);
+        setLoading(false);
+      }
+      setDebouncedSearch(trimmed);
+    }, 220);
+    return () => clearTimeout(timer);
+  }, [searchQuery]);
+
+  // Quietly prefetch next page into cache so clicking Next renders in 0ms
+  const prefetchPage = useCallback((pageNum, searchStr) => {
+    const key = `${searchStr}|${pageNum}`;
+    const version = cacheVersionRef.current;
+    if (pageCacheRef.current.has(key) || prefetchingRef.current.has(key)) return;
+    prefetchingRef.current.add(key);
+    const params = new URLSearchParams({
+      view: 'slim',
+      page: String(pageNum),
+      limit: String(itemsPerPage),
+    });
+    if (searchStr) params.set('search', searchStr);
+    api
+      .get(`/customers?${params.toString()}`)
+      .then((res) => {
+        if (version !== cacheVersionRef.current) return;
+        const list = Array.isArray(res.data?.data) ? res.data.data : [];
+        const total = Number(res.data?.total ?? list.length);
+        const pages = Number(res.data?.totalPages ?? (Math.ceil(total / itemsPerPage) || 1));
+        pageCacheRef.current.set(key, { data: list, total, totalPages: pages });
+      })
+      .catch(() => {})
+      .finally(() => {
+        prefetchingRef.current.delete(key);
+      });
+  }, [itemsPerPage]);
+
+  // Force refresh (after create / edit / delete / Tally sync)
+  const fetchCustomers = useCallback(() => {
+    cacheVersionRef.current += 1;
+    pageCacheRef.current.clear();
+    setLoading(true);
+    setReloadToken((t) => t + 1);
   }, []);
+
+  // Fast server-side paginated load (only 10 slim rows per page + instant prefetch of next page)
+  useEffect(() => {
+    let active = true;
+    const cacheKey = `${debouncedSearch}|${currentPage}`;
+    const cached = pageCacheRef.current.get(cacheKey);
+
+    if (cached) {
+      if (currentPage < cached.totalPages) {
+        prefetchPage(currentPage + 1, debouncedSearch);
+      }
+      return;
+    }
+
+    const loadPage = async () => {
+      try {
+        const params = new URLSearchParams({
+          view: 'slim',
+          page: String(currentPage),
+          limit: String(itemsPerPage),
+          includeStats: '1',
+        });
+        if (debouncedSearch) params.set('search', debouncedSearch);
+
+        const res = await api.get(`/customers?${params.toString()}`);
+        if (!active) return;
+
+        const list = Array.isArray(res.data?.data) ? res.data.data : [];
+        const total = Number(res.data?.total ?? list.length);
+        const pages = Number(res.data?.totalPages ?? (Math.ceil(total / itemsPerPage) || 1));
+
+        // If last item(s) on final page were deleted, snap back cleanly to the new last page
+        if (list.length === 0 && currentPage > pages) {
+          setTotalFiltered(total);
+          setTotalPages(pages);
+          if (res.data?.stats) setStats(res.data.stats);
+          setCurrentPage(pages);
+          return;
+        }
+
+        pageCacheRef.current.set(cacheKey, { data: list, total, totalPages: pages });
+        setCustomers(list);
+        setTotalFiltered(total);
+        setTotalPages(pages);
+        if (res.data?.stats) {
+          setStats(res.data.stats);
+        }
+
+        if (currentPage < pages) {
+          prefetchPage(currentPage + 1, debouncedSearch);
+        }
+      } catch (err) {
+        if (!active) return;
+        setCustomers([]);
+        if (err.response?.status && err.response.status >= 500) {
+          toast.error(err.response?.data?.message || 'Failed to load customer directory');
+        }
+      } finally {
+        if (active) setLoading(false);
+      }
+    };
+
+    loadPage();
+    return () => {
+      active = false;
+    };
+  }, [currentPage, debouncedSearch, reloadToken, itemsPerPage, prefetchPage]);
+
+  const goToPage = (nextPage) => {
+    const clamped = Math.max(1, Math.min(totalPages, nextPage));
+    if (clamped === currentPage) return;
+    const cacheKey = `${debouncedSearch}|${clamped}`;
+    const cached = pageCacheRef.current.get(cacheKey);
+    if (cached) {
+      setCustomers(cached.data);
+      setTotalFiltered(cached.total);
+      setTotalPages(cached.totalPages);
+      setLoading(false);
+      setCurrentPage(clamped);
+      if (clamped < cached.totalPages) {
+        prefetchPage(clamped + 1, debouncedSearch);
+      }
+    } else {
+      setLoading(true);
+      setCurrentPage(clamped);
+    }
+  };
 
   // Lazy-load Product Master catalog only when product picker is opened
   useEffect(() => {
-    if (productPickerOpen.open && productMasterList.length === 0) {
-      fetchProductMaster();
-    }
+    if (!productPickerOpen.open || productMasterList.length > 0) return;
+    let active = true;
+    const loadCatalog = async () => {
+      try {
+        const res = await api.get('/products?limit=1000');
+        if (!active) return;
+        const data = res.data?.data ?? (Array.isArray(res.data) ? res.data : []);
+        setProductMasterList(Array.isArray(data) ? data : []);
+      } catch {
+        if (active) setProductMasterList([]);
+      }
+    };
+    loadCatalog();
+    return () => {
+      active = false;
+    };
   }, [productPickerOpen.open, productMasterList.length]);
-
-  // Fetch Product Master catalog for picker
-  const fetchProductMaster = async () => {
-    try {
-      const res = await api.get('/products?limit=1000');
-      const data = res.data?.data ?? (Array.isArray(res.data) ? res.data : []);
-      setProductMasterList(Array.isArray(data) ? data : []);
-    } catch (err) {
-      // Silent fail - product picker will just be empty without error toasts
-      setProductMasterList([]);
-    }
-  };
 
   useEffect(() => {
     const handleClickOutside = (e) => {
@@ -155,117 +312,90 @@ const Customers = () => {
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, []);
 
-  // 100% Dynamic Data Retrieval from MongoDB Backend
-  const fetchCustomers = async () => {
+  // Open View modal immediately with slim row & hydrate full customer details in background
+  const handleViewCustomer = async (cust) => {
+    if (!cust) return;
+    setViewCustomer(cust);
+    setViewTab('basic');
+    if (!cust._id) return;
+    const reqId = ++viewReqIdRef.current;
     try {
-      setLoading(true);
-      const res = await api.get('/customers?limit=1000');
-      const data = res.data?.data ?? (Array.isArray(res.data) ? res.data : []);
-      setCustomers(Array.isArray(data) ? data : []);
-    } catch (err) {
-      setCustomers([]);
-      // When 0 data, empty collection, 404, or 400, do not show error toast
-      if (err.response?.status && err.response.status >= 500) {
-        toast.error(err.response?.data?.message || 'Failed to load customer directory');
+      const res = await api.get(`/customers/${cust._id}`);
+      if (!isMountedRef.current || reqId !== viewReqIdRef.current) return;
+      if (res.data?.data) {
+        setViewCustomer(res.data.data);
       }
-    } finally {
-      setLoading(false);
+    } catch {
+      // Keep slim row visible on error
     }
   };
 
-  // Filter & Search Logic (Searching exclusively by Unique Code & Company, Industry, Primary Contact, Company Address)
-  const filteredCustomers = useMemo(() => {
-    return (customers || []).filter(c => {
-      if (!c) return false;
-      if (filterIndustry !== 'All' && !(c.industry || '').toLowerCase().includes(filterIndustry.toLowerCase())) return false;
-
-      if (searchQuery.trim()) {
-        const q = searchQuery.toLowerCase();
-
-        // 1. Unique Code & Company
-        const matchesCodeCompany = (c.customerCode || '').toLowerCase().includes(q) ||
-          (c.customerName || '').toLowerCase().includes(q);
-
-        // 2. Industry
-        const matchesIndustry = (c.industry || '').toLowerCase().includes(q);
-
-        // 3. Primary Contact
-        const matchesPrimaryContact = (c.primaryContact?.contactPerson || c.contactPerson || '').toLowerCase().includes(q) ||
-          (c.primaryContact?.mobileNumber || c.mobile || c.phone || '').toLowerCase().includes(q) ||
-          (c.primaryContact?.email || c.email || '').toLowerCase().includes(q);
-
-        // 4. Company Address
-        const addrStr = `${c.registeredOffice?.addressLine1 || c.address || ''} ${c.registeredOffice?.addressLine2 || ''} ${c.registeredOffice?.area || ''} ${c.registeredOffice?.city || ''} ${c.registeredOffice?.state || ''} ${c.registeredOffice?.pincode || ''}`.toLowerCase();
-        const matchesAddress = addrStr.includes(q);
-
-        return matchesCodeCompany || matchesIndustry || matchesPrimaryContact || matchesAddress;
-      }
-
-      return true;
-    });
-  }, [customers, searchQuery, filterIndustry]);
-
-  const totalPages = Math.ceil((filteredCustomers?.length || 0) / itemsPerPage) || 1;
-  const paginatedCustomers = useMemo(() => {
-    const start = (currentPage - 1) * itemsPerPage;
-    return (filteredCustomers || []).slice(start, start + itemsPerPage);
-  }, [filteredCustomers, currentPage]);
-
-  // Open Add/Edit Modal
-  const handleOpenModal = (cust = null, e = null) => {
+  // Open Add/Edit Modal (fetches full customer document so no ERP-only fields are ever lost)
+  const handleOpenModal = async (cust = null, e = null) => {
     if (e) e.stopPropagation();
+    const reqId = ++editReqIdRef.current;
     setFormTab('basic');
     if (cust) {
-      setEditingCustomer(cust);
+      let fullCust = cust;
+      if (cust._id) {
+        try {
+          const res = await api.get(`/customers/${cust._id}`);
+          if (res.data?.data) fullCust = res.data.data;
+        } catch {
+          // fallback to existing row
+        }
+      }
+      if (!isMountedRef.current || reqId !== editReqIdRef.current) return;
+      setEditingCustomer(fullCust);
       setFormData({
-        customerName: cust.customerName || '',
-        customerCode: cust.customerCode || `CUST-${Math.floor(10000 + Math.random() * 90000)}`,
-        industry: cust.industry || '',
-        creditPeriod: cust.creditPeriod || 0,
-        email: cust.email || '',
-        phone: cust.phone || '',
-        remarks: cust.remarks || '',
+        customerName: fullCust.customerName || '',
+        customerCode: fullCust.customerCode || generateCustomerCode(),
+        industry: fullCust.industry || '',
+        creditPeriod: fullCust.creditPeriod || 0,
+        email: fullCust.email || '',
+        phone: fullCust.phone || '',
+        remarks: fullCust.remarks || '',
 
         registeredOffice: {
-          addressLine1: cust.registeredOffice?.addressLine1 || '',
-          addressLine2: cust.registeredOffice?.addressLine2 || '',
-          area: cust.registeredOffice?.area || '',
-          city: cust.registeredOffice?.city || '',
-          district: cust.registeredOffice?.district || '',
-          state: cust.registeredOffice?.state || '',
-          country: cust.registeredOffice?.country || 'India',
-          pincode: cust.registeredOffice?.pincode || ''
+          addressLine1: fullCust.registeredOffice?.addressLine1 || '',
+          addressLine2: fullCust.registeredOffice?.addressLine2 || '',
+          area: fullCust.registeredOffice?.area || '',
+          city: fullCust.registeredOffice?.city || '',
+          district: fullCust.registeredOffice?.district || '',
+          state: fullCust.registeredOffice?.state || '',
+          country: fullCust.registeredOffice?.country || 'India',
+          pincode: fullCust.registeredOffice?.pincode || ''
         },
 
         primaryContact: {
-          contactPerson: cust.primaryContact?.contactPerson || cust.contactPerson || '',
-          designation: cust.primaryContact?.designation || '',
-          mobileNumber: cust.primaryContact?.mobileNumber || cust.mobile || '',
-          email: cust.primaryContact?.email || cust.email || '',
-          landline: cust.primaryContact?.landline || '',
-          extension: cust.primaryContact?.extension || '',
-          whatsApp: cust.primaryContact?.whatsApp || ''
+          contactPerson: fullCust.primaryContact?.contactPerson || fullCust.contactPerson || '',
+          designation: fullCust.primaryContact?.designation || '',
+          mobileNumber: fullCust.primaryContact?.mobileNumber || fullCust.mobile || '',
+          email: fullCust.primaryContact?.email || fullCust.email || '',
+          landline: fullCust.primaryContact?.landline || '',
+          extension: fullCust.primaryContact?.extension || '',
+          whatsApp: fullCust.primaryContact?.whatsApp || ''
         },
 
         departmentContacts: {
-          purchase: cust.departmentContacts?.purchase?.length ? cust.departmentContacts.purchase : [{ name: '', designation: '', mobile: '', email: '' }],
-          accounts: cust.departmentContacts?.accounts?.length ? cust.departmentContacts.accounts : [{ name: '', designation: '', mobile: '', email: '' }],
-          production: cust.departmentContacts?.production?.length ? cust.departmentContacts.production : [{ name: '', designation: '', mobile: '', email: '' }],
-          maintenance: cust.departmentContacts?.maintenance?.length ? cust.departmentContacts.maintenance : [{ name: '', designation: '', mobile: '', email: '' }]
+          purchase: fullCust.departmentContacts?.purchase?.length ? fullCust.departmentContacts.purchase : [{ name: '', designation: '', mobile: '', email: '' }],
+          accounts: fullCust.departmentContacts?.accounts?.length ? fullCust.departmentContacts.accounts : [{ name: '', designation: '', mobile: '', email: '' }],
+          production: fullCust.departmentContacts?.production?.length ? fullCust.departmentContacts.production : [{ name: '', designation: '', mobile: '', email: '' }],
+          maintenance: fullCust.departmentContacts?.maintenance?.length ? fullCust.departmentContacts.maintenance : [{ name: '', designation: '', mobile: '', email: '' }]
         },
 
         financialInfo: {
-          panNumber: cust.financialInfo?.panNumber || '',
-          gstNumber: cust.financialInfo?.gstNumber || '',
-          dateOfIncorporation: cust.financialInfo?.dateOfIncorporation ? cust.financialInfo.dateOfIncorporation.split('T')[0] : '',
-          msmeNumber: cust.financialInfo?.msmeNumber || '',
-          msmeStatus: cust.financialInfo?.msmeStatus || 'Micro',
-          msmeCategory: cust.financialInfo?.msmeCategory || 'small'
+          panNumber: fullCust.financialInfo?.panNumber || '',
+          gstNumber: fullCust.financialInfo?.gstNumber || '',
+          dateOfIncorporation: fullCust.financialInfo?.dateOfIncorporation ? fullCust.financialInfo.dateOfIncorporation.split('T')[0] : '',
+          msmeNumber: fullCust.financialInfo?.msmeNumber || '',
+          msmeStatus: fullCust.financialInfo?.msmeStatus || 'Micro',
+          msmeCategory: fullCust.financialInfo?.msmeCategory || 'small'
         },
 
         documents: (() => {
           const compulsoryDocTypes = ['GST Certificate', 'PAN Card', 'MSME Document'];
-          const existingDocs = cust.documents || [];
+          const existingDocs = fullCust.documents || [];
           return compulsoryDocTypes.map(type => {
             const found = existingDocs.find(d => d.docType === type || (type === 'MSME Document' && (d.docType === 'MSME Certificate' || d.docType === 'MSME Document')));
             return found ? { ...found, docType: type } : { docType: type, docName: '', fileUrl: '', issueDate: '', expiryDate: '', version: '1.0' };
@@ -273,21 +403,21 @@ const Customers = () => {
         })(),
 
         bankDetails: {
-          bankName: cust.bankDetails?.bankName || '',
-          accountNumber: cust.bankDetails?.accountNumber || '',
-          ifscCode: cust.bankDetails?.ifscCode || '',
-          accountType: cust.bankDetails?.accountType || 'Current',
-          bankAddress: cust.bankDetails?.bankAddress || ''
+          bankName: fullCust.bankDetails?.bankName || '',
+          accountNumber: fullCust.bankDetails?.accountNumber || '',
+          ifscCode: fullCust.bankDetails?.ifscCode || '',
+          accountType: fullCust.bankDetails?.accountType || 'Current',
+          bankAddress: fullCust.bankDetails?.bankAddress || ''
         },
 
-        productionSections: cust.productionSections || [],
-        isActive: cust.isActive ?? true
+        productionSections: fullCust.productionSections || [],
+        isActive: fullCust.isActive ?? true
       });
     } else {
       setEditingCustomer(null);
       setFormData({
         customerName: '',
-        customerCode: 'CUST-' + Math.floor(10000 + Math.random() * 90000),
+        customerCode: generateCustomerCode(),
         industry: '',
         creditPeriod: 0,
         email: '',
@@ -334,22 +464,26 @@ const Customers = () => {
   };
 
   // Cloudinary File Upload Handler for Documents
-  const handleDocumentFileUpload = async (docIndex, file) => {
+  const handleDocumentFileUpload = (docIndex, file) => {
     if (!file) return;
 
-    try {
-      setUploadingDoc(prev => ({ ...prev, [docIndex]: true }));
-      const reader = new FileReader();
-      reader.readAsDataURL(file);
-      reader.onloadend = async () => {
+    const docType = formData.documents[docIndex]?.docType || 'Document';
+    setUploadingDoc(prev => ({ ...prev, [docIndex]: true }));
+    const reader = new FileReader();
+    reader.onerror = () => {
+      toast.error('Failed to read selected document');
+      setUploadingDoc(prev => ({ ...prev, [docIndex]: false }));
+    };
+    reader.onloadend = async () => {
+      try {
         const base64Data = reader.result;
         const res = await api.post('/customers/upload-document', {
           file: base64Data,
-          docType: formData.documents[docIndex].docType
+          docType
         });
 
         if (res.data.success && res.data.url) {
-          toast.success(`${formData.documents[docIndex].docType} uploaded successfully!`);
+          toast.success(`${docType} uploaded successfully!`);
           setFormData(prev => {
             const updatedDocs = [...prev.documents];
             updatedDocs[docIndex] = {
@@ -361,12 +495,13 @@ const Customers = () => {
             return { ...prev, documents: updatedDocs };
           });
         }
+      } catch {
+        toast.error('Document upload failed');
+      } finally {
         setUploadingDoc(prev => ({ ...prev, [docIndex]: false }));
-      };
-    } catch (err) {
-      toast.error('Document upload failed');
-      setUploadingDoc(prev => ({ ...prev, [docIndex]: false }));
-    }
+      }
+    };
+    reader.readAsDataURL(file);
   };
 
   // Submit Save Whole Customer Info
@@ -409,41 +544,6 @@ const Customers = () => {
     } finally {
       setSaving(false);
     }
-  };
-
-  // Department Contact Helper Methods
-  const addDeptContact = (deptKey) => {
-    setFormData(prev => ({
-      ...prev,
-      departmentContacts: {
-        ...prev.departmentContacts,
-        [deptKey]: [...(prev.departmentContacts[deptKey] || []), { name: '', designation: '', mobile: '', email: '' }]
-      }
-    }));
-  };
-
-  const removeDeptContact = (deptKey, index) => {
-    setFormData(prev => ({
-      ...prev,
-      departmentContacts: {
-        ...prev.departmentContacts,
-        [deptKey]: prev.departmentContacts[deptKey].filter((_, idx) => idx !== index)
-      }
-    }));
-  };
-
-  const updateDeptContact = (deptKey, index, field, value) => {
-    setFormData(prev => {
-      const updatedList = [...(prev.departmentContacts[deptKey] || [])];
-      updatedList[index] = { ...updatedList[index], [field]: value };
-      return {
-        ...prev,
-        departmentContacts: {
-          ...prev.departmentContacts,
-          [deptKey]: updatedList
-        }
-      };
-    });
   };
 
   // Production Section Helper Methods
@@ -613,24 +713,6 @@ const Customers = () => {
     });
   };
 
-  const addInstalledProduct = (secIdx, subIdx) => {
-    setFormData(prev => {
-      const secs = [...(prev.productionSections || [])];
-      if (!secs[secIdx]) return prev;
-      const subs = [...(secs[secIdx].subSections || [])];
-      if (!subs[subIdx]) return prev;
-      subs[subIdx] = {
-        ...subs[subIdx],
-        installedProducts: [
-          ...(subs[subIdx].installedProducts || []),
-          { productId: '', productName: '', productDescription: '', productImage: '', modelNumber: '', productCode: '', machineSerialNo: '', barcode: '', qrCode: '', brand: '', installationDate: '', warrantyExpiry: '', amcExpiry: '', currentStatus: 'Running', engineerAssigned: '' }
-        ]
-      };
-      secs[secIdx] = { ...secs[secIdx], subSections: subs };
-      return { ...prev, productionSections: secs };
-    });
-  };
-
   const removeInstalledProduct = (secIdx, subIdx, prodIdx) => {
     setFormData(prev => {
       const secs = [...(prev.productionSections || [])];
@@ -662,336 +744,417 @@ const Customers = () => {
     });
   };
 
-  // PDF Export Function
-  const exportToPDF = () => {
-    if (filteredCustomers.length === 0) {
-      toast.error('No data to export');
-      return;
-    }
-
-    const doc = new jsPDF('l', 'mm', 'a4');
-    doc.setFontSize(18);
-    doc.setTextColor(25, 114, 233);
-    doc.text('Customer Directory Master', 14, 18);
-
-    doc.setFontSize(9);
-    doc.setTextColor(100, 116, 139);
-    doc.text(`Generated on: ${new Date().toLocaleString()} • Total Records: ${filteredCustomers.length}`, 14, 25);
-
-    const headers = [["Unique Code", "Company Name", "Industry", "Primary Contact", "Phone / Email", "GST Number", "City / State"]];
-    const data = filteredCustomers.map(c => [
-      c.customerCode || '—',
-      c.customerName || '—',
-      c.industry || '—',
-      c.primaryContact?.contactPerson || c.contactPerson || '—',
-      `${c.primaryContact?.mobileNumber || c.mobile || '—'} / ${c.primaryContact?.email || c.email || '—'}`,
-      c.financialInfo?.gstNumber || '—',
-      `${c.registeredOffice?.city || '—'}, ${c.registeredOffice?.state || '—'}`
-    ]);
-
-    autoTable(doc, {
-      head: headers,
-      body: data,
-      startY: 30,
-      theme: 'grid',
-      headStyles: { fillColor: [25, 114, 233], textColor: [255, 255, 255], fontSize: 8, fontStyle: 'bold' },
-      bodyStyles: { fontSize: 7, textColor: [51, 65, 85] },
-      alternateRowStyles: { fillColor: [248, 250, 252] },
-    });
-
-    doc.save(`customer_master_${Date.now()}.pdf`);
-    toast.success('Customer PDF report downloaded!');
-    setShowExportDropdown(false);
+  const formatBalanceVal = (val) => {
+    const n = Number(val);
+    if (!Number.isFinite(n) || n === 0) return '0.00';
+    return Math.abs(n).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   };
 
-  // CSV Export Function
-  const exportToCSV = () => {
-    if (filteredCustomers.length === 0) {
-      toast.error('No data to export');
-      return;
+  const fetchCustomersForExport = async () => {
+    const params = new URLSearchParams({ view: 'export', page: '1', limit: '5000' });
+    if (searchQuery.trim()) params.set('search', searchQuery.trim());
+    const res = await api.get(`/customers?${params.toString()}`);
+    return Array.isArray(res.data?.data) ? res.data.data : [];
+  };
+
+  // PDF Export Function (Tally-synced fields only — exports all matching records)
+  const exportToPDF = async () => {
+    try {
+      setExporting(true);
+      const list = await fetchCustomersForExport();
+      if (list.length === 0) {
+        toast.error('No data to export');
+        return;
+      }
+
+      const doc = new jsPDF('l', 'mm', 'a4');
+      doc.setFontSize(16);
+      doc.setTextColor(79, 70, 229);
+      doc.text('Customer Master (Tally Directory)', 14, 16);
+
+      doc.setFontSize(9);
+      doc.setTextColor(100, 116, 139);
+      doc.text(`Generated on: ${new Date().toLocaleString()} • Total Records: ${list.length}`, 14, 22);
+
+      const headers = [[
+        'Company Name',
+        'GSTIN / Reg. Type',
+        'PAN',
+        'Contact & Phone',
+        'Email',
+        'Address & State',
+        'Pincode',
+        'Credit Days',
+        'Closing Bal.'
+      ]];
+
+      const data = list.map((c) => {
+        const addr = [c.registeredOffice?.addressLine1, c.registeredOffice?.addressLine2]
+          .filter(Boolean)
+          .join(', ');
+        const stateCountry = [c.registeredOffice?.state, c.registeredOffice?.country]
+          .filter(Boolean)
+          .join(', ');
+        const fullAddr = [addr, stateCountry].filter(Boolean).join(' — ') || c.address || '—';
+        const gst = c.financialInfo?.gstNumber || '—';
+        const regType = c.tallySync?.gstRegistrationType ? ` (${c.tallySync.gstRegistrationType})` : '';
+        const contact = [c.contactPerson || c.primaryContact?.contactPerson, c.phone || c.primaryContact?.mobileNumber]
+          .filter(Boolean)
+          .join(' / ') || '—';
+        return [
+          c.customerName || '—',
+          `${gst}${regType}`,
+          c.financialInfo?.panNumber || '—',
+          contact,
+          c.email || c.primaryContact?.email || '—',
+          fullAddr,
+          c.registeredOffice?.pincode || '—',
+          c.creditPeriod ? `${c.creditPeriod}d` : '—',
+          formatBalanceVal(c.tallySync?.closingBalance),
+        ];
+      });
+
+      autoTable(doc, {
+        head: headers,
+        body: data,
+        startY: 27,
+        theme: 'grid',
+        headStyles: { fillColor: [79, 70, 229], textColor: [255, 255, 255], fontSize: 7.5, fontStyle: 'bold' },
+        bodyStyles: { fontSize: 7, textColor: [51, 65, 85] },
+        alternateRowStyles: { fillColor: [248, 250, 252] },
+      });
+
+      doc.save(`Customer_Master_Tally_${new Date().toISOString().slice(0, 10)}.pdf`);
+      toast.success('Customer PDF report downloaded!');
+      setShowExportDropdown(false);
+    } catch {
+      toast.error('Failed to export PDF report');
+    } finally {
+      setExporting(false);
     }
+  };
 
-    const headers = ['Unique Code,Company Name,Industry,Contact Person,Mobile,Email,GSTIN,City,State'];
-    const rows = filteredCustomers.map(c => [
-      `"${c.customerCode || ''}"`,
-      `"${c.customerName || ''}"`,
-      `"${c.industry || ''}"`,
-      `"${c.primaryContact?.contactPerson || c.contactPerson || ''}"`,
-      `"${c.primaryContact?.mobileNumber || c.mobile || ''}"`,
-      `"${c.primaryContact?.email || c.email || ''}"`,
-      `"${c.financialInfo?.gstNumber || ''}"`,
-      `"${c.registeredOffice?.city || ''}"`,
-      `"${c.registeredOffice?.state || ''}"`
-    ].join(','));
+  // Excel (.xlsx) Export Function (Tally-synced fields only — exports all matching records)
+  const exportToExcel = async () => {
+    try {
+      setExporting(true);
+      const list = await fetchCustomersForExport();
+      if (list.length === 0) {
+        toast.error('No data to export');
+        return;
+      }
 
-    const csvContent = 'data:text/csv;charset=utf-8,' + [headers, ...rows].join('\n');
-    const encodedUri = encodeURI(csvContent);
-    const link = document.createElement('a');
-    link.setAttribute('href', encodedUri);
-    link.setAttribute('download', `Customer_Master_${new Date().toISOString().slice(0, 10)}.csv`);
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    toast.success('Customers CSV exported!');
-    setShowExportDropdown(false);
+      const rows = list.map((c) => ({
+        'Company Name': c.customerName || '',
+        'Alias': c.tallySync?.alias || '',
+        'GSTIN': c.financialInfo?.gstNumber || '',
+        'GST Registration Type': c.tallySync?.gstRegistrationType || '',
+        'PAN': c.financialInfo?.panNumber || '',
+        'Contact Person': c.contactPerson || c.primaryContact?.contactPerson || '',
+        'Phone / Mobile': c.phone || c.primaryContact?.mobileNumber || '',
+        'Email': c.email || c.primaryContact?.email || '',
+        'Address Line 1': c.registeredOffice?.addressLine1 || '',
+        'Address Line 2': c.registeredOffice?.addressLine2 || '',
+        'State': c.registeredOffice?.state || '',
+        'Pincode': c.registeredOffice?.pincode || '',
+        'Country': c.registeredOffice?.country || 'India',
+        'Credit Days': Number(c.creditPeriod || 0),
+        'Opening Balance': Number(c.tallySync?.openingBalance || 0),
+        'Closing Balance': Number(c.tallySync?.closingBalance || 0),
+      }));
+
+      const ws = XLSX.utils.json_to_sheet(rows);
+      ws['!cols'] = [
+        { wch: 34 }, { wch: 16 }, { wch: 18 }, { wch: 18 }, { wch: 14 },
+        { wch: 22 }, { wch: 16 }, { wch: 26 }, { wch: 30 }, { wch: 26 },
+        { wch: 18 }, { wch: 10 }, { wch: 12 }, { wch: 12 }, { wch: 15 }, { wch: 15 },
+      ];
+      const wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(wb, ws, 'Customers');
+      XLSX.writeFile(wb, `Customer_Master_Tally_${new Date().toISOString().slice(0, 10)}.xlsx`);
+      toast.success('Customer Excel report downloaded!');
+      setShowExportDropdown(false);
+    } catch {
+      toast.error('Failed to export Excel report');
+    } finally {
+      setExporting(false);
+    }
   };
 
   return (
-    <div className="p-6 space-y-6 bg-slate-50 min-h-screen">
-      {/* Top Banner Header */}
-      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 bg-white p-6 rounded-3xl border border-slate-200/80 shadow-sm">
-        <div>
-          <div className="flex items-center gap-3">
-            <div className="p-3 bg-indigo-50 text-indigo-600 rounded-2xl border border-indigo-100">
-              <Building2 className="w-7 h-7" />
-            </div>
-            <div>
-              <h1 className="text-2xl font-bold text-slate-900 tracking-tight">Customer Master</h1>
-              <p className="text-xs font-semibold text-slate-500 mt-0.5">
-                Dynamic Enterprise Customer Directory with Unique Codes, Department Contacts & Document Repository
-              </p>
-            </div>
+    <div className="p-4 md:p-6 space-y-5 bg-slate-50/70 min-h-screen">
+      {/* Curved Header Box */}
+      <header className="px-6 py-4 bg-white rounded-2xl border border-slate-200 shadow-xs flex flex-col md:flex-row md:items-center justify-between gap-3">
+        <div className="flex items-center gap-3.5">
+          <div className="w-10 h-10 bg-indigo-600 text-white rounded-xl flex items-center justify-center shrink-0 shadow-xs">
+            <Building2 className="w-5 h-5" />
+          </div>
+          <div>
+            <h1 className="text-lg font-bold text-slate-900 leading-tight">Customer Master</h1>
+            <p className="text-xs text-slate-500">
+              Tally-synced Customer Directory • Click any customer row to view full contacts, documents & installed machines
+            </p>
           </div>
         </div>
 
-        <div className="flex items-center gap-3 flex-wrap">
-          {/* Export Dropdown */}
+        <div className="flex items-center gap-2.5 flex-wrap shrink-0">
+          {/* Export Dropdown (PDF & Excel — Tally fields only) */}
           <div className="relative" ref={exportDropdownRef}>
             <button
+              type="button"
+              disabled={exporting}
               onClick={() => setShowExportDropdown(!showExportDropdown)}
-              className="flex items-center gap-2 px-4 py-2.5 bg-white text-slate-700 border border-slate-200 hover:bg-slate-50 font-bold text-xs rounded-2xl transition-all shadow-sm"
+              className="inline-flex items-center gap-2 px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs rounded-xl transition-colors shadow-xs whitespace-nowrap disabled:opacity-60"
             >
-              <Download className="w-4 h-4 text-slate-500" />
-              <span>Export Report</span>
+              {exporting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
+              <span>{exporting ? 'Exporting...' : 'Export Report'}</span>
             </button>
             {showExportDropdown && (
-              <div className="absolute right-0 mt-2 w-44 bg-white border border-slate-100 rounded-2xl shadow-xl z-30 py-2 text-xs font-bold text-slate-700">
+              <div className="absolute right-0 mt-1.5 w-48 bg-white border border-slate-200 rounded-xl shadow-xl z-30 py-1.5 text-xs font-semibold text-slate-700">
                 <button
+                  type="button"
                   onClick={() => { setShowExportDropdown(false); exportToPDF(); }}
-                  className="w-full text-left px-4 py-2 hover:bg-indigo-50 hover:text-indigo-600 flex items-center gap-2"
+                  className="w-full text-left px-3.5 py-2 hover:bg-indigo-50 hover:text-indigo-700 flex items-center gap-2"
                 >
-                  <FileText className="w-4 h-4 text-red-500" /> Export as PDF
+                  <FileText className="w-4 h-4 text-rose-500" /> Export as PDF
                 </button>
                 <button
-                  onClick={() => { setShowExportDropdown(false); exportToCSV(); }}
-                  className="w-full text-left px-4 py-2 hover:bg-indigo-50 hover:text-indigo-600 flex items-center gap-2"
+                  type="button"
+                  onClick={() => { setShowExportDropdown(false); exportToExcel(); }}
+                  className="w-full text-left px-3.5 py-2 hover:bg-emerald-50 hover:text-emerald-700 flex items-center gap-2"
                 >
-                  <FileText className="w-4 h-4 text-emerald-500" /> Export as CSV
+                  <FileSpreadsheet className="w-4 h-4 text-emerald-600" /> Export as Excel (.xlsx)
                 </button>
               </div>
             )}
           </div>
-
-          {/* Add Customer Button */}
-          <button
-            onClick={() => handleOpenModal(null)}
-            className="flex items-center gap-2 px-5 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white font-extrabold text-xs rounded-2xl transition-all shadow-lg shadow-indigo-600/20"
-          >
-            <Plus className="w-4 h-4" />
-            Add New Customer
-          </button>
         </div>
-      </div>
+      </header>
 
-      {/* Dynamic Summary Metrics Cards */}
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-        <div className="bg-white p-5 rounded-3xl border border-slate-200/80 shadow-sm flex items-center gap-4">
-          <div className="p-3.5 bg-indigo-50 text-indigo-600 rounded-2xl">
-            <Building2 className="w-6 h-6" />
+      {/* Curved Summary Metrics Cards */}
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+        <div className="bg-white px-5 py-4 rounded-2xl border border-slate-200 shadow-xs flex items-center gap-3.5">
+          <div className="w-10 h-10 bg-indigo-50 text-indigo-600 rounded-xl border border-indigo-100 flex items-center justify-center shrink-0">
+            <Building2 className="w-5 h-5" />
           </div>
           <div>
-            <p className="text-xs font-extrabold text-slate-400 tracking-wider">Total Customers</p>
-            <p className="text-2xl font-bold text-slate-900 mt-0.5">{customers?.length || 0}</p>
+            <p className="text-[11px] font-bold uppercase tracking-wider text-slate-400">Total Customers</p>
+            <p className="text-xl font-extrabold text-slate-900 leading-tight mt-0.5">{stats.totalCustomers}</p>
           </div>
         </div>
 
-        <div className="bg-white p-5 rounded-3xl border border-slate-200/80 shadow-sm flex items-center gap-4">
-          <div className="p-3.5 bg-cyan-50 text-cyan-600 rounded-2xl">
-            <Layers className="w-6 h-6" />
+        <div className="bg-white px-5 py-4 rounded-2xl border border-slate-200 shadow-xs flex items-center gap-3.5">
+          <div className="w-10 h-10 bg-sky-50 text-sky-600 rounded-xl border border-sky-100 flex items-center justify-center shrink-0">
+            <Layers className="w-5 h-5" />
           </div>
           <div>
-            <p className="text-xs font-extrabold text-slate-400 tracking-wider">Production Sections</p>
-            <p className="text-2xl font-bold text-slate-900 mt-0.5">
-              {(customers || []).reduce((acc, c) => acc + (c?.productionSections?.length || 0), 0)}
+            <p className="text-[11px] font-bold uppercase tracking-wider text-slate-400">Production Sections</p>
+            <p className="text-xl font-extrabold text-slate-900 leading-tight mt-0.5">
+              {stats.totalSections}
             </p>
           </div>
         </div>
 
-        <div className="bg-white p-5 rounded-3xl border border-slate-200/80 shadow-sm flex items-center gap-4">
-          <div className="p-3.5 bg-purple-50 text-purple-600 rounded-2xl">
-            <Wrench className="w-6 h-6" />
+        <div className="bg-white px-5 py-4 rounded-2xl border border-slate-200 shadow-xs flex items-center gap-3.5">
+          <div className="w-10 h-10 bg-violet-50 text-violet-600 rounded-xl border border-violet-100 flex items-center justify-center shrink-0">
+            <Wrench className="w-5 h-5" />
           </div>
           <div>
-            <p className="text-xs font-extrabold text-slate-400 tracking-wider">Installed Machines</p>
-            <p className="text-2xl font-bold text-slate-900 mt-0.5">
-              {(customers || []).reduce((acc, c) => {
-                let cnt = 0;
-                (c?.productionSections || []).forEach(sec => {
-                  cnt += (sec?.installedProducts?.length || 0);
-                  (sec?.subSections || []).forEach(sub => {
-                    cnt += (sub?.installedProducts?.length || 0);
-                  });
-                });
-                return acc + cnt;
-              }, 0)}
+            <p className="text-[11px] font-bold uppercase tracking-wider text-slate-400">Installed Machines</p>
+            <p className="text-xl font-extrabold text-slate-900 leading-tight mt-0.5">
+              {stats.totalMachines}
             </p>
           </div>
         </div>
       </div>
 
-      {/* Search Bar Toolbar */}
-      <div className="bg-white p-4 rounded-3xl border border-slate-200/80 shadow-sm flex items-center justify-between gap-4">
-        <div className="relative flex-1 w-full">
-          <Search className="w-4 h-4 absolute left-4 top-1/2 -translate-y-1/2 text-slate-400" />
-          <input
-            type="text"
-            placeholder="Search by Unique Code & Company, Industry, Primary Contact, Company Address..."
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            className="w-full pl-11 pr-4 py-2.5 bg-slate-50 border border-slate-200 rounded-2xl text-xs font-semibold text-slate-800 placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 transition-all"
-          />
-        </div>
-      </div>
+      {/* Curved Tally Customer Sync Card */}
+      <TallyCustomerSyncBox erpCount={stats.totalCustomers} onSynced={fetchCustomers} />
 
-      {/* Main Customers Directory Table (100% Dynamic) */}
-      <div className="bg-white rounded-3xl border border-slate-200/80 shadow-sm overflow-hidden">
+      {/* Curved Main Directory Table Card (Front table shows ONLY Tally-synced info; ERP-only details stay in Details Modal) */}
+      <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
+        {/* Integrated Search & Results Toolbar */}
+        <div className="px-5 py-3.5 border-b border-slate-200 bg-white flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="relative flex-1 max-w-xl">
+            <Search className="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400" />
+            <input
+              type="text"
+              placeholder="Search by Company Name, GSTIN, PAN, Contact, Phone, Email, Address, State..."
+              value={searchQuery}
+              onChange={(e) => {
+                setSearchQuery(e.target.value);
+                setCurrentPage(1);
+                setLoading(true);
+              }}
+              className="w-full pl-10 pr-4 py-2 bg-slate-50 border border-slate-300/80 rounded-xl text-xs font-medium text-slate-800 placeholder:text-slate-400 focus:bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-400 transition-colors"
+            />
+          </div>
+          <div className="text-xs font-semibold text-slate-500 shrink-0">
+            Showing <strong className="text-slate-800">{customers.length}</strong> of{' '}
+            <strong className="text-slate-800">{totalFiltered}</strong> customers
+          </div>
+        </div>
+
+        {/* Tally-Synced Customer Directory Table */}
         {loading ? (
           <div className="py-20 text-center">
-            <Loader2 className="w-8 h-8 animate-spin text-indigo-600 mx-auto" />
-            <p className="text-xs font-bold text-slate-400 mt-2">Loading Customer Directory...</p>
+            <Loader2 className="w-7 h-7 animate-spin text-indigo-600 mx-auto" />
+            <p className="text-xs font-semibold text-slate-400 mt-2">Loading Customer Directory...</p>
           </div>
-        ) : filteredCustomers.length === 0 ? (
-          <div className="py-20 text-center space-y-3">
-            <Building2 className="w-12 h-12 text-slate-300 mx-auto" />
-            <p className="text-base font-extrabold text-slate-700">No Customers Found</p>
-            <p className="text-xs font-medium text-slate-400">Try adjusting your search query or add a new customer.</p>
+        ) : customers.length === 0 ? (
+          <div className="py-20 text-center space-y-2.5">
+            <Building2 className="w-10 h-10 text-slate-300 mx-auto" />
+            <p className="text-sm font-bold text-slate-700">No Customers Found</p>
+            <p className="text-xs text-slate-400">Try adjusting your search query or sync customers from Tally.</p>
           </div>
         ) : (
           <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse table-fixed">
+            <table className="w-full text-left border-collapse">
               <thead>
-                <tr className="bg-slate-50/80 border-b border-slate-200/80 text-[11px] font-extrabold text-slate-500 tracking-wider">
-                  <th className="px-3.5 py-3 w-3/12">Unique Code & Company</th>
-                  <th className="px-3 py-3 w-2/12">Industry</th>
-                  <th className="px-3.5 py-3 w-2/12">Primary Contact</th>
-                  <th className="px-3 py-3 w-2/12">Company Address</th>
-                  <th className="px-3 py-3 w-2/12">Sections & Products</th>
-                  <th className="px-3 py-3 w-1/12 text-right">Actions</th>
+                <tr className="bg-indigo-50/70 border-b border-indigo-100 text-[11px] font-bold text-indigo-900/80 uppercase tracking-wider">
+                  <th className="px-4 py-3">Company Name</th>
+                  <th className="px-3.5 py-3">GSTIN & PAN</th>
+                  <th className="px-3.5 py-3">Contact Details</th>
+                  <th className="px-3.5 py-3">Address & State</th>
+                  <th className="px-3.5 py-3">Credit & Balance</th>
+                  <th className="px-4 py-3 text-right">Actions</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-100 text-xs font-semibold text-slate-700">
-                {paginatedCustomers.map((cust) => (
-                  <tr
-                    key={cust._id}
-                    onClick={() => { setViewCustomer(cust); setViewTab('basic'); }}
-                    className="hover:bg-indigo-50/40 cursor-pointer transition-all"
-                  >
-                    {/* Unique Code & Company */}
-                    <td className="px-3.5 py-3">
-                      <div className="flex items-center gap-2.5 min-w-0">
-                        <span className="px-2 py-0.5 bg-indigo-50 text-indigo-600 font-mono text-[10px] font-extrabold rounded-md border border-indigo-100 flex-shrink-0">
-                          {cust.customerCode}
-                        </span>
-                        <div className="min-w-0 truncate">
-                          <p className="font-extrabold text-slate-900 text-xs truncate" title={cust.customerName}>
-                            {cust.customerName}
-                          </p>
-                        </div>
-                      </div>
-                    </td>
+              <tbody className="divide-y divide-slate-100 text-xs font-medium text-slate-700">
+                {customers.map((cust) => {
+                  const gstNumber = cust.financialInfo?.gstNumber || '';
+                  const panNumber = cust.financialInfo?.panNumber || '';
+                  const regType = cust.tallySync?.gstRegistrationType || '';
+                  const contactName = cust.contactPerson || cust.primaryContact?.contactPerson || '';
+                  const phoneVal = cust.phone || cust.primaryContact?.mobileNumber || '';
+                  const emailVal = cust.email || cust.primaryContact?.email || '';
+                  const addrLine = [cust.registeredOffice?.addressLine1, cust.registeredOffice?.addressLine2]
+                    .filter(Boolean)
+                    .join(', ') || cust.address || '';
+                  const statePin = [cust.registeredOffice?.state, cust.registeredOffice?.pincode]
+                    .filter(Boolean)
+                    .join(' - ');
+                  const closingBal = Number(cust.tallySync?.closingBalance || 0);
+                  const openingBal = Number(cust.tallySync?.openingBalance || 0);
 
-                    {/* Industry */}
-                    <td className="px-3 py-3">
-                      <span className="px-2 py-0.5 bg-slate-100 text-slate-700 rounded-lg text-[10px] font-extrabold inline-block truncate max-w-full">
-                        {cust.industry || 'General'}
-                      </span>
-                    </td>
-
-                    {/* Primary Contact */}
-                    <td className="px-3.5 py-3">
-                      <div className="min-w-0 truncate">
-                        <p className="font-bold text-slate-900 text-xs truncate">{cust.primaryContact?.contactPerson || cust.contactPerson || '—'}</p>
-                        <p className="text-[10px] text-slate-400 font-medium truncate" title={`${cust.primaryContact?.mobileNumber || cust.mobile || cust.phone || ''} ${cust.primaryContact?.email ? `• ${cust.primaryContact.email}` : ''}`}>
-                          {cust.primaryContact?.mobileNumber || cust.mobile || cust.phone || '—'}
-                          {cust.primaryContact?.email ? ` • ${cust.primaryContact.email}` : ''}
+                  return (
+                    <tr
+                      key={cust._id}
+                      onClick={() => handleViewCustomer(cust)}
+                      className="hover:bg-indigo-50/40 cursor-pointer transition-colors"
+                    >
+                      {/* Company Name & Alias (No Sundry Debtors label) */}
+                      <td className="px-4 py-3 max-w-[280px]">
+                        <p className="font-bold text-slate-900 text-xs truncate" title={cust.customerName}>
+                          {cust.customerName}
                         </p>
-                      </div>
-                    </td>
+                        {cust.tallySync?.alias && (
+                          <p className="text-[10px] text-slate-400 font-semibold truncate mt-0.5">
+                            Alias: {cust.tallySync.alias}
+                          </p>
+                        )}
+                      </td>
 
-                    {/* Company Address */}
-                    <td className="px-3 py-3">
-                      <p className="text-slate-600 font-medium text-xs truncate" title={`${cust.registeredOffice?.addressLine1 || cust.address || ''}${cust.registeredOffice?.city ? `, ${cust.registeredOffice.city}` : ''}`}>
-                        {cust.registeredOffice?.addressLine1 || cust.address || '—'}
-                        {cust.registeredOffice?.city ? `, ${cust.registeredOffice.city}` : ''}
-                      </p>
-                    </td>
+                      {/* GSTIN & PAN */}
+                      <td className="px-3.5 py-3 whitespace-nowrap">
+                        <div className="flex items-center gap-1.5">
+                          <span className={`font-mono text-[11px] font-bold ${gstNumber ? 'text-slate-800' : 'text-slate-400'}`}>
+                            {gstNumber || 'No GSTIN'}
+                          </span>
+                          {regType && (
+                            <span className="px-1.5 py-0.5 bg-emerald-50 text-emerald-700 border border-emerald-100 rounded text-[9px] font-bold">
+                              {regType}
+                            </span>
+                          )}
+                        </div>
+                        {panNumber && (
+                          <p className="text-[10px] font-mono text-slate-500 mt-0.5">PAN: {panNumber}</p>
+                        )}
+                      </td>
 
-                    {/* Sections & Products */}
-                    <td className="px-3 py-3">
-                      {(() => {
-                        let totalProds = 0;
-                        (cust.productionSections || []).forEach(sec => {
-                          totalProds += (sec.installedProducts?.length || 0);
-                          (sec.subSections || []).forEach(sub => {
-                            totalProds += (sub.installedProducts?.length || 0);
-                          });
-                        });
-                        return (
-                          <div className="flex items-center gap-1.5 flex-wrap">
-                            <span className="px-2 py-0.5 bg-indigo-50 text-indigo-700 font-extrabold text-[10px] rounded-md border border-indigo-100 flex-shrink-0">
-                              {cust.productionSections?.length || 0} Secs
-                            </span>
-                            <span className="px-2 py-0.5 bg-cyan-50 text-cyan-700 font-extrabold text-[10px] rounded-md border border-cyan-100 flex-shrink-0">
-                              {totalProds} Prods
-                            </span>
+                      {/* Contact Details (Tally) */}
+                      <td className="px-3.5 py-3 max-w-[220px]">
+                        <p className="font-semibold text-slate-900 text-xs truncate">
+                          {contactName || phoneVal || '—'}
+                        </p>
+                        {(contactName && phoneVal) && (
+                          <p className="text-[10px] text-slate-500 font-medium truncate">{phoneVal}</p>
+                        )}
+                        {emailVal && (
+                          <p className="text-[10px] text-slate-400 font-medium truncate" title={emailVal}>
+                            {emailVal}
+                          </p>
+                        )}
+                      </td>
+
+                      {/* Address & State (Tally) */}
+                      <td className="px-3.5 py-3 max-w-[260px]">
+                        <p className="text-slate-700 text-xs truncate" title={addrLine}>
+                          {addrLine || '—'}
+                        </p>
+                        {statePin && (
+                          <p className="text-[10px] text-slate-400 font-semibold mt-0.5 truncate">
+                            {statePin}
+                          </p>
+                        )}
+                      </td>
+
+                      {/* Credit Period & Tally Balance */}
+                      <td className="px-3.5 py-3 whitespace-nowrap">
+                        <div className="text-[11px] font-bold text-slate-800">
+                          {cust.creditPeriod ? `${cust.creditPeriod} Days` : '—'}
+                        </div>
+                        {(closingBal !== 0 || openingBal !== 0) && (
+                          <div className="text-[10px] font-mono font-semibold text-slate-500 mt-0.5">
+                            {closingBal !== 0 ? `Bal: ₹${formatBalanceVal(closingBal)}` : `Open: ₹${formatBalanceVal(openingBal)}`}
                           </div>
-                        );
-                      })()}
-                    </td>
+                        )}
+                      </td>
 
-                    {/* Actions */}
-                    <td className="px-3 py-3 text-right" onClick={(e) => e.stopPropagation()}>
-                      <div className="flex items-center justify-end gap-0.5">
-                        <button
-                          onClick={(e) => handleOpenModal(cust, e)}
-                          className="p-1.5 text-slate-400 hover:text-indigo-600 hover:bg-indigo-50 rounded-lg transition-all"
-                          title="Edit Customer"
-                        >
-                          <Edit2 className="w-3.5 h-3.5" />
-                        </button>
-                        <button
-                          onClick={(e) => { e.stopPropagation(); setDeleteConfirm({ show: true, id: cust._id }); }}
-                          className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-all"
-                          title="Delete Customer"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
-                ))}
+                      {/* Actions */}
+                      <td className="px-4 py-3 text-right whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
+                        <div className="flex items-center justify-end gap-0.5">
+                          <button
+                            onClick={(e) => handleOpenModal(cust, e)}
+                            className="p-1.5 text-slate-400 hover:text-indigo-600 hover:bg-indigo-50 rounded-lg transition-colors"
+                            title="Edit Customer"
+                          >
+                            <Edit2 className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            onClick={(e) => { e.stopPropagation(); setDeleteConfirm({ show: true, id: cust._id }); }}
+                            className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-colors"
+                            title="Delete Customer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
         )}
 
         {/* Pagination Footer */}
-        {filteredCustomers.length > 0 && (
-          <div className="px-6 py-4 bg-slate-50/80 border-t border-slate-200/80 flex items-center justify-between text-xs font-semibold text-slate-500">
-            <p>Showing {((currentPage - 1) * itemsPerPage) + 1} to {Math.min(currentPage * itemsPerPage, filteredCustomers.length)} of {filteredCustomers.length} records</p>
+        {totalFiltered > 0 && (
+          <div className="px-5 py-3.5 bg-slate-50/80 border-t border-slate-200 flex items-center justify-between text-xs font-semibold text-slate-500">
+            <p>Showing {((currentPage - 1) * itemsPerPage) + 1} to {Math.min(currentPage * itemsPerPage, totalFiltered)} of {totalFiltered} records</p>
             <div className="flex items-center gap-2">
               <button
-                onClick={() => setCurrentPage(prev => Math.max(prev - 1, 1))}
+                onClick={() => goToPage(currentPage - 1)}
                 disabled={currentPage === 1}
-                className="p-2 bg-white border border-slate-200 rounded-xl disabled:opacity-40"
+                className="p-1.5 bg-white border border-slate-200 hover:bg-slate-100 rounded-lg disabled:opacity-40 transition-colors"
               >
                 <ChevronLeft className="w-4 h-4" />
               </button>
               <span>Page {currentPage} of {totalPages}</span>
               <button
-                onClick={() => setCurrentPage(prev => Math.min(prev + 1, totalPages))}
+                onClick={() => goToPage(currentPage + 1)}
                 disabled={currentPage === totalPages}
-                className="p-2 bg-white border border-slate-200 rounded-xl disabled:opacity-40"
+                className="p-1.5 bg-white border border-slate-200 hover:bg-slate-100 rounded-lg disabled:opacity-40 transition-colors"
               >
                 <ChevronRight className="w-4 h-4" />
               </button>

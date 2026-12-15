@@ -1,19 +1,21 @@
 import { AnimatePresence, motion } from 'framer-motion';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
+import * as XLSX from 'xlsx';
 import {
   AlertTriangle,
   Building2,
   ChevronLeft,
   ChevronRight,
+  Clock,
   CreditCard,
   Download,
   Edit2,
+  FileSpreadsheet,
   FileText,
   Layers,
   Loader2,
   MapPin,
-  Plus,
   Save,
   Search,
   Trash2,
@@ -21,20 +23,41 @@ import {
   Users,
   X
 } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import toast from 'react-hot-toast';
 import api from '../api/axios';
+import TallyVendorSyncBox from '../components/TallyVendorSyncBox';
 
 const Vendors = () => {
   const [vendors, setVendors] = useState([]);
   const [allMaterials, setAllMaterials] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [exporting, setExporting] = useState(false);
   const [showExportDropdown, setShowExportDropdown] = useState(false);
   const exportDropdownRef = useRef(null);
 
-  // Search and Filter States
+  // Server-side pagination & stats state
   const [searchQuery, setSearchQuery] = useState('');
-  const [filterIndustry, setFilterIndustry] = useState('All');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
+  const [currentPage, setCurrentPage] = useState(1);
+  const [totalFiltered, setTotalFiltered] = useState(0);
+  const [totalPages, setTotalPages] = useState(1);
+  const [stats, setStats] = useState({ totalVendors: 0, totalMaterials: 0, uniqueLocations: 0 });
+  const [reloadToken, setReloadToken] = useState(0);
+  const itemsPerPage = 10;
+  const pageCacheRef = useRef(new Map());
+  const cacheVersionRef = useRef(0);
+  const prefetchingRef = useRef(new Set());
+  const viewReqIdRef = useRef(0);
+  const editReqIdRef = useRef(0);
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   // Enterprise View Vendor Details Modal State
   const [viewVendor, setViewVendor] = useState(null);
@@ -47,9 +70,6 @@ const Vendors = () => {
   const [saving, setSaving] = useState(false);
   const [uploadingDoc, setUploadingDoc] = useState({});
   const [deleteConfirm, setDeleteConfirm] = useState({ show: false, id: null });
-
-  const [currentPage, setCurrentPage] = useState(1);
-  const itemsPerPage = 10;
 
   // Form State
   const [formData, setFormData] = useState({
@@ -111,27 +131,163 @@ const Vendors = () => {
     isActive: true
   });
 
+  // Debounce search query before querying server
   useEffect(() => {
-    fetchVendors();
+    const trimmed = searchQuery.trim();
+    const timer = setTimeout(() => {
+      const cached = pageCacheRef.current.get(`${trimmed}|1`);
+      if (cached) {
+        setVendors(cached.data);
+        setTotalFiltered(cached.total);
+        setTotalPages(cached.totalPages);
+        setLoading(false);
+      }
+      setDebouncedSearch(trimmed);
+    }, 220);
+    return () => clearTimeout(timer);
+  }, [searchQuery]);
+
+  // Quietly prefetch next page into cache so clicking Next renders in 0ms
+  const prefetchPage = useCallback((pageNum, searchStr) => {
+    const key = `${searchStr}|${pageNum}`;
+    const version = cacheVersionRef.current;
+    if (pageCacheRef.current.has(key) || prefetchingRef.current.has(key)) return;
+    prefetchingRef.current.add(key);
+    const params = new URLSearchParams({
+      view: 'slim',
+      page: String(pageNum),
+      limit: String(itemsPerPage),
+    });
+    if (searchStr) params.set('search', searchStr);
+    api
+      .get(`/vendors?${params.toString()}`)
+      .then((res) => {
+        if (version !== cacheVersionRef.current) return;
+        const list = Array.isArray(res.data?.data) ? res.data.data : [];
+        const total = Number(res.data?.total ?? list.length);
+        const pages = Number(res.data?.totalPages ?? (Math.ceil(total / itemsPerPage) || 1));
+        pageCacheRef.current.set(key, { data: list, total, totalPages: pages });
+      })
+      .catch(() => {})
+      .finally(() => {
+        prefetchingRef.current.delete(key);
+      });
+  }, [itemsPerPage]);
+
+  // Force refresh (after create / edit / delete / Tally sync)
+  const fetchVendors = useCallback(() => {
+    cacheVersionRef.current += 1;
+    pageCacheRef.current.clear();
+    setLoading(true);
+    setReloadToken((t) => t + 1);
   }, []);
+
+  // Fast server-side paginated load (only 10 slim rows per page + instant prefetch of next page)
+  useEffect(() => {
+    let active = true;
+    const cacheKey = `${debouncedSearch}|${currentPage}`;
+    const cached = pageCacheRef.current.get(cacheKey);
+
+    if (cached) {
+      if (currentPage < cached.totalPages) {
+        prefetchPage(currentPage + 1, debouncedSearch);
+      }
+      return;
+    }
+
+    const loadPage = async () => {
+      try {
+        const params = new URLSearchParams({
+          view: 'slim',
+          page: String(currentPage),
+          limit: String(itemsPerPage),
+          includeStats: '1',
+        });
+        if (debouncedSearch) params.set('search', debouncedSearch);
+
+        const res = await api.get(`/vendors?${params.toString()}`);
+        if (!active) return;
+
+        const list = Array.isArray(res.data?.data) ? res.data.data : [];
+        const total = Number(res.data?.total ?? list.length);
+        const pages = Number(res.data?.totalPages ?? (Math.ceil(total / itemsPerPage) || 1));
+
+        // If last item(s) on final page were deleted, snap back cleanly to the new last page
+        if (list.length === 0 && currentPage > pages) {
+          setTotalFiltered(total);
+          setTotalPages(pages);
+          if (res.data?.stats) setStats(res.data.stats);
+          setCurrentPage(pages);
+          return;
+        }
+
+        pageCacheRef.current.set(cacheKey, { data: list, total, totalPages: pages });
+        setVendors(list);
+        setTotalFiltered(total);
+        setTotalPages(pages);
+        if (res.data?.stats) {
+          setStats(res.data.stats);
+        }
+
+        if (currentPage < pages) {
+          prefetchPage(currentPage + 1, debouncedSearch);
+        }
+      } catch (err) {
+        if (!active) return;
+        setVendors([]);
+        if (err.response?.status && err.response.status >= 500) {
+          toast.error(err.response?.data?.message || 'Failed to load vendors list');
+        }
+      } finally {
+        if (active) setLoading(false);
+      }
+    };
+
+    loadPage();
+    return () => {
+      active = false;
+    };
+  }, [currentPage, debouncedSearch, reloadToken, itemsPerPage, prefetchPage]);
+
+  const goToPage = (nextPage) => {
+    const clamped = Math.max(1, Math.min(totalPages, nextPage));
+    if (clamped === currentPage) return;
+    const cacheKey = `${debouncedSearch}|${clamped}`;
+    const cached = pageCacheRef.current.get(cacheKey);
+    if (cached) {
+      setVendors(cached.data);
+      setTotalFiltered(cached.total);
+      setTotalPages(cached.totalPages);
+      setLoading(false);
+      setCurrentPage(clamped);
+      if (clamped < cached.totalPages) {
+        prefetchPage(clamped + 1, debouncedSearch);
+      }
+    } else {
+      setLoading(true);
+      setCurrentPage(clamped);
+    }
+  };
 
   // Lazy-load materials only when Add/Edit or View Vendor modal is opened
   useEffect(() => {
-    if ((showModal || viewVendor) && allMaterials.length === 0) {
-      fetchMaterials();
-    }
+    if ((!showModal && !viewVendor) || allMaterials.length > 0) return;
+    let active = true;
+    const loadMaterials = async () => {
+      try {
+        const res = await api.get('/materials?limit=1000');
+        if (!active) return;
+        const data = res.data?.data ?? (Array.isArray(res.data) ? res.data : []);
+        setAllMaterials(Array.isArray(data) ? data : []);
+      } catch {
+        if (active) setAllMaterials([]);
+      }
+    };
+    loadMaterials();
+    return () => {
+      active = false;
+    };
   }, [showModal, viewVendor, allMaterials.length]);
-
-  const fetchMaterials = async () => {
-    try {
-      const res = await api.get('/materials?limit=1000');
-      const data = res.data?.data ?? (Array.isArray(res.data) ? res.data : []);
-      setAllMaterials(Array.isArray(data) ? data : []);
-    } catch (err) {
-      // Silent fail - vendor modal will just show empty material list without errors
-      setAllMaterials([]);
-    }
-  };
 
   useEffect(() => {
     const handleClickOutside = (e) => {
@@ -142,23 +298,6 @@ const Vendors = () => {
     document.addEventListener('mousedown', handleClickOutside);
     return () => document.removeEventListener('mousedown', handleClickOutside);
   }, []);
-
-  const fetchVendors = async () => {
-    try {
-      setLoading(true);
-      const res = await api.get('/vendors?limit=1000');
-      const data = res.data?.data ?? (Array.isArray(res.data) ? res.data : []);
-      setVendors(Array.isArray(data) ? data : []);
-    } catch (err) {
-      setVendors([]);
-      // When 0 data, 404, 400, or empty collection, do not show error toast
-      if (err.response?.status && err.response.status >= 500) {
-        toast.error(err.response?.data?.message || 'Failed to load vendors list');
-      }
-    } finally {
-      setLoading(false);
-    }
-  };
 
   const extractSingleContact = (deptData) => {
     if (Array.isArray(deptData) && deptData.length > 0) {
@@ -179,127 +318,107 @@ const Vendors = () => {
     return { name: '', designation: '', mobile: '', email: '' };
   };
 
-  // Filter & Search (Searching exclusively by Vendor & Code, Industry, Primary Contact, Address)
-  const filteredVendors = useMemo(() => {
-    return (vendors || []).filter(v => {
-      if (!v) return false;
-      if (filterIndustry !== 'All' && !(v.industry || '').toLowerCase().includes(filterIndustry.toLowerCase())) return false;
-
-      if (searchQuery.trim()) {
-        const q = searchQuery.toLowerCase();
-
-        // 1. Vendor & Code
-        const matchesVendorCode = (v.vendorName || v.companyName || '').toLowerCase().includes(q) ||
-          (v.vendorCode || '').toLowerCase().includes(q);
-
-        // 2. Industry
-        const matchesIndustry = (v.industry || '').toLowerCase().includes(q);
-
-        // 3. Primary Contact
-        const matchesPrimaryContact = (v.primaryContact?.contactPerson || v.contactPerson || '').toLowerCase().includes(q) ||
-          (v.primaryContact?.mobileNumber || v.mobile || v.phone || '').toLowerCase().includes(q) ||
-          (v.primaryContact?.email || v.email || '').toLowerCase().includes(q);
-
-        // 4. Address
-        const addrStr = `${v.registeredOffice?.addressLine1 || v.address || ''} ${v.registeredOffice?.addressLine2 || ''} ${v.registeredOffice?.city || ''} ${v.registeredOffice?.state || ''} ${v.registeredOffice?.pincode || ''}`.toLowerCase();
-        const matchesAddress = addrStr.includes(q);
-
-        return matchesVendorCode || matchesIndustry || matchesPrimaryContact || matchesAddress;
+  // Open View modal immediately with slim row & hydrate full vendor details in background
+  const handleViewVendor = async (vendor) => {
+    if (!vendor) return;
+    setViewVendor(vendor);
+    setViewTab('basic');
+    if (!vendor._id) return;
+    const reqId = ++viewReqIdRef.current;
+    try {
+      const res = await api.get(`/vendors/${vendor._id}`);
+      if (!isMountedRef.current || reqId !== viewReqIdRef.current) return;
+      if (res.data?.data) {
+        setViewVendor(res.data.data);
       }
+    } catch {
+      // Keep slim row visible on error
+    }
+  };
 
-      return true;
-    });
-  }, [vendors, searchQuery, filterIndustry]);
-
-  // Extract unique industries dynamically from backend vendors list
-  const availableIndustries = useMemo(() => {
-    const set = new Set();
-    (vendors || []).forEach(v => {
-      if (v?.industry && v.industry.trim()) {
-        set.add(v.industry.trim());
-      }
-    });
-    return Array.from(set).sort();
-  }, [vendors]);
-
-  const totalPages = Math.ceil((filteredVendors?.length || 0) / itemsPerPage) || 1;
-  const paginatedVendors = useMemo(() => {
-    const start = (currentPage - 1) * itemsPerPage;
-    return (filteredVendors || []).slice(start, start + itemsPerPage);
-  }, [filteredVendors, currentPage]);
-
-  // Open Add/Edit Modal
-  const handleOpenModal = (vendor = null, e = null) => {
+  // Open Add/Edit Modal (fetches full vendor document so no ERP-only fields are ever lost)
+  const handleOpenModal = async (vendor = null, e = null) => {
     if (e) e.stopPropagation();
+    const reqId = ++editReqIdRef.current;
     setFormTab('basic');
     if (vendor) {
-      setEditingVendor(vendor);
+      let fullVendor = vendor;
+      if (vendor._id) {
+        try {
+          const res = await api.get(`/vendors/${vendor._id}`);
+          if (res.data?.data) fullVendor = res.data.data;
+        } catch {
+          // fallback to existing row
+        }
+      }
+      if (!isMountedRef.current || reqId !== editReqIdRef.current) return;
+      setEditingVendor(fullVendor);
       setFormData({
-        vendorName: vendor.vendorName || vendor.companyName || '',
-        vendorCode: vendor.vendorCode || '',
-        industry: vendor.industry || '',
-        deliveryPeriod: vendor.deliveryPeriod || vendor.creditPeriod || 0,
-        description: vendor.description || vendor.remarks || vendor.notes || '',
-        dateOfIncorporation: vendor.dateOfIncorporation ? vendor.dateOfIncorporation.split('T')[0] : (vendor.financialInfo?.dateOfIncorporation ? vendor.financialInfo.dateOfIncorporation.split('T')[0] : ''),
+        vendorName: fullVendor.vendorName || fullVendor.companyName || '',
+        vendorCode: fullVendor.vendorCode || '',
+        industry: fullVendor.industry || '',
+        deliveryPeriod: fullVendor.deliveryPeriod || fullVendor.creditPeriod || 0,
+        description: fullVendor.description || fullVendor.remarks || fullVendor.notes || '',
+        dateOfIncorporation: fullVendor.dateOfIncorporation ? fullVendor.dateOfIncorporation.split('T')[0] : (fullVendor.financialInfo?.dateOfIncorporation ? fullVendor.financialInfo.dateOfIncorporation.split('T')[0] : ''),
 
         registeredOffice: {
-          addressLine1: vendor.registeredOffice?.addressLine1 || (typeof vendor.address === 'string' ? vendor.address : ''),
-          addressLine2: vendor.registeredOffice?.addressLine2 || '',
-          area: vendor.registeredOffice?.area || '',
-          city: vendor.registeredOffice?.city || '',
-          district: vendor.registeredOffice?.district || '',
-          state: vendor.registeredOffice?.state || '',
-          country: vendor.registeredOffice?.country || 'India',
-          pincode: vendor.registeredOffice?.pincode || ''
+          addressLine1: fullVendor.registeredOffice?.addressLine1 || (typeof fullVendor.address === 'string' ? fullVendor.address : ''),
+          addressLine2: fullVendor.registeredOffice?.addressLine2 || '',
+          area: fullVendor.registeredOffice?.area || '',
+          city: fullVendor.registeredOffice?.city || '',
+          district: fullVendor.registeredOffice?.district || '',
+          state: fullVendor.registeredOffice?.state || '',
+          country: fullVendor.registeredOffice?.country || 'India',
+          pincode: fullVendor.registeredOffice?.pincode || ''
         },
 
         primaryContact: {
-          contactPerson: vendor.primaryContact?.contactPerson || vendor.contactPerson || '',
-          designation: vendor.primaryContact?.designation || '',
-          mobileNumber: vendor.primaryContact?.mobileNumber || vendor.mobile || '',
-          email: vendor.primaryContact?.email || vendor.email || ''
+          contactPerson: fullVendor.primaryContact?.contactPerson || fullVendor.contactPerson || '',
+          designation: fullVendor.primaryContact?.designation || '',
+          mobileNumber: fullVendor.primaryContact?.mobileNumber || fullVendor.mobile || '',
+          email: fullVendor.primaryContact?.email || fullVendor.email || ''
         },
 
         departmentContacts: {
-          purchase: extractSingleContact(vendor.departmentContacts?.purchase),
-          accounts: extractSingleContact(vendor.departmentContacts?.accounts)
+          purchase: extractSingleContact(fullVendor.departmentContacts?.purchase),
+          accounts: extractSingleContact(fullVendor.departmentContacts?.accounts)
         },
 
         financialInfo: {
-          panNumber: vendor.financialInfo?.panNumber || '',
-          gstNumber: vendor.financialInfo?.gstNumber || vendor.gstin || '',
-          dateOfIncorporation: vendor.financialInfo?.dateOfIncorporation ? vendor.financialInfo.dateOfIncorporation.split('T')[0] : '',
-          msmeNumber: vendor.financialInfo?.msmeNumber || '',
-          msmeCategory: vendor.financialInfo?.msmeCategory || 'small'
+          panNumber: fullVendor.financialInfo?.panNumber || '',
+          gstNumber: fullVendor.financialInfo?.gstNumber || fullVendor.gstin || '',
+          dateOfIncorporation: fullVendor.financialInfo?.dateOfIncorporation ? fullVendor.financialInfo.dateOfIncorporation.split('T')[0] : '',
+          msmeNumber: fullVendor.financialInfo?.msmeNumber || '',
+          msmeCategory: fullVendor.financialInfo?.msmeCategory || 'small'
         },
 
         bankDetails: {
-          bankName: vendor.bankDetails?.bankName || '',
-          accountNumber: vendor.bankDetails?.accountNumber || '',
-          ifscCode: vendor.bankDetails?.ifscCode || '',
-          branchName: vendor.bankDetails?.branchName || '',
-          accountType: vendor.bankDetails?.accountType || 'Current',
-          bankAddress: vendor.bankDetails?.bankAddress || ''
+          bankName: fullVendor.bankDetails?.bankName || '',
+          accountNumber: fullVendor.bankDetails?.accountNumber || '',
+          ifscCode: fullVendor.bankDetails?.ifscCode || '',
+          branchName: fullVendor.bankDetails?.branchName || '',
+          accountType: fullVendor.bankDetails?.accountType || 'Current',
+          bankAddress: fullVendor.bankDetails?.bankAddress || ''
         },
 
         documents: (() => {
           const compulsoryDocTypes = ['GST Certificate', 'PAN Card', 'MSME Document'];
-          const existingDocs = vendor.documents || [];
+          const existingDocs = fullVendor.documents || [];
           return compulsoryDocTypes.map(type => {
             const found = existingDocs.find(d => d.docType === type || (type === 'MSME Document' && (d.docType === 'MSME Certificate' || d.docType === 'MSME Document')));
             return found ? { ...found, docType: type } : { docType: type, docName: '', fileUrl: '', issueDate: '', expiryDate: '', version: '1.0' };
           });
         })(),
 
-        materialsSupplied: Array.isArray(vendor.materialsSupplied)
-          ? vendor.materialsSupplied.map(m => ({
+        materialsSupplied: Array.isArray(fullVendor.materialsSupplied)
+          ? fullVendor.materialsSupplied.map(m => ({
             material: typeof m.material === 'object' ? m.material?._id : (m.material || m._id || m),
             materialName: m.materialName || m.material?.name || '',
-            fastestDeliveryPeriod: m.fastestDeliveryPeriod || vendor.deliveryPeriod || 0,
+            fastestDeliveryPeriod: m.fastestDeliveryPeriod || fullVendor.deliveryPeriod || 0,
             maxStockSupply: m.maxStockSupply || 0
           }))
           : [],
-        isActive: vendor.isActive ?? true
+        isActive: fullVendor.isActive ?? true
       });
     } else {
       setEditingVendor(null);
@@ -349,22 +468,26 @@ const Vendors = () => {
   };
 
   // Cloudinary Upload Handler
-  const handleDocumentFileUpload = async (docIndex, file) => {
+  const handleDocumentFileUpload = (docIndex, file) => {
     if (!file) return;
 
-    try {
-      setUploadingDoc(prev => ({ ...prev, [docIndex]: true }));
-      const reader = new FileReader();
-      reader.readAsDataURL(file);
-      reader.onloadend = async () => {
+    const docType = formData.documents[docIndex]?.docType || 'Document';
+    setUploadingDoc(prev => ({ ...prev, [docIndex]: true }));
+    const reader = new FileReader();
+    reader.onerror = () => {
+      toast.error('Failed to read selected document');
+      setUploadingDoc(prev => ({ ...prev, [docIndex]: false }));
+    };
+    reader.onloadend = async () => {
+      try {
         const base64Data = reader.result;
         const res = await api.post('/vendors/upload-document', {
           file: base64Data,
-          docType: formData.documents[docIndex].docType
+          docType
         });
 
         if (res.data.success && res.data.url) {
-          toast.success(`${formData.documents[docIndex].docType} uploaded!`);
+          toast.success(`${docType} uploaded!`);
           setFormData(prev => {
             const updatedDocs = [...prev.documents];
             updatedDocs[docIndex] = {
@@ -376,12 +499,13 @@ const Vendors = () => {
             return { ...prev, documents: updatedDocs };
           });
         }
+      } catch {
+        toast.error('Document upload failed');
+      } finally {
         setUploadingDoc(prev => ({ ...prev, [docIndex]: false }));
-      };
-    } catch (err) {
-      toast.error('Document upload failed');
-      setUploadingDoc(prev => ({ ...prev, [docIndex]: false }));
-    }
+      }
+    };
+    reader.readAsDataURL(file);
   };
 
   // Form Submit Handler
@@ -440,338 +564,416 @@ const Vendors = () => {
     }
   };
 
-  // Export PDF
-  const handleExportPDF = () => {
-    if (!filteredVendors || filteredVendors.length === 0) {
-      toast.error('No vendors to export');
+  const formatBalanceVal = (val) => {
+    const n = Number(val);
+    if (!Number.isFinite(n) || n === 0) return '0.00';
+    return Math.abs(n).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  };
+
+  const fetchVendorsForExport = async () => {
+    const params = new URLSearchParams({ view: 'export', page: '1', limit: '5000' });
+    if (searchQuery.trim()) params.set('search', searchQuery.trim());
+    const res = await api.get(`/vendors?${params.toString()}`);
+    return Array.isArray(res.data?.data) ? res.data.data : [];
+  };
+
+  // Export PDF (Tally-synced fields only — exports all matching records)
+  const handleExportPDF = async () => {
+    try {
+      setExporting(true);
+      const list = await fetchVendorsForExport();
+      if (list.length === 0) {
+        toast.error('No vendors to export');
+        setShowExportDropdown(false);
+        return;
+      }
+      const doc = new jsPDF('l', 'mm', 'a4');
+      doc.setFontSize(16);
+      doc.setTextColor(79, 70, 229);
+      doc.text('Vendor Master (Tally Directory)', 14, 16);
+      doc.setFontSize(9);
+      doc.setTextColor(100, 116, 139);
+      doc.text(`Generated on: ${new Date().toLocaleString()} • Total Records: ${list.length}`, 14, 22);
+
+      const headers = [[
+        'Vendor Name',
+        'GSTIN / Reg. Type',
+        'PAN',
+        'Contact & Phone',
+        'Email',
+        'Address & State',
+        'Pincode',
+        'Credit Days',
+        'Closing Bal.'
+      ]];
+
+      const tableData = list.map((v) => {
+        const addr = [v.registeredOffice?.addressLine1, v.registeredOffice?.addressLine2]
+          .filter(Boolean)
+          .join(', ');
+        const stateCountry = [v.registeredOffice?.state, v.registeredOffice?.country]
+          .filter(Boolean)
+          .join(', ');
+        const fullAddr = [addr, stateCountry].filter(Boolean).join(' — ') || v.address || '—';
+        const gst = v.financialInfo?.gstNumber || v.gstin || '—';
+        const regType = v.tallySync?.gstRegistrationType ? ` (${v.tallySync.gstRegistrationType})` : '';
+        const contact = [v.contactPerson || v.primaryContact?.contactPerson, v.phone || v.primaryContact?.mobileNumber || v.mobile]
+          .filter(Boolean)
+          .join(' / ') || '—';
+        return [
+          v.vendorName || v.companyName || '—',
+          `${gst}${regType}`,
+          v.financialInfo?.panNumber || '—',
+          contact,
+          v.email || v.primaryContact?.email || '—',
+          fullAddr,
+          v.registeredOffice?.pincode || '—',
+          v.creditPeriod ? `${v.creditPeriod}d` : '—',
+          formatBalanceVal(v.tallySync?.closingBalance),
+        ];
+      });
+
+      autoTable(doc, {
+        startY: 27,
+        head: headers,
+        body: tableData,
+        theme: 'grid',
+        headStyles: { fillColor: [79, 70, 229], textColor: [255, 255, 255], fontSize: 7.5, fontStyle: 'bold' },
+        bodyStyles: { fontSize: 7, textColor: [51, 65, 85] },
+        alternateRowStyles: { fillColor: [248, 250, 252] },
+      });
+
+      doc.save(`Vendor_Master_Tally_${new Date().toISOString().slice(0, 10)}.pdf`);
+      toast.success('Vendor PDF report downloaded!');
       setShowExportDropdown(false);
-      return;
+    } catch {
+      toast.error('Failed to export PDF report');
+    } finally {
+      setExporting(false);
     }
-    const doc = new jsPDF();
-    doc.setFontSize(16);
-    doc.text('Vendors Directory Master Report', 14, 15);
-    doc.setFontSize(10);
-    doc.text(`Generated on: ${new Date().toLocaleDateString()}`, 14, 22);
-
-    const tableData = filteredVendors.map(v => [
-      v.vendorCode || '-',
-      v.vendorName || v.companyName || '-',
-      v.industry || '-',
-      v.primaryContact?.contactPerson || v.contactPerson || '-',
-      v.phone || v.mobile || '-',
-      v.financialInfo?.gstNumber || v.gstin || '-',
-      v.products?.length || 0,
-      v.status || (v.isActive ? 'Active' : 'Inactive')
-    ]);
-
-    autoTable(doc, {
-      startY: 28,
-      head: [['Code', 'Vendor Name', 'Industry', 'Contact Person', 'Phone', 'GSTIN', 'Products', 'Status']],
-      body: tableData,
-      theme: 'grid',
-      headStyles: { fillColor: [79, 70, 229] }
-    });
-
-    doc.save(`Vendors_Master_${new Date().toISOString().slice(0, 10)}.pdf`);
-    toast.success('Vendors PDF report downloaded!');
-    setShowExportDropdown(false);
   };
 
-  // Export CSV
-  const handleExportCSV = () => {
-    if (!filteredVendors || filteredVendors.length === 0) {
-      toast.error('No vendors to export');
+  // Export Excel (.xlsx — Tally-synced fields only — exports all matching records)
+  const handleExportExcel = async () => {
+    try {
+      setExporting(true);
+      const list = await fetchVendorsForExport();
+      if (list.length === 0) {
+        toast.error('No vendors to export');
+        setShowExportDropdown(false);
+        return;
+      }
+
+      const rows = list.map((v) => ({
+        'Vendor Name': v.vendorName || v.companyName || '',
+        'Alias': v.tallySync?.alias || '',
+        'GSTIN': v.financialInfo?.gstNumber || v.gstin || '',
+        'GST Registration Type': v.tallySync?.gstRegistrationType || '',
+        'PAN': v.financialInfo?.panNumber || '',
+        'Contact Person': v.contactPerson || v.primaryContact?.contactPerson || '',
+        'Phone / Mobile': v.phone || v.primaryContact?.mobileNumber || v.mobile || '',
+        'Email': v.email || v.primaryContact?.email || '',
+        'Address Line 1': v.registeredOffice?.addressLine1 || '',
+        'Address Line 2': v.registeredOffice?.addressLine2 || '',
+        'State': v.registeredOffice?.state || '',
+        'Pincode': v.registeredOffice?.pincode || '',
+        'Country': v.registeredOffice?.country || 'India',
+        'Credit Days': Number(v.creditPeriod || 0),
+        'Opening Balance': Number(v.tallySync?.openingBalance || 0),
+        'Closing Balance': Number(v.tallySync?.closingBalance || 0),
+      }));
+
+      const ws = XLSX.utils.json_to_sheet(rows);
+      ws['!cols'] = [
+        { wch: 34 }, { wch: 16 }, { wch: 18 }, { wch: 18 }, { wch: 14 },
+        { wch: 22 }, { wch: 16 }, { wch: 26 }, { wch: 30 }, { wch: 26 },
+        { wch: 18 }, { wch: 10 }, { wch: 12 }, { wch: 12 }, { wch: 15 }, { wch: 15 },
+      ];
+      const wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(wb, ws, 'Vendors');
+      XLSX.writeFile(wb, `Vendor_Master_Tally_${new Date().toISOString().slice(0, 10)}.xlsx`);
+      toast.success('Vendor Excel report downloaded!');
       setShowExportDropdown(false);
-      return;
+    } catch {
+      toast.error('Failed to export Excel report');
+    } finally {
+      setExporting(false);
     }
-    const headers = ['Vendor Code,Vendor Name,Industry,Delivery Period,Contact Person,Mobile,Email,GSTIN,City,Products Count,Status'];
-    const rows = filteredVendors.map(v => [
-      `"${v.vendorCode || ''}"`,
-      `"${v.vendorName || v.companyName || ''}"`,
-      `"${v.industry || ''}"`,
-      `"${v.deliveryPeriod || v.creditPeriod || 0}"`,
-      `"${v.primaryContact?.contactPerson || v.contactPerson || ''}"`,
-      `"${v.phone || v.mobile || ''}"`,
-      `"${v.email || ''}"`,
-      `"${v.financialInfo?.gstNumber || v.gstin || ''}"`,
-      `"${v.registeredOffice?.city || ''}"`,
-      `"${v.products?.length || 0}"`,
-      `"${v.status || (v.isActive ? 'Active' : 'Inactive')}"`
-    ].join(','));
-
-    const csvContent = 'data:text/csv;charset=utf-8,' + [headers, ...rows].join('\n');
-    const encodedUri = encodeURI(csvContent);
-    const link = document.createElement('a');
-    link.setAttribute('href', encodedUri);
-    link.setAttribute('download', `Vendors_Export_${new Date().toISOString().slice(0, 10)}.csv`);
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    toast.success('Vendors CSV exported!');
-    setShowExportDropdown(false);
   };
-
-  // Products offered handlers (Product Name & Price only)
-  const addProductOffer = () => {
-    setFormData(prev => ({
-      ...prev,
-      products: [...prev.products, { productName: '', price: 0 }]
-    }));
-  };
-
-  const removeProductOffer = (idx) => {
-    setFormData(prev => ({
-      ...prev,
-      products: prev.products.filter((_, i) => i !== idx)
-    }));
-  };
-
-  // Summary Metrics calculations
-  const totalMaterialsCount = useMemo(() => {
-    return (vendors || []).reduce((acc, v) => acc + (v?.materialsSupplied?.length || 0), 0);
-  }, [vendors]);
-
-  const uniqueCitiesCount = useMemo(() => {
-    const set = new Set((vendors || []).map(v => v?.registeredOffice?.city).filter(Boolean));
-    return set.size;
-  }, [vendors]);
 
   return (
-    <div className="p-6 space-y-6 bg-slate-50 min-h-screen">
-      {/* Top Banner Header (Same styling as Customers page) */}
-      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 bg-white p-6 rounded-3xl border border-slate-200/80 shadow-sm">
-        <div>
-          <div className="flex items-center gap-3">
-            <div className="p-3 bg-indigo-50 text-indigo-600 rounded-2xl border border-indigo-100">
-              <Building2 className="w-7 h-7" />
-            </div>
-            <div>
-              <h1 className="text-2xl font-bold text-slate-900 tracking-tight">Vendor Master</h1>
-              <p className="text-xs font-semibold text-slate-500 mt-0.5">
-                Dynamic Enterprise Vendor Directory with Auto-Generated Codes, Department Contacts & Document Repository
-              </p>
-            </div>
+    <div className="p-4 md:p-6 space-y-5 bg-slate-50/70 min-h-screen">
+      {/* Curved Header Box (Matching Customer Master) */}
+      <header className="px-6 py-4 bg-white rounded-2xl border border-slate-200 shadow-xs flex flex-col md:flex-row md:items-center justify-between gap-3">
+        <div className="flex items-center gap-3.5">
+          <div className="w-10 h-10 bg-indigo-600 text-white rounded-xl flex items-center justify-center shrink-0 shadow-xs">
+            <Building2 className="w-5 h-5" />
+          </div>
+          <div>
+            <h1 className="text-lg font-bold text-slate-900 leading-tight">Vendor Master</h1>
+            <p className="text-xs text-slate-500">
+              Tally-synced Vendor Directory • Click any vendor row to view full contacts, bank details, documents & materials
+            </p>
           </div>
         </div>
 
-        <div className="flex items-center gap-3 flex-nowrap">
-          {/* Export Dropdown */}
+        <div className="flex items-center gap-2.5 flex-wrap shrink-0">
+          {/* Export Dropdown (PDF & Excel — Tally fields only) */}
           <div className="relative" ref={exportDropdownRef}>
             <button
+              type="button"
+              disabled={exporting}
               onClick={() => setShowExportDropdown(!showExportDropdown)}
-              className="flex items-center gap-2 px-4 py-2.5 bg-white text-slate-700 border border-slate-200 hover:bg-slate-50 font-bold text-xs rounded-2xl transition-all shadow-sm whitespace-nowrap"
+              className="inline-flex items-center gap-2 px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs rounded-xl transition-colors shadow-xs whitespace-nowrap disabled:opacity-60"
             >
-              <Download className="w-4 h-4 text-slate-500" />
-              <span>Export Report</span>
+              {exporting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
+              <span>{exporting ? 'Exporting...' : 'Export Report'}</span>
             </button>
             {showExportDropdown && (
-              <div className="absolute right-0 mt-2 w-44 bg-white border border-slate-100 rounded-2xl shadow-xl z-30 py-2 text-xs font-bold text-slate-700">
+              <div className="absolute right-0 mt-1.5 w-48 bg-white border border-slate-200 rounded-xl shadow-xl z-30 py-1.5 text-xs font-semibold text-slate-700">
                 <button
+                  type="button"
                   onClick={() => { setShowExportDropdown(false); handleExportPDF(); }}
-                  className="w-full text-left px-4 py-2 hover:bg-indigo-50 hover:text-indigo-600 flex items-center gap-2"
+                  className="w-full text-left px-3.5 py-2 hover:bg-indigo-50 hover:text-indigo-700 flex items-center gap-2"
                 >
-                  <FileText className="w-4 h-4 text-red-500" /> Export as PDF
+                  <FileText className="w-4 h-4 text-rose-500" /> Export as PDF
                 </button>
                 <button
-                  onClick={() => { setShowExportDropdown(false); handleExportCSV(); }}
-                  className="w-full text-left px-4 py-2 hover:bg-indigo-50 hover:text-indigo-600 flex items-center gap-2"
+                  type="button"
+                  onClick={() => { setShowExportDropdown(false); handleExportExcel(); }}
+                  className="w-full text-left px-3.5 py-2 hover:bg-emerald-50 hover:text-emerald-700 flex items-center gap-2"
                 >
-                  <FileText className="w-4 h-4 text-emerald-500" /> Export as CSV
+                  <FileSpreadsheet className="w-4 h-4 text-emerald-600" /> Export as Excel (.xlsx)
                 </button>
               </div>
             )}
           </div>
-
-          {/* Add Vendor Button (Always on right side of Export) */}
-          <button
-            onClick={() => handleOpenModal(null)}
-            className="flex items-center gap-2 px-5 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white font-extrabold text-xs rounded-2xl transition-all shadow-lg shadow-indigo-600/20 whitespace-nowrap"
-          >
-            <Plus className="w-4 h-4" />
-            Add New Vendor
-          </button>
         </div>
-      </div>
+      </header>
 
-      {/* Dynamic Summary Metrics Cards (Same as Customers page) */}
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-        <div className="bg-white p-5 rounded-3xl border border-slate-200/80 shadow-sm flex items-center gap-4">
-          <div className="p-3.5 bg-indigo-50 text-indigo-600 rounded-2xl">
-            <Building2 className="w-6 h-6" />
+      {/* Curved Summary Metrics Cards */}
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+        <div className="bg-white px-5 py-4 rounded-2xl border border-slate-200 shadow-xs flex items-center gap-3.5">
+          <div className="w-10 h-10 bg-indigo-50 text-indigo-600 rounded-xl border border-indigo-100 flex items-center justify-center shrink-0">
+            <Building2 className="w-5 h-5" />
           </div>
           <div>
-            <p className="text-xs font-extrabold text-slate-400 tracking-wider">Total Vendors</p>
-            <p className="text-2xl font-bold text-slate-900 mt-0.5">{vendors?.length || 0}</p>
+            <p className="text-[11px] font-bold uppercase tracking-wider text-slate-400">Total Vendors</p>
+            <p className="text-xl font-extrabold text-slate-900 leading-tight mt-0.5">{stats.totalVendors}</p>
           </div>
         </div>
 
-        <div className="bg-white p-5 rounded-3xl border border-slate-200/80 shadow-sm flex items-center gap-4">
-          <div className="p-3.5 bg-indigo-50 text-indigo-600 rounded-2xl">
-            <Layers className="w-6 h-6" />
+        <div className="bg-white px-5 py-4 rounded-2xl border border-slate-200 shadow-xs flex items-center gap-3.5">
+          <div className="w-10 h-10 bg-sky-50 text-sky-600 rounded-xl border border-sky-100 flex items-center justify-center shrink-0">
+            <Layers className="w-5 h-5" />
           </div>
           <div>
-            <p className="text-xs font-extrabold text-slate-400 tracking-wider">Materials Supplied</p>
-            <p className="text-2xl font-bold text-slate-900 mt-0.5">{totalMaterialsCount}</p>
+            <p className="text-[11px] font-bold uppercase tracking-wider text-slate-400">Materials Supplied</p>
+            <p className="text-xl font-extrabold text-slate-900 leading-tight mt-0.5">{stats.totalMaterials}</p>
           </div>
         </div>
 
-        <div className="bg-white p-5 rounded-3xl border border-slate-200/80 shadow-sm flex items-center gap-4">
-          <div className="p-3.5 bg-purple-50 text-purple-600 rounded-2xl">
-            <MapPin className="w-6 h-6" />
+        <div className="bg-white px-5 py-4 rounded-2xl border border-slate-200 shadow-xs flex items-center gap-3.5">
+          <div className="w-10 h-10 bg-violet-50 text-violet-600 rounded-xl border border-violet-100 flex items-center justify-center shrink-0">
+            <MapPin className="w-5 h-5" />
           </div>
           <div>
-            <p className="text-xs font-extrabold text-slate-400 tracking-wider">Vendor Cities</p>
-            <p className="text-2xl font-bold text-slate-900 mt-0.5">{uniqueCitiesCount}</p>
+            <p className="text-[11px] font-bold uppercase tracking-wider text-slate-400">Vendor States / Cities</p>
+            <p className="text-xl font-extrabold text-slate-900 leading-tight mt-0.5">
+              {stats.uniqueLocations}
+            </p>
           </div>
         </div>
       </div>
 
-      {/* Search Bar Toolbar */}
-      <div className="bg-white p-4 rounded-3xl border border-slate-200/80 shadow-sm flex flex-col md:flex-row items-center justify-between gap-4">
-        <div className="relative flex-1 w-full">
-          <Search className="w-4 h-4 absolute left-4 top-1/2 -translate-y-1/2 text-slate-400" />
-          <input
-            type="text"
-            placeholder="Search by Vendor & Code, Industry, Primary Contact, Address..."
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            className="w-full pl-11 pr-4 py-2.5 bg-slate-50 border border-slate-200 rounded-2xl text-xs font-semibold text-slate-800 placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 transition-all"
-          />
+      {/* Curved Tally Vendor Sync Card */}
+      <TallyVendorSyncBox erpCount={stats.totalVendors} onSynced={fetchVendors} />
+
+      {/* Curved Main Directory Table Card (Front table shows ONLY Tally-synced info; ERP-only details stay in Details Modal) */}
+      <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden">
+        {/* Integrated Search & Results Toolbar */}
+        <div className="px-5 py-3.5 border-b border-slate-200 bg-white flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="relative flex-1 max-w-xl">
+            <Search className="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400" />
+            <input
+              type="text"
+              placeholder="Search by Vendor Name, GSTIN, PAN, Contact, Phone, Email, Address, State..."
+              value={searchQuery}
+              onChange={(e) => {
+                setSearchQuery(e.target.value);
+                setCurrentPage(1);
+                setLoading(true);
+              }}
+              className="w-full pl-10 pr-4 py-2 bg-slate-50 border border-slate-300/80 rounded-xl text-xs font-medium text-slate-800 placeholder:text-slate-400 focus:bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-400 transition-colors"
+            />
+          </div>
+          <div className="text-xs font-semibold text-slate-500 shrink-0">
+            Showing <strong className="text-slate-800">{vendors.length}</strong> of{' '}
+            <strong className="text-slate-800">{totalFiltered}</strong> vendors
+          </div>
         </div>
 
-        <div className="flex items-center gap-3 w-full md:w-auto">
-          <label className="text-xs font-bold text-slate-500 whitespace-nowrap">Filter Industry:</label>
-          <select
-            value={filterIndustry}
-            onChange={(e) => setFilterIndustry(e.target.value)}
-            className="bg-slate-50 border border-slate-200 rounded-2xl px-3 py-2 text-xs font-bold text-slate-700 focus:outline-none"
-          >
-            <option value="All">All Industries</option>
-            {availableIndustries.map((ind, idx) => (
-              <option key={idx} value={ind}>{ind}</option>
-            ))}
-          </select>
-        </div>
-      </div>
-
-      {/* Main Vendors Directory Table (Fits perfectly on screen without horizontal scrolling) */}
-      <div className="bg-white rounded-3xl border border-slate-200/80 shadow-sm overflow-hidden">
+        {/* Tally-Synced Vendor Directory Table */}
         {loading ? (
           <div className="py-20 text-center">
-            <Loader2 className="w-8 h-8 animate-spin text-indigo-600 mx-auto" />
-            <p className="text-xs font-bold text-slate-400 mt-2">Loading Vendor Directory...</p>
+            <Loader2 className="w-7 h-7 animate-spin text-indigo-600 mx-auto" />
+            <p className="text-xs font-semibold text-slate-400 mt-2">Loading Vendor Directory...</p>
           </div>
-        ) : filteredVendors.length === 0 ? (
-          <div className="py-20 text-center space-y-3">
-            <Building2 className="w-12 h-12 text-slate-300 mx-auto" />
-            <p className="text-base font-extrabold text-slate-700">No Vendors Found</p>
-            <p className="text-xs font-medium text-slate-400">Try adjusting your search query or add a new vendor.</p>
+        ) : vendors.length === 0 ? (
+          <div className="py-20 text-center space-y-2.5">
+            <Building2 className="w-10 h-10 text-slate-300 mx-auto" />
+            <p className="text-sm font-bold text-slate-700">No Vendors Found</p>
+            <p className="text-xs text-slate-400">Try adjusting your search query or sync vendors from Tally.</p>
           </div>
         ) : (
-          <div className="w-full overflow-x-auto lg:overflow-x-visible">
-            <table className="w-full text-left border-collapse table-auto md:table-fixed">
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse">
               <thead>
-                <tr className="bg-slate-50/80 border-b border-slate-200/80 text-[11px] font-extrabold text-slate-500 tracking-wider">
-                  <th className="px-3.5 py-3.5 w-[24%]">Vendor & Code</th>
-                  <th className="px-3 py-3.5 w-[11%]">Industry</th>
-                  <th className="px-3.5 py-3.5 w-[22%]">Primary Contact</th>
-                  <th className="px-3 py-3.5 w-[18%]">Address</th>
-                  <th className="px-3 py-3.5 w-[10%] text-center">Delivery</th>
-                  <th className="px-3 py-3.5 w-[10%] text-center">Materials</th>
-                  <th className="px-3 py-3.5 w-[5%] text-right">Actions</th>
+                <tr className="bg-indigo-50/70 border-b border-indigo-100 text-[11px] font-bold text-indigo-900/80 uppercase tracking-wider">
+                  <th className="px-4 py-3">Vendor Name</th>
+                  <th className="px-3.5 py-3">GSTIN & PAN</th>
+                  <th className="px-3.5 py-3">Contact Details</th>
+                  <th className="px-3.5 py-3">Address & State</th>
+                  <th className="px-3.5 py-3">Credit & Balance</th>
+                  <th className="px-4 py-3 text-right">Actions</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-100 text-xs font-semibold text-slate-700">
-                {paginatedVendors.map((vendor) => (
-                  <tr
-                    key={vendor._id}
-                    onClick={() => { setViewVendor(vendor); setViewTab('basic'); }}
-                    className="hover:bg-indigo-50/40 transition-all cursor-pointer"
-                  >
-                    <td className="px-3.5 py-3">
-                      <div className="flex items-center gap-2.5 min-w-0">
-                        <span className="px-2 py-0.5 bg-indigo-50 text-indigo-600 font-mono text-[10px] font-extrabold rounded-md border border-indigo-100 flex-shrink-0">
-                          {vendor.vendorCode}
-                        </span>
-                        <div className="min-w-0 truncate">
-                          <p className="font-extrabold text-slate-900 text-xs truncate" title={vendor.vendorName || vendor.companyName}>
-                            {vendor.vendorName || vendor.companyName}
-                          </p>
-                          <p className="text-[10px] font-medium text-slate-400 truncate">{vendor.registeredOffice?.city || 'India'}</p>
-                        </div>
-                      </div>
-                    </td>
-                    <td className="px-3 py-3">
-                      <span className="px-2 py-0.5 bg-slate-100 text-slate-700 rounded-lg text-[10px] font-extrabold inline-block truncate max-w-full">
-                        {vendor.industry || 'General'}
-                      </span>
-                    </td>
-                    <td className="px-3.5 py-3">
-                      <div className="min-w-0 truncate">
-                        <p className="font-bold text-slate-900 text-xs truncate">{vendor.primaryContact?.contactPerson || vendor.contactPerson || '—'}</p>
-                        <p className="text-[10px] text-slate-400 font-medium truncate" title={`${vendor.primaryContact?.mobileNumber || vendor.phone || vendor.mobile || ''} ${vendor.primaryContact?.email ? `• ${vendor.primaryContact.email}` : ''}`}>
-                          {vendor.primaryContact?.mobileNumber || vendor.phone || vendor.mobile || '—'}
-                          {vendor.primaryContact?.email ? ` • ${vendor.primaryContact.email}` : ''}
+              <tbody className="divide-y divide-slate-100 text-xs font-medium text-slate-700">
+                {vendors.map((vendor) => {
+                  const vendorTitle = vendor.vendorName || vendor.companyName || '—';
+                  const gstNumber = vendor.financialInfo?.gstNumber || vendor.gstin || '';
+                  const panNumber = vendor.financialInfo?.panNumber || '';
+                  const regType = vendor.tallySync?.gstRegistrationType || '';
+                  const contactName = vendor.contactPerson || vendor.primaryContact?.contactPerson || '';
+                  const phoneVal = vendor.phone || vendor.primaryContact?.mobileNumber || vendor.mobile || '';
+                  const emailVal = vendor.email || vendor.primaryContact?.email || '';
+                  const addrLine = [vendor.registeredOffice?.addressLine1, vendor.registeredOffice?.addressLine2]
+                    .filter(Boolean)
+                    .join(', ') || vendor.address || '';
+                  const statePin = [vendor.registeredOffice?.state, vendor.registeredOffice?.pincode]
+                    .filter(Boolean)
+                    .join(' - ');
+                  const closingBal = Number(vendor.tallySync?.closingBalance || 0);
+                  const openingBal = Number(vendor.tallySync?.openingBalance || 0);
+
+                  return (
+                    <tr
+                      key={vendor._id}
+                      onClick={() => handleViewVendor(vendor)}
+                      className="hover:bg-indigo-50/40 transition-colors cursor-pointer"
+                    >
+                      {/* Vendor Name & Alias (No Sundry Creditors label) */}
+                      <td className="px-4 py-3 max-w-[280px]">
+                        <p className="font-bold text-slate-900 text-xs truncate" title={vendorTitle}>
+                          {vendorTitle}
                         </p>
-                      </div>
-                    </td>
-                    <td className="px-3 py-3">
-                      <p className="text-slate-600 font-medium text-xs truncate" title={`${vendor.registeredOffice?.addressLine1 || vendor.address || ''}${vendor.registeredOffice?.city ? `, ${vendor.registeredOffice.city}` : ''}`}>
-                        {vendor.registeredOffice?.addressLine1 || vendor.address || '—'}
-                        {vendor.registeredOffice?.city ? `, ${vendor.registeredOffice.city}` : ''}
-                      </p>
-                    </td>
-                    <td className="px-3 py-3 text-center">
-                      <span className="px-2 py-0.5 bg-amber-50 text-amber-700 border border-amber-200/60 rounded-lg font-extrabold text-[10px] inline-block">
-                        {vendor.deliveryPeriod || vendor.creditPeriod || 0} Days
-                      </span>
-                    </td>
-                    <td className="px-3 py-3 text-center">
-                      <span className="px-2 py-0.5 bg-indigo-50 text-indigo-700 rounded-lg text-[10px] font-extrabold border border-indigo-100 inline-block">
-                        {vendor.materialsSupplied?.length || 0} Materials
-                      </span>
-                    </td>
-                    <td className="px-3 py-3 text-right" onClick={(e) => e.stopPropagation()}>
-                      <div className="flex items-center justify-end gap-0.5">
-                        <button
-                          onClick={(e) => handleOpenModal(vendor, e)}
-                          className="p-1.5 text-slate-400 hover:text-indigo-600 hover:bg-indigo-50 rounded-lg transition-all"
-                          title="Edit Vendor"
-                        >
-                          <Edit2 className="w-3.5 h-3.5" />
-                        </button>
-                        <button
-                          onClick={(e) => { e.stopPropagation(); setDeleteConfirm({ show: true, id: vendor._id }); }}
-                          className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-all"
-                          title="Delete Vendor"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
-                ))}
+                        {vendor.tallySync?.alias && (
+                          <p className="text-[10px] text-slate-400 font-semibold truncate mt-0.5">
+                            Alias: {vendor.tallySync.alias}
+                          </p>
+                        )}
+                      </td>
+
+                      {/* GSTIN & PAN */}
+                      <td className="px-3.5 py-3 whitespace-nowrap">
+                        <div className="flex items-center gap-1.5">
+                          <span className={`font-mono text-[11px] font-bold ${gstNumber ? 'text-slate-800' : 'text-slate-400'}`}>
+                            {gstNumber || 'No GSTIN'}
+                          </span>
+                          {regType && (
+                            <span className="px-1.5 py-0.5 bg-emerald-50 text-emerald-700 border border-emerald-100 rounded text-[9px] font-bold">
+                              {regType}
+                            </span>
+                          )}
+                        </div>
+                        {panNumber && (
+                          <p className="text-[10px] font-mono text-slate-500 mt-0.5">PAN: {panNumber}</p>
+                        )}
+                      </td>
+
+                      {/* Contact Details (Tally) */}
+                      <td className="px-3.5 py-3 max-w-[220px]">
+                        <p className="font-semibold text-slate-900 text-xs truncate">
+                          {contactName || phoneVal || '—'}
+                        </p>
+                        {(contactName && phoneVal) && (
+                          <p className="text-[10px] text-slate-500 font-medium truncate">{phoneVal}</p>
+                        )}
+                        {emailVal && (
+                          <p className="text-[10px] text-slate-400 font-medium truncate" title={emailVal}>
+                            {emailVal}
+                          </p>
+                        )}
+                      </td>
+
+                      {/* Address & State (Tally) */}
+                      <td className="px-3.5 py-3 max-w-[260px]">
+                        <p className="text-slate-700 text-xs truncate" title={addrLine}>
+                          {addrLine || '—'}
+                        </p>
+                        {statePin && (
+                          <p className="text-[10px] text-slate-400 font-semibold mt-0.5 truncate">
+                            {statePin}
+                          </p>
+                        )}
+                      </td>
+
+                      {/* Credit Period & Tally Balance */}
+                      <td className="px-3.5 py-3 whitespace-nowrap">
+                        <div className="text-[11px] font-bold text-slate-800">
+                          {vendor.creditPeriod ? `${vendor.creditPeriod} Days` : '—'}
+                        </div>
+                        {(closingBal !== 0 || openingBal !== 0) && (
+                          <div className="text-[10px] font-mono font-semibold text-slate-500 mt-0.5">
+                            {closingBal !== 0 ? `Bal: ₹${formatBalanceVal(closingBal)}` : `Open: ₹${formatBalanceVal(openingBal)}`}
+                          </div>
+                        )}
+                      </td>
+
+                      {/* Actions */}
+                      <td className="px-4 py-3 text-right whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
+                        <div className="flex items-center justify-end gap-0.5">
+                          <button
+                            onClick={(e) => handleOpenModal(vendor, e)}
+                            className="p-1.5 text-slate-400 hover:text-indigo-600 hover:bg-indigo-50 rounded-lg transition-colors"
+                            title="Edit Vendor"
+                          >
+                            <Edit2 className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            onClick={(e) => { e.stopPropagation(); setDeleteConfirm({ show: true, id: vendor._id }); }}
+                            className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-colors"
+                            title="Delete Vendor"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
         )}
 
-        {/* Pagination Toolbar */}
-        {totalPages > 1 && (
-          <div className="p-4 border-t border-slate-100 flex items-center justify-between text-xs text-slate-500 bg-slate-50/50">
-            <span>Showing Page {currentPage} of {totalPages}</span>
+        {/* Pagination Footer */}
+        {totalFiltered > 0 && (
+          <div className="px-5 py-3.5 bg-slate-50/80 border-t border-slate-200 flex items-center justify-between text-xs font-semibold text-slate-500">
+            <p>Showing {((currentPage - 1) * itemsPerPage) + 1} to {Math.min(currentPage * itemsPerPage, totalFiltered)} of {totalFiltered} records</p>
             <div className="flex items-center gap-2">
               <button
                 disabled={currentPage === 1}
-                onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
-                className="p-2 rounded-xl border border-slate-200 hover:bg-white disabled:opacity-40 transition-all"
+                onClick={() => goToPage(currentPage - 1)}
+                className="p-1.5 bg-white border border-slate-200 hover:bg-slate-100 rounded-lg disabled:opacity-40 transition-colors"
               >
                 <ChevronLeft className="w-4 h-4" />
               </button>
+              <span>Page {currentPage} of {totalPages}</span>
               <button
                 disabled={currentPage === totalPages}
-                onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
-                className="p-2 rounded-xl border border-slate-200 hover:bg-white disabled:opacity-40 transition-all"
+                onClick={() => goToPage(currentPage + 1)}
+                className="p-1.5 bg-white border border-slate-200 hover:bg-slate-100 rounded-lg disabled:opacity-40 transition-colors"
               >
                 <ChevronRight className="w-4 h-4" />
               </button>
@@ -1751,8 +1953,6 @@ const Vendors = () => {
                           let matId = null;
                           let matObj = {};
                           let matName = 'Material';
-                          let matCode = 'MAT';
-                          let matCategory = 'Raw Material';
                           let fastestDelivery = mItem?.fastestDeliveryPeriod || viewVendor.deliveryPeriod || 0;
                           let maxSupply = mItem?.maxStockSupply || 0;
 
@@ -1772,8 +1972,8 @@ const Vendors = () => {
                             matName = matObj.name || 'Material';
                           }
 
-                          matCode = matObj.code || 'MAT';
-                          matCategory = matObj.category || 'Raw Material';
+                          const matCode = matObj.code || 'MAT';
+                          const matCategory = matObj.category || 'Raw Material';
                           const uom = matObj.uom || 'Units';
 
                           return (

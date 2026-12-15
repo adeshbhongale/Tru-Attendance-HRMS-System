@@ -20,6 +20,7 @@ import {
   Network,
   Package,
   Receipt,
+  Server,
   Settings,
   Shield,
   ShieldCheck,
@@ -223,7 +224,7 @@ const Sidebar = ({ isOpen, toggleSidebar }) => {
     };
   }, [user?._id, isSuperAdmin, isCompanyAdmin, isHRAdmin, isStoreAdmin, isAccountAdmin, selectedCompanyId, location.pathname, dispatch]);
 
-  const SETUP_PATHS = ['/admin-console', '/shift-setup', '/departments', '/designations', '/working-places', '/week-offs', '/leave-types', '/leave-policies', '/holidays', '/customers', '/vendors', '/products', '/materials', '/material-activity-log', '/store-configuration', '/expense-management', '/role-permissions', '/notifications'];
+  const SETUP_PATHS = ['/admin-console', '/shift-setup', '/departments', '/designations', '/working-places', '/week-offs', '/leave-types', '/leave-policies', '/holidays', '/customers', '/vendors', '/products', '/material-activity-log', '/store-configuration', '/tally-configuration', '/expense-management', '/role-permissions', '/notifications'];
   const isOnSetupPage = useCallback(() => SETUP_PATHS.some(p => location.pathname.startsWith(p)), [location.pathname]);
 
   const NOTIFICATION_PATHS = ['/notifications/dashboard', '/notifications/all', '/notifications/create', '/notifications/reports', '/notifications/analytics'];
@@ -267,9 +268,9 @@ const Sidebar = ({ isOpen, toggleSidebar }) => {
     { name: 'Customers', icon: <Users size={16} />, path: '/customers' },
     { name: 'Vendors', icon: <Building2 size={16} />, path: '/vendors' },
     { name: 'Products', icon: <Package size={16} />, path: '/products' },
-    { name: 'Materials', icon: <Layers size={16} />, path: '/materials' },
     { name: 'MM Activity Logs', icon: <ArrowRightLeft size={16} />, path: '/material-activity-log' },
     { name: 'Store Configuration', icon: <Building2 size={16} />, path: '/store-configuration' },
+    { name: 'Tally Configuration', icon: <Server size={16} />, path: '/tally-configuration' },
     { name: 'Expense Management', icon: <ShieldCheck size={16} />, path: '/expense-management' },
     { name: 'Role Permissions', icon: <KeyRound size={16} />, path: '/role-permissions' },
     { name: 'Mobile App Control', icon: <Smartphone size={16} />, path: '/mobile-app-control' },
@@ -324,10 +325,10 @@ const Sidebar = ({ isOpen, toggleSidebar }) => {
       return settingsItems.filter(item => hrOfficeSetupPaths.includes(item.path));
     }
     if (isStoreAdmin) {
-      return settingsItems.filter(item => ['/products', '/materials', '/material-activity-log', '/vendors'].includes(item.path));
+      return settingsItems.filter(item => ['/products', '/material-activity-log', '/vendors', '/tally-configuration'].includes(item.path));
     }
     if (isAccountAdmin) {
-      return settingsItems.filter(item => ['/customers', '/vendors', '/products', '/materials'].includes(item.path));
+      return settingsItems.filter(item => ['/customers', '/vendors', '/products', '/tally-configuration'].includes(item.path));
     }
     return settingsItems;
   })();

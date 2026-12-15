@@ -1,5 +1,6 @@
 const axios = require('axios');
 const xml2js = require('xml2js');
+const { resolveTallyConfig } = require('../../../services/tallyConfigService');
 const Barcode = require('../models/Barcode');
 const tallyController = require('./tally.controller');
 
@@ -159,7 +160,10 @@ exports.postTallyBarcodeExchange = async (
   materialNameParam
 ) => {
   try {
-    const liveTallyUrl = process.env.TALLY_LIVE_URL || 'http://localhost:9000';
+    const tallyCfg = await resolveTallyConfig(
+      typeof oldBarcodeOrOpts === 'object' && oldBarcodeOrOpts !== null ? oldBarcodeOrOpts.companyId : companyIdParam
+    );
+    const liveTallyUrl = tallyCfg.tallyUrl;
 
     // Normalize arguments (supports options object or positional arguments)
     let opts = {};
@@ -181,8 +185,8 @@ exports.postTallyBarcodeExchange = async (
     let newBarcode = (opts.newBarcode || '').trim().toUpperCase();
     const targetCompId = opts.companyId;
 
-    // 1. Resolve Active Tally Company Name dynamically
-    let companyName = process.env.TALLY_COMPANY_NAME || '';
+    // 1. Resolve Active Tally Company Name dynamically (prefers Office Setup TallyConfiguration)
+    let companyName = tallyCfg.companyName || process.env.TALLY_COMPANY_NAME || '';
     if (!companyName) {
       try {
         const COMP_QUERY = `

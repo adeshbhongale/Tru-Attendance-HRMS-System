@@ -7,6 +7,10 @@ const {
   deleteCustomer,
   uploadCustomerDocument,
 } = require('../controllers/customers');
+const {
+  getTallyCustomerDiff,
+  syncCustomersFromTally,
+} = require('../controllers/tallyCustomerSync');
 
 const router = express.Router();
 
@@ -15,6 +19,8 @@ const { protect, authorize } = require('../middleware/auth');
 router.use(protect);
 
 router.post('/upload-document', uploadCustomerDocument);
+router.get('/tally-sync/diff', authorize('admin'), getTallyCustomerDiff);
+router.post('/tally-sync/apply', authorize('admin'), syncCustomersFromTally);
 
 router.route('/')
   .get(getCustomers)

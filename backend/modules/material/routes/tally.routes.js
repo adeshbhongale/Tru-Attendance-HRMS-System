@@ -57,8 +57,11 @@ router.get('/material-vouchers', async (req, res) => {
   try {
     const axios = require('axios');
     const xml2js = require('xml2js');
-    const liveTallyUrl = process.env.TALLY_LIVE_URL || 'http://localhost:9000';
-    const companyName = req.query.company || 'TCSL DEMO';
+    const { resolveTallyConfig, buildPeriodStaticVars } = require('../../../services/tallyConfigService');
+    const tallyCfg = await resolveTallyConfig(req.tenant?.companyId);
+    const liveTallyUrl = tallyCfg.tallyUrl;
+    const companyName = req.query.company || tallyCfg.companyName || 'TCSL DEMO';
+    const periodVars = buildPeriodStaticVars(tallyCfg.svFromDate, tallyCfg.svToDate);
 
     const queryXml = `
     <ENVELOPE>
@@ -71,7 +74,7 @@ router.get('/material-vouchers', async (req, res) => {
       <BODY>
         <DESC>
           <STATICVARIABLES>
-            <SVCURRENTCOMPANY>${companyName}</SVCURRENTCOMPANY>
+            <SVCURRENTCOMPANY>${companyName}</SVCURRENTCOMPANY>${periodVars}
             <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
           </STATICVARIABLES>
           <TDL>

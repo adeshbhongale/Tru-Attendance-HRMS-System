@@ -126,6 +126,21 @@ const VendorSchema = new mongoose.Schema({
   // 8. Materials Supplied (References to Material Master with Delivery & Max Supply)
   materialsSupplied: [SuppliedMaterialSchema],
 
+  // 9. Tally Prime Sync Metadata (Sundry Creditors)
+  tallySync: {
+    guid: { type: String, trim: true },
+    masterId: { type: String, trim: true },
+    alterId: { type: Number },
+    ledgerName: { type: String, trim: true },
+    alias: { type: String, trim: true },
+    groupName: { type: String, trim: true },
+    gstRegistrationType: { type: String, trim: true },
+    openingBalance: { type: Number },
+    closingBalance: { type: Number },
+    creditLimit: { type: Number },
+    lastSyncedAt: { type: Date },
+  },
+
   createdBy: {
     type: mongoose.Schema.ObjectId,
     ref: 'User',
@@ -139,6 +154,9 @@ const VendorSchema = new mongoose.Schema({
   timestamps: true,
 });
 
+VendorSchema.index({ companyId: 1, createdAt: -1 });
+VendorSchema.index({ companyId: 1, vendorName: 1 });
 VendorSchema.index({ companyId: 1, vendorCode: 1 }, { unique: true });
+VendorSchema.index({ companyId: 1, 'tallySync.guid': 1 }, { sparse: true });
 
 module.exports = mongoose.model('Vendor', VendorSchema);

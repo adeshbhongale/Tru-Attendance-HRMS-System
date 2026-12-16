@@ -91,6 +91,7 @@ exports.calculateSandwichLeaveDays = ({
   context = {},
   existingLeaves = [],
   sandwichEnabled = false,
+  isPaid = null,
 } = {}) => {
   const start = getStartOfDayIST(new Date(startDate));
   const end = getStartOfDayIST(new Date(endDate || startDate));
@@ -151,6 +152,13 @@ exports.calculateSandwichLeaveDays = ({
   for (const lv of Array.isArray(existingLeaves) ? existingLeaves : []) {
     if (!lv || !lv.startDate) continue;
     if (!['Approved', 'Pending'].includes(lv.status)) continue;
+    // Paid and unpaid leaves must never sandwich with each other.
+    if (typeof isPaid === 'boolean') {
+      const lvPaid = typeof lv.isPaid === 'boolean'
+        ? lv.isPaid
+        : (typeof lv.leaveTypeRef?.isPaid === 'boolean' ? lv.leaveTypeRef.isPaid : null);
+      if (lvPaid !== null && lvPaid !== isPaid) continue;
+    }
     const revertedSet = new Set(Array.isArray(lv.revertedDateKeys) ? lv.revertedDateKeys : []);
     if (Array.isArray(lv.sandwichedDates)) {
       lv.sandwichedDates.forEach((k) => alreadySandwichedKeys.add(k));

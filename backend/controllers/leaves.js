@@ -147,6 +147,22 @@ const attachIsPaidFlag = async (leavesList, companyId = null) => {
   });
 };
 
+const withResolvedPaidFlag = (leavesList, leaveTypes = []) => {
+  const paidById = new Map();
+  const paidByNameOrCode = new Map();
+  for (const t of leaveTypes) {
+    if (t._id) paidById.set(String(t._id), Boolean(t.isPaid));
+    if (t.name) paidByNameOrCode.set(String(t.name).trim().toLowerCase(), Boolean(t.isPaid));
+    if (t.code) paidByNameOrCode.set(String(t.code).trim().toLowerCase(), Boolean(t.isPaid));
+  }
+  return leavesList.map((lv) => {
+    if (typeof lv.isPaid === 'boolean') return lv;
+    const byId = lv.leaveTypeRef ? paidById.get(String(lv.leaveTypeRef)) : undefined;
+    const byName = lv.leaveType ? paidByNameOrCode.get(String(lv.leaveType).trim().toLowerCase()) : undefined;
+    return { ...lv, isPaid: typeof byId === 'boolean' ? byId : Boolean(byName) };
+  });
+};
+
 // @desc    Apply for leave
 // @route   POST /api/leaves
 // @access  Private
@@ -269,10 +285,10 @@ exports.applyLeave = async (req, res, next) => {
         ...(companyId ? { companyId } : {}),
         status: { $in: ['Approved', 'Pending'] },
       })
-        .select('leaveType leaveTypeRef startDate endDate duration durationDays status sandwichedDates revertedDateKeys')
+        .select('leaveType leaveTypeRef isPaid startDate endDate duration durationDays status sandwichedDates revertedDateKeys')
         .lean(),
       policyService.policiesForCompany(companyId),
-      LeaveType.find(companyId ? { companyId } : {}).select('_id code name').lean(),
+      LeaveType.find(companyId ? { companyId } : {}).select('_id code name isPaid').lean(),
     ]);
 
     // 1. Dynamic Policy Rule: Birthday Leave (actual DOB only; lapses on weekly off / holiday)
@@ -396,8 +412,9 @@ exports.applyLeave = async (req, res, next) => {
       endDate: actualEndDate,
       duration: effectiveDuration,
       context: leaveContext,
-      existingLeaves: existingActiveLeaves,
+      existingLeaves: withResolvedPaidFlag(existingActiveLeaves, allCompanyLeaveTypes),
       sandwichEnabled: Boolean(policy?.sandwichRule),
+      isPaid: Boolean(lt.isPaid),
     });
     const requestedDays = sandwichCalc.totalDays;
     const sandwichedDays = sandwichCalc.sandwichedDays;
@@ -1184,7 +1201,7 @@ exports.updateLeave = async (req, res, next) => {
       }
 
       // Recalculate sandwich days & re-enforce half-year cap + period balance on update
-      const [updateLeaveContext, otherActiveLeaves] = await Promise.all([
+      const [updateLeaveContext, otherActiveLeaves, updateLeaveTypes] = await Promise.all([
         leaveBalanceService.getCompanyLeaveContext(companyId, req.user),
         Leave.find({
           user: req.user.id,
@@ -1192,8 +1209,9 @@ exports.updateLeave = async (req, res, next) => {
           _id: { $ne: leave._id },
           status: { $in: ['Approved', 'Pending'] },
         })
-          .select('leaveType leaveTypeRef startDate endDate duration durationDays status sandwichedDates revertedDateKeys')
+          .select('leaveType leaveTypeRef isPaid startDate endDate duration durationDays status sandwichedDates revertedDateKeys')
           .lean(),
+        LeaveType.find(companyId ? { companyId } : {}).select('_id code name isPaid').lean(),
       ]);
 
       const updSandwich = leaveBalanceService.calculateSandwichLeaveDays({
@@ -1201,8 +1219,9 @@ exports.updateLeave = async (req, res, next) => {
         endDate: calcEnd,
         duration: effDuration,
         context: updateLeaveContext,
-        existingLeaves: otherActiveLeaves,
+        existingLeaves: withResolvedPaidFlag(otherActiveLeaves, updateLeaveTypes),
         sandwichEnabled: Boolean(updatePolicy?.sandwichRule),
+        isPaid: Boolean(ltForUpdate.isPaid),
       });
       const updReqDays = updSandwich.totalDays;
       const updSandDays = updSandwich.sandwichedDays;

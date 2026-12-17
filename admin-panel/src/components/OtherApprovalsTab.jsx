@@ -439,24 +439,24 @@ const OtherApprovalsTab = ({
                     {/* Metadata Grid */}
                     <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 bg-slate-50 rounded-2xl p-3 border border-slate-100">
                       <div>
-                        <p className="text-[10px] font-bold text-slate-400 uppercase">Date</p>
+                        <p className="text-[10px] font-bold text-slate-400">Date</p>
                         <p className="text-xs font-extrabold text-slate-800 mt-0.5">{fmtDate(item.date)}</p>
                       </div>
                       <div>
-                        <p className="text-[10px] font-bold text-slate-400 uppercase">Requested At</p>
+                        <p className="text-[10px] font-bold text-slate-400">Requested At</p>
                         <p className="text-xs font-extrabold text-slate-800 mt-0.5">{fmtDateTime(item.requestedAt)}</p>
                       </div>
 
                       {item.category === 'EARLY_PUNCH_OUT' && (
                         <>
                           <div>
-                            <p className="text-[10px] font-bold text-slate-400 uppercase">Punch In → Out</p>
+                            <p className="text-[10px] font-bold text-slate-400">Punch In → Out</p>
                             <p className="text-xs font-extrabold text-slate-800 mt-0.5">
                               {fmtTime(item.meta?.punchInTime)} → {fmtTime(item.meta?.punchOutTime)}
                             </p>
                           </div>
                           <div>
-                            <p className="text-[10px] font-bold text-slate-400 uppercase">Shift End</p>
+                            <p className="text-[10px] font-bold text-slate-400">Shift End</p>
                             <p className="text-xs font-extrabold text-rose-700 mt-0.5">
                               {fmtTime(item.meta?.shiftEndTime)}
                             </p>
@@ -467,13 +467,13 @@ const OtherApprovalsTab = ({
                       {item.category === 'HOLIDAY_WORK' && (
                         <>
                           <div>
-                            <p className="text-[10px] font-bold text-slate-400 uppercase">Punch In → Out</p>
+                            <p className="text-[10px] font-bold text-slate-400">Punch In → Out</p>
                             <p className="text-xs font-extrabold text-slate-800 mt-0.5">
                               {fmtTime(item.meta?.punchInTime)} → {fmtTime(item.meta?.punchOutTime)}
                             </p>
                           </div>
                           <div>
-                            <p className="text-[10px] font-bold text-slate-400 uppercase">Requested Pay</p>
+                            <p className="text-[10px] font-bold text-slate-400">Requested Pay</p>
                             <p className="text-xs font-extrabold text-violet-700 mt-0.5">
                               {item.meta?.requestedPayType === 'FULL_DAY' ? 'Full-Day Pay (1.0)' : 'Half-Day Pay (0.5)'}
                               {item.status === 'APPROVED' && item.meta?.approvedPayType
@@ -487,13 +487,13 @@ const OtherApprovalsTab = ({
                       {item.category === 'BREAK' && (
                         <>
                           <div>
-                            <p className="text-[10px] font-bold text-slate-400 uppercase">Break Window</p>
+                            <p className="text-[10px] font-bold text-slate-400">Break Window</p>
                             <p className="text-xs font-extrabold text-slate-800 mt-0.5">
                               {fmtTime(item.meta?.startTime)} → {item.meta?.endTime ? fmtTime(item.meta.endTime) : 'Running'}
                             </p>
                           </div>
                           <div>
-                            <p className="text-[10px] font-bold text-slate-400 uppercase">Duration</p>
+                            <p className="text-[10px] font-bold text-slate-400">Duration</p>
                             <p className="text-xs font-extrabold text-amber-700 mt-0.5">
                               {item.meta?.duration ? `${item.meta.duration} mins` : 'Active / Pending'}
                             </p>
@@ -504,13 +504,13 @@ const OtherApprovalsTab = ({
                       {(item.category === 'TL_PETTY_CASH_ADVANCE' || item.category === 'TL_PETTY_CASH_RETURN') && (
                         <>
                           <div>
-                            <p className="text-[10px] font-bold text-slate-400 uppercase">Requested Amount</p>
+                            <p className="text-[10px] font-bold text-slate-400">Requested Amount</p>
                             <p className="text-xs font-extrabold text-slate-900 mt-0.5">
                               {inr(item.meta?.requestedAmount)}
                             </p>
                           </div>
                           <div>
-                            <p className="text-[10px] font-bold text-slate-400 uppercase">
+                            <p className="text-[10px] font-bold text-slate-400">
                               {item.category === 'TL_PETTY_CASH_ADVANCE' ? 'Approved / Sent' : 'Accepted Return'}
                             </p>
                             <p className="text-xs font-extrabold text-emerald-700 mt-0.5">
@@ -546,7 +546,7 @@ const OtherApprovalsTab = ({
 
                     {item.reason && (
                       <div className="text-xs text-slate-700 bg-slate-50/80 border border-slate-100 rounded-xl px-3.5 py-2.5">
-                        <span className="font-extrabold text-slate-500 uppercase text-[10px] mr-2">Reason:</span>
+                        <span className="font-extrabold text-slate-500 text-[10px] mr-2">Reason:</span>
                         <span className="font-semibold">{item.reason}</span>
                       </div>
                     )}

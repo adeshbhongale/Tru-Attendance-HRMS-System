@@ -1,8 +1,15 @@
 const axios = require('axios');
-const xml2js = require('xml2js');
-const { resolveTallyConfig } = require('../../../services/tallyConfigService');
 const Barcode = require('../models/Barcode');
 const tallyController = require('./tally.controller');
+const {
+  escapeXml: esc,
+  fetchTallyGodowns,
+  fetchTallyStockItems,
+  matchStockItemFromList,
+  matchGodownFromList,
+  resolveTallyContext,
+  parseTallyImportResponse,
+} = require('../services/tallyConfig.service');
 
 /**
  * Standalone Tally Prime Voucher Controller for Barcode Merge (Phase 1 & Phase 2)
@@ -14,11 +21,6 @@ const tallyController = require('./tally.controller');
  *   - If parentBarcodeMode === 'existing': uses the user-selected parent barcode as BATCHNAME.
  *   - If parentBarcodeMode === 'new': auto-generates next sequential numeric barcode via TDL.
  */
-
-const cleanTallyXml = (str) =>
-  String(str || '').replace(/&(?!amp;|lt;|gt;|quot;|apos;|#\d+;|#x[0-9a-fA-F]+;)/gi, '&amp;').replace(/&nbsp;/gi, ' ');
-
-const esc = (str) => (str || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
 /**
  * Post Autofill Stock Journal in Tally Prime for Barcode Merge
@@ -34,69 +36,15 @@ const esc = (str) => (str || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').re
  */
 exports.postTallyBarcodeMerge = async (opts) => {
   try {
-    const tallyCfg = await resolveTallyConfig(opts.companyId);
-    const liveTallyUrl = tallyCfg.tallyUrl;
-
     const childBarcodes = (opts.childBarcodes && opts.childBarcodes.length > 0) ? opts.childBarcodes : (opts.mergeBarcodes || []);
     let parentBarcode = (opts.parentBarcode || '').trim().toUpperCase();
     const parentBarcodeMode = opts.parentBarcodeMode || 'existing';
     const targetCompId = opts.companyId;
 
-    // 1. Resolve Active Tally Company Name dynamically (prefers Office Setup TallyConfiguration)
-    let companyName = tallyCfg.companyName || process.env.TALLY_COMPANY_NAME || '';
-    if (!companyName) {
-      try {
-        const COMP_QUERY = `
-        <ENVELOPE>
-          <HEADER>
-            <VERSION>1</VERSION>
-            <TALLYREQUEST>Export</TALLYREQUEST>
-            <TYPE>Collection</TYPE>
-            <ID>ActiveCompanies</ID>
-          </HEADER>
-          <BODY>
-            <DESC>
-              <STATICVARIABLES>
-                <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
-              </STATICVARIABLES>
-              <TDL>
-                <TDLMESSAGE>
-                  <COLLECTION NAME="ActiveCompanies" ISINITIALIZE="Yes">
-                    <TYPE>Company</TYPE>
-                    <FETCH>Name</FETCH>
-                  </COLLECTION>
-                </TDLMESSAGE>
-              </TDL>
-            </DESC>
-          </BODY>
-        </ENVELOPE>`;
-
-        const compResponse = await axios.post(liveTallyUrl, COMP_QUERY, {
-          headers: { 'Content-Type': 'text/xml' },
-          timeout: 3000,
-        });
-
-        const parser = new xml2js.Parser({ explicitArray: false, strict: false });
-        const parsedComp = await parser.parseStringPromise(cleanTallyXml(compResponse.data));
-        const activeCompanyObj = parsedComp?.ENVELOPE?.BODY?.DATA?.COLLECTION?.COMPANY;
-        if (activeCompanyObj) {
-          if (typeof activeCompanyObj === 'string') {
-            companyName = activeCompanyObj;
-          } else if (typeof activeCompanyObj === 'object') {
-            if (activeCompanyObj.NAME) {
-              companyName = typeof activeCompanyObj.NAME === 'object' ? activeCompanyObj.NAME._ : activeCompanyObj.NAME;
-            } else if (activeCompanyObj.$ && activeCompanyObj.$.NAME) {
-              companyName = activeCompanyObj.$.NAME;
-            }
-          }
-        }
-      } catch (compErr) {
-        console.warn('Could not dynamically query active Tally company for merge, using fallback:', compErr.message);
-      }
-    }
-    if (!companyName) {
-      companyName = 'TCSL DEMO';
-    }
+    // 1. Resolve per-company Tally URL & Company Name dynamically from Store Configuration (or live Tally)
+    const tallyCtx = await resolveTallyContext(targetCompId, { requireCompany: true });
+    const liveTallyUrl = tallyCtx.tallyUrl;
+    const companyName = tallyCtx.companyName;
 
     // 2. Format Voucher Date
     const vDate = opts.voucherDate || new Date();
@@ -128,7 +76,7 @@ exports.postTallyBarcodeMerge = async (opts) => {
     const rawGodown = (opts.godownName || '').trim();
     
     // Fetch the dynamically configured store godown name
-    const storeGodownName = (await tallyController.resolveTallyGodownName('', companyName)).toLowerCase();
+    const storeGodownName = (tallyCtx.defaultGodown || 'GOKUL SHIRGAON').toLowerCase();
 
     const isStoreGodown = (g) => {
       const low = (g || '').toLowerCase();
@@ -148,22 +96,19 @@ exports.postTallyBarcodeMerge = async (opts) => {
       targetGodown = 'General Employee';
     }
 
-    // Ensure requester godown exists in Tally Prime
-    try {
-      if (tallyController.ensureTallyGodownExists) {
-        await tallyController.ensureTallyGodownExists(companyName, targetGodown);
-      }
-    } catch (_) { }
+    // Fetch godowns & stock items ONCE in parallel and ensure target godown exists
+    const [godownsList, stockItemsList] = await Promise.all([
+      fetchTallyGodowns(liveTallyUrl, companyName, 2500).catch(() => []),
+      fetchTallyStockItems(liveTallyUrl, companyName, 2500).catch(() => []),
+      tallyController.ensureTallyGodownExists
+        ? tallyController.ensureTallyGodownExists(companyName, targetGodown, liveTallyUrl).catch(() => {})
+        : Promise.resolve(),
+    ]);
 
-    // 5. Resolve exact Stock Item Name with Live Tally
-    if (tallyController.resolveTallyItemName) {
-      try {
-        const resolvedP = await tallyController.resolveTallyItemName(itemName);
-        if (resolvedP && resolvedP.name) {
-          itemName = resolvedP.name;
-          if (resolvedP.unit) unit = resolvedP.unit;
-        }
-      } catch (_) { }
+    const resolvedP = matchStockItemFromList(itemName, stockItemsList);
+    if (resolvedP && resolvedP.name) {
+      itemName = resolvedP.name;
+      if (resolvedP.unit) unit = resolvedP.unit;
     }
 
     // 6. Resolve parent barcode for production entry
@@ -198,22 +143,14 @@ exports.postTallyBarcodeMerge = async (opts) => {
       let childUnit = childDoc?.unit || unit;
       let childPrice = childDoc?.price !== undefined && childDoc?.price !== null ? Number(childDoc.price) : price;
 
-      if (tallyController.resolveTallyItemName) {
-        try {
-          const resolved = await tallyController.resolveTallyItemName(childItemName);
-          if (resolved && resolved.name) {
-            childItemName = resolved.name;
-            if (resolved.unit) childUnit = resolved.unit;
-          }
-        } catch (_) { }
+      const resolved = matchStockItemFromList(childItemName, stockItemsList);
+      if (resolved && resolved.name) {
+        childItemName = resolved.name;
+        if (resolved.unit) childUnit = resolved.unit;
       }
 
-      let resolvedGodown = targetGodown;
-      if (tallyController.resolveTallyGodownName) {
-        try {
-          resolvedGodown = await tallyController.resolveTallyGodownName(childDoc?.godown || targetGodown);
-        } catch (_) { }
-      }
+      const gMatch = matchGodownFromList(childDoc?.godown || targetGodown, godownsList, tallyCtx.defaultGodown);
+      const resolvedGodown = gMatch.matched || childDoc?.godown || targetGodown;
 
       consumptionXml += `
       <INVENTORYENTRIESOUT.LIST>
@@ -238,12 +175,8 @@ exports.postTallyBarcodeMerge = async (opts) => {
     let totalPrice = childBarcodeDocs.reduce((sum, d) => sum + (d.price !== undefined && d.price !== null ? Number(d.price) : price), 0);
     if (totalPrice === 0) totalPrice = price * childBarcodes.length;
 
-    let resolvedDestGodown = targetGodown;
-    if (tallyController.resolveTallyGodownName) {
-      try {
-        resolvedDestGodown = await tallyController.resolveTallyGodownName(targetGodown);
-      } catch (_) { }
-    }
+    const destMatch = matchGodownFromList(targetGodown, godownsList, tallyCtx.defaultGodown);
+    const resolvedDestGodown = destMatch.matched || targetGodown;
 
     const productionXml = `
       <INVENTORYENTRIESIN.LIST>
@@ -283,7 +216,7 @@ exports.postTallyBarcodeMerge = async (opts) => {
               <DATE>${dateStr}</DATE>
               <VOUCHERTYPENAME>${esc(voucherTypeName)}</VOUCHERTYPENAME>
               <VOUCHERNUMBER>${esc(voucherNum)}</VOUCHERNUMBER>
-              <NARRATION>Merged barcodes (${childBarcodes.join(', ')}) into parent barcode ${esc(parentBarcode)} in godown ${esc(targetGodown)}</NARRATION>
+              <NARRATION>Merged barcodes (${esc(childBarcodes.join(', '))}) into parent barcode ${esc(parentBarcode)} in godown ${esc(targetGodown)}</NARRATION>
               ${consumptionXml}
               ${productionXml}
             </VOUCHER>
@@ -293,40 +226,25 @@ exports.postTallyBarcodeMerge = async (opts) => {
     </ENVELOPE>`;
 
     try {
-      console.log(`Posting Tally "${voucherTypeName}" for Merge: Children=[${childBarcodes.join(',')}], Parent=${parentBarcode}, Item="${itemName}", Godown="${targetGodown}", Company="${companyName}"`);
+      console.log(`Posting Tally "${voucherTypeName}" for Merge: Children=[${childBarcodes.join(',')}], Parent=${parentBarcode}, Item="${itemName}", Godown="${targetGodown}", Company="${companyName}", URL=${liveTallyUrl}`);
       const voucherRes = await axios.post(liveTallyUrl, xmlPayload, {
         headers: { 'Content-Type': 'text/xml' },
         timeout: 6000,
       });
 
-      const parser = new xml2js.Parser({ explicitArray: false, ignoreAttrs: false, strict: false });
-      const parsed = await parser.parseStringPromise(cleanTallyXml(voucherRes.data));
-
-      const importResult = parsed?.ENVELOPE?.BODY?.DATA?.IMPORTRESULT;
-
-      if (importResult) {
-        const lineError = importResult.LINEERROR;
-        if (lineError) {
-          const errorText = typeof lineError === 'string' ? lineError : (lineError?._ || JSON.stringify(lineError));
-          throw new Error(`Tally import error: ${errorText}`);
-        }
-        const errorsCount = parseInt(importResult.ERRORS || '0', 10);
-        const exceptionsCount = parseInt(importResult.EXCEPTIONS || '0', 10);
-        if (errorsCount > 0 || exceptionsCount > 0) {
-          throw new Error(`Tally import failed with ${errorsCount} errors and ${exceptionsCount} exceptions.`);
-        }
-        const createdCount = parseInt(importResult.CREATED || '0', 10);
-        const alteredCount = parseInt(importResult.ALTERED || '0', 10);
-        if (createdCount === 0 && alteredCount === 0) {
-          throw new Error('Tally import did not create or alter any voucher (CREATED: 0).');
-        }
-      }
+      const confirmation = await parseTallyImportResponse(voucherRes.data, {
+        companyName,
+        tallyUrl: liveTallyUrl,
+        fallbackVoucherNum: voucherNum,
+      });
+      const confirmedVoucherNum = confirmation.directVoucherNumber || voucherNum;
 
       return {
         success: true,
-        voucherNumber: voucherNum,
+        voucherNumber: confirmedVoucherNum,
         voucherDate: new Date(),
         tallyNewBarcode: parentBarcode,
+        tallyCompanyName: companyName,
       };
     } catch (postErr) {
       console.error('Tally Prime merge voucher creation FAILED (Tally offline or error):', postErr.message);
@@ -340,7 +258,7 @@ exports.postTallyBarcodeMerge = async (opts) => {
     console.error('Error creating Tally Stock Journal for Merge:', err);
     return {
       success: false,
-      voucherNumber: `SJ-MERGE-${Date.now().toString().slice(-6)}`,
+      voucherNumber: null,
       error: err.message,
     };
   }

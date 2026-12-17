@@ -1421,7 +1421,7 @@ const Employees = () => {
                         <label className="text-[11px] font-bold text-slate-400 tracking-widest ml-1">
                           Employee ID (Emp ID)
                         </label>
-                        <input type="text" value={formData.employeeIdCode || ''} onChange={(e) => setFormData({ ...formData, employeeIdCode: e.target.value.toUpperCase() })} className="w-full bg-slate-50 border-2 border-transparent focus:border-indigo-100 focus:bg-white px-5 py-4 rounded-2xl outline-none transition-all text-sm font-bold text-slate-800 uppercase" placeholder="e.g., EMP001 (auto-generated if blank)" />
+                        <input type="text" value={formData.employeeIdCode || ''} onChange={(e) => setFormData({ ...formData, employeeIdCode: e.target.value.toUpperCase() })} className="w-full bg-slate-50 border-2 border-transparent focus:border-indigo-100 focus:bg-white px-5 py-4 rounded-2xl outline-none transition-all text-sm font-bold text-slate-800" placeholder="e.g., EMP001 (auto-generated if blank)" />
                       </div>
                       <div className="space-y-3">
                         <label className="text-[11px] font-bold text-slate-400 tracking-widest ml-1">

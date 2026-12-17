@@ -186,11 +186,13 @@ api.interceptors.response.use(
       ))
     );
 
-    // Retry up to 2 times with a 1.5s delay
+    // Auto-retry ONLY safe idempotent HTTP methods (GET/HEAD/OPTIONS) to prevent duplicate POST/PUT/PATCH mutations & Tally vouchers
+    const reqMethod = String(config.method || 'get').toLowerCase();
+    const isSafeMethod = ['get', 'head', 'options'].includes(reqMethod);
     config.__retryCount = config.__retryCount || 0;
-    if (isNetworkError && config.__retryCount < 2) {
+    if (isNetworkError && isSafeMethod && config.__retryCount < 2) {
       config.__retryCount += 1;
-      console.log(`[Axios] Auto-retrying request #${config.__retryCount}...`);
+      console.log(`[Axios] Auto-retrying safe ${reqMethod.toUpperCase()} request #${config.__retryCount}...`);
       await new Promise((resolve) => setTimeout(resolve, 1500));
       return api(config);
     }

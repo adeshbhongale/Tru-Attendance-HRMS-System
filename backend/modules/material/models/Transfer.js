@@ -44,15 +44,25 @@ const transferSchema = new mongoose.Schema(
     },
     documents: [
       {
-        url: String,
-        name: String,
-        type: String,
-        mime: String,
+        url: { type: String },
+        name: { type: String },
+        type: { type: String },
+        mime: { type: String },
+        size: { type: Number },
         uploadedAt: { type: Date, default: Date.now },
       },
     ],
+    tallyVoucherNumber: { type: String, default: null },
+    tallyOperationState: {
+      type: String,
+      enum: ['none', 'posting', 'posted', 'pending_sync', 'failed'],
+      default: 'none',
+    },
   },
   { timestamps: true }
 );
+
+transferSchema.index({ companyId: 1, barcode: 1, status: 1 });
+transferSchema.index({ companyId: 1, toUser: 1, status: 1 });
 
 module.exports = mongoose.model('Transfer', transferSchema);

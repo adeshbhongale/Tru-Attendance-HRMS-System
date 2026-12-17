@@ -22,6 +22,13 @@ connectDB().then(async () => {
   trackingCache.startFlushIntervals();
   console.log('[Server] Tracking cache initialized.');
 
+  try {
+    const { startTallyVoucherSyncWorker } = require('./modules/material/services/tallyVoucherQueue.service');
+    startTallyVoucherSyncWorker();
+  } catch (tallySyncErr) {
+    console.warn('[Server] Tally offline voucher sync worker init warning:', tallySyncErr.message);
+  }
+
   // Safe deduplication & v2 index migration (preserves per-mode TRAVEL Level Entitlements)
   try {
     const { deduplicateEntitlements, ensureEntitlementIndexes } = require('./modules/hr/expense/services/seedExpenseMasters');

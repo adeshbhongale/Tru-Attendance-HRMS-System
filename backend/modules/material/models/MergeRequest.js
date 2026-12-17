@@ -40,8 +40,15 @@ const mergeRequestSchema = new mongoose.Schema(
     storeRemark: { type: String, default: '' },
     tallyVoucherNumber: { type: String },
     tallyGeneratedBarcode: { type: String },
+    tallyOperationState: {
+      type: String,
+      enum: ['none', 'posting', 'posted', 'pending_sync', 'failed'],
+      default: 'none',
+    },
   },
   { timestamps: true }
 );
+
+mergeRequestSchema.index({ companyId: 1, mergeBarcodes: 1, status: 1 });
 
 module.exports = mongoose.model('MergeRequest', mergeRequestSchema);

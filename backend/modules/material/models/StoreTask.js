@@ -64,6 +64,23 @@ const StoreTaskSchema = new mongoose.Schema({
     type: String,
     default: null,
   },
+  tallyOperationState: {
+    type: String,
+    enum: ['none', 'posting', 'posted', 'pending_sync', 'failed'],
+    default: 'none',
+  },
+  tallyLastError: {
+    type: String,
+    default: '',
+  },
+  processingLockAt: {
+    type: Date,
+    default: null,
+  },
+  checklistResponses: [{
+    label: { type: String },
+    checked: { type: Boolean, default: false },
+  }],
   sendBackReason: {
     type: String,
     default: null,
@@ -73,5 +90,8 @@ const StoreTaskSchema = new mongoose.Schema({
 }, {
   timestamps: true,
 });
+
+StoreTaskSchema.index({ companyId: 1, transactionId: 1, taskType: 1, status: 1 });
+StoreTaskSchema.index({ companyId: 1, assignedTo: 1, status: 1 });
 
 module.exports = mongoose.model('StoreTask', StoreTaskSchema);

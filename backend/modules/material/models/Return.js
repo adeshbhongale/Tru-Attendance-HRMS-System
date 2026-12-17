@@ -31,9 +31,27 @@ const returnSchema = new mongoose.Schema(
       default: 'pending',
     },
     tallyVoucherNumber: { type: String, default: null },
+    tallyOperationState: {
+      type: String,
+      enum: ['none', 'posting', 'posted', 'pending_sync', 'failed'],
+      default: 'none',
+    },
+    returnMethod: { type: String, enum: ['direct', 'handler'], default: 'direct' },
     reason: { type: String, default: '' },
     condition: { type: String, default: 'good' },
     remarks: { type: String, default: '' },
+    rejectedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+    rejectionReason: { type: String, default: '' },
+    rejectedAt: { type: Date },
+    timeline: [
+      {
+        action: { type: String },
+        description: { type: String },
+        user: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+        timestamp: { type: Date, default: Date.now },
+        metadata: { type: mongoose.Schema.Types.Mixed },
+      },
+    ],
     gps: {
       lat: Number,
       lng: Number,
@@ -58,5 +76,8 @@ const returnSchema = new mongoose.Schema(
   },
   { timestamps: true }
 );
+
+returnSchema.index({ companyId: 1, barcode: 1, status: 1 });
+returnSchema.index({ companyId: 1, status: 1, createdAt: -1 });
 
 module.exports = mongoose.model('Return', returnSchema);

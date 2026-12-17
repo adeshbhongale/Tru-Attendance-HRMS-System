@@ -2,231 +2,98 @@ const axios = require('axios');
 const xml2js = require('xml2js');
 const Barcode = require('../models/Barcode');
 const tallyController = require('./tally.controller');
-const { resolveTallyConfig } = require('../../../services/tallyConfigService');
+const {
+  cleanTallyXml,
+  escapeXml: escXml,
+  fetchTallyGodowns,
+  matchGodownFromList,
+  resolveTallyContext,
+  parseTallyImportResponse,
+} = require('../services/tallyConfig.service');
 
-const cleanTallyXml = (xmlInput) => {
-  if (typeof xmlInput !== 'string') {
-    if (Buffer.isBuffer(xmlInput)) {
-      xmlInput = xmlInput.toString('utf8');
-    } else {
-      xmlInput = String(xmlInput || '');
-    }
+exports.fetchTallyCustomersList = async (companyId = null) => {
+  const ctx = await resolveTallyContext(companyId);
+  const liveTallyUrl = ctx.tallyUrl;
+  const companyName = ctx.companyName;
+  const parser = new xml2js.Parser({ explicitArray: false, ignoreAttrs: false, strict: false });
+
+  if (ctx.offline) {
+    return { success: false, offline: true, customers: [], message: `Tally Prime server (${liveTallyUrl}) is offline or unreachable.` };
   }
-  let clean = xmlInput.replace(/&(?!amp;|lt;|gt;|quot;|apos;|#\d+;|#x[0-9a-fA-F]+;)/gi, '&amp;');
-  clean = clean.replace(/&nbsp;/gi, ' ');
-  return clean;
-};
-
-exports.getTallyCustomers = async (req, res) => {
-  try {
-    const tallyCfg = await resolveTallyConfig(req.tenant?.companyId);
-    const liveTallyUrl = tallyCfg.tallyUrl;
-
-    // 1. Fetch active company
-    const COMP_QUERY = `
-    <ENVELOPE>
-      <HEADER>
-        <VERSION>1</VERSION>
-        <TALLYREQUEST>Export</TALLYREQUEST>
-        <TYPE>Collection</TYPE>
-        <ID>ActiveCompanies</ID>
-      </HEADER>
-      <BODY>
-        <DESC>
-          <STATICVARIABLES>
-            <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
-          </STATICVARIABLES>
-          <TDL>
-            <TDLMESSAGE>
-              <COLLECTION NAME="ActiveCompanies" ISINITIALIZE="Yes">
-                <TYPE>Company</TYPE>
-                <FETCH>Name</FETCH>
-              </COLLECTION>
-            </TDLMESSAGE>
-          </TDL>
-        </DESC>
-      </BODY>
-    </ENVELOPE>`;
-
-    let companyName = tallyCfg.companyName || '';
-    if (!companyName) {
-      try {
-      const compResponse = await axios.post(liveTallyUrl, COMP_QUERY, {
-        headers: { 'Content-Type': 'text/xml' },
-        timeout: 2000
-      });
-
-      const parser = new xml2js.Parser({ explicitArray: false, ignoreAttrs: false, strict: false });
-      const parsedComp = await parser.parseStringPromise(cleanTallyXml(compResponse.data));
-      const activeCompanyObj = parsedComp?.ENVELOPE?.BODY?.DATA?.COLLECTION?.COMPANY;
-      if (activeCompanyObj) {
-        if (typeof activeCompanyObj === 'string') {
-          companyName = activeCompanyObj;
-        } else if (typeof activeCompanyObj === 'object') {
-          if (activeCompanyObj.NAME) {
-            companyName = typeof activeCompanyObj.NAME === 'object' ? activeCompanyObj.NAME._ : activeCompanyObj.NAME;
-          } else if (activeCompanyObj.$ && activeCompanyObj.$.NAME) {
-            companyName = activeCompanyObj.$.NAME;
-          }
-        }
-      }
-      } catch (err) {
-        console.warn('Tally connection timed out or offline while fetching active company. Using mock company.');
-      }
-    }
-
-    if (!companyName) {
-      const mockCustomers = ['Acme Corporation', 'Star Industries', 'Precision Tools Ltd', 'Global Tech Solutions', 'Nexus Enterprises'];
-      return res.json({ success: true, customers: mockCustomers });
-    }
-
-    // 2. Fetch Ledgers
-    const LEDGER_QUERY = `
-    <ENVELOPE>
-      <HEADER>
-        <VERSION>1</VERSION>
-        <TALLYREQUEST>Export</TALLYREQUEST>
-        <TYPE>Collection</TYPE>
-        <ID>LedgersCollection</ID>
-      </HEADER>
-      <BODY>
-        <DESC>
-          <STATICVARIABLES>
-            <SVCURRENTCOMPANY>${companyName.trim()}</SVCURRENTCOMPANY>
-            <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
-          </STATICVARIABLES>
-          <TDL>
-            <TDLMESSAGE>
-              <COLLECTION NAME="LedgersCollection" ISINITIALIZE="Yes">
-                <TYPE>Ledger</TYPE>
-                <FETCH>Name, Parent</FETCH>
-              </COLLECTION>
-            </TDLMESSAGE>
-          </TDL>
-        </DESC>
-      </BODY>
-    </ENVELOPE>`;
-
-    const ledgerResponse = await axios.post(liveTallyUrl, LEDGER_QUERY, {
-      headers: { 'Content-Type': 'text/xml' },
-      timeout: 3000
-    });
-
-    let customers = [];
-    try {
-      const parser = new xml2js.Parser({ explicitArray: false, ignoreAttrs: false, strict: false });
-      const parsedData = await parser.parseStringPromise(cleanTallyXml(ledgerResponse.data));
-
-      const ledgersObj = parsedData?.ENVELOPE?.BODY?.DATA?.COLLECTION?.LEDGER;
-      if (ledgersObj) {
-        const ledgers = Array.isArray(ledgersObj) ? ledgersObj : [ledgersObj];
-        for (const ledger of ledgers) {
-          let name = '';
-          let parent = '';
-          if (ledger.NAME) {
-            name = typeof ledger.NAME === 'object' ? ledger.NAME._ : ledger.NAME;
-          } else if (ledger.$ && ledger.$.NAME) {
-            name = ledger.$.NAME;
-          }
-          if (ledger.PARENT) {
-            parent = typeof ledger.PARENT === 'object' ? ledger.PARENT._ : ledger.PARENT;
-          }
-
-          if (parent && (parent.toLowerCase().includes('debtor') || parent.toLowerCase().includes('customer') || parent.toLowerCase() === 'sundry debtors')) {
-            if (name) customers.push(name);
-          }
-        }
-      }
-    } catch (parseErr) {
-      console.warn('xml2js parsing warning in getTallyCustomers, using regex extraction fallback:', parseErr.message);
-      const rawData = String(ledgerResponse.data || '');
-      const ledgerMatches = [...rawData.matchAll(/<LEDGER\b[^>]*>([\s\S]*?)<\/LEDGER>/gi)];
-      for (const m of ledgerMatches) {
-        const block = m[1];
-        const nameMatch = block.match(/<NAME[^>]*>([\s\S]*?)<\/NAME>/i) || block.match(/NAME="([^"]+)"/i);
-        const parentMatch = block.match(/<PARENT[^>]*>([\s\S]*?)<\/PARENT>/i);
-        const name = nameMatch ? nameMatch[1].replace(/<[^>]+>/g, '').trim() : '';
-        const parent = parentMatch ? parentMatch[1].replace(/<[^>]+>/g, '').trim() : '';
-        if (parent && (parent.toLowerCase().includes('debtor') || parent.toLowerCase().includes('customer') || parent.toLowerCase() === 'sundry debtors')) {
-          if (name) customers.push(name);
-        }
-      }
-    }
-
-    customers = [...new Set(customers.filter(Boolean))];
-
-    if (customers.length === 0) {
-      customers = ['Acme Corporation', 'Star Industries', 'Precision Tools Ltd', 'Global Tech Solutions', 'Nexus Enterprises'];
-    }
-
-    return res.json({ success: true, customers });
-  } catch (error) {
-    console.error('Error fetching Tally customers:', error);
-    const mockCustomers = ['Acme Corporation', 'Star Industries', 'Precision Tools Ltd', 'Global Tech Solutions', 'Nexus Enterprises'];
-    return res.json({ success: true, customers: mockCustomers });
+  if (!companyName) {
+    return { success: false, offline: false, customers: [], message: 'No Tally company is configured in Tally Configuration or open in Tally Prime.' };
   }
-};
 
-exports.postTallyDeliveryNote = async (barcodeStr, customerName, documentNumber, voucherDate, companyId = null) => {
-  const tallyCfg = await resolveTallyConfig(companyId);
-  const liveTallyUrl = tallyCfg.tallyUrl;
-
-  // 1. Fetch active company
-  const COMP_QUERY = `
+  const LEDGER_QUERY = `
   <ENVELOPE>
-    <HEADER>
-      <VERSION>1</VERSION>
-      <TALLYREQUEST>Export</TALLYREQUEST>
-      <TYPE>Collection</TYPE>
-      <ID>ActiveCompanies</ID>
-    </HEADER>
+    <HEADER><VERSION>1</VERSION><TALLYREQUEST>Export</TALLYREQUEST><TYPE>Collection</TYPE><ID>LedgersCollection</ID></HEADER>
     <BODY>
       <DESC>
         <STATICVARIABLES>
+          <SVCURRENTCOMPANY>${escXml(companyName.trim())}</SVCURRENTCOMPANY>
           <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
         </STATICVARIABLES>
-        <TDL>
-          <TDLMESSAGE>
-            <COLLECTION NAME="ActiveCompanies" ISINITIALIZE="Yes">
-              <TYPE>Company</TYPE>
-              <FETCH>Name</FETCH>
-            </COLLECTION>
-          </TDLMESSAGE>
-        </TDL>
+        <TDL><TDLMESSAGE><COLLECTION NAME="LedgersCollection" ISINITIALIZE="Yes"><TYPE>Ledger</TYPE><FETCH>Name, Parent</FETCH></COLLECTION></TDLMESSAGE></TDL>
       </DESC>
     </BODY>
   </ENVELOPE>`;
 
-  let companyName = tallyCfg.companyName || '';
-  if (!companyName) {
-    try {
-    const compResponse = await axios.post(liveTallyUrl, COMP_QUERY, {
-      headers: { 'Content-Type': 'text/xml' },
-      timeout: 2000
-    });
+  const ledgerResponse = await axios.post(liveTallyUrl, LEDGER_QUERY, {
+    headers: { 'Content-Type': 'text/xml' },
+    timeout: 4000
+  });
 
-    const parser = new xml2js.Parser({ explicitArray: false, ignoreAttrs: false, strict: false });
-    const parsedComp = await parser.parseStringPromise(cleanTallyXml(compResponse.data));
-    const activeCompanyObj = parsedComp?.ENVELOPE?.BODY?.DATA?.COLLECTION?.COMPANY;
-    if (activeCompanyObj) {
-      if (typeof activeCompanyObj === 'string') {
-        companyName = activeCompanyObj;
-      } else if (typeof activeCompanyObj === 'object') {
-        if (activeCompanyObj.NAME) {
-          companyName = typeof activeCompanyObj.NAME === 'object' ? activeCompanyObj.NAME._ : activeCompanyObj.NAME;
-        } else if (activeCompanyObj.$ && activeCompanyObj.$.NAME) {
-          companyName = activeCompanyObj.$.NAME;
+  let customers = [];
+  try {
+    const parsedData = await parser.parseStringPromise(cleanTallyXml(ledgerResponse.data));
+    const ledgersObj = parsedData?.ENVELOPE?.BODY?.DATA?.COLLECTION?.LEDGER;
+    if (ledgersObj) {
+      const ledgers = Array.isArray(ledgersObj) ? ledgersObj : [ledgersObj];
+      for (const ledger of ledgers) {
+        let name = '';
+        let parent = '';
+        if (ledger.NAME) name = typeof ledger.NAME === 'object' ? ledger.NAME._ : ledger.NAME;
+        else if (ledger.$ && ledger.$.NAME) name = ledger.$.NAME;
+        if (ledger.PARENT) parent = typeof ledger.PARENT === 'object' ? ledger.PARENT._ : ledger.PARENT;
+        if (parent && (parent.toLowerCase().includes('debtor') || parent.toLowerCase().includes('customer') || parent.toLowerCase() === 'sundry debtors')) {
+          if (name) customers.push(String(name).trim());
         }
       }
     }
-    } catch (err) {
-      console.warn('Tally connection timed out or offline while fetching active company for Delivery Note.');
+  } catch (parseErr) {
+    const rawData = String(ledgerResponse.data || '');
+    const ledgerMatches = [...rawData.matchAll(/<LEDGER\b[^>]*>([\s\S]*?)<\/LEDGER>/gi)];
+    for (const m of ledgerMatches) {
+      const block = m[1];
+      const nameMatch = block.match(/<NAME[^>]*>([\s\S]*?)<\/NAME>/i) || block.match(/NAME="([^"]+)"/i);
+      const parentMatch = block.match(/<PARENT[^>]*>([\s\S]*?)<\/PARENT>/i);
+      const name = nameMatch ? nameMatch[1].replace(/<[^>]+>/g, '').trim() : '';
+      const parent = parentMatch ? parentMatch[1].replace(/<[^>]+>/g, '').trim() : '';
+      if (parent && (parent.toLowerCase().includes('debtor') || parent.toLowerCase().includes('customer') || parent.toLowerCase() === 'sundry debtors')) {
+        if (name) customers.push(name);
+      }
     }
   }
+  customers = [...new Set(customers.filter(Boolean))];
+  return { success: true, customers };
+};
 
-  if (!companyName) {
-    companyName = 'TCSL DEMO';
+exports.getTallyCustomers = async (req, res) => {
+  try {
+    const companyId = req.tenant?.companyId || req.user?.companyId || null;
+    const result = await exports.fetchTallyCustomersList(companyId);
+    return res.json(result);
+  } catch (error) {
+    console.error('Error fetching Tally customers:', error.message);
+    return res.json({ success: false, customers: [], message: 'Failed to retrieve Tally customers.' });
   }
+};
+
+exports.postTallyDeliveryNote = async (barcodeStr, customerName, documentNumber, voucherDate, companyId = null) => {
+  const ctx = await resolveTallyContext(companyId, { requireCompany: true });
+  const liveTallyUrl = ctx.tallyUrl;
+  const companyName = ctx.companyName;
+  const parser = new xml2js.Parser({ explicitArray: false, ignoreAttrs: false, strict: false });
 
   // 2. Fetch customer master details from Tally Prime
   const CUSTOMER_QUERY = `
@@ -240,7 +107,7 @@ exports.postTallyDeliveryNote = async (barcodeStr, customerName, documentNumber,
     <BODY>
       <DESC>
         <STATICVARIABLES>
-          <SVCURRENTCOMPANY>${companyName.trim()}</SVCURRENTCOMPANY>
+          <SVCURRENTCOMPANY>${escXml(companyName.trim())}</SVCURRENTCOMPANY>
           <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
         </STATICVARIABLES>
         <TDL>
@@ -250,7 +117,7 @@ exports.postTallyDeliveryNote = async (barcodeStr, customerName, documentNumber,
               <FETCH>NAME, PARENT, ADDRESS, PARTYGSTIN, GSTREGISTRATIONTYPE, COUNTRYNAME, STATENAME, PINCODE, LEDGSTREGDETAILS.LIST</FETCH>
               <FILTER>LedgerFilter</FILTER>
             </COLLECTION>
-            <SYSTEM NAME="LedgerFilter" TYPE="Formula">$Name = "${customerName.trim()}"</SYSTEM>
+            <SYSTEM NAME="LedgerFilter" TYPE="Formula">$Name = "${escXml((customerName || '').trim())}"</SYSTEM>
           </TDLMESSAGE>
         </TDL>
       </DESC>
@@ -315,15 +182,15 @@ exports.postTallyDeliveryNote = async (barcodeStr, customerName, documentNumber,
   }
 
   let itemName = bc.materialName;
-  let godownName = (bc.owner && bc.owner.fullName) ? bc.owner.fullName : 'GOKUL SHIRGAON';
+  let godownName = (bc.owner && bc.owner.fullName) ? bc.owner.fullName : ctx.defaultGodown;
   if (godownName && godownName.toLowerCase().includes('gokul')) {
-    godownName = 'GOKUL SHIRGAON';
+    godownName = ctx.defaultGodown;
   }
   let unit = bc.unit || 'Nos';
   let price = bc.price || 1000;
 
   try {
-    const tallyDetails = await tallyController.getBarcodeTallyDetails(barcodeStr);
+    const tallyDetails = await tallyController.getBarcodeTallyDetails(barcodeStr, companyId);
     if (tallyDetails) {
       if (tallyDetails.itemName) itemName = tallyDetails.itemName;
       // Do NOT overwrite godownName if we resolved it to the employee's name from MongoDB
@@ -337,6 +204,19 @@ exports.postTallyDeliveryNote = async (barcodeStr, customerName, documentNumber,
     console.warn(`Could not fetch live Tally details for barcode ${barcodeStr}, using fallback database details.`);
   }
 
+  // Match against live Tally godowns or ensure the employee godown exists in Tally so Delivery Note never fails with "Godown does not exist"
+  try {
+    const godownsList = await fetchTallyGodowns(liveTallyUrl, companyName, 2500).catch(() => []);
+    const gMatch = matchGodownFromList(godownName || ctx.defaultGodown, godownsList, ctx.defaultGodown);
+    if (gMatch.matched) {
+      godownName = gMatch.matched;
+    } else if (godownName && tallyController.ensureTallyGodownExists) {
+      await tallyController.ensureTallyGodownExists(companyName, godownName, liveTallyUrl, companyId).catch(() => {});
+    }
+  } catch (_) {
+    // non-fatal; proceed with resolved godownName
+  }
+
   // Format Date (YYYYMMDD) - Use actual transaction / voucher date
   const dateStr = tallyController.formatTallyDate ? tallyController.formatTallyDate(voucherDate) : new Date().toISOString().slice(0, 10).replace(/-/g, '');
 
@@ -346,13 +226,11 @@ exports.postTallyDeliveryNote = async (barcodeStr, customerName, documentNumber,
   const sgstAmount = Number((price * (sgstRate / 100)).toFixed(2));
   const totalAmount = Number((price + cgstAmount + sgstAmount).toFixed(2));
 
-  // Resolve CGST/SGST ledger names based on active company
-  let cgstLedgerName = 'CGST';
-  let sgstLedgerName = 'SGST';
-  if (companyName.trim() === 'TCSL DEMO') {
-    cgstLedgerName = 'CGST @ 9%';
-    sgstLedgerName = 'SGST @ 9%';
-  }
+  // Resolve CGST/SGST, Voucher Type & Sales ledger names dynamically from Tally Configuration (or defaults)
+  const cgstLedgerName = ctx.cgstLedgerName || 'CGST';
+  const sgstLedgerName = ctx.sgstLedgerName || 'SGST';
+  const dcFocVoucherType = ctx.dcFocVoucherType || 'Delivery Note';
+  const salesLedgerName = ctx.salesLedgerName || 'IGST LUT Sales 0.10%';
 
   const esc = (str) => (str || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
@@ -386,9 +264,9 @@ exports.postTallyDeliveryNote = async (barcodeStr, customerName, documentNumber,
       </DESC>
       <DATA>
         <TALLYMESSAGE xmlns:UDF="TallyUDF">
-          <VOUCHER VCHTYPE="Delivery Note" ACTION="Create">
+          <VOUCHER VCHTYPE="${esc(dcFocVoucherType)}" ACTION="Create">
             <DATE>${dateStr}</DATE>
-            <VOUCHERTYPENAME>Delivery Note</VOUCHERTYPENAME>
+            <VOUCHERTYPENAME>${esc(dcFocVoucherType)}</VOUCHERTYPENAME>
             <VOUCHERNUMBER>${escDocNumber}</VOUCHERNUMBER>
             <PROVIDEGSTDETAILS>Yes</PROVIDEGSTDETAILS>
             <PARTYLEDGERNAME>${escCustomer}</PARTYLEDGERNAME>
@@ -462,7 +340,7 @@ exports.postTallyDeliveryNote = async (barcodeStr, customerName, documentNumber,
                 <TRACKINGNUMBER>&#4; Not Applicable</TRACKINGNUMBER>
               </BATCHALLOCATIONS.LIST>
               <ACCOUNTINGALLOCATIONS.LIST>
-                <LEDGERNAME>IGST LUT Sales 0.10%</LEDGERNAME>
+                <LEDGERNAME>${esc(salesLedgerName)}</LEDGERNAME>
                 <ISDEEMEDPOSITIVE>No</ISDEEMEDPOSITIVE>
                 <AMOUNT>${price}</AMOUNT>
               </ACCOUNTINGALLOCATIONS.LIST>
@@ -473,27 +351,12 @@ exports.postTallyDeliveryNote = async (barcodeStr, customerName, documentNumber,
     </BODY>
   </ENVELOPE>`;
 
-  console.log(`Posting Tally Delivery Note for barcode ${barcodeStr} to customer ${customerName}...`);
-  console.log('Tally XML Payload:\n', xmlPayload);
+  console.log(`Posting Tally Delivery Note for barcode ${barcodeStr} to customer ${customerName} (Company: "${companyName}", URL: ${liveTallyUrl})...`);
   const voucherRes = await axios.post(liveTallyUrl, xmlPayload, {
-    headers: { 'Content-Type': 'text/xml' }
+    headers: { 'Content-Type': 'text/xml' },
+    timeout: 6000
   });
 
-  const parsedVoucher = await parser.parseStringPromise(cleanTallyXml(voucherRes.data));
-  const result = parsedVoucher?.ENVELOPE?.BODY?.DATA?.IMPORTRESULT;
-
-  if (!result) {
-    throw new Error('Unexpected Tally Prime response structure.');
-  }
-
-  const created = Number(result.CREATED || 0);
-  const errors = Number(result.ERRORS || 0);
-  const exceptions = Number(result.EXCEPTIONS || 0);
-  if (created === 0 || errors > 0 || exceptions > 0) {
-    const errorMsg = result.LINEERROR || 'Tally Prime returned error/exceptions while posting Delivery Note.';
-    throw new Error(errorMsg);
-  }
-
-  const lastCreatedId = parsedVoucher?.ENVELOPE?.BODY?.DESC?.CMPINFOEX?.IDINFO?.LASTCREATEDVCHID;
-  return lastCreatedId || true;
+  const confirmation = await parseTallyImportResponse(voucherRes.data, { companyName, tallyUrl: liveTallyUrl });
+  return confirmation.confirmedVoucherNumber || true;
 };

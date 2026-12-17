@@ -6,6 +6,13 @@ const {
   testTallyConnection,
   invalidateTallyConfigCache,
 } = require('../services/tallyConfigService');
+const {
+  fetchTallyGodowns,
+  fetchTallyVoucherTypes,
+  fetchTallySalesLedgers,
+  invalidateTallyConfigCache: invalidateMaterialTallyCache,
+} = require('../modules/material/services/tallyConfig.service');
+const { syncPendingVouchers } = require('../modules/material/services/tallyVoucherQueue.service');
 
 // @desc    Get Tally configuration for current company
 // @route   GET /api/tally-config
@@ -25,6 +32,12 @@ exports.getTallyConfig = async (req, res) => {
         companyGuid: '',
         periodFrom: '',
         periodTo: '',
+        tallyGodownName: '',
+        tallyCgstLedgerName: '',
+        tallySgstLedgerName: '',
+        tallyTransferVoucherType: '',
+        tallyDcFocVoucherType: '',
+        tallySalesLedgerName: '',
         isActive: true,
         lastStatus: 'unknown',
         lastCheckedAt: null,
@@ -35,15 +48,19 @@ exports.getTallyConfig = async (req, res) => {
   }
 };
 
-// @desc    Test a Tally URL (online/offline) and fetch open companies + current period
+// @desc    Test a Tally URL (online/offline) and fetch open companies + current period + godowns
 // @route   POST /api/tally-config/test
 // @access  Private/Admin
 exports.testTallyUrl = async (req, res) => {
   try {
     const companyId = req.tenant?.companyId;
     const requestedUrl = req.body?.tallyUrl;
-    const existing = !requestedUrl ? await TallyConfiguration.findOne({ companyId }).lean() : null;
+    const requestedCompany = String(req.body?.companyName || req.body?.tallyCompanyName || '').trim();
+    const existing = (!requestedUrl || !requestedCompany)
+      ? await TallyConfiguration.findOne({ companyId }).lean()
+      : null;
     const targetUrl = requestedUrl || existing?.tallyUrl || FALLBACK_TALLY_URL;
+    const preferredCompany = requestedCompany || (existing?.companyName || '').trim();
 
     const result = await testTallyConnection(targetUrl);
 
@@ -54,12 +71,109 @@ exports.testTallyUrl = async (req, res) => {
       ).catch(() => {});
     }
 
+    let godowns = [];
+    let voucherTypes = [];
+    let salesLedgers = [];
+    let godownsCompany = '';
+    if (result.online) {
+      const openNames = (result.companies || []).map((c) => c.name).filter(Boolean);
+      godownsCompany =
+        (preferredCompany && openNames.find((n) => n.toLowerCase() === preferredCompany.toLowerCase())) ||
+        preferredCompany ||
+        openNames[0] ||
+        '';
+      if (godownsCompany) {
+        const [gList, vtList, slList] = await Promise.all([
+          fetchTallyGodowns(result.tallyUrl, godownsCompany, 4000).catch((e) => {
+            console.warn('testTallyUrl godown fetch warning:', e.message);
+            return [];
+          }),
+          fetchTallyVoucherTypes(result.tallyUrl, godownsCompany, 4000).catch((e) => {
+            console.warn('testTallyUrl voucherTypes fetch warning:', e.message);
+            return [];
+          }),
+          fetchTallySalesLedgers(result.tallyUrl, godownsCompany, 4500).catch((e) => {
+            console.warn('testTallyUrl salesLedgers fetch warning:', e.message);
+            return [];
+          }),
+        ]);
+        godowns = gList;
+        voucherTypes = vtList;
+        salesLedgers = slList;
+      }
+    }
+
+    if (result.online && process.env.NODE_ENV !== 'test') {
+      // Trigger non-blocking sync of any Pending Sync vouchers as soon as Tally is detected online
+      syncPendingVouchers({ companyId, force: true }).catch(() => {});
+    }
+
     return res.status(200).json({
       success: true,
       ...result,
+      godowns,
+      voucherTypes,
+      salesLedgers,
+      selectedCompany: godownsCompany,
     });
   } catch (error) {
     return res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+// @desc    Fetch godowns for a specific Tally URL + Company Name
+// @route   POST /api/tally-config/godowns
+// @access  Private/Admin
+exports.fetchGodownsForCompany = async (req, res) => {
+  try {
+    const companyId = req.tenant?.companyId;
+    const requestedUrl = req.body?.tallyUrl;
+    const requestedCompany = String(req.body?.companyName || req.body?.tallyCompanyName || '').trim();
+    const existing = (!requestedUrl || !requestedCompany)
+      ? await TallyConfiguration.findOne({ companyId }).lean()
+      : null;
+    const targetUrl = normalizeUrl(requestedUrl || existing?.tallyUrl || FALLBACK_TALLY_URL);
+    const targetCompany = requestedCompany || (existing?.companyName || '').trim();
+
+    if (!isValidHttpUrl(targetUrl)) {
+      return res.status(400).json({
+        success: false,
+        godowns: [],
+        message: 'Please provide a valid Tally URL starting with http:// or https://',
+      });
+    }
+
+    if (!targetCompany) {
+      return res.status(200).json({
+        success: true,
+        godowns: [],
+        voucherTypes: [],
+        salesLedgers: [],
+        companyName: '',
+      });
+    }
+
+    const [godowns, voucherTypes, salesLedgers] = await Promise.all([
+      fetchTallyGodowns(targetUrl, targetCompany, 4000).catch(() => []),
+      fetchTallyVoucherTypes(targetUrl, targetCompany, 4000).catch(() => []),
+      fetchTallySalesLedgers(targetUrl, targetCompany, 4500).catch(() => []),
+    ]);
+    return res.status(200).json({
+      success: true,
+      tallyUrl: targetUrl,
+      companyName: targetCompany,
+      godowns,
+      voucherTypes,
+      salesLedgers,
+    });
+  } catch (error) {
+    return res.status(200).json({
+      success: false,
+      godowns: [],
+      voucherTypes: [],
+      salesLedgers: [],
+      message: error.message || 'Failed to fetch Tally masters',
+    });
   }
 };
 
@@ -75,6 +189,12 @@ exports.upsertTallyConfig = async (req, res) => {
       companyGuid = '',
       periodFrom = '',
       periodTo = '',
+      tallyGodownName = '',
+      tallyCgstLedgerName = '',
+      tallySgstLedgerName = '',
+      tallyTransferVoucherType = '',
+      tallyDcFocVoucherType = '',
+      tallySalesLedgerName = '',
       isActive = true,
       lastStatus,
     } = req.body || {};
@@ -101,6 +221,21 @@ exports.upsertTallyConfig = async (req, res) => {
       });
     }
 
+    const cleanCgst = String(tallyCgstLedgerName || '').trim();
+    const cleanSgst = String(tallySgstLedgerName || '').trim();
+    if (cleanCgst && /^\d+(\.\d+)?%?$/.test(cleanCgst)) {
+      return res.status(400).json({
+        success: false,
+        message: 'CGST Ledger Name must be the exact Tally ledger name (e.g., CGST @ 9%), not a numeric rate',
+      });
+    }
+    if (cleanSgst && /^\d+(\.\d+)?%?$/.test(cleanSgst)) {
+      return res.status(400).json({
+        success: false,
+        message: 'SGST Ledger Name must be the exact Tally ledger name (e.g., SGST @ 9%), not a numeric rate',
+      });
+    }
+
     const updateDoc = {
       companyId,
       tallyUrl: cleanUrl,
@@ -108,6 +243,12 @@ exports.upsertTallyConfig = async (req, res) => {
       companyGuid: String(companyGuid || '').trim(),
       periodFrom: String(periodFrom || '').trim(),
       periodTo: String(periodTo || '').trim(),
+      tallyGodownName: String(tallyGodownName || '').trim(),
+      tallyCgstLedgerName: cleanCgst,
+      tallySgstLedgerName: cleanSgst,
+      tallyTransferVoucherType: String(tallyTransferVoucherType || '').trim(),
+      tallyDcFocVoucherType: String(tallyDcFocVoucherType || '').trim(),
+      tallySalesLedgerName: String(tallySalesLedgerName || '').trim(),
       isActive: Boolean(isActive),
       updatedBy: req.user?.id || undefined,
     };
@@ -123,6 +264,11 @@ exports.upsertTallyConfig = async (req, res) => {
     );
 
     invalidateTallyConfigCache(companyId);
+    invalidateMaterialTallyCache(companyId);
+
+    if (process.env.NODE_ENV !== 'test') {
+      syncPendingVouchers({ companyId, force: true }).catch(() => {});
+    }
 
     return res.status(200).json({
       success: true,

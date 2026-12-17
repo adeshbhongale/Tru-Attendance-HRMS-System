@@ -1,32 +1,16 @@
 const axios = require('axios');
 const xml2js = require('xml2js');
-const { resolveTallyConfig, buildPeriodStaticVars } = require('../../../services/tallyConfigService');
-
-// XML Query to find the active company in Tally Prime
-const COMPANY_QUERY_XML = `
-<ENVELOPE>
-  <HEADER>
-    <VERSION>1</VERSION>
-    <TALLYREQUEST>Export</TALLYREQUEST>
-    <TYPE>Collection</TYPE>
-    <ID>ActiveCompanies</ID>
-  </HEADER>
-  <BODY>
-    <DESC>
-      <STATICVARIABLES>
-        <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
-      </STATICVARIABLES>
-      <TDL>
-        <TDLMESSAGE>
-          <COLLECTION NAME="ActiveCompanies" ISINITIALIZE="Yes">
-            <TYPE>Company</TYPE>
-            <FETCH>Name</FETCH>
-          </COLLECTION>
-        </TDLMESSAGE>
-      </TDL>
-    </DESC>
-  </BODY>
-</ENVELOPE>`;
+const {
+  ACTIVE_COMPANIES_XML: COMPANY_QUERY_XML,
+  escapeXml,
+  cleanTallyXml,
+  fetchTallyGodowns,
+  fetchTallyStockItems,
+  matchStockItemFromList,
+  matchGodownFromList,
+  resolveTallyContext,
+  parseTallyImportResponse,
+} = require('../services/tallyConfig.service');
 
 // Helper to parse Tally numeric strings (handles commas, currencies/units e.g., "1,200.00 Nos" or "1200.00/Nos")
 function parseTallyNumber(str) {
@@ -65,12 +49,11 @@ function formatTallyDate(inputDate) {
 exports.formatTallyDate = formatTallyDate;
 
 // XML Request to export Stock Item Name, Units, Closing Balance, Opening Balance, Opening Rate, and Closing Rate from Tally Prime
-const buildLiveStockXML = (companyName, svFromDate = '', svToDate = '') => {
+const buildLiveStockXML = (companyName) => {
   const escapedCompanyName = companyName
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;');
-  const periodVars = buildPeriodStaticVars(svFromDate, svToDate);
 
   return `
   <ENVELOPE>
@@ -84,7 +67,7 @@ const buildLiveStockXML = (companyName, svFromDate = '', svToDate = '') => {
       <DESC>
         <STATICVARIABLES>
           <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
-          <SVCURRENTCOMPANY>${escapedCompanyName}</SVCURRENTCOMPANY>${periodVars}
+          <SVCURRENTCOMPANY>${escapedCompanyName}</SVCURRENTCOMPANY>
         </STATICVARIABLES>
         <TDL>
           <TDLMESSAGE>
@@ -99,48 +82,104 @@ const buildLiveStockXML = (companyName, svFromDate = '', svToDate = '') => {
   </ENVELOPE>`;
 };
 
+// Helper: Fetch live inventory directly as a data object (used by both API endpoint and createTransaction validation)
+exports.fetchLiveInventoryData = async (companyId = null) => {
+  const ctx = await resolveTallyContext(companyId);
+  const liveTallyUrl = ctx.tallyUrl;
+  const companyName = ctx.companyName;
+
+  if (ctx.offline) {
+    return { success: false, offline: true, materials: [], message: `Tally Prime server (${liveTallyUrl}) is offline or unreachable.` };
+  }
+  if (!companyName) {
+    return { success: false, offline: false, materials: [], message: 'No Tally company is configured in Tally Configuration or open in Tally Prime.' };
+  }
+  let response;
+  try {
+    const xmlPayload = buildLiveStockXML(companyName.trim());
+    response = await axios.post(liveTallyUrl, xmlPayload, {
+      headers: { 'Content-Type': 'application/xml' },
+      timeout: 8000,
+    });
+  } catch (err) {
+    return { success: false, offline: true, materials: [], message: `Tally Prime server (${liveTallyUrl}) is offline or unreachable.` };
+  }
+  const rawXml = typeof response.data === 'string' ? response.data : String(response.data);
+  const sanitizedXml = rawXml.replace(/&(?!(amp|lt|gt|quot|apos);)/g, '&amp;');
+  const parser = new xml2js.Parser({ explicitArray: false, ignoreAttrs: false, strict: false });
+  const parsedData = await parser.parseStringPromise(sanitizedXml);
+  const rawItems = parsedData?.ENVELOPE?.BODY?.DATA?.COLLECTION?.STOCKITEM || [];
+  const stockItems = Array.isArray(rawItems) ? rawItems : [rawItems];
+  const materials = stockItems
+    .filter((item) => item && (item.NAME || item.$?.NAME))
+    .map((item) => {
+      let name = '';
+      if (typeof item.NAME === 'string') name = item.NAME;
+      else if (typeof item.NAME === 'object' && item.NAME._) name = item.NAME._;
+      else if (item.$ && item.$.NAME) name = item.$.NAME;
+      name = name.trim();
+      let stock = 0;
+      const mainBalanceStr = item.CLOSINGBALANCE || item.OPENINGBALANCE;
+      if (mainBalanceStr) {
+        const bStr = typeof mainBalanceStr === 'object' ? mainBalanceStr._ : mainBalanceStr;
+        stock = Math.abs(parseTallyNumber(bStr));
+      }
+      if (stock === 0 && item['BATCHALLOCATIONS.LIST']) {
+        const rawAllocations = item['BATCHALLOCATIONS.LIST'];
+        const allocations = Array.isArray(rawAllocations) ? rawAllocations : [rawAllocations];
+        allocations.forEach((alloc) => {
+          const qtyStr = alloc.CLOSINGBALANCE || alloc.OPENINGBALANCE || alloc.ACTUALQTY || alloc.BILLEDQTY;
+          if (qtyStr) {
+            const valStr = typeof qtyStr === 'object' ? qtyStr._ : qtyStr;
+            stock += Math.abs(parseTallyNumber(valStr));
+          }
+        });
+      }
+      let unit = 'Nos';
+      if (item.BASEUNITS) {
+        const rawUnit = typeof item.BASEUNITS === 'object' ? (item.BASEUNITS._ || 'Nos') : item.BASEUNITS;
+        if (rawUnit && rawUnit.trim() !== '' && rawUnit.trim() !== 'Not Applicable') unit = rawUnit.trim();
+      }
+      let price = 0;
+      let hasClosingRate = false;
+      if (item.CLOSINGRATE) {
+        const rawClosingRate = typeof item.CLOSINGRATE === 'object' ? item.CLOSINGRATE._ : item.CLOSINGRATE;
+        if (rawClosingRate && rawClosingRate.trim() !== '') {
+          price = parseTallyNumber(rawClosingRate);
+          hasClosingRate = true;
+        }
+      }
+      if (!hasClosingRate && item.OPENINGRATE) {
+        const rawOpeningRate = typeof item.OPENINGRATE === 'object' ? item.OPENINGRATE._ : item.OPENINGRATE;
+        if (rawOpeningRate && rawOpeningRate.trim() !== '') price = parseTallyNumber(rawOpeningRate);
+      }
+      let group = (item.PARENT && (typeof item.PARENT === 'object' ? item.PARENT._ : item.PARENT) || '').trim();
+      group = group.replace(/[\x00-\x1F\x7F-\x9F]/g, '').trim();
+      if (group === 'Not Applicable') group = '';
+      let category = (item.CATEGORY && (typeof item.CATEGORY === 'object' ? item.CATEGORY._ : item.CATEGORY) || '').trim();
+      category = category.replace(/[\x00-\x1F\x7F-\x9F]/g, '').trim();
+      if (category === 'Not Applicable') category = '';
+      return { name, unit, stock, price, group, category };
+    })
+    .filter((item) => item.name.length > 0);
+  return { success: true, companyName: companyName.trim(), materials };
+};
+
 exports.getLiveInventory = async (req, res) => {
   const { search = '' } = req.query;
-  const tallyCfg = await resolveTallyConfig(req.tenant?.companyId);
-  const liveTallyUrl = tallyCfg.tallyUrl;
+  const companyId = req.tenant?.companyId || req.user?.companyId || null;
 
   try {
-    // 1. Check active companies first
-    let companyName = tallyCfg.companyName || null;
-    try {
-      const compResponse = await axios.post(liveTallyUrl, COMPANY_QUERY_XML, {
-        headers: { 'Content-Type': 'application/xml' },
-        timeout: 3000 // 3 seconds timeout for active company check
-      });
+    // 1. Resolve per-company Tally URL and Tally company name from Store Configuration (or live Tally)
+    const ctx = await resolveTallyContext(companyId);
+    const liveTallyUrl = ctx.tallyUrl;
+    const companyName = ctx.companyName;
 
-      const parser = new xml2js.Parser({ explicitArray: false });
-      const result = await parser.parseStringPromise(compResponse.data);
-
-      const rawCompanies = result?.ENVELOPE?.BODY?.DATA?.COLLECTION?.COMPANY;
-      const companies = rawCompanies ? (Array.isArray(rawCompanies) ? rawCompanies : [rawCompanies]) : [];
-      const openNames = companies
-        .map((comp) => (typeof comp?.NAME === 'string' ? comp.NAME : comp?.NAME?._ || comp?.$?.NAME || '').trim())
-        .filter(Boolean);
-
-      if (tallyCfg.companyName) {
-        const matched = openNames.find((n) => n.toLowerCase() === tallyCfg.companyName.toLowerCase());
-        if (!matched) {
-          return res.json({
-            success: false,
-            materials: [],
-            message: `Configured Tally company "${tallyCfg.companyName}" is not open in Tally (currently open: ${openNames.join(', ') || 'none'}).`
-          });
-        }
-        companyName = matched;
-      } else if (openNames.length > 0) {
-        companyName = openNames[0];
-      }
-    } catch (err) {
-      console.error('Tally active company query failed:', err.message);
+    if (ctx.offline) {
       return res.json({
         success: false,
         materials: [],
-        message: 'Tally Prime server is offline or unreachable.'
+        message: `Tally Prime server (${liveTallyUrl}) is offline or unreachable.`
       });
     }
 
@@ -148,12 +187,12 @@ exports.getLiveInventory = async (req, res) => {
       return res.json({
         success: false,
         materials: [],
-        message: 'No company is currently open/selected in Tally Prime.'
+        message: 'No Tally company is configured in Tally Configuration or open in Tally Prime.'
       });
     }
 
     // 2. Query stock items from Tally Prime (with active company or direct collection)
-    const xmlPayload = companyName ? buildLiveStockXML(companyName.trim(), tallyCfg.svFromDate, tallyCfg.svToDate) : `
+    const xmlPayload = companyName ? buildLiveStockXML(companyName.trim()) : `
     <ENVELOPE>
       <HEADER>
         <VERSION>1</VERSION>
@@ -304,70 +343,30 @@ exports.getLiveInventory = async (req, res) => {
   }
 };
 
-exports.createTallyStockJournal = async (transactionId, destinationGodown, materials, voucherDate) => {
+exports.createTallyStockJournal = async (transactionId, destinationGodown, materials, voucherDate, companyId = null) => {
   try {
-    const tallyCfg = await resolveTallyConfig();
-    const liveTallyUrl = tallyCfg.tallyUrl;
-    if (!liveTallyUrl) return;
-
-    // 1. Fetch active company
-    const COMPANY_QUERY_XML = `
-    <ENVELOPE>
-      <HEADER>
-        <VERSION>1</VERSION>
-        <TALLYREQUEST>Export</TALLYREQUEST>
-        <TYPE>Collection</TYPE>
-        <ID>ActiveCompanies</ID>
-      </HEADER>
-      <BODY>
-        <DESC>
-          <STATICVARIABLES>
-            <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
-          </STATICVARIABLES>
-          <TDL>
-            <TDLMESSAGE>
-              <COLLECTION NAME="ActiveCompanies" ISINITIALIZE="Yes">
-                <TYPE>Company</TYPE>
-                <FETCH>Name</FETCH>
-              </COLLECTION>
-            </TDLMESSAGE>
-          </TDL>
-        </DESC>
-      </BODY>
-    </ENVELOPE>`;
-
-    const compResponse = await axios.post(liveTallyUrl, COMPANY_QUERY_XML, {
-      headers: { 'Content-Type': 'text/xml' },
-      timeout: 3000
-    });
-
-    const parser = new xml2js.Parser({ explicitArray: false });
-    const parsedComp = await parser.parseStringPromise(compResponse.data);
-    const activeCompanyObj = parsedComp?.ENVELOPE?.BODY?.DATA?.COLLECTION?.COMPANY;
-    let companyName = tallyCfg.companyName || '';
-    if (!companyName && activeCompanyObj) {
-      if (typeof activeCompanyObj === 'string') {
-        companyName = activeCompanyObj;
-      } else if (typeof activeCompanyObj === 'object') {
-        if (activeCompanyObj.NAME) {
-          companyName = typeof activeCompanyObj.NAME === 'object' ? activeCompanyObj.NAME._ : activeCompanyObj.NAME;
-        } else if (activeCompanyObj.$ && activeCompanyObj.$.NAME) {
-          companyName = activeCompanyObj.$.NAME;
-        }
-      }
-    }
-
-    if (!companyName) {
-      console.warn('No active Tally company found. Skipping Stock Journal creation.');
-      return;
-    }
+    const ctx = await resolveTallyContext(companyId, { requireCompany: true });
+    const liveTallyUrl = ctx.tallyUrl;
+    const companyName = ctx.companyName;
+    const parser = new xml2js.Parser({ explicitArray: false, ignoreAttrs: false, strict: false });
 
     // 2. Format Date (YYYYMMDD) - Use actual transaction / voucher date
     const dateStr = formatTallyDate(voucherDate);
-    const esc = (str) => (str || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const esc = escapeXml;
 
-    // Resolve Destination Godown (matching Tally Employee Godown or creating it)
-    const resolvedDest = await resolveTallyGodownName(destinationGodown || 'GOKUL SHIRGAON', companyName);
+    // Fetch godowns and stock items ONCE in parallel for fast resolution
+    const [godownsList, stockItemsList] = await Promise.all([
+      fetchTallyGodowns(liveTallyUrl, companyName, 2500).catch(() => []),
+      fetchTallyStockItems(liveTallyUrl, companyName, 2500).catch(() => []),
+    ]);
+
+    const destMatch = matchGodownFromList(destinationGodown || ctx.defaultGodown, godownsList, ctx.defaultGodown);
+    let resolvedDest = destMatch.matched;
+    if (!resolvedDest) {
+      const cleanDest = String(destinationGodown || '').trim() || ctx.defaultGodown;
+      await ensureTallyGodownExists(companyName, cleanDest, liveTallyUrl);
+      resolvedDest = cleanDest;
+    }
     const destinationGodownEsc = esc(resolvedDest);
 
     // 3. Build XML voucher lines
@@ -377,14 +376,10 @@ exports.createTallyStockJournal = async (transactionId, destinationGodown, mater
     for (const mat of materials) {
       let rawMatName = mat.name || mat.materialName;
       let matUnit = mat.unit || 'pcs';
-      try {
-        const resolved = await resolveTallyItemName(rawMatName);
-        if (resolved) {
-          rawMatName = resolved.name;
-          matUnit = resolved.unit || matUnit;
-        }
-      } catch (rErr) {
-        // fallback
+      const resolved = matchStockItemFromList(rawMatName, stockItemsList);
+      if (resolved) {
+        rawMatName = resolved.name;
+        matUnit = resolved.unit || matUnit;
       }
 
       const name = esc(rawMatName);
@@ -507,15 +502,18 @@ exports.createTallyStockJournal = async (transactionId, destinationGodown, mater
       </BODY>
     </ENVELOPE>`;
 
-    console.log(`Posting Tally Gokul Shirgaon Godown Transfer for transaction ${transactionId}...`);
+    console.log(`Posting Tally Gokul Shirgaon Godown Transfer for transaction ${transactionId} (Company: "${companyName}", URL: ${liveTallyUrl})...`);
     const voucherRes = await axios.post(liveTallyUrl, xmlPayload, {
       headers: { 'Content-Type': 'text/xml' },
       timeout: 5000
     });
     console.log('Tally Gokul Shirgaon Godown Transfer response:', voucherRes.data);
 
-    // Wait 500ms for Tally to persist and then query for the auto-generated Voucher Number via Narration
-    await new Promise(resolve => setTimeout(resolve, 500));
+    const confirmation = await parseTallyImportResponse(voucherRes.data, { companyName, tallyUrl: liveTallyUrl });
+    if (confirmation.directVoucherNumber) {
+      return confirmation.directVoucherNumber;
+    }
+
     try {
       const queryXml = `
       <ENVELOPE>
@@ -528,7 +526,7 @@ exports.createTallyStockJournal = async (transactionId, destinationGodown, mater
         <BODY>
           <DESC>
             <STATICVARIABLES>
-              <SVCURRENTCOMPANY>${companyName.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')}</SVCURRENTCOMPANY>
+              <SVCURRENTCOMPANY>${esc(companyName)}</SVCURRENTCOMPANY>
               <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
             </STATICVARIABLES>
             <TDL>
@@ -538,7 +536,7 @@ exports.createTallyStockJournal = async (transactionId, destinationGodown, mater
                   <FETCH>VoucherNumber</FETCH>
                   <FILTER>NarrationFilter</FILTER>
                 </COLLECTION>
-                <SYSTEM NAME="NarrationFilter" TYPE="Formula">$Narration contains "${transactionId}"</SYSTEM>
+                <SYSTEM NAME="NarrationFilter" TYPE="Formula">$Narration contains "${esc(transactionId)}"</SYSTEM>
               </TDLMESSAGE>
             </TDL>
           </DESC>
@@ -547,10 +545,10 @@ exports.createTallyStockJournal = async (transactionId, destinationGodown, mater
 
       const queryRes = await axios.post(liveTallyUrl, queryXml, {
         headers: { 'Content-Type': 'application/xml' },
-        timeout: 3000
+        timeout: 2500
       });
 
-      const parsedQuery = await parser.parseStringPromise(queryRes.data);
+      const parsedQuery = await parser.parseStringPromise(cleanTallyXml(queryRes.data));
       const rawVoucher = parsedQuery?.ENVELOPE?.BODY?.DATA?.COLLECTION?.VOUCHER;
       const vouchers = Array.isArray(rawVoucher) ? rawVoucher : (rawVoucher ? [rawVoucher] : []);
       if (vouchers.length > 0) {
@@ -564,8 +562,11 @@ exports.createTallyStockJournal = async (transactionId, destinationGodown, mater
     } catch (queryErr) {
       console.error(`Failed to query voucher number from Tally for transaction ${transactionId}:`, queryErr.message);
     }
+
+    return confirmation.confirmedVoucherNumber || `VCH-${Date.now().toString().slice(-6)}`;
   } catch (err) {
     console.error('Failed to post Gokul Shirgaon Godown Transfer to Tally:', err.message);
+    throw err;
   }
 };
 
@@ -582,72 +583,36 @@ exports.createTallyStockJournal = async (transactionId, destinationGodown, mater
  * @param {Array} materials - Array of { name, quantity, unit, price, barcodes }
  * @returns {string|undefined} - The Tally voucher number if successfully created
  */
-exports.createTallyGodownTransfer = async (narrationId, flowType, sourceGodown, destinationGodown, materials, voucherDate) => {
+exports.createTallyGodownTransfer = async (narrationId, flowType, sourceGodown, destinationGodown, materials, voucherDate, companyId = null) => {
   try {
-    const tallyCfg = await resolveTallyConfig();
-    const liveTallyUrl = tallyCfg.tallyUrl;
-    if (!liveTallyUrl) return;
-
-    // 1. Fetch active company
-    const COMP_QUERY = `
-    <ENVELOPE>
-      <HEADER>
-        <VERSION>1</VERSION>
-        <TALLYREQUEST>Export</TALLYREQUEST>
-        <TYPE>Collection</TYPE>
-        <ID>ActiveCompanies</ID>
-      </HEADER>
-      <BODY>
-        <DESC>
-          <STATICVARIABLES>
-            <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
-          </STATICVARIABLES>
-          <TDL>
-            <TDLMESSAGE>
-              <COLLECTION NAME="ActiveCompanies" ISINITIALIZE="Yes">
-                <TYPE>Company</TYPE>
-                <FETCH>Name</FETCH>
-              </COLLECTION>
-            </TDLMESSAGE>
-          </TDL>
-        </DESC>
-      </BODY>
-    </ENVELOPE>`;
-
-    const compResponse = await axios.post(liveTallyUrl, COMP_QUERY, {
-      headers: { 'Content-Type': 'text/xml' },
-      timeout: 3000
-    });
-
-    const parser = new xml2js.Parser({ explicitArray: false });
-    const parsedComp = await parser.parseStringPromise(compResponse.data);
-    const activeCompanyObj = parsedComp?.ENVELOPE?.BODY?.DATA?.COLLECTION?.COMPANY;
-    let companyName = tallyCfg.companyName || '';
-    if (!companyName && activeCompanyObj) {
-      if (typeof activeCompanyObj === 'string') {
-        companyName = activeCompanyObj;
-      } else if (typeof activeCompanyObj === 'object') {
-        if (activeCompanyObj.NAME) {
-          companyName = typeof activeCompanyObj.NAME === 'object' ? activeCompanyObj.NAME._ : activeCompanyObj.NAME;
-        } else if (activeCompanyObj.$ && activeCompanyObj.$.NAME) {
-          companyName = activeCompanyObj.$.NAME;
-        }
-      }
-    }
-
-    if (!companyName) {
-      console.warn(`No active Tally company found. Skipping Godown Transfer for ${flowType} ${narrationId}.`);
-      return;
-    }
+    const ctx = await resolveTallyContext(companyId, { requireCompany: true });
+    const liveTallyUrl = ctx.tallyUrl;
+    const companyName = ctx.companyName;
+    const parser = new xml2js.Parser({ explicitArray: false, ignoreAttrs: false, strict: false });
 
     // 2. Format Date (YYYYMMDD) - Use actual transaction / voucher date
     const dateStr = formatTallyDate(voucherDate);
 
     // 3. Escape XML helper
-    const esc = (str) => (str || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const esc = escapeXml;
 
-    const resolvedSource = await resolveTallyGodownName(sourceGodown || 'GOKUL SHIRGAON');
-    const resolvedDest = await resolveTallyGodownName(destinationGodown || 'GOKUL SHIRGAON');
+    // Fetch live godowns & stock items ONCE in parallel for fast, delay-free resolution
+    const [godownsList, stockItemsList] = await Promise.all([
+      fetchTallyGodowns(liveTallyUrl, companyName, 2500).catch(() => []),
+      fetchTallyStockItems(liveTallyUrl, companyName, 2500).catch(() => []),
+    ]);
+
+    const resolveGodownFast = async (rawName) => {
+      const m = matchGodownFromList(rawName || ctx.defaultGodown, godownsList, ctx.defaultGodown);
+      if (m.matched) return m.matched;
+      const cleanName = String(rawName || '').trim() || ctx.defaultGodown;
+      await ensureTallyGodownExists(companyName, cleanName, liveTallyUrl);
+      godownsList.push(cleanName);
+      return cleanName;
+    };
+
+    const resolvedSource = await resolveGodownFast(sourceGodown);
+    const resolvedDest = await resolveGodownFast(destinationGodown);
     const sourceGodownEsc = esc(resolvedSource);
     const destinationGodownEsc = esc(resolvedDest);
 
@@ -659,14 +624,10 @@ exports.createTallyGodownTransfer = async (narrationId, flowType, sourceGodown, 
     for (const mat of materials) {
       let rawMatName = mat.name;
       let matUnit = mat.unit || 'pcs';
-      try {
-        const resolved = await resolveTallyItemName(rawMatName);
-        if (resolved) {
-          rawMatName = resolved.name;
-          matUnit = resolved.unit || matUnit;
-        }
-      } catch (rErr) {
-        // fallback
+      const resolved = matchStockItemFromList(rawMatName, stockItemsList);
+      if (resolved) {
+        rawMatName = resolved.name;
+        matUnit = resolved.unit || matUnit;
       }
 
       const name = esc(rawMatName);
@@ -782,6 +743,8 @@ exports.createTallyGodownTransfer = async (narrationId, flowType, sourceGodown, 
       ? `Barcode transfer by ${sourceGodown} to ${destinationGodown} (ID: ${narrationId})`
       : `Return to store by ${sourceGodown} to ${destinationGodown} (ID: ${narrationId})`;
 
+    const transferVoucherType = esc(ctx.transferVoucherType || 'Gokul Shirgaon Godown Transfer');
+
     const xmlPayload = `
     <ENVELOPE>
       <HEADER>
@@ -798,13 +761,13 @@ exports.createTallyGodownTransfer = async (narrationId, flowType, sourceGodown, 
         </DESC>
         <DATA>
           <TALLYMESSAGE xmlns:UDF="TallyUDF">
-            <VOUCHER VCHTYPE="Gokul Shirgaon Godown Transfer" ACTION="Create">
+            <VOUCHER VCHTYPE="${transferVoucherType}" ACTION="Create">
               <DATE>${dateStr}</DATE>
-              <VOUCHERTYPENAME>Gokul Shirgaon Godown Transfer</VOUCHERTYPENAME>
-              <CLASSNAME>Gokul Shirgaon Godown Transfer</CLASSNAME>
+              <VOUCHERTYPENAME>${transferVoucherType}</VOUCHERTYPENAME>
+              <CLASSNAME>${transferVoucherType}</CLASSNAME>
               <DESTINATIONGODOWN>${destinationGodownEsc}</DESTINATIONGODOWN>
               <ISTRANSFER>Yes</ISTRANSFER>
-              <NARRATION>${narrationText}</NARRATION>
+              <NARRATION>${esc(narrationText)}</NARRATION>
               ${allInventoryLines}
               ${productionLines}
               ${consumptionLines}
@@ -814,42 +777,29 @@ exports.createTallyGodownTransfer = async (narrationId, flowType, sourceGodown, 
       </BODY>
     </ENVELOPE>`;
 
-    console.log(`Posting Tally Godown Transfer for ${flowType} ${narrationId}: ${sourceGodown} -> ${destinationGodown}`);
+    console.log(`Posting Tally Godown Transfer for ${flowType} ${narrationId} (Company: "${companyName}", URL: ${liveTallyUrl}): ${resolvedSource} -> ${resolvedDest}`);
     const voucherRes = await axios.post(liveTallyUrl, xmlPayload, {
       headers: { 'Content-Type': 'text/xml' },
       timeout: 5000
     });
     console.log(`Tally Godown Transfer response for ${flowType} ${narrationId}:`, voucherRes.data);
 
-    const parsedImport = await parser.parseStringPromise(voucherRes.data);
-    const importResult = parsedImport?.ENVELOPE?.BODY?.DATA?.IMPORTRESULT;
-    if (importResult) {
-      const lineError = importResult.LINEERROR;
-      if (lineError) {
-        const errorText = typeof lineError === 'string' ? lineError : (lineError?._ || JSON.stringify(lineError));
-        throw new Error(`Tally import line error: ${errorText}`);
-      }
-      const errorsCount = parseInt(importResult.ERRORS || '0', 10);
-      const exceptionsCount = parseInt(importResult.EXCEPTIONS || '0', 10);
-      if (errorsCount > 0 || exceptionsCount > 0) {
-        throw new Error(`Tally import failed with ${errorsCount} errors and ${exceptionsCount} exceptions.`);
-      }
-      const createdCount = parseInt(importResult.CREATED || '0', 10);
-      const alteredCount = parseInt(importResult.ALTERED || '0', 10);
-      if (createdCount === 0 && alteredCount === 0) {
-        throw new Error('Tally import did not create or alter any voucher (CREATED: 0).');
-      }
-    }
+    const confirmation = await parseTallyImportResponse(voucherRes.data, { companyName, tallyUrl: liveTallyUrl });
+    const confirmedFallbackNum = confirmation.confirmedVoucherNumber;
 
-    // For return: user requested not to query-back/fetch voucher number from Tally
+    // Immediate confirmation without delay: return directly when Tally returned VCHNUMBER or for return flow
     if (flowType === 'return') {
-      const returnVoucherId = `RET-${Date.now().toString().slice(-6)}`;
-      console.log(`Tally return Godown Transfer voucher verified in Tally: ${returnVoucherId}`);
+      const returnVoucherId = confirmedFallbackNum || `RET-${Date.now().toString().slice(-6)}`;
+      console.log(`Tally return Godown Transfer voucher confirmed in "${companyName}": ${returnVoucherId}`);
       return returnVoucherId;
     }
 
-    // Wait 500ms for Tally to persist, then query for the auto-generated Voucher Number
-    await new Promise(resolve => setTimeout(resolve, 500));
+    if (confirmation.directVoucherNumber) {
+      console.log(`Tally Godown Transfer voucher confirmed immediately in "${companyName}": ${confirmation.directVoucherNumber}`);
+      return confirmation.directVoucherNumber;
+    }
+
+    // Only query back when Tally confirmed CREATED >= 1 without returning VCHNUMBER directly
     try {
       const queryXml = `
       <ENVELOPE>
@@ -872,7 +822,7 @@ exports.createTallyGodownTransfer = async (narrationId, flowType, sourceGodown, 
                   <FETCH>VoucherNumber</FETCH>
                   <FILTER>NarrationFilter</FILTER>
                 </COLLECTION>
-                <SYSTEM NAME="NarrationFilter" TYPE="Formula">$Narration contains "${narrationId}"</SYSTEM>
+                <SYSTEM NAME="NarrationFilter" TYPE="Formula">$Narration contains "${esc(narrationId)}"</SYSTEM>
               </TDLMESSAGE>
             </TDL>
           </DESC>
@@ -881,10 +831,10 @@ exports.createTallyGodownTransfer = async (narrationId, flowType, sourceGodown, 
 
       const queryRes = await axios.post(liveTallyUrl, queryXml, {
         headers: { 'Content-Type': 'application/xml' },
-        timeout: 6000
+        timeout: 2500
       });
 
-      const parsedQuery = await parser.parseStringPromise(queryRes.data);
+      const parsedQuery = await parser.parseStringPromise(cleanTallyXml(queryRes.data));
       const rawVoucher = parsedQuery?.ENVELOPE?.BODY?.DATA?.COLLECTION?.VOUCHER;
       const vouchers = Array.isArray(rawVoucher) ? rawVoucher : (rawVoucher ? [rawVoucher] : []);
       if (vouchers.length > 0) {
@@ -898,8 +848,12 @@ exports.createTallyGodownTransfer = async (narrationId, flowType, sourceGodown, 
     } catch (queryErr) {
       console.error(`Failed to query voucher number from Tally for ${flowType} ${narrationId}:`, queryErr.message);
     }
+
+    // If import was explicitly confirmed by Tally (CREATED >= 1) but follow-up query didn't return a number, return confirmed fallback
+    return confirmedFallbackNum || `VCH-${Date.now().toString().slice(-6)}`;
   } catch (err) {
     console.error(`Failed to post Godown Transfer to Tally for ${flowType}:`, err.message);
+    throw err;
   }
 };
 
@@ -920,160 +874,49 @@ exports.createTallyGodownTransfer = async (narrationId, flowType, sourceGodown, 
 /**
  * Resolves a material name to the closest matching Stock Item name in Tally Prime
  */
-const resolveTallyItemName = async (inputName) => {
+const resolveTallyItemName = async (inputName, ctxOrCompanyId = null) => {
   if (!inputName) return null;
-  const cleanInput = inputName.trim().toLowerCase();
 
   try {
-    const tallyCfg = await resolveTallyConfig();
-    const liveTallyUrl = tallyCfg.tallyUrl;
-    if (!liveTallyUrl) return { name: inputName, unit: 'pcs' };
-
-    // 1. Fetch active company name
-    const COMP_QUERY = `
-    <ENVELOPE>
-      <HEADER>
-        <VERSION>1</VERSION>
-        <TALLYREQUEST>Export</TALLYREQUEST>
-        <TYPE>Collection</TYPE>
-        <ID>ActiveCompanies</ID>
-      </HEADER>
-      <BODY>
-        <DESC>
-          <STATICVARIABLES>
-            <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
-          </STATICVARIABLES>
-          <TDL>
-            <TDLMESSAGE>
-              <COLLECTION NAME="ActiveCompanies" ISINITIALIZE="Yes">
-                <TYPE>Company</TYPE>
-                <FETCH>Name</FETCH>
-              </COLLECTION>
-            </TDLMESSAGE>
-          </TDL>
-        </DESC>
-      </BODY>
-    </ENVELOPE>`;
-
-    const compResponse = await axios.post(liveTallyUrl, COMP_QUERY, {
-      headers: { 'Content-Type': 'text/xml' },
-      timeout: 1500
-    });
-
-    const parser = new xml2js.Parser({ explicitArray: false, ignoreAttrs: false });
-    const parsedComp = await parser.parseStringPromise(compResponse.data);
-    const activeCompanyObj = parsedComp?.ENVELOPE?.BODY?.DATA?.COLLECTION?.COMPANY;
-    let companyName = tallyCfg.companyName || '';
-    if (!companyName && activeCompanyObj) {
-      if (typeof activeCompanyObj === 'string') {
-        companyName = activeCompanyObj;
-      } else if (typeof activeCompanyObj === 'object') {
-        if (activeCompanyObj.NAME) {
-          companyName = typeof activeCompanyObj.NAME === 'object' ? activeCompanyObj.NAME._ : activeCompanyObj.NAME;
-        } else if (activeCompanyObj.$ && activeCompanyObj.$.NAME) {
-          companyName = activeCompanyObj.$.NAME;
-        }
+    let tallyUrl = '';
+    let companyName = '';
+    if (ctxOrCompanyId && typeof ctxOrCompanyId === 'object' && (ctxOrCompanyId.tallyUrl || ctxOrCompanyId.companyName)) {
+      tallyUrl = ctxOrCompanyId.tallyUrl || '';
+      companyName = ctxOrCompanyId.companyName || '';
+      if (!tallyUrl || !companyName) {
+        const resolvedCtx = await resolveTallyContext(ctxOrCompanyId.companyId || null, { tallyUrl, companyName });
+        tallyUrl = resolvedCtx.tallyUrl;
+        companyName = resolvedCtx.companyName;
       }
+    } else {
+      const resolvedCtx = await resolveTallyContext(ctxOrCompanyId || null);
+      tallyUrl = resolvedCtx.tallyUrl;
+      companyName = resolvedCtx.companyName;
     }
 
-    if (!companyName) return { name: inputName, unit: 'pcs' };
-
-    // 2. Fetch all stock items from Tally
-    const xmlPayload = `
-    <ENVELOPE>
-      <HEADER>
-        <VERSION>1</VERSION>
-        <TALLYREQUEST>Export</TALLYREQUEST>
-        <TYPE>Collection</TYPE>
-        <ID>StockItemsCollection</ID>
-      </HEADER>
-      <BODY>
-        <DESC>
-          <STATICVARIABLES>
-            <SVCURRENTCOMPANY>${companyName.trim()}</SVCURRENTCOMPANY>
-            <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
-          </STATICVARIABLES>
-          <TDL>
-            <TDLMESSAGE>
-              <COLLECTION NAME="StockItemsCollection" ISINITIALIZE="Yes">
-                <TYPE>StockItem</TYPE>
-                <FETCH>Name, BaseUnits</FETCH>
-              </COLLECTION>
-            </TDLMESSAGE>
-          </TDL>
-        </DESC>
-      </BODY>
-    </ENVELOPE>`;
-
-    const response = await axios.post(liveTallyUrl, xmlPayload, {
-      headers: { 'Content-Type': 'application/xml' },
-      timeout: 2000
-    });
-
-    const rawXml = typeof response.data === 'string' ? response.data : String(response.data);
-    const sanitizedXml = rawXml.replace(/&(?!(amp|lt|gt|quot|apos);)/g, '&amp;');
-    const parsedData = await parser.parseStringPromise(sanitizedXml);
-    const rawItems = parsedData?.ENVELOPE?.BODY?.DATA?.COLLECTION?.STOCKITEM || [];
-    const stockItems = Array.isArray(rawItems) ? rawItems : [rawItems];
-
-    const items = stockItems.map(item => {
-      let name = '';
-      if (item.$ && item.$.NAME) name = item.$.NAME;
-      else if (item.NAME) name = typeof item.NAME === 'string' ? item.NAME : (item.NAME._ || '');
-
-      let unit = 'pcs';
-      if (item.BASEUNITS) {
-        unit = typeof item.BASEUNITS === 'object' ? (item.BASEUNITS._ || 'pcs') : item.BASEUNITS;
-        if (unit === 'Not Applicable') unit = 'pcs';
-      }
-      return { name: name.trim(), unit };
-    }).filter(i => i.name);
-
-    // 3. Find matches:
-    const normalizedClean = cleanInput.replace(/\s*\([^)]*\)/g, '').trim();
-
-    // Exact match on raw clean input
-    const exact = items.find(i => i.name.toLowerCase() === cleanInput);
-    if (exact) return exact;
-
-    // Exact match on normalized clean input (without (Nos), (pcs), etc.)
-    if (normalizedClean && normalizedClean !== cleanInput) {
-      const normExact = items.find(i => i.name.toLowerCase() === normalizedClean);
-      if (normExact) return normExact;
-    }
-
-    // Prefer TC prefixed items
-    const targetName = normalizedClean || cleanInput;
-    if (!targetName.startsWith('tc ')) {
-      const tcMatch = items.find(i => i.name.toLowerCase() === `tc ${targetName}`);
-      if (tcMatch) return tcMatch;
-    }
-
-    // Substring match
-    const subMatch = items.find(i => i.name.toLowerCase().includes(targetName));
-    if (subMatch) return subMatch;
-
-    // Substring reverse match
-    const revMatch = items.find(i => targetName.includes(i.name.toLowerCase()));
-    if (revMatch) return revMatch;
-
+    if (!tallyUrl || !companyName) return { name: inputName, unit: 'pcs' };
+    const items = await fetchTallyStockItems(tallyUrl, companyName, 2000);
+    return matchStockItemFromList(inputName, items);
   } catch (err) {
     console.warn('Failed to resolve stock item name from Tally:', err.message);
   }
 
-  const fallbackClean = inputName.replace(/\s*\([^)]*\)/g, '').trim();
+  const fallbackClean = String(inputName).replace(/\s*\([^)]*\)/g, '').trim();
   return { name: fallbackClean || inputName, unit: 'pcs' };
 };
 
 exports.resolveTallyItemName = resolveTallyItemName;
 
-const ensureTallyGodownExists = async (companyName, godownName) => {
+const ensureTallyGodownExists = async (companyName, godownName, explicitTallyUrl = null, companyId = null) => {
   if (!godownName || godownName === 'GOKUL SHIRGAON' || godownName === 'Main Location') return;
-  const tallyCfg = await resolveTallyConfig();
-    const liveTallyUrl = tallyCfg.tallyUrl;
+  let liveTallyUrl = explicitTallyUrl || '';
+  if (!liveTallyUrl) {
+    const ctx = await resolveTallyContext(companyId, { companyName, skipLiveFallback: true });
+    liveTallyUrl = ctx.tallyUrl;
+  }
   if (!liveTallyUrl) return;
 
-  const esc = (str) => (str || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const esc = escapeXml;
   const createGodownXml = `
   <ENVELOPE>
     <HEADER>
@@ -1111,23 +954,48 @@ const ensureTallyGodownExists = async (companyName, godownName) => {
 
 exports.ensureTallyGodownExists = ensureTallyGodownExists;
 
-const resolveTallyGodownName = async (inputGodown, companyName) => {
-  let defaultGodown = 'GOKUL SHIRGAON'; // absolute fallback
+const resolveTallyGodownName = async (inputGodown, companyName, ctxOrCompanyId = null) => {
+  let companyId = null;
+  let tallyUrl = '';
+  let resolvedCompanyName = companyName || '';
+  if (ctxOrCompanyId && typeof ctxOrCompanyId === 'object' && !ctxOrCompanyId._bsontype) {
+    companyId = ctxOrCompanyId.companyId || null;
+    tallyUrl = ctxOrCompanyId.tallyUrl || '';
+    if (!resolvedCompanyName && ctxOrCompanyId.companyName) {
+      resolvedCompanyName = ctxOrCompanyId.companyName;
+    }
+  } else if (ctxOrCompanyId) {
+    companyId = ctxOrCompanyId;
+  }
 
-  try {
-    const StoreConfiguration = require('../../../models/StoreConfiguration');
-    let configQuery = {};
-    if (companyName) {
-      const Company = require('../../../models/Company');
-      const company = await Company.findOne({ name: companyName });
-      if (company) configQuery.companyId = company._id;
+  const ctx = await resolveTallyContext(companyId, {
+    tallyUrl: tallyUrl || undefined,
+    companyName: resolvedCompanyName || undefined,
+    skipLiveFallback: Boolean(resolvedCompanyName),
+  });
+  let defaultGodown = ctx.defaultGodown || 'GOKUL SHIRGAON';
+
+  if (!companyId && resolvedCompanyName) {
+    try {
+      const TallyConfiguration = require('../../../models/TallyConfiguration');
+      const byTallyName = await TallyConfiguration.findOne({ companyName: resolvedCompanyName, isActive: { $ne: false } })
+        .select('tallyGodownName')
+        .lean();
+      if (byTallyName?.tallyGodownName) {
+        defaultGodown = byTallyName.tallyGodownName;
+      } else {
+        const Company = require('../../../models/Company');
+        const company = await Company.findOne({ name: resolvedCompanyName }).select('_id').lean();
+        if (company) {
+          const tallyCfg = await TallyConfiguration.findOne({ companyId: company._id, isActive: { $ne: false } })
+            .select('tallyGodownName')
+            .lean();
+          if (tallyCfg?.tallyGodownName) defaultGodown = tallyCfg.tallyGodownName;
+        }
+      }
+    } catch (err) {
+      console.warn('Could not fetch tally configuration for tally godown name:', err.message);
     }
-    const storeConfig = await StoreConfiguration.findOne(configQuery);
-    if (storeConfig && storeConfig.tallyGodownName) {
-      defaultGodown = storeConfig.tallyGodownName;
-    }
-  } catch (err) {
-    console.warn('Could not fetch store configuration for tally godown name:', err.message);
   }
 
   if (!inputGodown || typeof inputGodown !== 'string') return defaultGodown;
@@ -1135,86 +1003,22 @@ const resolveTallyGodownName = async (inputGodown, companyName) => {
   if (!cleanInput) return defaultGodown;
 
   const lower = cleanInput.toLowerCase();
-  if (lower.includes('gokul') || lower.includes('shirgaon') || lower === 'store' || lower === 'warehouse') {
+  if (lower === defaultGodown.toLowerCase() || lower.includes('gokul') || lower.includes('shirgaon') || lower === 'store' || lower === 'warehouse') {
     return defaultGodown;
   }
 
   try {
-    const tallyCfg = await resolveTallyConfig();
-    const liveTallyUrl = tallyCfg.tallyUrl;
+    const liveTallyUrl = ctx.tallyUrl;
     if (!liveTallyUrl) return cleanInput;
 
-    const query = `
-    <ENVELOPE>
-      <HEADER>
-        <VERSION>1</VERSION>
-        <TALLYREQUEST>Export</TALLYREQUEST>
-        <TYPE>Collection</TYPE>
-        <ID>GodownsCollection</ID>
-      </HEADER>
-      <BODY>
-        <DESC>
-          <STATICVARIABLES>
-            <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
-          </STATICVARIABLES>
-          <TDL>
-            <TDLMESSAGE>
-              <COLLECTION NAME="GodownsCollection" ISINITIALIZE="Yes">
-                <TYPE>Godown</TYPE>
-                <FETCH>Name</FETCH>
-              </COLLECTION>
-            </TDLMESSAGE>
-          </TDL>
-        </DESC>
-      </BODY>
-    </ENVELOPE>`;
+    const godownsList = await fetchTallyGodowns(liveTallyUrl, ctx.companyName || resolvedCompanyName, 3000);
+    const matchRes = matchGodownFromList(cleanInput, godownsList, defaultGodown);
+    if (matchRes.matched) return matchRes.matched;
 
-    const res = await axios.post(liveTallyUrl, query, {
-      headers: { 'Content-Type': 'text/xml' },
-      timeout: 5000
-    });
-
-    const rawXml = typeof res.data === 'string' ? res.data : String(res.data);
-    const sanitizedXml = rawXml.replace(/&(?!(amp|lt|gt|quot|apos);)/g, '&amp;');
-    const parser = new xml2js.Parser({ explicitArray: false });
-    const parsed = await parser.parseStringPromise(sanitizedXml);
-    const rawGodowns = parsed?.ENVELOPE?.BODY?.DATA?.COLLECTION?.GODOWN || [];
-    const godownsList = (Array.isArray(rawGodowns) ? rawGodowns : [rawGodowns])
-      .map(g => (g.$ && g.$.NAME) || (g.NAME && typeof g.NAME === 'object' ? g.NAME._ : g.NAME) || '')
-      .map(n => n.trim())
-      .filter(Boolean);
-
-    // 1. Exact match
-    const exact = godownsList.find(g => g.toLowerCase() === lower);
-    if (exact) return exact;
-
-    // 2. Multi-word match: split input by space (e.g. "Adesh Balasaheb Bhongale" -> words ["adesh", "balasaheb", "bhongale"])
-    const words = lower.split(/\s+/).filter(w => w.length >= 2);
-    if (words.length >= 2) {
-      const firstWord = words[0];
-      const lastWord = words[words.length - 1];
-      const matchFirstLast = godownsList.find(g => {
-        const gLow = g.toLowerCase();
-        return gLow.includes(firstWord) && gLow.includes(lastWord);
-      });
-      if (matchFirstLast) return matchFirstLast;
-
-      const matchSubset = godownsList.find(g => {
-        const gWords = g.toLowerCase().split(/\s+/).filter(w => w.length >= 2);
-        return gWords.length > 0 && gWords.every(gw => words.includes(gw));
-      });
-      if (matchSubset) return matchSubset;
-    }
-
-    // 3. Single word / partial match
-    if (words.length > 0) {
-      const matchFirst = godownsList.find(g => g.toLowerCase().includes(words[0]));
-      if (matchFirst) return matchFirst;
-    }
-
-    // 4. If companyName is provided, attempt to create the godown in Tally Prime
-    if (companyName) {
-      await ensureTallyGodownExists(companyName, cleanInput);
+    // 4. If companyName is available, attempt to create the godown in Tally Prime
+    const targetComp = ctx.companyName || resolvedCompanyName;
+    if (targetComp) {
+      await ensureTallyGodownExists(targetComp, cleanInput, liveTallyUrl);
       return cleanInput;
     }
 
@@ -1228,114 +1032,62 @@ const resolveTallyGodownName = async (inputGodown, companyName) => {
 
 exports.resolveTallyGodownName = resolveTallyGodownName;
 
-exports.createTallySplitStockJournal = async (splitId, parentBc, newBcDoc, parentMaterial, requesterGodown, parentGodown, voucherDate) => {
+exports.createTallySplitStockJournal = async (splitId, parentBc, newBcDoc, parentMaterial, requesterGodown, parentGodown, voucherDate, companyId = null) => {
   try {
-    const tallyCfg = await resolveTallyConfig();
-    const liveTallyUrl = tallyCfg.tallyUrl;
-    if (!liveTallyUrl) return;
-
-    // 1. Fetch active company
-    const COMP_QUERY = `
-    <ENVELOPE>
-      <HEADER>
-        <VERSION>1</VERSION>
-        <TALLYREQUEST>Export</TALLYREQUEST>
-        <TYPE>Collection</TYPE>
-        <ID>ActiveCompanies</ID>
-      </HEADER>
-      <BODY>
-        <DESC>
-          <STATICVARIABLES>
-            <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
-          </STATICVARIABLES>
-          <TDL>
-            <TDLMESSAGE>
-              <COLLECTION NAME="ActiveCompanies" ISINITIALIZE="Yes">
-                <TYPE>Company</TYPE>
-                <FETCH>Name</FETCH>
-              </COLLECTION>
-            </TDLMESSAGE>
-          </TDL>
-        </DESC>
-      </BODY>
-    </ENVELOPE>`;
-
-    const compResponse = await axios.post(liveTallyUrl, COMP_QUERY, {
-      headers: { 'Content-Type': 'text/xml' },
-      timeout: 3000
-    });
-
-    const parser = new xml2js.Parser({ explicitArray: false });
-    const parsedComp = await parser.parseStringPromise(compResponse.data);
-    const activeCompanyObj = parsedComp?.ENVELOPE?.BODY?.DATA?.COLLECTION?.COMPANY;
-    let companyName = tallyCfg.companyName || '';
-    if (!companyName && activeCompanyObj) {
-      if (typeof activeCompanyObj === 'string') {
-        companyName = activeCompanyObj;
-      } else if (typeof activeCompanyObj === 'object') {
-        if (activeCompanyObj.NAME) {
-          companyName = typeof activeCompanyObj.NAME === 'object' ? activeCompanyObj.NAME._ : activeCompanyObj.NAME;
-        } else if (activeCompanyObj.$ && activeCompanyObj.$.NAME) {
-          companyName = activeCompanyObj.$.NAME;
-        }
-      }
-    }
-
-    if (!companyName) {
-      console.warn(`No active Tally company found. Skipping Split Stock Journal for ${splitId}.`);
-      return;
-    }
+    const ctx = await resolveTallyContext(companyId, { requireCompany: true });
+    const liveTallyUrl = ctx.tallyUrl;
+    const companyName = ctx.companyName;
+    const parser = new xml2js.Parser({ explicitArray: false, ignoreAttrs: false, strict: false });
 
     // 2. Format Date (YYYYMMDD) - Use actual transaction / voucher date
     const dateStr = formatTallyDate(voucherDate);
 
     // 3. Escape XML helper
-    const esc = (str) => (str || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const esc = escapeXml;
 
-    // Resolve parent item name using live Tally items list
+    // Fetch godowns & stock items once in parallel
+    const [godownsList, stockItemsList] = await Promise.all([
+      fetchTallyGodowns(liveTallyUrl, companyName, 2500).catch(() => []),
+      fetchTallyStockItems(liveTallyUrl, companyName, 2500).catch(() => []),
+    ]);
+
     let parentTallyName = parentBc.materialName;
     let parentTallyUnit = parentBc.unit || parentMaterial?.unit || 'Nos';
-    try {
-      const resolvedP = await resolveTallyItemName(parentTallyName);
-      if (resolvedP) {
-        parentTallyName = resolvedP.name;
-        parentTallyUnit = resolvedP.unit || parentTallyUnit;
-        console.log(`Resolved live Tally stock item name for parent barcode ${parentBc.barcode}: ${parentTallyName} (${parentTallyUnit})`);
-      }
-    } catch (err) {
-      console.warn(`Failed to resolve Tally item name for parent barcode ${parentBc.barcode}:`, err.message);
+    const resolvedP = matchStockItemFromList(parentTallyName, stockItemsList);
+    if (resolvedP) {
+      parentTallyName = resolvedP.name;
+      parentTallyUnit = resolvedP.unit || parentTallyUnit;
     }
     const parentName = esc(parentTallyName);
     const parentBarcode = esc(parentBc.barcode);
 
-    // Resolve child name using live Tally items list to prevent silent dropping in Tally Prime
     let childTallyName = newBcDoc.materialName || parentBc.materialName;
     let childTallyUnit = parentMaterial?.unit || 'pcs';
-    try {
-      const resolved = await resolveTallyItemName(childTallyName);
-      if (resolved) {
-        childTallyName = resolved.name;
-        childTallyUnit = resolved.unit || childTallyUnit;
-        console.log(`Resolved live Tally stock item name for child barcode ${newBcDoc.barcode}: ${childTallyName} (${childTallyUnit})`);
-      }
-    } catch (err) {
-      console.warn(`Failed to resolve Tally item name for child barcode ${newBcDoc.barcode}:`, err.message);
+    const resolvedC = matchStockItemFromList(childTallyName, stockItemsList);
+    if (resolvedC) {
+      childTallyName = resolvedC.name;
+      childTallyUnit = resolvedC.unit || childTallyUnit;
     }
     const childName = esc(childTallyName);
     const childBarcode = esc(newBcDoc.barcode);
 
-    // Parent unit and price details (fallback to child's info if not explicitly set on parentBc)
     const pUnit = esc(parentBc.unit || parentMaterial?.unit || 'Nos');
     const pPrice = parentBc.price !== undefined && parentBc.price !== null ? parentBc.price : (parentMaterial?.price || 0);
     const pAmount = pPrice;
 
-    // Child unit and price details (from frontend form input)
     const cUnit = esc(childTallyUnit);
     const cPrice = parentMaterial?.price || 0;
     const cAmount = cPrice;
 
-    const resolvedParentGodown = await resolveTallyGodownName(parentGodown || 'GOKUL SHIRGAON');
-    const resolvedRequesterGodown = await resolveTallyGodownName(requesterGodown || 'GOKUL SHIRGAON');
+    const resolveG = async (g) => {
+      const m = matchGodownFromList(g || ctx.defaultGodown, godownsList, ctx.defaultGodown);
+      if (m.matched) return m.matched;
+      const clean = String(g || '').trim() || ctx.defaultGodown;
+      await ensureTallyGodownExists(companyName, clean, liveTallyUrl);
+      return clean;
+    };
+    const resolvedParentGodown = await resolveG(parentGodown);
+    const resolvedRequesterGodown = await resolveG(requesterGodown);
 
     const sourceGodown = esc(resolvedParentGodown);
     const destGodownChild = esc(resolvedRequesterGodown);
@@ -1497,78 +1249,37 @@ exports.createTallySplitStockJournal = async (splitId, parentBc, newBcDoc, paren
   }
 };
 
-exports.createTallyMergeStockJournal = async (mergeId, mergeBarcodeDocs, parentBc, materialInfo, requesterGodown, voucherDate) => {
+exports.createTallyMergeStockJournal = async (mergeId, mergeBarcodeDocs, parentBc, materialInfo, requesterGodown, voucherDate, companyId = null) => {
   try {
-    const tallyCfg = await resolveTallyConfig();
-    const liveTallyUrl = tallyCfg.tallyUrl;
-    if (!liveTallyUrl) return;
-
-    // 1. Fetch active company
-    const COMP_QUERY = `
-    <ENVELOPE>
-      <HEADER>
-        <VERSION>1</VERSION>
-        <TALLYREQUEST>Export</TALLYREQUEST>
-        <TYPE>Collection</TYPE>
-        <ID>ActiveCompanies</ID>
-      </HEADER>
-      <BODY>
-        <DESC>
-          <STATICVARIABLES>
-            <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
-          </STATICVARIABLES>
-          <TDL>
-            <TDLMESSAGE>
-              <COLLECTION NAME="ActiveCompanies" ISINITIALIZE="Yes">
-                <TYPE>Company</TYPE>
-                <FETCH>Name</FETCH>
-              </COLLECTION>
-            </TDLMESSAGE>
-          </TDL>
-        </DESC>
-      </BODY>
-    </ENVELOPE>`;
-
-    const compResponse = await axios.post(liveTallyUrl, COMP_QUERY, {
-      headers: { 'Content-Type': 'text/xml' },
-      timeout: 3000
-    });
-
-    const parser = new xml2js.Parser({ explicitArray: false });
-    const parsedComp = await parser.parseStringPromise(compResponse.data);
-    const activeCompanyObj = parsedComp?.ENVELOPE?.BODY?.DATA?.COLLECTION?.COMPANY;
-    let companyName = tallyCfg.companyName || '';
-    if (!companyName && activeCompanyObj) {
-      if (typeof activeCompanyObj === 'string') {
-        companyName = activeCompanyObj;
-      } else if (typeof activeCompanyObj === 'object') {
-        if (activeCompanyObj.NAME) {
-          companyName = typeof activeCompanyObj.NAME === 'object' ? activeCompanyObj.NAME._ : activeCompanyObj.NAME;
-        } else if (activeCompanyObj.$ && activeCompanyObj.$.NAME) {
-          companyName = activeCompanyObj.$.NAME;
-        }
-      }
-    }
-
-    if (!companyName) {
-      console.warn(`No active Tally company found. Skipping Merge Stock Journal for ${mergeId}.`);
-      return;
-    }
+    const ctx = await resolveTallyContext(companyId, { requireCompany: true });
+    const liveTallyUrl = ctx.tallyUrl;
+    const companyName = ctx.companyName;
+    const parser = new xml2js.Parser({ explicitArray: false, ignoreAttrs: false, strict: false });
 
     const dateStr = formatTallyDate(voucherDate);
-    const esc = (str) => (str || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const esc = escapeXml;
+
+    const [godownsList, stockItemsList] = await Promise.all([
+      fetchTallyGodowns(liveTallyUrl, companyName, 2500).catch(() => []),
+      fetchTallyStockItems(liveTallyUrl, companyName, 2500).catch(() => []),
+    ]);
+
+    const resolveG = async (g) => {
+      const m = matchGodownFromList(g || ctx.defaultGodown, godownsList, ctx.defaultGodown);
+      if (m.matched) return m.matched;
+      const clean = String(g || '').trim() || ctx.defaultGodown;
+      await ensureTallyGodownExists(companyName, clean, liveTallyUrl);
+      godownsList.push(clean);
+      return clean;
+    };
 
     // Resolve parent item name from Tally if available
     let parentTallyName = materialInfo?.materialName || parentBc.materialName;
     let parentTallyUnit = materialInfo?.unit || parentBc.unit || 'pcs';
-    try {
-      const resolved = await resolveTallyItemName(parentTallyName);
-      if (resolved) {
-        parentTallyName = resolved.name;
-        parentTallyUnit = resolved.unit || parentTallyUnit;
-      }
-    } catch (err) {
-      console.warn(`Failed to resolve Tally item name for parent barcode ${parentBc.barcode}:`, err.message);
+    const resolved = matchStockItemFromList(parentTallyName, stockItemsList);
+    if (resolved) {
+      parentTallyName = resolved.name;
+      parentTallyUnit = resolved.unit || parentTallyUnit;
     }
     const parentName = esc(parentTallyName);
     const parentBarcode = esc(parentBc.barcode);
@@ -1581,13 +1292,11 @@ exports.createTallyMergeStockJournal = async (mergeId, mergeBarcodeDocs, parentB
     for (const bDoc of mergeBarcodeDocs) {
       let bTallyName = bDoc.materialName;
       let bTallyUnit = bDoc.unit || 'pcs';
-      try {
-        const resB = await resolveTallyItemName(bTallyName);
-        if (resB) {
-          bTallyName = resB.name;
-          bTallyUnit = resB.unit || bTallyUnit;
-        }
-      } catch (err) { }
+      const resB = matchStockItemFromList(bTallyName, stockItemsList);
+      if (resB) {
+        bTallyName = resB.name;
+        bTallyUnit = resB.unit || bTallyUnit;
+      }
 
       const bName = esc(bTallyName);
       const bCode = esc(bDoc.barcode);
@@ -1595,7 +1304,7 @@ exports.createTallyMergeStockJournal = async (mergeId, mergeBarcodeDocs, parentB
       const bPrice = bDoc.price !== undefined && bDoc.price !== null ? bDoc.price : 0;
       totalPrice += bPrice;
 
-      const resolvedItemGodown = await resolveTallyGodownName(bDoc.godown || requesterGodown || 'GOKUL SHIRGAON');
+      const resolvedItemGodown = await resolveG(bDoc.godown || requesterGodown);
       const godown = esc(resolvedItemGodown);
 
       consumptionLines += `
@@ -1621,7 +1330,7 @@ exports.createTallyMergeStockJournal = async (mergeId, mergeBarcodeDocs, parentB
 
     const pPrice = materialInfo?.price !== undefined && materialInfo?.price !== null && materialInfo?.price > 0 ? materialInfo.price : totalPrice;
     const pAmount = pPrice;
-    const resolvedParentDestGodown = await resolveTallyGodownName(parentBc.godown || requesterGodown || 'GOKUL SHIRGAON');
+    const resolvedParentDestGodown = await resolveG(parentBc.godown || requesterGodown);
     const destGodown = esc(resolvedParentDestGodown);
 
     // Build production entry (Destination) for ONLY the single parent barcode
@@ -1766,60 +1475,14 @@ exports.createTallyMergeStockJournal = async (mergeId, mergeBarcodeDocs, parentB
 /**
  * Fetches current godown name, item name, and unit for a barcode directly from Tally Prime
  */
-exports.getBarcodeTallyDetails = async (barcodeStr) => {
+exports.getBarcodeTallyDetails = async (barcodeStr, companyId = null) => {
   try {
-    const tallyCfg = await resolveTallyConfig();
-    const liveTallyUrl = tallyCfg.tallyUrl;
-    if (!liveTallyUrl) return null;
-
-    // 1. Fetch active company
-    const COMP_QUERY = `
-    <ENVELOPE>
-      <HEADER>
-        <VERSION>1</VERSION>
-        <TALLYREQUEST>Export</TALLYREQUEST>
-        <TYPE>Collection</TYPE>
-        <ID>ActiveCompanies</ID>
-      </HEADER>
-      <BODY>
-        <DESC>
-          <STATICVARIABLES>
-            <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
-          </STATICVARIABLES>
-          <TDL>
-            <TDLMESSAGE>
-              <COLLECTION NAME="ActiveCompanies" ISINITIALIZE="Yes">
-                <TYPE>Company</TYPE>
-                <FETCH>Name</FETCH>
-              </COLLECTION>
-            </TDLMESSAGE>
-          </TDL>
-        </DESC>
-      </BODY>
-    </ENVELOPE>`;
-
-    const compResponse = await axios.post(liveTallyUrl, COMP_QUERY, {
-      headers: { 'Content-Type': 'text/xml' },
-      timeout: 1000
-    });
+    const ctx = await resolveTallyContext(companyId, { timeoutMs: 1200 });
+    const liveTallyUrl = ctx.tallyUrl;
+    const companyName = ctx.companyName;
+    if (!liveTallyUrl || !companyName || ctx.offline) return null;
 
     const parser = new xml2js.Parser({ explicitArray: false, ignoreAttrs: false });
-    const parsedComp = await parser.parseStringPromise(compResponse.data);
-    const activeCompanyObj = parsedComp?.ENVELOPE?.BODY?.DATA?.COLLECTION?.COMPANY;
-    let companyName = tallyCfg.companyName || '';
-    if (!companyName && activeCompanyObj) {
-      if (typeof activeCompanyObj === 'string') {
-        companyName = activeCompanyObj;
-      } else if (typeof activeCompanyObj === 'object') {
-        if (activeCompanyObj.NAME) {
-          companyName = typeof activeCompanyObj.NAME === 'object' ? activeCompanyObj.NAME._ : activeCompanyObj.NAME;
-        } else if (activeCompanyObj.$ && activeCompanyObj.$.NAME) {
-          companyName = activeCompanyObj.$.NAME;
-        }
-      }
-    }
-
-    if (!companyName) return null;
 
     // 2. Query all stock items with BatchAllocations
     const xmlPayload = `
@@ -1833,7 +1496,7 @@ exports.getBarcodeTallyDetails = async (barcodeStr) => {
       <BODY>
         <DESC>
           <STATICVARIABLES>
-            <SVCURRENTCOMPANY>${companyName.trim()}</SVCURRENTCOMPANY>
+            <SVCURRENTCOMPANY>${escapeXml(companyName.trim())}</SVCURRENTCOMPANY>
             <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
           </STATICVARIABLES>
           <TDL>
@@ -2008,113 +1671,59 @@ exports.getBarcodeTallyDetails = async (barcodeStr) => {
  * @param {string} employeeGodown - The employee name / godown name
  * @returns {string|undefined} - The Tally voucher number if successfully created
  */
-exports.createTallyExchangeStockJournal = async (exchangeId, oldBc, newBcDoc, parentMaterial, employeeGodown, voucherDate) => {
+exports.createTallyExchangeStockJournal = async (exchangeId, oldBc, newBcDoc, parentMaterial, employeeGodown, voucherDate, companyId = null) => {
   try {
-    const tallyCfg = await resolveTallyConfig();
-    const liveTallyUrl = tallyCfg.tallyUrl;
-    if (!liveTallyUrl) return;
-
-    // 1. Fetch active company
-    const COMP_QUERY = `
-    <ENVELOPE>
-      <HEADER>
-        <VERSION>1</VERSION>
-        <TALLYREQUEST>Export</TALLYREQUEST>
-        <TYPE>Collection</TYPE>
-        <ID>ActiveCompanies</ID>
-      </HEADER>
-      <BODY>
-        <DESC>
-          <STATICVARIABLES>
-            <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
-          </STATICVARIABLES>
-          <TDL>
-            <TDLMESSAGE>
-              <COLLECTION NAME="ActiveCompanies" ISINITIALIZE="Yes">
-                <TYPE>Company</TYPE>
-                <FETCH>Name</FETCH>
-              </COLLECTION>
-            </TDLMESSAGE>
-          </TDL>
-        </DESC>
-      </BODY>
-    </ENVELOPE>`;
-
-    const compResponse = await axios.post(liveTallyUrl, COMP_QUERY, {
-      headers: { 'Content-Type': 'text/xml' },
-      timeout: 3000
-    });
-
-    const parser = new xml2js.Parser({ explicitArray: false });
-    const parsedComp = await parser.parseStringPromise(compResponse.data);
-    const activeCompanyObj = parsedComp?.ENVELOPE?.BODY?.DATA?.COLLECTION?.COMPANY;
-    let companyName = tallyCfg.companyName || '';
-    if (!companyName && activeCompanyObj) {
-      if (typeof activeCompanyObj === 'string') {
-        companyName = activeCompanyObj;
-      } else if (typeof activeCompanyObj === 'object') {
-        if (activeCompanyObj.NAME) {
-          companyName = typeof activeCompanyObj.NAME === 'object' ? activeCompanyObj.NAME._ : activeCompanyObj.NAME;
-        } else if (activeCompanyObj.$ && activeCompanyObj.$.NAME) {
-          companyName = activeCompanyObj.$.NAME;
-        }
-      }
-    }
-
-    if (!companyName) {
-      console.warn(`No active Tally company found. Skipping Exchange Stock Journal for ${exchangeId}.`);
-      return;
-    }
+    const ctx = await resolveTallyContext(companyId, { requireCompany: true });
+    const liveTallyUrl = ctx.tallyUrl;
+    const companyName = ctx.companyName;
+    const parser = new xml2js.Parser({ explicitArray: false, ignoreAttrs: false, strict: false });
 
     // 2. Format Date (YYYYMMDD) - Use actual transaction / voucher date
     const dateStr = formatTallyDate(voucherDate);
 
     // 3. Escape XML helper
-    const esc = (str) => (str || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const esc = escapeXml;
 
-    // Resolve old item name using live Tally items list to prevent silent dropping in Tally Prime
+    const [godownsList, stockItemsList] = await Promise.all([
+      fetchTallyGodowns(liveTallyUrl, companyName, 2500).catch(() => []),
+      fetchTallyStockItems(liveTallyUrl, companyName, 2500).catch(() => []),
+    ]);
+
     let oldTallyName = oldBc.materialName;
     let oldTallyUnit = oldBc.unit || parentMaterial?.unit || 'Nos';
-    try {
-      const resolved = await resolveTallyItemName(oldTallyName);
-      if (resolved) {
-        oldTallyName = resolved.name;
-        oldTallyUnit = resolved.unit || oldTallyUnit;
-        console.log(`Resolved live Tally stock item name for exchange old barcode ${oldBc.barcode}: ${oldTallyName} (${oldTallyUnit})`);
-      }
-    } catch (err) {
-      console.warn(`Failed to resolve Tally item name for exchange old barcode ${oldBc.barcode}:`, err.message);
+    const resolvedOld = matchStockItemFromList(oldTallyName, stockItemsList);
+    if (resolvedOld) {
+      oldTallyName = resolvedOld.name;
+      oldTallyUnit = resolvedOld.unit || oldTallyUnit;
     }
     const oldName = esc(oldTallyName);
     const oldBarcode = esc(oldBc.barcode);
 
-    // Resolve new item name using live Tally items list to prevent silent dropping in Tally Prime
     let newTallyName = newBcDoc.materialName || oldBc.materialName;
     let newTallyUnit = parentMaterial?.unit || 'Nos';
-    try {
-      const resolved = await resolveTallyItemName(newTallyName);
-      if (resolved) {
-        newTallyName = resolved.name;
-        newTallyUnit = resolved.unit || newTallyUnit;
-        console.log(`Resolved live Tally stock item name for exchange child barcode ${newBcDoc.barcode}: ${newTallyName} (${newTallyUnit})`);
-      }
-    } catch (err) {
-      console.warn(`Failed to resolve Tally item name for exchange child barcode ${newBcDoc.barcode}:`, err.message);
+    const resolvedNew = matchStockItemFromList(newTallyName, stockItemsList);
+    if (resolvedNew) {
+      newTallyName = resolvedNew.name;
+      newTallyUnit = resolvedNew.unit || newTallyUnit;
     }
     const newName = esc(newTallyName);
     const newBarcode = esc(newBcDoc.barcode);
 
-    // Old unit and price details
     const oUnit = esc(oldTallyUnit);
     const oPrice = oldBc.price !== undefined && oldBc.price !== null ? oldBc.price : (parentMaterial?.price || 0);
     const oAmount = oPrice;
 
-    // New unit and price details
     const nUnit = esc(newTallyUnit);
     const nPrice = newBcDoc.price !== undefined && newBcDoc.price !== null ? newBcDoc.price : (parentMaterial?.price || 0);
     const nAmount = nPrice;
 
-    const resolvedEmployeeGodown = await resolveTallyGodownName(employeeGodown || 'GOKUL SHIRGAON');
+    const gMatch = matchGodownFromList(employeeGodown || ctx.defaultGodown, godownsList, ctx.defaultGodown);
+    let resolvedEmployeeGodown = gMatch.matched;
+    if (!resolvedEmployeeGodown) {
+      const cleanG = String(employeeGodown || '').trim() || ctx.defaultGodown;
+      await ensureTallyGodownExists(companyName, cleanG, liveTallyUrl);
+      resolvedEmployeeGodown = cleanG;
+    }
     const godown = esc(resolvedEmployeeGodown);
 
     // Consumption (Outward): old barcode consumed (1 unit)

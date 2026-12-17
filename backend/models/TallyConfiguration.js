@@ -35,6 +35,36 @@ const TallyConfigurationSchema = new mongoose.Schema(
       trim: true,
       default: '',
     },
+    tallyGodownName: {
+      type: String,
+      trim: true,
+      default: '',
+    },
+    tallyCgstLedgerName: {
+      type: String,
+      trim: true,
+      default: '',
+    },
+    tallySgstLedgerName: {
+      type: String,
+      trim: true,
+      default: '',
+    },
+    tallyTransferVoucherType: {
+      type: String,
+      trim: true,
+      default: '',
+    },
+    tallyDcFocVoucherType: {
+      type: String,
+      trim: true,
+      default: '',
+    },
+    tallySalesLedgerName: {
+      type: String,
+      trim: true,
+      default: '',
+    },
     isActive: {
       type: Boolean,
       default: true,

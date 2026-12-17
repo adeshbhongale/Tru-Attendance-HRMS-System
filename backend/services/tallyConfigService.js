@@ -210,6 +210,12 @@ async function resolveTallyConfig(companyId = null) {
     periodTo: (doc?.periodTo || '').trim(),
     svFromDate: isoToTallyDate(doc?.periodFrom),
     svToDate: isoToTallyDate(doc?.periodTo),
+    tallyGodownName: (doc?.tallyGodownName || '').trim(),
+    tallyCgstLedgerName: (doc?.tallyCgstLedgerName || '').trim(),
+    tallySgstLedgerName: (doc?.tallySgstLedgerName || '').trim(),
+    tallyTransferVoucherType: (doc?.tallyTransferVoucherType || '').trim(),
+    tallyDcFocVoucherType: (doc?.tallyDcFocVoucherType || '').trim(),
+    tallySalesLedgerName: (doc?.tallySalesLedgerName || '').trim(),
   };
 
   configCache.set(key, { ts: Date.now(), value });

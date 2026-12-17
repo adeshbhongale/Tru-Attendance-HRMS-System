@@ -17,30 +17,63 @@ const getQueryByIdOrTxnId = (id, companyId) => {
   };
 };
 
-// Helper: create notification safely and emit via socket
+const { notifyMaterialUser } = require('../services/materialNotification.service');
+
+// Helper: create targeted notification strictly for ONE particular user
 const createNotification = async (companyId, userId, type, title, message, transactionId) => {
-  try {
-    const notif = await Notification.create({
-      companyId,
-      user: userId,
-      title: title || 'Material Notification',
-      description: message || title || 'Material Request update',
-      type: 'general notification',
-      targetType: 'All Employees',
-      employees: [],
-      status: 'sent'
-    });
-    emitToUser(userId.toString(), 'notification', notif);
-    return notif;
-  } catch (err) {
-    console.warn('Material notification creation warning (ignored):', err.message);
-  }
+  return notifyMaterialUser({
+    companyId,
+    userId,
+    type,
+    title,
+    message,
+    transactionId,
+  });
 };
 
 // Helper: add timeline entry
 const addTimeline = (transaction, action, description, userId, metadata = {}) => {
   if (!transaction.timeline) transaction.timeline = [];
   transaction.timeline.push({ action, description, user: userId, metadata });
+};
+
+// Helper: active / in-flight barcode statuses that keep a parent transaction open
+const IN_FLIGHT_BARCODE_STATUSES = [
+  'active', 'issued', 'pending_acceptance',
+  'transfer pending', 'return pending', 'exchange pending',
+  'split pending', 'close pending', 'merge pending'
+];
+
+// Helper: verify user is authorized for Store operations
+const isUserAuthorizedForStore = async (user, companyId, transaction = null) => {
+  const uRole = String(user?.role || '').toLowerCase().trim();
+  const uAdminType = String(user?.departmentAdminType || user?.adminType || '').toLowerCase().trim();
+  const uId = String(user?._id || user?.id || '');
+
+  if (['super_admin', 'superadmin', 'company_admin', 'admin', 'store', 'store_admin', 'tcstr1', 'store_manager'].includes(uRole) || user?.scope === 'GLOBAL') {
+    return true;
+  }
+  if (uRole === 'department_admin' && uAdminType === 'store') {
+    return true;
+  }
+  if (transaction) {
+    const txnStoreId = String(transaction.store?._id || transaction.store || '');
+    const assignedStoreId = String(transaction.assignedStoreUser?._id || transaction.assignedStoreUser || '');
+    if ((txnStoreId && txnStoreId === uId) || (assignedStoreId && assignedStoreId === uId)) {
+      return true;
+    }
+  }
+  if (companyId) {
+    try {
+      const StoreConfiguration = require('../../../models/StoreConfiguration');
+      const cfg = await StoreConfiguration.findOne({ companyId }).select('teamLead employees').lean();
+      if (cfg) {
+        if (cfg.teamLead && String(cfg.teamLead) === uId) return true;
+        if (Array.isArray(cfg.employees) && cfg.employees.some((e) => String(e) === uId)) return true;
+      }
+    } catch (_) { }
+  }
+  return false;
 };
 
 /**
@@ -50,7 +83,24 @@ exports.createTransaction = async (req, res) => {
   try {
     const companyId = req.tenant?.companyId || req.user?.companyId || (typeof req.user?.company === 'object' ? req.user?.company?._id : req.user?.company) || null;
     const userId = req.user?._id || req.user?.id;
-    let isBypassed = req.body.isBypassed === true || req.body.isBypassed === 'true';
+
+    // Idempotency protection: prevent duplicate submissions on double-click / retry
+    const rawIdempotencyKey = req.headers['idempotency-key'] || req.body.idempotencyKey;
+    const idempotencyKey = rawIdempotencyKey ? String(rawIdempotencyKey).trim() : '';
+    if (idempotencyKey) {
+      const existingTxn = await Transaction.findOne({
+        ...(companyId ? { companyId } : {}),
+        idempotencyKey
+      });
+      if (existingTxn) {
+        return res.status(200).json({
+          message: 'Material request already submitted (idempotent replay).',
+          transaction: existingTxn,
+          data: existingTxn,
+          duplicate: true
+        });
+      }
+    }
 
     let {
       materials,
@@ -112,7 +162,7 @@ exports.createTransaction = async (req, res) => {
       }
     }
 
-    if (!materials || materials.length === 0) {
+    if (!Array.isArray(materials) || materials.length === 0) {
       return res.status(400).json({ message: 'At least one material is required.' });
     }
 
@@ -120,21 +170,34 @@ exports.createTransaction = async (req, res) => {
       return res.status(400).json({ message: 'Expected return date is required.' });
     }
 
+    // Validate material names, positive quantities, and duplicate entries
+    const seenMaterialNames = new Set();
+    for (const mat of materials) {
+      const mName = String(mat?.name || mat?.materialName || '').trim();
+      const qtyNum = Number(mat?.quantity ?? mat?.qty);
+      if (!mName || !Number.isFinite(qtyNum) || qtyNum < 1) {
+        return res.status(400).json({ message: 'Each material needs a valid name and quantity >= 1.' });
+      }
+      const normKey = mName.toLowerCase();
+      if (seenMaterialNames.has(normKey)) {
+        return res.status(400).json({ message: `Duplicate material "${mName}" in the same request. Combine quantities into one entry.` });
+      }
+      seenMaterialNames.add(normKey);
+    }
+
     if (!isSimplified) {
       // Validate each material has barcodes matching quantity
       for (const mat of materials) {
-        if (!mat.name || !mat.quantity || mat.quantity < 1) {
-          return res.status(400).json({ message: 'Each material needs a name and quantity >= 1.' });
-        }
-        if (!mat.barcodes || mat.barcodes.length !== mat.quantity) {
+        const qtyNum = Number(mat.quantity ?? mat.qty);
+        if (!mat.barcodes || mat.barcodes.length !== qtyNum) {
           return res.status(400).json({
-            message: `Material "${mat.name}" requires ${mat.quantity} barcode(s). Got ${mat.barcodes?.length || 0}.`,
+            message: `Material "${mat.name}" requires ${qtyNum} barcode(s). Got ${mat.barcodes?.length || 0}.`,
           });
         }
       }
 
       // Check for duplicate barcodes
-      const allBarcodes = materials.flatMap((m) => m.barcodes.map((b) => b.barcode));
+      const allBarcodes = materials.flatMap((m) => m.barcodes.map((b) => String(b.barcode || b).trim()));
       const uniqueBarcodes = new Set(allBarcodes);
       if (uniqueBarcodes.size !== allBarcodes.length) {
         return res.status(400).json({ message: 'Duplicate barcodes found.' });
@@ -150,18 +213,44 @@ exports.createTransaction = async (req, res) => {
           message: `Barcode(s) already exist: ${existingBarcodes.map((b) => b.barcode).join(', ')}`,
         });
       }
-    } else {
-      // For simplified form, just check name and quantity
-      for (const mat of materials) {
-        const qtyNum = Number(mat.quantity || mat.qty);
-        if (!mat.name || !qtyNum || qtyNum < 1) {
-          return res.status(400).json({ message: 'Each material needs a name and quantity >= 1.' });
+    }
+
+    // Validate requested materials & stock against live Tally inventory when Tally is reachable
+    try {
+      const tallyController = require('./tally.controller');
+      if (typeof tallyController.fetchLiveInventoryData === 'function') {
+        const invResult = await tallyController.fetchLiveInventoryData(companyId);
+        const invItems = invResult?.materials || invResult?.data;
+        if (invResult && invResult.success && Array.isArray(invItems) && invItems.length > 0) {
+          const tallyItemMap = new Map();
+          for (const item of invItems) {
+            const key = String(item.name || '').trim().toLowerCase();
+            if (key) tallyItemMap.set(key, item);
+          }
+          for (const mat of materials) {
+            const mName = String(mat.name || mat.materialName || '').trim();
+            const qtyNum = Number(mat.quantity ?? mat.qty);
+            const tallyItem = tallyItemMap.get(mName.toLowerCase());
+            if (!tallyItem) {
+              return res.status(400).json({
+                message: `Material "${mName}" does not exist in live Tally inventory.`
+              });
+            }
+            const availableStock = Number(tallyItem.stock ?? 0);
+            if (!Number.isFinite(availableStock) || availableStock < qtyNum) {
+              return res.status(400).json({
+                message: `Insufficient stock in Tally for "${mName}". Requested: ${qtyNum}, Available: ${availableStock}.`
+              });
+            }
+          }
         }
       }
+    } catch (tallyCheckErr) {
+      console.warn('Live Tally inventory validation skipped (Tally unavailable):', tallyCheckErr.message);
     }
 
     // Calculate total items safely
-    const totalItems = materials.reduce((sum, m) => sum + (Number(m.quantity || m.qty) || 1), 0);
+    const totalItems = materials.reduce((sum, m) => sum + (Number(m.quantity ?? m.qty) || 1), 0);
     const userName = req.user?.fullName || req.user?.name || 'User';
 
     let finalTLId = teamLeadId || null;
@@ -182,6 +271,7 @@ exports.createTransaction = async (req, res) => {
 
     const requesterRole = String(req.user?.role || '').toLowerCase();
     const requesterRoleCode = String(req.user?.roleCode || '').toUpperCase();
+    const isRequesterAdmin = ['super_admin', 'superadmin', 'company_admin', 'admin', 'management'].includes(requesterRole) || req.user?.scope === 'GLOBAL';
     const isRequesterTL = requesterRole === 'team_lead' ||
       requesterRole === 'tl' ||
       Boolean(req.user?.isTeamLead) ||
@@ -189,12 +279,14 @@ exports.createTransaction = async (req, res) => {
       requesterRoleCode.includes('TL') ||
       ['manager', 'department_admin', 'management', 'admin', 'super_admin', 'company_admin'].includes(requesterRole);
 
+    // Security rule: NEVER trust client-supplied isBypassed flag for regular employees!
+    const isBypassed = isRequesterTL;
+
+    const User = require('../../../models/User');
     if (isRequesterTL) {
-      // If requester is already a Team Lead or Manager, they do NOT require a subordinate approval.
-      // Their request auto-advances directly to Management Authorization.
+      // If requester is already a Team Lead or Manager, TL step is skipped; advances directly to Management approval
       finalTLId = null;
-    } else if (!isBypassed && !finalTLId) {
-      const User = require('../../../models/User');
+    } else if (!finalTLId) {
       const fullUser = await User.findById(userId).select('reportsTo approver department companyId');
 
       if (step1Rule === 'IMMEDIATE_MANAGER' || step1Rule === 'REPORTS_TO') {
@@ -203,7 +295,6 @@ exports.createTransaction = async (req, res) => {
         } else if (fullUser?.approver || req.user?.approver) {
           finalTLId = fullUser?.approver || req.user?.approver?._id || req.user?.approver;
         } else {
-          // Fallback: search department manager/head
           const deptMgr = await User.findOne({
             ...(companyId ? { $or: [{ companyId }, { company: companyId }] } : {}),
             department: deptId,
@@ -214,7 +305,6 @@ exports.createTransaction = async (req, res) => {
           finalTLId = deptMgr ? deptMgr._id : null;
         }
       } else {
-        // Standard department Team Lead lookup
         const deptTL = await User.findOne({
           ...(companyId ? { $or: [{ companyId }, { company: companyId }] } : {}),
           department: deptId,
@@ -231,25 +321,47 @@ exports.createTransaction = async (req, res) => {
       }
     }
 
+    // Ensure at least a Management approver is resolved if no TL exists (prevent non-admin self-bypass)
+    if (!finalMgtId) {
+      try {
+        const StoreConfiguration = require('../../../models/StoreConfiguration');
+        const storeConf = companyId
+          ? await StoreConfiguration.findOne({ companyId }).select('managementApprovers')
+          : null;
+        if (storeConf && Array.isArray(storeConf.managementApprovers) && storeConf.managementApprovers.length > 0) {
+          const configuredMgt = storeConf.managementApprovers.find((id) => String(id) !== String(userId)) || storeConf.managementApprovers[0];
+          if (configuredMgt) finalMgtId = configuredMgt;
+        }
+      } catch (_) {}
+    }
+
+    if (!finalMgtId) {
+      const defaultMgt = await User.findOne({
+        ...(companyId ? { $or: [{ companyId }, { company: companyId }] } : {}),
+        $or: [
+          { role: 'management' },
+          { role: 'department_admin', departmentAdminType: 'management' }
+        ],
+        _id: { $ne: userId },
+        status: 'active'
+      }).select('_id');
+      if (defaultMgt) finalMgtId = defaultMgt._id;
+    }
+
     // INITIAL STATUS LOGIC:
-    // - If requester is Team Lead/Manager, or TL step bypassed:
-    //   Do NOT make status direct to tl_approved! Keep status as 'submitted' until Management approves.
-    //   This bypasses tl_approved while letting the requester edit and delete until Management approves.
-    //   When Management approves, it transitions directly to mgt_approved.
+    // Regular employees and TLs ALWAYS start in 'submitted' (never auto-approved).
     let initialStatus = 'submitted';
     if (!finalTLId && !finalMgtId) {
-      initialStatus = 'mgt_approved';
-    } else {
-      initialStatus = 'submitted';
+      if (isRequesterAdmin) {
+        initialStatus = 'mgt_approved';
+      } else {
+        return res.status(400).json({ message: 'No approver (Team Lead or Management) is configured for this request.' });
+      }
     }
 
     let finalStoreId = storeId || null;
     if (!finalStoreId) {
       try {
-        const ApprovalWorkflow = require('../../../models/ApprovalWorkflow');
-        const User = require('../../../models/User');
-
-        // 1. Resolve store user dynamically from StoreConfiguration teamLead ONLY
         const StoreConfiguration = require('../../../models/StoreConfiguration');
         const storeConfig = await StoreConfiguration.findOne({ companyId });
         
@@ -278,8 +390,9 @@ exports.createTransaction = async (req, res) => {
     const finalPrevJobCardPhotos = normalizePhotoArray(req.body.previousJobCardPhotos, previousJobCardPhoto || req.body.previousJobCardPhoto);
     const finalWarrantyFormPhotos = normalizePhotoArray(req.body.warrantyFormPhotos, warrantyFormPhoto || req.body.warrantyFormPhoto);
 
-    const transaction = await Transaction.create({
+    const txnPayload = {
       companyId: companyId,
+      ...(idempotencyKey ? { idempotencyKey } : {}),
       requester: userId,
       department: deptId,
       teamLead: (isBypassed || isRequesterTL) ? null : finalTLId,
@@ -305,13 +418,13 @@ exports.createTransaction = async (req, res) => {
       description: description || remarks || '',
       remarks: remarks || description || '',
       materials: materials.map((m) => ({
-        name: m.name || m.materialName || '',
+        name: String(m.name || m.materialName || '').trim(),
         description: m.description || '',
-        quantity: Number(m.quantity || m.qty) || 1,
+        quantity: Number(m.quantity ?? m.qty) || 1,
         unit: m.unit || 'pcs',
         price: Number(m.price || m.rate) || 0,
         barcodes: isSimplified ? [] : (m.barcodes || []).map((b) => ({
-          barcode: b.barcode,
+          barcode: String(b.barcode || b).trim(),
           status: 'pending_acceptance',
           owner: req.user._id,
         })),
@@ -339,17 +452,46 @@ exports.createTransaction = async (req, res) => {
           user: req.user._id,
         }] : [])
       ],
-    });
+    };
+
+    // Retry safely on transactionId uniqueness collision under concurrent creation
+    let transaction = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        transaction = await Transaction.create(txnPayload);
+        break;
+      } catch (createErr) {
+        if (createErr?.code === 11000 && createErr?.keyPattern?.idempotencyKey && idempotencyKey) {
+          const existingTxn = await Transaction.findOne({ ...(companyId ? { companyId } : {}), idempotencyKey });
+          if (existingTxn) {
+            return res.status(200).json({
+              message: 'Material request already submitted (idempotent replay).',
+              transaction: existingTxn,
+              data: existingTxn,
+              duplicate: true
+            });
+          }
+        }
+        if (createErr?.code === 11000 && createErr?.keyPattern?.transactionId && attempt < 2) {
+          delete txnPayload.transactionId;
+          continue;
+        }
+        throw createErr;
+      }
+    }
 
     if (!isSimplified) {
-      // Create barcode documents
+      // Create barcode documents (with companyId for tenant isolation)
       for (const mat of materials) {
         for (const bc of (mat.barcodes || [])) {
           await Barcode.create({
-            barcode: bc.barcode,
+            companyId,
+            barcode: String(bc.barcode || bc).trim(),
             transactionId: transaction.transactionId,
             transaction: transaction._id,
-            materialName: mat.name || mat.materialName,
+            materialName: String(mat.name || mat.materialName || '').trim(),
+            unit: mat.unit || 'pcs',
+            price: Number(mat.price || mat.rate) || 0,
             customerName: transaction.customerName || '',
             purpose: transaction.purpose || '',
             jobCardPhoto: transaction.jobCardPhoto || '',
@@ -620,11 +762,17 @@ exports.getTransactions = async (req, res) => {
     }
 
     if (search) {
-      filter.$or = [
-        ...(filter.$or || []),
-        { transactionId: { $regex: search, $options: 'i' } },
-        { description: { $regex: search, $options: 'i' } },
-      ];
+      const searchCond = {
+        $or: [
+          { transactionId: { $regex: search, $options: 'i' } },
+          { description: { $regex: search, $options: 'i' } },
+        ]
+      };
+      if (filter.$and) {
+        filter.$and.push(searchCond);
+      } else {
+        filter.$and = [searchCond];
+      }
     }
 
     const allTransactions = await Transaction.find(filter)
@@ -657,7 +805,7 @@ exports.getTransactions = async (req, res) => {
       postDispatchTxns.forEach(txn => {
         const tBarcodes = barcodesByTxnId[txn.transactionId] || [];
         if (tBarcodes.length > 0) {
-          const hasActive = tBarcodes.some(b => ['active', 'issued', 'exchanged'].includes((b.status || '').toLowerCase()));
+          const hasActive = tBarcodes.some(b => IN_FLIGHT_BARCODE_STATUSES.includes((b.status || '').toLowerCase()));
           if (!hasActive) {
             txn.status = 'closed';
             txn.activeItems = 0;
@@ -1075,7 +1223,7 @@ exports.getTransaction = async (req, res) => {
     // Auto-sync status: If all barcodes of this transaction are merged, returned, or closed:
     const activePostDispatchCheck = ['received', 'active', 'partially_returned', 'completed'];
     if (activePostDispatchCheck.includes((transactionObj.status || '').toLowerCase()) && barcodes.length > 0) {
-      const hasActiveBc = barcodes.some(b => ['active', 'issued', 'exchanged'].includes((b.status || '').toLowerCase()));
+      const hasActiveBc = barcodes.some(b => IN_FLIGHT_BARCODE_STATUSES.includes((b.status || '').toLowerCase()));
       if (!hasActiveBc) {
         transactionObj.status = 'closed';
         transactionObj.activeItems = 0;
@@ -1140,119 +1288,212 @@ exports.approveTransaction = async (req, res) => {
       return res.status(404).json({ message: 'Transaction not found.' });
     }
 
-    let newStatus;
-    let notifyUsers = [];
+    const userIdStr = String(req.user._id);
+    const requesterIdStr = String(transaction.requester?._id || transaction.requester || '');
+    const uRole = String(req.user.role || '').toLowerCase();
+    const isSuperAdmin = ['super_admin', 'superadmin'].includes(uRole) || req.user.scope === 'GLOBAL';
+    const isAdmin = isSuperAdmin || ['company_admin', 'admin'].includes(uRole);
 
-    const isTLUser = req.user.role === 'team_lead' ||
-      (transaction.teamLead && (transaction.teamLead._id || transaction.teamLead).toString() === req.user._id.toString());
+    // Block self-approval (unless super_admin)
+    if (requesterIdStr && requesterIdStr === userIdStr && !isSuperAdmin) {
+      return res.status(403).json({ message: 'You cannot approve your own material request.' });
+    }
+
+    const previousStatus = transaction.status;
+    if (!['submitted', 'tl_approved', 'mgt_approved'].includes(previousStatus)) {
+      return res.status(400).json({ message: `Transaction cannot be approved from "${previousStatus}" status.` });
+    }
+
+    const txnTeamLeadId = transaction.teamLead ? String(transaction.teamLead._id || transaction.teamLead) : null;
+    const txnDeptId = transaction.department ? String(transaction.department._id || transaction.department) : null;
+    const userDeptId = req.user.department ? String(req.user.department._id || req.user.department) : null;
+
+    const isAssignedTL = Boolean(txnTeamLeadId && txnTeamLeadId === userIdStr);
+    const isSameDeptTL = uRole === 'team_lead' && Boolean(txnDeptId && userDeptId && txnDeptId === userDeptId);
+    const isTLUser = isAssignedTL || isSameDeptTL || isAdmin;
 
     const isMgtUser = (
-      (req.user.role === 'department_admin' && (req.user.departmentAdminType === 'management' || req.user.adminType === 'management' || !req.user.departmentAdminType)) ||
-      req.user.role === 'management' ||
-      ['super_admin', 'superadmin', 'company_admin'].includes(req.user.role) ||
-      req.user.scope === 'GLOBAL' ||
-      (transaction.managementApprover && (transaction.managementApprover._id || transaction.managementApprover).toString() === req.user._id.toString())
+      (uRole === 'department_admin' && (req.user.departmentAdminType === 'management' || req.user.adminType === 'management' || !req.user.departmentAdminType)) ||
+      uRole === 'management' ||
+      isAdmin ||
+      (transaction.managementApprover && String(transaction.managementApprover._id || transaction.managementApprover) === userIdStr)
     );
 
-    const isStoreUser = (
-      (req.user.role === 'department_admin' && (req.user.departmentAdminType === 'store' || req.user.adminType === 'store')) ||
-      ['super_admin', 'superadmin', 'company_admin', 'store', 'store_admin'].includes(req.user.role) ||
-      req.user.scope === 'GLOBAL'
-    );
+    const isStoreUser = await isUserAuthorizedForStore(req.user, companyId, transaction);
 
     const uName = req.user.fullName || req.user.name || 'Approver';
 
     const workflowEngine = require('../../../services/workflowEngine');
     const wfContext = await workflowEngine.getWorkflowContext('Material', transaction, req.user);
-    const numApprovalSteps = (wfContext && wfContext.approvalSteps && wfContext.approvalSteps.length > 0) ? wfContext.approvalSteps.length : 2;
+    const hasDistinctMgtApprover = Boolean(
+      transaction.managementApprover &&
+      (!txnTeamLeadId || String(transaction.managementApprover._id || transaction.managementApprover) !== txnTeamLeadId)
+    );
+    const numApprovalSteps = (wfContext && wfContext.approvalSteps && wfContext.approvalSteps.length > 0 && !hasDistinctMgtApprover)
+      ? wfContext.approvalSteps.length
+      : (hasDistinctMgtApprover && txnTeamLeadId ? 2 : 1);
 
-    if (numApprovalSteps === 1 && transaction.status === 'submitted' && (isTLUser || isMgtUser)) {
+    let newStatus;
+    let approvalEntry;
+    let timelineEntry;
+    let updatedStore = transaction.store;
+    const updatedChatMembers = Array.isArray(transaction.chatMembers) ? [...transaction.chatMembers] : [];
+
+    if (numApprovalSteps === 1 && previousStatus === 'submitted' && (isTLUser || (isMgtUser && !txnTeamLeadId))) {
       newStatus = 'mgt_approved';
-      transaction.approvalChain.push({
+      approvalEntry = {
         user: req.user._id,
         role: req.user.role || 'approver',
         action: 'approved',
         remarks,
-      });
-      addTimeline(transaction, 'Approved', `Approved by ${uName} (1-Step Workflow Policy)`, req.user._id);
-    } else if (isTLUser && transaction.status === 'submitted') {
-      const isAlsoMgt = transaction.managementApprover && transaction.managementApprover.toString() === req.user._id.toString();
+      };
+      timelineEntry = {
+        action: 'Approved',
+        description: `Approved by ${uName} (1-Step Workflow Policy)`,
+        user: req.user._id,
+        metadata: {}
+      };
+    } else if (previousStatus === 'submitted' && txnTeamLeadId) {
+      if (!isTLUser) {
+        return res.status(403).json({ message: 'Team Lead approval is required before Management or other users can approve this request.' });
+      }
+      const isAlsoMgt = transaction.managementApprover && String(transaction.managementApprover._id || transaction.managementApprover) === userIdStr;
       if (isAlsoMgt) {
         newStatus = 'mgt_approved';
-        transaction.approvalChain.push({
+        approvalEntry = {
           user: req.user._id,
           role: 'management',
           action: 'approved',
           remarks: remarks ? `${remarks} (Consolidated Approval)` : 'Consolidated Manager & Management Approval',
-        });
-        addTimeline(transaction, 'Management Approved', `Consolidated Manager & Management approval by ${uName}`, req.user._id);
+        };
+        timelineEntry = {
+          action: 'Management Approved',
+          description: `Consolidated Manager & Management approval by ${uName}`,
+          user: req.user._id,
+          metadata: {}
+        };
       } else {
         newStatus = 'tl_approved';
-        transaction.approvalChain.push({
+        approvalEntry = {
           user: req.user._id,
           role: 'team_lead',
           action: 'approved',
           remarks,
-        });
-        addTimeline(transaction, 'Team Lead Approved', `Approved by ${uName}`, req.user._id);
+        };
+        timelineEntry = {
+          action: 'Team Lead Approved',
+          description: `Approved by ${uName}`,
+          user: req.user._id,
+          metadata: {}
+        };
       }
-    } else if (isMgtUser && (transaction.status === 'tl_approved' || transaction.status === 'submitted' || !transaction.teamLead)) {
+    } else if (isMgtUser && (previousStatus === 'tl_approved' || (previousStatus === 'submitted' && !txnTeamLeadId))) {
       newStatus = 'mgt_approved';
-      transaction.approvalChain.push({
+      approvalEntry = {
         user: req.user._id,
         role: 'management',
         action: 'approved',
         remarks,
-      });
-      addTimeline(transaction, 'Management Approved', `Approved by Management: ${uName}`, req.user._id);
+      };
+      timelineEntry = {
+        action: 'Management Approved',
+        description: `Approved by Management: ${uName}`,
+        user: req.user._id,
+        metadata: {}
+      };
 
       // Dynamically bind store team lead from StoreConfiguration
       const StoreConfiguration = require('../../../models/StoreConfiguration');
       const storeConfig = await StoreConfiguration.findOne({ companyId });
       
       if (storeConfig && storeConfig.teamLead) {
-        transaction.store = storeConfig.teamLead;
-        if (!transaction.chatMembers.includes(storeConfig.teamLead)) {
-          transaction.chatMembers.push(storeConfig.teamLead);
+        updatedStore = storeConfig.teamLead;
+        if (!updatedChatMembers.some((m) => String(m) === String(storeConfig.teamLead))) {
+          updatedChatMembers.push(storeConfig.teamLead);
         }
       } else {
         return res.status(400).json({ message: 'Store configuration or Store Team Lead is missing. Please configure it in the admin panel before approving.' });
       }
-    } else if (isStoreUser && ['mgt_approved', 'store_accepted'].includes(transaction.status)) {
+    } else if (isStoreUser && previousStatus === 'mgt_approved') {
       newStatus = 'store_accepted';
-      transaction.approvalChain.push({
+      approvalEntry = {
         user: req.user._id,
         role: 'store',
         action: 'approved',
         remarks,
-      });
-      addTimeline(transaction, 'Store Accepted', `Accepted by Store: ${uName}`, req.user._id);
+      };
+      timelineEntry = {
+        action: 'Store Accepted',
+        description: `Accepted by Store: ${uName}`,
+        user: req.user._id,
+        metadata: {}
+      };
     } else {
       return res.status(403).json({ message: 'You cannot approve this transaction in its current state.' });
     }
 
-    transaction.status = newStatus;
-    await transaction.save();
-
-    // Notify requester
-    await createNotification(
-      companyId, transaction.requester._id,
-      'request_approved',
-      'Request Approved',
-      `Your request ${transaction.transactionId} has been approved`,
-      transaction.transactionId
+    // Atomic state transition prevents concurrent duplicate approvals or conflicting approve/reject races
+    const updatedTransaction = await Transaction.findOneAndUpdate(
+      { _id: transaction._id, status: previousStatus },
+      {
+        $set: {
+          status: newStatus,
+          store: updatedStore,
+          chatMembers: updatedChatMembers
+        },
+        $push: {
+          approvalChain: approvalEntry,
+          timeline: timelineEntry
+        }
+      },
+      { new: true }
     );
 
+    if (!updatedTransaction) {
+      return res.status(409).json({ message: 'Transaction status has already changed. Please refresh and try again.' });
+    }
+
+    // Notify requester strictly
+    await createNotification(
+      companyId, transaction.requester._id || transaction.requester,
+      'request_approved',
+      'Request Approved',
+      `Your request ${updatedTransaction.transactionId} has been approved`,
+      updatedTransaction.transactionId
+    );
+
+    // Notify ONLY the next particular approver in sequence
+    if (newStatus === 'tl_approved' && updatedTransaction.managementApprover) {
+      await createNotification(
+        companyId,
+        updatedTransaction.managementApprover,
+        'request_pending_mgt',
+        'Material Request Pending Management Approval',
+        `Request ${updatedTransaction.transactionId} was approved by Team Lead and awaits your Management approval.`,
+        updatedTransaction.transactionId
+      );
+    } else if (newStatus === 'mgt_approved' && updatedStore) {
+      await createNotification(
+        companyId,
+        updatedStore,
+        'request_pending_store',
+        'Material Request Ready for Store Acceptance',
+        `Request ${updatedTransaction.transactionId} has been approved by Management and is ready for Store acceptance.`,
+        updatedTransaction.transactionId
+      );
+    }
+
     await AuditLog.create({
+      companyId,
       action: 'APPROVE',
       entity: 'Transaction',
-      entityId: transaction.transactionId,
+      entityId: updatedTransaction.transactionId,
       user: req.user._id,
       userName: req.user.fullName,
-      description: `Approved transaction ${transaction.transactionId} → ${newStatus}`,
+      description: `Approved transaction ${updatedTransaction.transactionId} → ${newStatus}`,
     });
 
-    res.json({ message: 'Transaction approved.', transaction });
+    res.json({ message: 'Transaction approved.', transaction: updatedTransaction });
   } catch (error) {
     console.error('Approve error:', error);
     res.status(500).json({ message: 'Server error.' });
@@ -1260,82 +1501,134 @@ exports.approveTransaction = async (req, res) => {
 };
 
 /**
- * Reject transaction — reverts to previous approval phase
+ * Reject transaction — reverts to previous approval phase or permanently rejects
  */
 exports.rejectTransaction = async (req, res) => {
   try {
     const { id } = req.params;
-    const { reason } = req.body;
+    const reason = String(req.body?.reason || '').trim();
+    const companyId = req.tenant?.companyId || req.user?.companyId || null;
 
     if (!reason) {
       return res.status(400).json({ message: 'Rejection reason is required.' });
     }
 
-    const transaction = await Transaction.findOne(getQueryByIdOrTxnId(id, req.tenant.companyId));
+    const transaction = await Transaction.findOne(getQueryByIdOrTxnId(id, companyId));
 
     if (!transaction) {
       return res.status(404).json({ message: 'Transaction not found.' });
     }
 
+    const oldStatus = transaction.status;
+    const rejectableStatuses = ['submitted', 'tl_approved', 'mgt_approved', 'store_accepted'];
+    if (!rejectableStatuses.includes(oldStatus)) {
+      return res.status(400).json({ message: `Transaction cannot be rejected from "${oldStatus}" status.` });
+    }
+
+    const userIdStr = String(req.user._id);
+    const uRole = String(req.user.role || '').toLowerCase();
+    const isSuperOrAdmin = ['super_admin', 'superadmin', 'company_admin', 'admin'].includes(uRole) || req.user.scope === 'GLOBAL';
+
+    // Stage-appropriate authorization check
+    const txnTeamLeadId = transaction.teamLead ? String(transaction.teamLead._id || transaction.teamLead) : null;
+    const txnDeptId = transaction.department ? String(transaction.department._id || transaction.department) : null;
+    const userDeptId = req.user.department ? String(req.user.department._id || req.user.department) : null;
+    const isTLUser = (txnTeamLeadId && txnTeamLeadId === userIdStr) || (uRole === 'team_lead' && txnDeptId && userDeptId && txnDeptId === userDeptId);
+    const isMgtUser = (
+      uRole === 'management' ||
+      (uRole === 'department_admin' && (req.user.departmentAdminType === 'management' || req.user.adminType === 'management' || !req.user.departmentAdminType)) ||
+      (transaction.managementApprover && String(transaction.managementApprover._id || transaction.managementApprover) === userIdStr)
+    );
+    const isStoreUser = await isUserAuthorizedForStore(req.user, companyId, transaction);
+
+    let isAuthorizedToReject = isSuperOrAdmin;
+    if (!isAuthorizedToReject) {
+      if (oldStatus === 'submitted') {
+        isAuthorizedToReject = Boolean(isTLUser || (!txnTeamLeadId && isMgtUser));
+      } else if (oldStatus === 'tl_approved') {
+        isAuthorizedToReject = Boolean(isMgtUser);
+      } else if (['mgt_approved', 'store_accepted'].includes(oldStatus)) {
+        isAuthorizedToReject = Boolean(isStoreUser);
+      }
+    }
+
+    if (!isAuthorizedToReject) {
+      return res.status(403).json({ message: 'You are not authorized to reject this transaction at its current approval stage.' });
+    }
+
     // Determine previous status based on current status
     const previousStatusMap = {
-      'submitted': 'rejected',         // TL rejects → rejected permanently
-      'tl_approved': 'rejected',       // Management rejects → rejected permanently
-      'mgt_approved': 'tl_approved',   // Store rejects → back to tl_approved
+      'submitted': 'rejected',          // TL rejects → rejected permanently
+      'tl_approved': 'rejected',        // Management rejects → rejected permanently
+      'mgt_approved': 'tl_approved',    // Store rejects → back to tl_approved
       'store_accepted': 'mgt_approved', // Rejection at store accepted → back to mgt_approved
-      'handler_assigned': 'store_accepted', // Handler decline handled separately but as fallback
-      'dispatched': 'handler_assigned',
     };
 
-    const isSuperOrAdmin = ['super_admin', 'superadmin', 'company_admin', 'admin'].includes(req.user.role) || req.user.scope === 'GLOBAL';
-    const oldStatus = transaction.status;
-    const previousStatus = previousStatusMap[oldStatus] || 'submitted';
+    const previousStatus = previousStatusMap[oldStatus] || 'rejected';
     const isPermanentRejection = req.body.permanent === true || isSuperOrAdmin || previousStatus === 'rejected';
-
-    transaction.status = isPermanentRejection ? 'rejected' : previousStatus;
-    transaction.rejectionReason = reason;
-    transaction.approvalChain.push({
-      user: req.user._id,
-      role: req.user.role,
-      action: 'rejected',
-      remarks: reason,
-    });
+    const nextStatus = isPermanentRejection ? 'rejected' : previousStatus;
 
     const timelineDesc = isPermanentRejection
       ? `Rejected by ${req.user.fullName}: ${reason}.`
       : `Rejected by ${req.user.fullName}: ${reason}. Reverted to ${previousStatus.replace(/_/g, ' ')} stage.`;
-    addTimeline(transaction, 'Request Rejected', timelineDesc, req.user._id);
 
-    await transaction.save();
+    const updatedTransaction = await Transaction.findOneAndUpdate(
+      { _id: transaction._id, status: oldStatus },
+      {
+        $set: {
+          status: nextStatus,
+          rejectionReason: reason
+        },
+        $push: {
+          approvalChain: {
+            user: req.user._id,
+            role: req.user.role,
+            action: 'rejected',
+            remarks: reason,
+          },
+          timeline: {
+            action: 'Request Rejected',
+            description: timelineDesc,
+            user: req.user._id,
+            metadata: {}
+          }
+        }
+      },
+      { new: true }
+    );
+
+    if (!updatedTransaction) {
+      return res.status(409).json({ message: 'Transaction status has already changed. Please refresh and try again.' });
+    }
 
     if (isPermanentRejection) {
-      // Cancel all barcodes associated with the transaction
       await Barcode.updateMany(
-        { transactionId: transaction.transactionId },
+        { transactionId: updatedTransaction.transactionId, ...(companyId ? { companyId } : {}) },
         { status: 'Cancelled' }
       );
     }
 
     const notifMessage = isPermanentRejection
-      ? `Your request ${transaction.transactionId} was rejected by ${req.user.fullName}: ${reason}.`
-      : `Your request ${transaction.transactionId} was rejected by ${req.user.fullName}: ${reason}. It has been reverted for re-review.`;
+      ? `Your request ${updatedTransaction.transactionId} was rejected by ${req.user.fullName}: ${reason}.`
+      : `Your request ${updatedTransaction.transactionId} was rejected by ${req.user.fullName}: ${reason}. It has been reverted for re-review.`;
 
     await createNotification(
-      req.tenant.companyId, transaction.requester,
+      companyId, updatedTransaction.requester,
       'request_rejected',
       'Request Rejected',
       notifMessage,
-      transaction.transactionId
+      updatedTransaction.transactionId
     );
 
     const auditDesc = isPermanentRejection
-      ? `Rejected transaction ${transaction.transactionId}: ${reason}. Status updated from ${oldStatus} to rejected.`
-      : `Rejected transaction ${transaction.transactionId}: ${reason}. Status reverted from ${oldStatus} to ${previousStatus}.`;
+      ? `Rejected transaction ${updatedTransaction.transactionId}: ${reason}. Status updated from ${oldStatus} to rejected.`
+      : `Rejected transaction ${updatedTransaction.transactionId}: ${reason}. Status reverted from ${oldStatus} to ${previousStatus}.`;
 
     await AuditLog.create({
+      companyId,
       action: 'REJECT',
       entity: 'Transaction',
-      entityId: transaction.transactionId,
+      entityId: updatedTransaction.transactionId,
       user: req.user._id,
       userName: req.user.fullName,
       description: auditDesc,
@@ -1345,7 +1638,7 @@ exports.rejectTransaction = async (req, res) => {
       ? `Transaction rejected successfully.`
       : `Transaction rejected and reverted to ${previousStatus.replace(/_/g, ' ')} stage.`;
 
-    res.json({ message: responseMsg, transaction });
+    res.json({ message: responseMsg, transaction: updatedTransaction });
   } catch (error) {
     res.status(500).json({ message: 'Server error.' });
   }
@@ -1357,42 +1650,62 @@ exports.rejectTransaction = async (req, res) => {
 exports.storeAccept = async (req, res) => {
   try {
     const { id } = req.params;
-    const transaction = await Transaction.findOne(getQueryByIdOrTxnId(id, req.tenant.companyId));
+    const companyId = req.tenant?.companyId || req.user?.companyId || null;
+    const transaction = await Transaction.findOne(getQueryByIdOrTxnId(id, companyId));
 
     if (!transaction) {
       return res.status(404).json({ message: 'Transaction not found.' });
     }
 
-    if (!['submitted', 'tl_approved', 'mgt_approved'].includes(transaction.status)) {
-      return res.status(400).json({ message: 'Transaction is not ready for store acceptance.' });
+    const authorizedStore = await isUserAuthorizedForStore(req.user, companyId, transaction);
+    if (!authorizedStore) {
+      return res.status(403).json({ message: 'Only authorized Store users can accept this transaction.' });
     }
 
-    transaction.status = 'store_accepted';
-    if (!transaction.chatMembers.includes(req.user._id)) {
-      transaction.chatMembers.push(req.user._id);
+    if (transaction.status !== 'mgt_approved') {
+      return res.status(400).json({ message: `Transaction in "${transaction.status}" status is not ready for store acceptance. Management approval is required first.` });
     }
-    addTimeline(transaction, 'Store Accepted', `Store accepted the request. ${req.user.fullName}`, req.user._id);
 
-    await transaction.save();
+    const updatedTransaction = await Transaction.findOneAndUpdate(
+      { _id: transaction._id, status: 'mgt_approved' },
+      {
+        $set: { status: 'store_accepted' },
+        $addToSet: { chatMembers: req.user._id },
+        $push: {
+          timeline: {
+            action: 'Store Accepted',
+            description: `Store accepted the request. ${req.user.fullName}`,
+            user: req.user._id,
+            metadata: {}
+          }
+        }
+      },
+      { new: true }
+    );
+
+    if (!updatedTransaction) {
+      return res.status(409).json({ message: 'Transaction has already been accepted or updated.' });
+    }
 
     await createNotification(
-      req.tenant.companyId, transaction.requester,
+      companyId, updatedTransaction.requester,
       'store_accepted',
       'Store Accepted',
-      `Store has accepted your request ${transaction.transactionId}`,
-      transaction.transactionId
+      `Store has accepted your request ${updatedTransaction.transactionId}`,
+      updatedTransaction.transactionId
     );
 
     await AuditLog.create({
+      companyId,
       action: 'STORE_ACCEPT',
       entity: 'Transaction',
-      entityId: transaction.transactionId,
+      entityId: updatedTransaction.transactionId,
       user: req.user._id,
       userName: req.user.fullName,
-      description: `Store accepted transaction ${transaction.transactionId}`,
+      description: `Store accepted transaction ${updatedTransaction.transactionId}`,
     });
 
-    res.json({ message: 'Transaction accepted by store.', transaction });
+    res.json({ message: 'Transaction accepted by store.', transaction: updatedTransaction });
   } catch (error) {
     res.status(500).json({ message: 'Server error.' });
   }
@@ -1524,11 +1837,7 @@ exports.assignHandler = async (req, res) => {
     res.json({ message: 'Handler assigned.', transaction });
   } catch (error) {
     console.error('Assign handler error:', error);
-    try {
-      const fs = require('fs');
-      fs.writeFileSync('error.log', 'Assign handler error:\n' + (error.stack || error.message || String(error)));
-    } catch (e) { }
-    res.status(500).json({ message: 'Server error.', error: error.message });
+    res.status(500).json({ message: 'Server error.' });
   }
 };
 
@@ -1636,16 +1945,28 @@ exports.storeAction = async (req, res) => {
   try {
     const { id } = req.params;
     const { actionType, handlerId, remarks } = req.body;
+    const companyId = req.tenant?.companyId || req.user?.companyId || null;
 
-    const transaction = await Transaction.findOne(getQueryByIdOrTxnId(id, req.tenant.companyId));
+    const transaction = await Transaction.findOne(getQueryByIdOrTxnId(id, companyId));
     if (!transaction) {
       return res.status(404).json({ message: 'Transaction not found.' });
     }
 
+    const authorizedStore = await isUserAuthorizedForStore(req.user, companyId, transaction);
+    if (!authorizedStore) {
+      return res.status(403).json({ message: 'Only authorized Store users can perform store actions.' });
+    }
+
     if (actionType === 'accept') {
+      if (transaction.status !== 'mgt_approved') {
+        return res.status(400).json({ message: `Transaction in "${transaction.status}" status is not ready for store acceptance.` });
+      }
       transaction.status = 'store_accepted';
       addTimeline(transaction, 'Store Accepted', `Store accepted the request. ${remarks || ''}`, req.user._id);
     } else if (actionType === 'assign_handler') {
+      if (!['mgt_approved', 'store_accepted', 'ready_for_dispatch'].includes(transaction.status)) {
+        return res.status(400).json({ message: `Cannot assign handler while transaction is in "${transaction.status}" status.` });
+      }
       if (!handlerId) {
         return res.status(400).json({ message: 'Handler is required.' });
       }
@@ -1661,23 +1982,26 @@ exports.storeAction = async (req, res) => {
 
       // Reset barcodes to pending_acceptance
       await Barcode.updateMany(
-        { transactionId: transaction.transactionId },
+        { transactionId: transaction.transactionId, ...(companyId ? { companyId } : {}) },
         { status: 'pending_acceptance' }
       );
 
       const User = require('../../../models/User');
-      const handlerUser = await User.findOne({ _id: handlerId, companyId: req.tenant.companyId });
+      const handlerUser = await User.findOne({ _id: handlerId, companyId });
       const handlerName = handlerUser ? handlerUser.fullName : 'Handler';
       addTimeline(transaction, 'Handler Assigned', `Handler Assigned: ${handlerName}. Remarks: ${remarks || ''}`, req.user._id, { handlerId });
 
       await createNotification(
-        req.tenant.companyId, handlerId,
+        companyId, handlerId,
         'handler_assigned',
         'Handler Assignment',
         `You have been assigned as handler for ${transaction.transactionId}`,
         transaction.transactionId
       );
     } else if (actionType === 'direct_dispatch') {
+      if (!['mgt_approved', 'store_accepted', 'ready_for_dispatch'].includes(transaction.status)) {
+        return res.status(400).json({ message: `Cannot dispatch directly from "${transaction.status}" status.` });
+      }
       transaction.status = 'dispatched';
       addTimeline(transaction, 'Dispatched', `Direct dispatch bypassed handler: ${remarks || ''}`, req.user._id);
     } else if (actionType === 'accept_rejected_return') {
@@ -1690,7 +2014,7 @@ exports.storeAction = async (req, res) => {
 
       // Cancel all barcodes
       await Barcode.updateMany(
-        { transactionId: transaction.transactionId },
+        { transactionId: transaction.transactionId, ...(companyId ? { companyId } : {}) },
         { status: 'Cancelled' }
       );
     } else {
@@ -1700,6 +2024,7 @@ exports.storeAction = async (req, res) => {
     await transaction.save();
 
     await AuditLog.create({
+      companyId,
       action: 'STORE_ACTION',
       entity: 'Transaction',
       entityId: transaction.transactionId,
@@ -1722,8 +2047,9 @@ exports.handlerAction = async (req, res) => {
   try {
     const { id } = req.params;
     const { actionType, remarks } = req.body;
+    const companyId = req.tenant?.companyId || req.user?.companyId || null;
 
-    const transaction = await Transaction.findOne(getQueryByIdOrTxnId(id, req.tenant.companyId));
+    const transaction = await Transaction.findOne(getQueryByIdOrTxnId(id, companyId));
     if (!transaction) {
       return res.status(404).json({ message: 'Transaction not found.' });
     }
@@ -1733,10 +2059,7 @@ exports.handlerAction = async (req, res) => {
     const toHandlerId = transaction.pendingHandlerTransfer?.toHandler?._id || transaction.pendingHandlerTransfer?.toHandler;
     const fromHandlerId = transaction.pendingHandlerTransfer?.fromHandler?._id || transaction.pendingHandlerTransfer?.fromHandler;
 
-    // Authorize: handler, pending toHandler, store admin, assigned store, or super_admin
-    const isStoreAdmin = req.user.role === 'department_admin' && req.user.departmentAdminType === 'store';
-    const isAssignedStore = transaction.store && transaction.store.toString() === req.user._id.toString();
-    const isStoreUser = req.user.role === 'super_admin' || isStoreAdmin || isAssignedStore || ['store', 'store_admin', 'tcstr1', 'store_manager'].includes(req.user.role);
+    const isStoreUser = await isUserAuthorizedForStore(req.user, companyId, transaction);
     const isAssignedHandler = handlerId && handlerId.toString() === req.user._id.toString();
     const isPendingToHandler = transaction.pendingHandlerTransfer?.status === 'pending' &&
       toHandlerId && toHandlerId.toString() === req.user._id.toString();
@@ -1746,11 +2069,22 @@ exports.handlerAction = async (req, res) => {
     }
 
     if (actionType === 'dispatch') {
+      if (transaction.status !== 'handler_assigned') {
+        return res.status(400).json({ message: `Cannot dispatch from "${transaction.status}" status. Transaction must be handler_assigned.` });
+      }
+      if (!isAssignedHandler && !isStoreUser) {
+        return res.status(403).json({ message: 'Only the assigned handler can dispatch this transaction.' });
+      }
       transaction.status = 'dispatched';
       transaction.handlerStatus = 'dispatched';
       addTimeline(transaction, 'Dispatched', `Items dispatched to requester. ${remarks || ''}`, req.user._id);
     } else if (actionType === 'direct_dispatch' || actionType === 'direct_to_requester') {
-      // Store user dispatches directly to requester without a handler
+      if (!isStoreUser) {
+        return res.status(403).json({ message: 'Only authorized Store users can dispatch directly to the requester.' });
+      }
+      if (!['mgt_approved', 'store_accepted', 'handler_assigned', 'ready_for_dispatch'].includes(transaction.status)) {
+        return res.status(400).json({ message: `Cannot direct-dispatch from "${transaction.status}" status.` });
+      }
       transaction.status = 'dispatched';
       transaction.handler = null;
       transaction.handlerAccepted = false;
@@ -1761,7 +2095,7 @@ exports.handlerAction = async (req, res) => {
 
       if (transaction.requester) {
         await createNotification(
-          req.tenant.companyId, transaction.requester,
+          companyId, transaction.requester,
           'material_dispatched',
           'Materials Dispatched Direct',
           `Your requested materials for ${transaction.transactionId} have been dispatched directly to you from store. Please inspect and receive materials.`,
@@ -1769,12 +2103,24 @@ exports.handlerAction = async (req, res) => {
         );
       }
     } else if (actionType === 'collect' || actionType === 'accept') {
+      if (transaction.status !== 'handler_assigned') {
+        return res.status(400).json({ message: `Cannot accept/collect from "${transaction.status}" status.` });
+      }
+      if (!isAssignedHandler && !isStoreUser) {
+        return res.status(403).json({ message: 'Only the assigned handler can collect materials.' });
+      }
       transaction.status = 'handler_assigned';
       transaction.handlerAccepted = true;
       transaction.handlerStatus = 'accepted';
       transaction.handlerRejected = false;
       addTimeline(transaction, 'Handler Accepted', `Handler accepted assignment to collect materials from store. ${remarks || ''}`, req.user._id);
     } else if (actionType === 'decline' || actionType === 'reject') {
+      if (transaction.status !== 'handler_assigned') {
+        return res.status(400).json({ message: `Cannot decline handler assignment from "${transaction.status}" status.` });
+      }
+      if (!isAssignedHandler && !isStoreUser) {
+        return res.status(403).json({ message: 'Only the assigned handler can decline this assignment.' });
+      }
       transaction.status = 'store_accepted';
       transaction.handler = null;
       transaction.handlerAccepted = false;
@@ -1783,11 +2129,10 @@ exports.handlerAction = async (req, res) => {
       transaction.handlerRejectReason = remarks || 'Handler declined assignment';
       addTimeline(transaction, 'Handler Declined', `Sourcing assignment declined by handler. Reason: ${remarks || ''}`, req.user._id);
 
-      // Notify Store User that handler declined and action is needed
       const targetStoreId = transaction.store || null;
       if (targetStoreId) {
         await createNotification(
-          req.tenant.companyId, targetStoreId,
+          companyId, targetStoreId,
           'handler_declined',
           'Handler Declined Dispatch Assignment',
           `Handler declined material dispatch for ${transaction.transactionId}. Reason: ${remarks || 'No reason provided'}. Please re-dispatch direct to requester or assign a new handler.`,
@@ -1809,7 +2154,6 @@ exports.handlerAction = async (req, res) => {
       transaction.rejectedDeliveryStatus = 'sent_to_store';
       addTimeline(transaction, 'Returned to Store', `Handler returned rejected materials to store. ${remarks || ''}`, req.user._id);
     } else if (actionType === 'accept_transfer') {
-      // Handler-2 accepts pending transfer
       if (!transaction.pendingHandlerTransfer || transaction.pendingHandlerTransfer.status !== 'pending') {
         return res.status(400).json({ message: 'No pending handler transfer request found.' });
       }
@@ -1821,31 +2165,27 @@ exports.handlerAction = async (req, res) => {
       const newHandlerUser = await User.findById(req.user._id);
       const newHandlerName = newHandlerUser ? newHandlerUser.fullName : 'Handler';
 
-      // Transfer ownership
       transaction.handler = req.user._id;
       transaction.handlerAccepted = true;
       transaction.handlerStatus = 'accepted';
       transaction.pendingHandlerTransfer.status = 'accepted';
       transaction.pendingHandlerTransfer.resolvedAt = new Date();
 
-      // Reset barcodes to pending_acceptance for the new handler
       await Barcode.updateMany(
-        { transactionId: transaction.transactionId },
+        { transactionId: transaction.transactionId, ...(companyId ? { companyId } : {}) },
         { status: 'pending_acceptance' }
       );
 
       addTimeline(transaction, 'Handler Transfer Accepted', `Handler transfer accepted by ${newHandlerName}. ${remarks || ''}`, req.user._id, { fromHandler: fromHandlerId, toHandler: req.user._id });
 
-      // Notify Handler-1
       await createNotification(
-        req.tenant.companyId, fromHandlerId,
+        companyId, fromHandlerId,
         'handler_transfer_accepted',
         'Handler Transfer Accepted',
         `${newHandlerName} has accepted the handler transfer for ${transaction.transactionId}. You are no longer the handler.`,
         transaction.transactionId
       );
     } else if (actionType === 'reject_transfer') {
-      // Handler-2 rejects pending transfer
       if (!transaction.pendingHandlerTransfer || transaction.pendingHandlerTransfer.status !== 'pending') {
         return res.status(400).json({ message: 'No pending handler transfer request found.' });
       }
@@ -1860,23 +2200,20 @@ exports.handlerAction = async (req, res) => {
       transaction.pendingHandlerTransfer.status = 'rejected';
       transaction.pendingHandlerTransfer.rejectReason = remarks || 'No reason provided';
       transaction.pendingHandlerTransfer.resolvedAt = new Date();
-      // handler field stays unchanged — Handler-1 retains ownership
 
       addTimeline(transaction, 'Handler Transfer Rejected', `Handler transfer rejected by ${rejectingName}. Reason: ${remarks || 'No reason provided'}`, req.user._id, { fromHandler: fromHandlerId, toHandler: req.user._id });
 
-      // Notify Handler-1 (fromHandler)
       await createNotification(
-        req.tenant.companyId, fromHandlerId,
+        companyId, fromHandlerId,
         'handler_transfer_rejected',
         'Handler Assignment Rejected',
         `Handler: ${rejectingName}\nReason: ${remarks || 'No reason provided'}\n\nMaterial returned to your responsibility. Please assign another handler or deliver yourself.`,
         transaction.transactionId
       );
 
-      // Notify Store Admin (if configured)
       if (transaction.store) {
         await createNotification(
-          req.tenant.companyId, transaction.store,
+          companyId, transaction.store,
           'handler_transfer_rejected_store',
           'Handler Transfer Rejected',
           `Handler transfer rejected. Current owner remains ${rejectingUser ? rejectingUser.fullName : 'Handler'}.`,
@@ -1884,7 +2221,6 @@ exports.handlerAction = async (req, res) => {
         );
       }
     } else if (actionType === 'cancel_transfer') {
-      // Handler-1 cancels their own pending transfer
       if (!transaction.pendingHandlerTransfer || transaction.pendingHandlerTransfer.status !== 'pending') {
         return res.status(400).json({ message: 'No pending handler transfer request to cancel.' });
       }
@@ -1898,9 +2234,8 @@ exports.handlerAction = async (req, res) => {
 
       addTimeline(transaction, 'Handler Transfer Cancelled', `Handler transfer request cancelled by ${req.user.fullName}.`, req.user._id);
 
-      // Notify Handler-2
       await createNotification(
-        req.tenant.companyId, toHandlerId,
+        companyId, toHandlerId,
         'handler_transfer_cancelled',
         'Handler Transfer Cancelled',
         `Handler transfer request for ${transaction.transactionId} has been cancelled by ${req.user.fullName}.`,
@@ -1913,6 +2248,7 @@ exports.handlerAction = async (req, res) => {
     await transaction.save();
 
     await AuditLog.create({
+      companyId,
       action: 'HANDLER_ACTION',
       entity: 'Transaction',
       entityId: transaction.transactionId,
@@ -1924,11 +2260,7 @@ exports.handlerAction = async (req, res) => {
     res.json({ message: 'Handler action logged successfully.', transaction });
   } catch (error) {
     console.error('Handler action error:', error);
-    try {
-      const fs = require('fs');
-      fs.writeFileSync('error.log', 'Handler action error:\n' + (error.stack || error.message || String(error)));
-    } catch (e) { }
-    res.status(500).json({ message: 'Server error.', error: error.message });
+    res.status(500).json({ message: 'Server error.' });
   }
 };
 
@@ -1938,85 +2270,135 @@ exports.handlerAction = async (req, res) => {
 exports.receiveTransaction = async (req, res) => {
   try {
     const { id } = req.params;
-    const { receiverGeo, materialCondition, remarks, photo } = req.body;
+    const { receiverGeo, materialCondition, remarks, photo, photos } = req.body;
+    const companyId = req.tenant?.companyId || req.user?.companyId || null;
 
-    const transaction = await Transaction.findOne(getQueryByIdOrTxnId(id, req.tenant.companyId));
+    const transaction = await Transaction.findOne(getQueryByIdOrTxnId(id, companyId));
     if (!transaction) {
       return res.status(404).json({ message: 'Transaction not found.' });
+    }
+
+    // Only the requester, assigned receiver, or super/company admin can confirm material receipt
+    const userIdStr = String(req.user._id);
+    const requesterIdStr = String(transaction.requester?._id || transaction.requester || '');
+    const receiverIdStr = String(transaction.receiver?._id || transaction.receiver || '');
+    const uRole = String(req.user.role || '').toLowerCase();
+    const isAdmin = ['super_admin', 'superadmin', 'company_admin'].includes(uRole) || req.user.scope === 'GLOBAL';
+    if (userIdStr !== requesterIdStr && userIdStr !== receiverIdStr && !isAdmin) {
+      return res.status(403).json({ message: 'Only the requester or designated receiver can confirm material receipt.' });
     }
 
     if (['active', 'received', 'closed'].includes(transaction.status)) {
       return res.status(400).json({ message: 'Transaction has already been received.' });
     }
 
-    transaction.status = 'active';
-    addTimeline(transaction, 'Received', `Materials received in ${materialCondition} condition. ${remarks || ''}`, req.user._id);
+    if (!['dispatched', 'handler_assigned'].includes(transaction.status)) {
+      return res.status(400).json({ message: `Transaction cannot be received while in "${transaction.status}" status. Materials must be dispatched first.` });
+    }
 
-    // Distribute barcodes: Update their owner to the transaction requester, update status to Active, add history
-    await Barcode.updateMany(
-      { $or: [{ transactionId: transaction.transactionId }, { transaction: transaction._id }] },
+    // Validate mandatory GPS coordinates (no hardcoded fallback coordinates)
+    const lat = Number(receiverGeo?.lat ?? receiverGeo?.latitude);
+    const lng = Number(receiverGeo?.lng ?? receiverGeo?.longitude);
+    if (!receiverGeo || !Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) {
+      return res.status(400).json({ message: 'Valid GPS coordinates (lat, lng) are required to confirm material receipt.' });
+    }
+
+    const conditionStr = String(materialCondition || '').trim();
+    if (!conditionStr) {
+      return res.status(400).json({ message: 'Material condition is required to confirm receipt.' });
+    }
+
+    const photoUrl = String(photo || (Array.isArray(photos) && photos[0]?.url ? photos[0].url : (Array.isArray(photos) && typeof photos[0] === 'string' ? photos[0] : ''))).trim();
+    if (!photoUrl) {
+      return res.status(400).json({ message: 'Photo proof is required to confirm material receipt.' });
+    }
+
+    // Atomic state transition prevents duplicate concurrent receiving
+    const claimed = await Transaction.findOneAndUpdate(
+      { _id: transaction._id, status: { $in: ['dispatched', 'handler_assigned'] } },
       {
-        owner: transaction.requester,
-        ownerDepartment: transaction.department,
+        $set: { status: 'active' },
+        $push: {
+          timeline: {
+            action: 'Received',
+            description: `Materials received in ${conditionStr} condition. ${remarks || ''}`,
+            user: req.user._id,
+            metadata: { gps: { lat, lng, address: receiverGeo.address || '' }, photo: photoUrl }
+          }
+        }
+      },
+      { new: true }
+    );
+
+    if (!claimed) {
+      return res.status(409).json({ message: 'Transaction has already been received or updated.' });
+    }
+
+    const barcodeFilter = {
+      ...(companyId ? { companyId } : {}),
+      $or: [{ transactionId: claimed.transactionId }, { transaction: claimed._id }]
+    };
+
+    // Distribute barcodes: Update their owner to the transaction requester, update status to Active
+    await Barcode.updateMany(
+      barcodeFilter,
+      {
+        owner: claimed.requester,
+        ownerDepartment: claimed.department,
         status: 'Active'
       }
     );
 
     // Also activate barcodes inside transaction materials array
-    if (Array.isArray(transaction.materials)) {
-      transaction.materials.forEach((m) => {
+    if (Array.isArray(claimed.materials)) {
+      claimed.materials.forEach((m) => {
         if (Array.isArray(m.barcodes)) {
           m.barcodes.forEach((b) => {
             b.status = 'Active';
-            b.owner = transaction.requester;
+            b.owner = claimed.requester;
           });
         }
       });
-      transaction.markModified('materials');
+      claimed.markModified('materials');
     }
-    await transaction.save();
+    await claimed.save();
 
     // Add history log to each barcode
-    const barcodes = await Barcode.find({ $or: [{ transactionId: transaction.transactionId }, { transaction: transaction._id }] });
+    const barcodes = await Barcode.find(barcodeFilter);
     for (const bc of barcodes) {
       bc.history.push({
         action: 'Received',
         user: req.user._id,
-        remarks: remarks || 'GPS & Photo Captured',
+        remarks: remarks || `Received in ${conditionStr} condition (GPS & Photo Verified)`,
         timestamp: new Date()
       });
       bc.ownershipHistory.push({
-        user: transaction.requester,
-        department: transaction.department,
+        user: claimed.requester,
+        department: claimed.department,
         action: 'received',
-        remarks: `Ownership transferred via transaction ${transaction.transactionId}`
+        remarks: `Ownership transferred via transaction ${claimed.transactionId}`
       });
-      if (photo) {
-        bc.photos = bc.photos || [];
-        bc.photos.push({ url: photo, uploadedAt: new Date() });
-      }
-      if (receiverGeo) {
-        bc.gps = {
-          lat: receiverGeo.lat || 18.5204,
-          lng: receiverGeo.lng || 73.8567,
-          address: receiverGeo.address || 'MIDC kolhapur, India'
-        };
-      }
+      bc.photos = bc.photos || [];
+      bc.photos.push({ url: photoUrl, uploadedAt: new Date() });
+      bc.gps = {
+        lat,
+        lng,
+        address: receiverGeo.address || ''
+      };
       await bc.save();
     }
 
     await AuditLog.create({
+      companyId,
       action: 'RECEIVE',
       entity: 'Transaction',
-      entityId: transaction.transactionId,
+      entityId: claimed.transactionId,
       user: req.user._id,
       userName: req.user.fullName,
-      description: `Physically received transaction ${transaction.transactionId}`,
+      description: `Physically received transaction ${claimed.transactionId}`,
     });
 
-    // Tally Godown Transfer is now handled in StoreTask approve stage.
-
-    res.json({ message: 'Transaction received and barcodes activated.', transaction });
+    res.json({ message: 'Transaction received and barcodes activated.', transaction: claimed });
   } catch (error) {
     console.error('Receive error:', error);
     res.status(500).json({ message: 'Server error.' });
@@ -2145,6 +2527,7 @@ exports.rejectReceipt = async (req, res) => {
 exports.storeDispatchTransaction = async (req, res) => {
   try {
     const { transactionId } = req.params;
+    const companyId = req.tenant?.companyId || req.user?.companyId || null;
     const {
       receiver,
       otherReceiverName,
@@ -2160,42 +2543,74 @@ exports.storeDispatchTransaction = async (req, res) => {
       remarks
     } = req.body;
 
-    const transaction = await Transaction.findOne(getQueryByIdOrTxnId(transactionId, req.tenant.companyId));
+    const transaction = await Transaction.findOne(getQueryByIdOrTxnId(transactionId, companyId));
     if (!transaction) return res.status(404).json({ message: 'Transaction not found.' });
 
-    // Validate barcodes
+    const authorizedStore = await isUserAuthorizedForStore(req.user, companyId, transaction);
+    if (!authorizedStore) {
+      return res.status(403).json({ message: 'Only authorized Store users can dispatch materials.' });
+    }
+
+    if (!['mgt_approved', 'store_accepted', 'ready_for_dispatch'].includes(transaction.status)) {
+      return res.status(400).json({ message: `Transaction in "${transaction.status}" status cannot be dispatched. Management approval is required first.` });
+    }
+
+    if (!Array.isArray(materials) || materials.length === 0) {
+      return res.status(400).json({ message: 'Materials with barcodes are required for store dispatch.' });
+    }
+
+    // Build requested quantity map to prevent dispatching more than requested
+    const requestedQtyMap = new Map();
+    let totalRequestedQty = 0;
+    for (const reqMat of (transaction.materials || [])) {
+      const key = String(reqMat.name || '').trim().toLowerCase();
+      const q = Number(reqMat.quantity) || 0;
+      requestedQtyMap.set(key, (requestedQtyMap.get(key) || 0) + q);
+      totalRequestedQty += q;
+    }
+
+    // Validate barcodes and quantities
+    let totalDispatchedQty = 0;
     for (const mat of materials) {
       const reqQty = Number(mat.quantity) || 0;
-      if (!mat.barcodes || mat.barcodes.length !== reqQty) {
+      if (!mat.name || reqQty < 1) {
+        return res.status(400).json({ message: 'Each material needs a valid name and quantity >= 1.' });
+      }
+      if (!Array.isArray(mat.barcodes) || mat.barcodes.length !== reqQty) {
         return res.status(400).json({
           message: `Material "${mat.name}" requires ${reqQty} barcode(s). Got ${mat.barcodes?.length || 0}.`,
         });
       }
+      const key = String(mat.name).trim().toLowerCase();
+      if (requestedQtyMap.has(key) && reqQty > requestedQtyMap.get(key)) {
+        return res.status(400).json({
+          message: `Cannot dispatch quantity ${reqQty} for "${mat.name}" — exceeds requested quantity (${requestedQtyMap.get(key)}).`
+        });
+      }
+      totalDispatchedQty += reqQty;
     }
 
-    const allBarcodes = materials.flatMap((m) => m.barcodes);
+    if (totalRequestedQty > 0 && totalDispatchedQty > totalRequestedQty) {
+      return res.status(400).json({
+        message: `Total dispatched quantity (${totalDispatchedQty}) exceeds total requested quantity (${totalRequestedQty}).`
+      });
+    }
+
+    const allBarcodes = materials.flatMap((m) => m.barcodes.map((b) => String(typeof b === 'object' ? (b.barcode || b.code || '') : b).trim())).filter(Boolean);
     const uniqueBarcodes = new Set(allBarcodes);
-    if (uniqueBarcodes.size !== allBarcodes.length) {
-      return res.status(400).json({ message: 'Duplicate barcodes entered.' });
+    if (uniqueBarcodes.size !== allBarcodes.length || allBarcodes.length !== totalDispatchedQty) {
+      return res.status(400).json({ message: 'Duplicate or empty barcodes entered.' });
     }
 
-    const existingBarcodes = await Barcode.find({ barcode: { $in: allBarcodes } });
-    const User = require('../../../models/User');
-    const storeAdmin = await User.findOne({ role: 'department_admin', departmentAdminType: 'store' });
-    const storeAdminId = storeAdmin ? storeAdmin._id.toString() : null;
+    const existingBarcodes = await Barcode.find({ ...(companyId ? { companyId } : {}), barcode: { $in: allBarcodes } });
+    const REUSABLE_STATUSES = new Set(['Returned', 'Cancelled', 'Available', 'In Store', 'in_store']);
 
     for (const eb of existingBarcodes) {
       const isSameTxn = (eb.transactionId && eb.transactionId === transaction.transactionId) || (eb.transaction && eb.transaction.toString() === transaction._id.toString());
-      const isOwnedByStore = (storeAdminId && eb.owner && eb.owner.toString() === storeAdminId) || (req.user && req.user._id && eb.owner && eb.owner.toString() === req.user._id.toString()) || (!eb.owner);
-      const isReturnedOrCancelled = ['Returned', 'Cancelled', 'Available', 'In Store', 'pending_acceptance', 'store_accepted', 'in_store'].includes(eb.status);
-      const isRequesterOwner = transaction.requester && eb.owner && eb.owner.toString() === (transaction.requester?._id || transaction.requester)?.toString();
-
-      if (!isSameTxn && !isOwnedByStore && !isReturnedOrCancelled && !isRequesterOwner) {
-        if (eb.owner && eb.transactionId && eb.transactionId !== transaction.transactionId && ['Active', 'pending_acceptance'].includes(eb.status)) {
-          return res.status(400).json({
-            message: `Barcode "${eb.barcode}" is currently active or in-transit under another transaction (${eb.transactionId}) and cannot be dispatched.`,
-          });
-        }
+      if (!isSameTxn && !REUSABLE_STATUSES.has(eb.status)) {
+        return res.status(400).json({
+          message: `Barcode "${eb.barcode}" is currently "${eb.status}" under another transaction (${eb.transactionId || 'unknown'}) and cannot be dispatched.`,
+        });
       }
     }
 
@@ -2220,8 +2635,8 @@ exports.storeDispatchTransaction = async (req, res) => {
       quantity: Number(m.quantity) || 1,
       unit: m.unit || 'pcs',
       price: Number(m.price) || 0,
-      barcodes: m.barcodes.map((bcStr) => ({
-        barcode: bcStr,
+      barcodes: m.barcodes.map((bcItem) => ({
+        barcode: String(typeof bcItem === 'object' ? (bcItem.barcode || bcItem.code || '') : bcItem).trim(),
         status: 'pending_acceptance',
         owner: transaction.requester,
       })),
@@ -2230,12 +2645,15 @@ exports.storeDispatchTransaction = async (req, res) => {
 
     // Register or update each barcode inside the Barcode collection
     for (const mat of materials) {
-      for (const bcStr of mat.barcodes) {
+      for (const bcItem of mat.barcodes) {
+        const bcStr = String(typeof bcItem === 'object' ? (bcItem.barcode || bcItem.code || '') : bcItem).trim();
         const existingBc = existingBarcodes.find(b => b.barcode === bcStr);
         if (existingBc) {
           existingBc.transactionId = transaction.transactionId;
           existingBc.transaction = transaction._id;
           existingBc.materialName = mat.name;
+          existingBc.unit = mat.unit || existingBc.unit || 'pcs';
+          existingBc.price = Number(mat.price) || existingBc.price || 0;
           existingBc.status = 'pending_acceptance';
           existingBc.owner = transaction.requester;
           existingBc.ownerDepartment = transaction.department;
@@ -2253,10 +2671,13 @@ exports.storeDispatchTransaction = async (req, res) => {
           await existingBc.save();
         } else {
           await Barcode.create({
+            companyId,
             barcode: bcStr,
             transactionId: transaction.transactionId,
             transaction: transaction._id,
             materialName: mat.name,
+            unit: mat.unit || 'pcs',
+            price: Number(mat.price) || 0,
             customerName: transaction.customerName || '',
             purpose: transaction.purpose || '',
             jobCardPhoto: transaction.jobCardPhoto || '',
@@ -2648,12 +3069,8 @@ exports.exportTransactionToPDF = async (req, res) => {
 
 exports.deleteTransaction = async (req, res) => {
   try {
-    // Helper function to query by ID or transactionId
-    const query = mongoose.Types.ObjectId.isValid(req.params.id)
-      ? { _id: req.params.id }
-      : { transactionId: req.params.id };
-
-    const transaction = await Transaction.findOne(query);
+    const companyId = req.tenant?.companyId || req.user?.companyId || null;
+    const transaction = await Transaction.findOne(getQueryByIdOrTxnId(req.params.id, companyId));
 
     if (!transaction) {
       return res.status(404).json({ message: 'Transaction request not found.' });

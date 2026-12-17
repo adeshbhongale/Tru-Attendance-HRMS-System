@@ -29,10 +29,34 @@ const StoreConfigurationSchema = new mongoose.Schema({
     type: mongoose.Schema.Types.ObjectId,
     ref: 'User',
   }],
+  managementApprovers: [{
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'User',
+  }],
+  tallyUrl: {
+    type: String,
+    trim: true,
+    default: '',
+  },
+  tallyCompanyName: {
+    type: String,
+    trim: true,
+    default: '',
+  },
   tallyGodownName: {
     type: String,
-    required: [true, 'Tally Godown Name is required'],
     trim: true,
+    default: '',
+  },
+  tallyCgstLedgerName: {
+    type: String,
+    trim: true,
+    default: '',
+  },
+  tallySgstLedgerName: {
+    type: String,
+    trim: true,
+    default: '',
   },
   dispatchChecklist: [{
     type: String,

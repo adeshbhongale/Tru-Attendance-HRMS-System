@@ -240,6 +240,8 @@ const transactionSchema = new mongoose.Schema(
     dispatchedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
     tallyVoucherNumber: { type: String, default: '' },
     tallyStatus: { type: String, default: 'pending' },
+    storeRemark: { type: String, default: '' },
+    idempotencyKey: { type: String, default: undefined },
   },
   {
     timestamps: true,
@@ -247,6 +249,14 @@ const transactionSchema = new mongoose.Schema(
 );
 
 transactionSchema.index({ companyId: 1, transactionId: 1 }, { unique: true });
+transactionSchema.index({ companyId: 1, status: 1, createdAt: -1 });
+transactionSchema.index({ companyId: 1, requester: 1, createdAt: -1 });
+transactionSchema.index({ companyId: 1, teamLead: 1, status: 1 });
+transactionSchema.index({ companyId: 1, managementApprover: 1, status: 1 });
+transactionSchema.index(
+  { companyId: 1, idempotencyKey: 1 },
+  { unique: true, partialFilterExpression: { idempotencyKey: { $type: 'string' } } }
+);
 
 // Auto generate transaction ID: RDC-YYYY-NNNNNN
 transactionSchema.pre('save', async function (next) {

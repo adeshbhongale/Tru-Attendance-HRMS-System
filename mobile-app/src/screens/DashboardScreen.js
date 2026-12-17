@@ -767,7 +767,7 @@ const DashboardScreen = ({ navigation, route }) => {
         {/* Bottom Content Area - transparent background */}
         <View className="flex-1 bg-transparent px-4 pt-2 pb-8">
           {/* Action Grid */}
-          <View className="flex-row justify-between mb-6">
+          <View className="flex-row flex-wrap justify-between gap-y-4 mb-6">
             {/* HR Card */}
             <TouchableOpacity
               activeOpacity={0.9}
@@ -793,6 +793,20 @@ const DashboardScreen = ({ navigation, route }) => {
               </View>
               <Text className="text-slate-800 font-bold text-[14px] text-center tracking-wide">
                 Reports
+              </Text>
+            </TouchableOpacity>
+
+            {/* Material Movement Card */}
+            <TouchableOpacity
+              activeOpacity={0.9}
+              onPress={() => navigation.navigate("MaterialMovementHub")}
+              className="bg-white rounded-[28px] p-6 w-[47%] items-center justify-center shadow-lg shadow-slate-100/50"
+            >
+              <View className="w-14 h-14 rounded-full bg-[#ecfdf5] justify-center items-center mb-4">
+                <Package size={24} color="#059669" />
+              </View>
+              <Text className="text-slate-800 font-bold text-[14px] text-center tracking-wide">
+                Material Movement
               </Text>
             </TouchableOpacity>
           </View>

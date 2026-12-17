@@ -17,9 +17,9 @@ router.get('/:id', requirePermission('transaction:view_own', 'transaction:view_a
 router.put('/:id', requirePermission('transaction:create', 'transaction:view_own'), txnController.updateTransaction);
 router.put('/:id/approve', requirePermission('approval:approve'), txnController.approveTransaction);
 router.put('/:id/reject', requirePermission('approval:reject'), txnController.rejectTransaction);
-router.put('/:id/store-accept', requirePermission('store:accept'), txnController.storeAccept);
+router.put('/:id/store-accept', txnController.storeAccept);
 router.put('/:id/assign-handler', requirePermission('store:assign_handler', 'transaction:view_own'), txnController.assignHandler);
-router.patch('/:id/store-action', requirePermission('store:accept', 'store:assign_handler'), txnController.storeAction);
+router.patch('/:id/store-action', txnController.storeAction);
 router.patch('/:id/handler-action', requirePermission('store:assign_handler', 'transaction:create', 'transaction:view_own'), txnController.handlerAction);
 router.patch('/:id/receive', requirePermission('transaction:create', 'transaction:view_own'), txnController.receiveTransaction);
 router.patch('/:id/reject-receipt', requirePermission('transaction:create', 'transaction:view_own'), txnController.rejectReceipt);

@@ -1,0 +1,744 @@
+const mongoose = require('mongoose');
+const TallyVoucherQueue = require('../models/TallyVoucherQueue');
+const {
+  resolveTallyContext,
+  fetchTallyOpenCompanies,
+} = require('./tallyConfig.service');
+
+const PENDING_SYNC_VOUCHER_MARKER = 'PENDING-SYNC';
+const STALE_SYNCING_MS = 5 * 60 * 1000;
+const DEFAULT_SYNC_INTERVAL_MS = Number(process.env.TALLY_SYNC_INTERVAL_MS) || 30000;
+
+let syncTimer = null;
+let isSyncRunning = false;
+
+/**
+ * Determine whether an error means Tally Prime is closed, offline, unreachable,
+ * or the configured Tally company is not currently open (vs. a genuine Tally XML
+ * data/validation rejection such as LINEERROR / ERRORS > 0 / CREATED: 0).
+ */
+const isTallyOfflineError = (errOrMessage) => {
+  if (!errOrMessage) return false;
+
+  const code = String(
+    errOrMessage?.code || errOrMessage?.cause?.code || ''
+  ).toUpperCase();
+  const status = Number(errOrMessage?.response?.status || errOrMessage?.status || 0);
+  const msg = String(
+    typeof errOrMessage === 'string'
+      ? errOrMessage
+      : errOrMessage?.message || errOrMessage?.error || ''
+  );
+
+  const networkCodes = new Set([
+    'ECONNREFUSED',
+    'ECONNABORTED',
+    'ETIMEDOUT',
+    'ENOTFOUND',
+    'EHOSTUNREACH',
+    'ENETUNREACH',
+    'ECONNRESET',
+    'EPIPE',
+    'EAI_AGAIN',
+    'ERR_NETWORK',
+  ]);
+  if (networkCodes.has(code)) return true;
+  if (status === 502 || status === 503 || status === 504) return true;
+
+  if (
+    /ECONNREFUSED|ECONNABORTED|ETIMEDOUT|ENOTFOUND|EHOSTUNREACH|ECONNRESET|socket hang up|network error|status code 50[234]|timed out|timeout of \d+ms|offline|unreachable|Unable to reach Tally|Cannot connect to Tally|SVCurrentCompany|Could not find Company|is not open in Tally Prime|No Tally company is configured/i.test(
+      msg
+    )
+  ) {
+    return true;
+  }
+
+  return false;
+};
+
+/**
+ * Normalize return values from any Tally voucher controller into a standard shape.
+ */
+const normalizeTallyResult = (rawResult) => {
+  if (!rawResult) {
+    return { ok: false, error: 'Tally returned no voucher confirmation.' };
+  }
+  if (typeof rawResult === 'string') {
+    const trimmed = rawResult.trim();
+    return trimmed
+      ? { ok: true, voucherNumber: trimmed, voucherDate: new Date(), tallyNewBarcode: null, rawResult }
+      : { ok: false, error: 'Tally returned an empty voucher number.' };
+  }
+  if (typeof rawResult === 'object') {
+    if (rawResult.success === false) {
+      return {
+        ok: false,
+        error: rawResult.error || rawResult.message || 'Tally voucher creation failed.',
+      };
+    }
+    const vNum = rawResult.voucherNumber || rawResult.vNum || rawResult.confirmedVoucherNumber || '';
+    if (!vNum) {
+      return {
+        ok: false,
+        error: rawResult.error || rawResult.message || 'Tally returned no voucher confirmation.',
+      };
+    }
+    return {
+      ok: true,
+      voucherNumber: String(vNum).trim(),
+      voucherDate: rawResult.voucherDate || new Date(),
+      tallyNewBarcode: rawResult.tallyNewBarcode || null,
+      rawResult,
+    };
+  }
+  return { ok: false, error: 'Unexpected Tally voucher response.' };
+};
+
+/**
+ * Save (or reuse existing idempotent) voucher entry in MongoDB as "Pending Sync".
+ */
+const enqueuePendingVoucher = async ({
+  companyId = null,
+  idempotencyKey,
+  voucherType,
+  flowLabel = 'Material Voucher',
+  payload,
+  sourceModel = 'Manual',
+  sourceId = null,
+  sourceIds = [],
+  relatedTransactionId = null,
+  queuedBy = null,
+  reason = '',
+}) => {
+  const key = String(idempotencyKey || `${voucherType}:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`);
+
+  const existing = await TallyVoucherQueue.findOne({ idempotencyKey: key });
+  if (existing) {
+    if (existing.status === 'Synced' && existing.tallyVoucherNumber) {
+      return {
+        alreadySynced: true,
+        queueDoc: existing,
+      };
+    }
+    // Refresh payload/error while keeping Pending Sync state
+    existing.payload = payload;
+    existing.lastError = String(reason || existing.lastError || '');
+    if (existing.status === 'Failed') {
+      existing.status = 'Pending Sync';
+      existing.nextRetryAt = new Date();
+    }
+    await existing.save();
+    return { alreadySynced: false, queueDoc: existing };
+  }
+
+  const queueDoc = await TallyVoucherQueue.create({
+    companyId: companyId || undefined,
+    idempotencyKey: key,
+    voucherType,
+    flowLabel,
+    payload,
+    sourceModel,
+    sourceId: sourceId || null,
+    sourceIds: Array.isArray(sourceIds) ? sourceIds : [],
+    relatedTransactionId: relatedTransactionId || null,
+    status: 'Pending Sync',
+    attempts: 0,
+    lastError: String(reason || 'Tally Prime is closed or offline. Queued as Pending Sync.'),
+    nextRetryAt: new Date(),
+    queuedBy: queuedBy || null,
+  });
+
+  return { alreadySynced: false, queueDoc };
+};
+
+/**
+ * Try posting a voucher directly to Tally (online mode).
+ * If Tally is closed / offline / company not open, automatically save it in MongoDB
+ * as "Pending Sync" so approval completes cleanly and the background worker auto-pushes it
+ * once Tally is opened.
+ * If Tally IS online and rejects the voucher with a data/validation error (e.g., LINEERROR),
+ * returns { ok: false, pendingSync: false, error } so the caller rejects with 400.
+ */
+const executeOrQueueVoucher = async ({
+  companyId = null,
+  idempotencyKey,
+  voucherType,
+  flowLabel = 'Material Voucher',
+  payload,
+  sourceModel = 'Manual',
+  sourceId = null,
+  sourceIds = [],
+  relatedTransactionId = null,
+  queuedBy = null,
+  executeFn,
+}) => {
+  try {
+    const rawResult = await executeFn();
+    const norm = normalizeTallyResult(rawResult);
+    if (norm.ok) {
+      return {
+        ok: true,
+        status: 'posted',
+        pendingSync: false,
+        voucherNumber: norm.voucherNumber,
+        voucherDate: norm.voucherDate,
+        tallyNewBarcode: norm.tallyNewBarcode,
+        rawResult: norm.rawResult,
+      };
+    }
+
+    if (isTallyOfflineError(norm.error)) {
+      const { alreadySynced, queueDoc } = await enqueuePendingVoucher({
+        companyId,
+        idempotencyKey,
+        voucherType,
+        flowLabel,
+        payload,
+        sourceModel,
+        sourceId,
+        sourceIds,
+        relatedTransactionId,
+        queuedBy,
+        reason: norm.error,
+      });
+
+      if (alreadySynced) {
+        return {
+          ok: true,
+          status: 'posted',
+          pendingSync: false,
+          voucherNumber: queueDoc.tallyVoucherNumber,
+          voucherDate: queueDoc.syncedAt || new Date(),
+          tallyNewBarcode: queueDoc.tallyGeneratedBarcode || null,
+          queueId: queueDoc._id,
+        };
+      }
+
+      console.warn(`[Tally Offline Queue] Queued ${flowLabel} (${idempotencyKey}) as Pending Sync: ${norm.error}`);
+      return {
+        ok: true,
+        status: 'pending_sync',
+        pendingSync: true,
+        voucherNumber: PENDING_SYNC_VOUCHER_MARKER,
+        voucherDate: new Date(),
+        tallyNewBarcode: null,
+        queueId: queueDoc._id,
+        reason: norm.error,
+      };
+    }
+
+    return {
+      ok: false,
+      status: 'failed',
+      pendingSync: false,
+      error: norm.error,
+    };
+  } catch (err) {
+    const errMsg = err?.message || 'Tally voucher creation failed.';
+    if (isTallyOfflineError(err)) {
+      const { alreadySynced, queueDoc } = await enqueuePendingVoucher({
+        companyId,
+        idempotencyKey,
+        voucherType,
+        flowLabel,
+        payload,
+        sourceModel,
+        sourceId,
+        sourceIds,
+        relatedTransactionId,
+        queuedBy,
+        reason: errMsg,
+      });
+
+      if (alreadySynced) {
+        return {
+          ok: true,
+          status: 'posted',
+          pendingSync: false,
+          voucherNumber: queueDoc.tallyVoucherNumber,
+          voucherDate: queueDoc.syncedAt || new Date(),
+          tallyNewBarcode: queueDoc.tallyGeneratedBarcode || null,
+          queueId: queueDoc._id,
+        };
+      }
+
+      console.warn(`[Tally Offline Queue] Queued ${flowLabel} (${idempotencyKey}) as Pending Sync: ${errMsg}`);
+      return {
+        ok: true,
+        status: 'pending_sync',
+        pendingSync: true,
+        voucherNumber: PENDING_SYNC_VOUCHER_MARKER,
+        voucherDate: new Date(),
+        tallyNewBarcode: null,
+        queueId: queueDoc._id,
+        reason: errMsg,
+      };
+    }
+
+    return {
+      ok: false,
+      status: 'failed',
+      pendingSync: false,
+      error: errMsg,
+    };
+  }
+};
+
+/**
+ * Patch payload fields on an unsynced Pending Sync queue entry (e.g., Phase-2 scanned barcode).
+ */
+const updatePendingQueuePayload = async (idempotencyKey, payloadPatch = {}) => {
+  if (!idempotencyKey || !payloadPatch || Object.keys(payloadPatch).length === 0) return null;
+  const setObj = {};
+  for (const [k, v] of Object.entries(payloadPatch)) {
+    setObj[`payload.${k}`] = v;
+  }
+  return TallyVoucherQueue.findOneAndUpdate(
+    { idempotencyKey, status: { $in: ['Pending Sync', 'Failed'] } },
+    { $set: setObj },
+    { new: true }
+  );
+};
+
+/**
+ * Backfill the confirmed Tally voucher number & 'posted' state back onto the source MongoDB record(s).
+ */
+const backfillSourceRecord = async (queueDoc, { voucherNumber, voucherDate, tallyNewBarcode }) => {
+  const { sourceModel, sourceId, sourceIds = [], relatedTransactionId } = queueDoc;
+  const ids = Array.isArray(sourceIds) && sourceIds.length > 0
+    ? sourceIds
+    : (sourceId ? [sourceId] : []);
+
+  try {
+    if (sourceModel === 'StoreTask' && sourceId) {
+      const StoreTask = require('../models/StoreTask');
+      await StoreTask.updateOne(
+        { _id: sourceId },
+        {
+          $set: {
+            tallyVoucherNumber: voucherNumber,
+            tallyOperationState: 'posted',
+            tallyLastError: '',
+          },
+        }
+      );
+      if (relatedTransactionId) {
+        const Transaction = require('../models/Transaction');
+        await Transaction.updateOne(
+          { _id: relatedTransactionId },
+          { $set: { tallyVoucherNumber: voucherNumber } }
+        );
+      }
+      if (Array.isArray(sourceIds) && sourceIds.length > 0) {
+        const Return = require('../models/Return');
+        await Return.updateMany(
+          { _id: { $in: sourceIds } },
+          { $set: { tallyVoucherNumber: voucherNumber, tallyOperationState: 'posted' } }
+        );
+      }
+    } else if (sourceModel === 'Transfer' && sourceId) {
+      const Transfer = require('../models/Transfer');
+      await Transfer.updateOne(
+        { _id: sourceId },
+        { $set: { tallyVoucherNumber: voucherNumber, tallyOperationState: 'posted' } }
+      );
+    } else if (sourceModel === 'Return' && ids.length > 0) {
+      const Return = require('../models/Return');
+      await Return.updateMany(
+        { _id: { $in: ids } },
+        { $set: { tallyVoucherNumber: voucherNumber, tallyOperationState: 'posted' } }
+      );
+      const StoreTask = require('../models/StoreTask');
+      await StoreTask.updateMany(
+        { $or: [{ returnId: { $in: ids } }, { returnIds: { $in: ids } }] },
+        { $set: { tallyVoucherNumber: voucherNumber, tallyOperationState: 'posted', tallyLastError: '' } }
+      );
+    } else if (sourceModel === 'SplitRequest' && sourceId) {
+      const SplitRequest = require('../models/SplitRequest');
+      await SplitRequest.updateOne(
+        { _id: sourceId },
+        {
+          $set: {
+            tallyVoucherNumber: voucherNumber,
+            tallyVoucherDate: voucherDate || new Date(),
+            tallyOperationState: 'posted',
+          },
+        }
+      );
+    } else if (sourceModel === 'ExchangeRequest' && sourceId) {
+      const ExchangeRequest = require('../models/ExchangeRequest');
+      const updateFields = {
+        tallyVoucherNumber: voucherNumber,
+        tallyVoucherDate: voucherDate || new Date(),
+        tallyOperationState: 'posted',
+      };
+      if (tallyNewBarcode) {
+        updateFields.tallyGeneratedBarcode = tallyNewBarcode;
+      }
+      await ExchangeRequest.updateOne({ _id: sourceId }, { $set: updateFields });
+    } else if (sourceModel === 'MergeRequest' && sourceId) {
+      const MergeRequest = require('../models/MergeRequest');
+      const updateFields = {
+        tallyVoucherNumber: voucherNumber,
+        tallyVoucherDate: voucherDate || new Date(),
+        tallyOperationState: 'posted',
+      };
+      if (tallyNewBarcode) {
+        updateFields.tallyGeneratedBarcode = tallyNewBarcode;
+      }
+      await MergeRequest.updateOne({ _id: sourceId }, { $set: updateFields });
+    } else if (sourceModel === 'CloseRequest' && sourceId) {
+      const CloseRequest = require('../models/CloseRequest');
+      await CloseRequest.updateOne(
+        { _id: sourceId },
+        { $set: { tallyVoucherNumber: voucherNumber, tallyOperationState: 'posted' } }
+      );
+    }
+  } catch (err) {
+    console.warn(`[Tally Offline Queue] Source backfill warning (${sourceModel} ${sourceId}):`, err.message);
+  }
+};
+
+/**
+ * Replay a single queued voucher against the real Tally controller.
+ */
+const replayQueuedVoucher = async (queueDoc) => {
+  const p = queueDoc.payload || {};
+  const compId = queueDoc.companyId || p.companyId || null;
+
+  if (queueDoc.voucherType === 'GODOWN_TRANSFER') {
+    const tallyController = require('../controllers/tally.controller');
+    const raw = await tallyController.createTallyGodownTransfer(
+      p.narrationId,
+      p.flowType,
+      p.sourceGodown,
+      p.destinationGodown,
+      p.materials,
+      p.voucherDate ? new Date(p.voucherDate) : new Date(),
+      compId
+    );
+    return normalizeTallyResult(raw);
+  }
+
+  if (queueDoc.voucherType === 'DELIVERY_NOTE') {
+    const tallyDcFocController = require('../controllers/tallyDcFoc.controller');
+    const raw = await tallyDcFocController.postTallyDeliveryNote(
+      p.barcodeStr,
+      p.customerName,
+      p.documentNumber || null,
+      p.voucherDate ? new Date(p.voucherDate) : new Date(),
+      compId
+    );
+    return normalizeTallyResult(raw);
+  }
+
+  if (queueDoc.voucherType === 'BARCODE_SPLIT') {
+    const tallySplitController = require('../controllers/tallySplit.controller');
+    const raw = await tallySplitController.postTallyBarcodeSplit({
+      ...p,
+      voucherDate: p.voucherDate ? new Date(p.voucherDate) : new Date(),
+      companyId: compId,
+    });
+    return normalizeTallyResult(raw);
+  }
+
+  if (queueDoc.voucherType === 'BARCODE_EXCHANGE') {
+    const tallyExchangeController = require('../controllers/tallyExchange.controller');
+    const raw = await tallyExchangeController.postTallyBarcodeExchange({
+      ...p,
+      voucherDate: p.voucherDate ? new Date(p.voucherDate) : new Date(),
+      companyId: compId,
+    });
+    return normalizeTallyResult(raw);
+  }
+
+  if (queueDoc.voucherType === 'BARCODE_MERGE') {
+    const tallyMergeController = require('../controllers/tallyMerge.controller');
+    const raw = await tallyMergeController.postTallyBarcodeMerge({
+      ...p,
+      voucherDate: p.voucherDate ? new Date(p.voucherDate) : new Date(),
+      companyId: compId,
+    });
+    return normalizeTallyResult(raw);
+  }
+
+  return { ok: false, error: `Unsupported queued voucherType: ${queueDoc.voucherType}` };
+};
+
+/**
+ * Check if Tally Prime is reachable (and configured company is open) for a given ERP companyId.
+ */
+const checkCompanyTallyReady = async (companyId) => {
+  const ctx = await resolveTallyContext(companyId || null, { skipLiveFallback: true });
+  const live = await fetchTallyOpenCompanies(ctx.tallyUrl, 2500);
+  if (!live.online) {
+    return { ready: false, offline: true, tallyUrl: ctx.tallyUrl, reason: live.message };
+  }
+  if (!live.companies || live.companies.length === 0) {
+    return { ready: false, offline: true, tallyUrl: ctx.tallyUrl, reason: 'No company is currently open in Tally Prime.' };
+  }
+  if (ctx.companyName) {
+    const isOpen = live.companies.some((c) => c.toLowerCase() === ctx.companyName.toLowerCase());
+    if (!isOpen) {
+      return {
+        ready: false,
+        offline: true,
+        tallyUrl: ctx.tallyUrl,
+        reason: `Configured Tally company "${ctx.companyName}" is not open in Tally Prime.`,
+      };
+    }
+  }
+  return { ready: true, offline: false, tallyUrl: ctx.tallyUrl, companyName: ctx.companyName || live.companies[0] };
+};
+
+/**
+ * Process all Pending Sync vouchers in chronological FIFO order per company.
+ */
+const syncPendingVouchers = async ({ companyId = null, force = false, retryFailed = false } = {}) => {
+  if (!mongoose.connection || mongoose.connection.readyState !== 1) {
+    return { skipped: true, reason: 'DB not connected', synced: 0, stillPending: 0, failed: 0 };
+  }
+  if (isSyncRunning) {
+    return { skipped: true, reason: 'Sync already in progress', synced: 0, stillPending: 0, failed: 0 };
+  }
+
+  isSyncRunning = true;
+  const summary = {
+    skipped: false,
+    checked: 0,
+    synced: 0,
+    stillPending: 0,
+    failed: 0,
+    results: [],
+  };
+
+  try {
+    // 1. Recover any stale 'Syncing' entries left over from a crash
+    const staleCutoff = new Date(Date.now() - STALE_SYNCING_MS);
+    await TallyVoucherQueue.updateMany(
+      { status: 'Syncing', syncStartedAt: { $lt: staleCutoff } },
+      { $set: { status: 'Pending Sync', nextRetryAt: new Date() } }
+    );
+
+    // Optionally re-queue failed entries when user explicitly triggers retryFailed
+    if (retryFailed) {
+      const retryFilter = { status: 'Failed' };
+      if (companyId) retryFilter.companyId = companyId;
+      await TallyVoucherQueue.updateMany(retryFilter, {
+        $set: { status: 'Pending Sync', attempts: 0, nextRetryAt: new Date() },
+      });
+    }
+
+    const query = {
+      status: 'Pending Sync',
+      ...(force ? {} : { nextRetryAt: { $lte: new Date() } }),
+    };
+    if (companyId) {
+      query.companyId = companyId;
+    }
+
+    const pendingItems = await TallyVoucherQueue.find(query).sort({ createdAt: 1 }).limit(100).lean();
+    if (pendingItems.length === 0) {
+      return summary;
+    }
+
+    // Group items by companyId so we do ONE fast readiness check per company
+    const groups = new Map();
+    for (const item of pendingItems) {
+      const key = item.companyId ? String(item.companyId) : '__default__';
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(item);
+    }
+
+    for (const [compKey, items] of groups.entries()) {
+      const targetCompanyId = compKey === '__default__' ? null : compKey;
+      const readiness = await checkCompanyTallyReady(targetCompanyId);
+      if (!readiness.ready) {
+        summary.stillPending += items.length;
+        continue;
+      }
+
+      for (const item of items) {
+        // Atomic claim to prevent concurrent double-posting
+        const claimed = await TallyVoucherQueue.findOneAndUpdate(
+          { _id: item._id, status: 'Pending Sync' },
+          { $set: { status: 'Syncing', syncStartedAt: new Date() } },
+          { new: true }
+        );
+        if (!claimed) continue;
+
+        summary.checked += 1;
+
+        try {
+          const replayRes = await replayQueuedVoucher(claimed);
+          if (replayRes.ok && replayRes.voucherNumber) {
+            claimed.status = 'Synced';
+            claimed.tallyVoucherNumber = replayRes.voucherNumber;
+            claimed.tallyGeneratedBarcode = replayRes.tallyNewBarcode || '';
+            claimed.syncedAt = new Date();
+            claimed.lastError = '';
+            await claimed.save();
+
+            await backfillSourceRecord(claimed, {
+              voucherNumber: replayRes.voucherNumber,
+              voucherDate: replayRes.voucherDate,
+              tallyNewBarcode: replayRes.tallyNewBarcode,
+            });
+
+            summary.synced += 1;
+            summary.results.push({
+              queueId: claimed._id,
+              idempotencyKey: claimed.idempotencyKey,
+              flowLabel: claimed.flowLabel,
+              status: 'Synced',
+              tallyVoucherNumber: replayRes.voucherNumber,
+            });
+            console.log(
+              `[Tally Offline Queue] Auto-synced ${claimed.flowLabel} (${claimed.idempotencyKey}) -> Voucher: ${replayRes.voucherNumber}`
+            );
+          } else {
+            const errMsg = replayRes.error || 'Tally voucher replay failed.';
+            if (isTallyOfflineError(errMsg)) {
+              claimed.status = 'Pending Sync';
+              claimed.lastError = errMsg;
+              claimed.nextRetryAt = new Date(Date.now() + 15000);
+              await claimed.save();
+              summary.stillPending += 1;
+              // Tally went offline mid-batch; stop processing this company until next tick
+              break;
+            }
+
+            const nextAttempts = (claimed.attempts || 0) + 1;
+            const exhausted = nextAttempts >= (claimed.maxAttempts || 20);
+            claimed.attempts = nextAttempts;
+            claimed.lastError = errMsg;
+            claimed.status = exhausted ? 'Failed' : 'Pending Sync';
+            const backoffMs = Math.min(30 * 60 * 1000, 15000 * Math.pow(2, Math.min(nextAttempts - 1, 6)));
+            claimed.nextRetryAt = new Date(Date.now() + backoffMs);
+            await claimed.save();
+
+            if (exhausted) summary.failed += 1;
+            else summary.stillPending += 1;
+
+            summary.results.push({
+              queueId: claimed._id,
+              idempotencyKey: claimed.idempotencyKey,
+              flowLabel: claimed.flowLabel,
+              status: claimed.status,
+              error: errMsg,
+            });
+          }
+        } catch (err) {
+          const errMsg = err?.message || 'Unexpected error during Tally voucher replay.';
+          if (isTallyOfflineError(err)) {
+            claimed.status = 'Pending Sync';
+            claimed.lastError = errMsg;
+            claimed.nextRetryAt = new Date(Date.now() + 15000);
+            await claimed.save();
+            summary.stillPending += 1;
+            break;
+          }
+
+          const nextAttempts = (claimed.attempts || 0) + 1;
+          const exhausted = nextAttempts >= (claimed.maxAttempts || 20);
+          claimed.attempts = nextAttempts;
+          claimed.lastError = errMsg;
+          claimed.status = exhausted ? 'Failed' : 'Pending Sync';
+          const backoffMs = Math.min(30 * 60 * 1000, 15000 * Math.pow(2, Math.min(nextAttempts - 1, 6)));
+          claimed.nextRetryAt = new Date(Date.now() + backoffMs);
+          await claimed.save();
+
+          if (exhausted) summary.failed += 1;
+          else summary.stillPending += 1;
+
+          summary.results.push({
+            queueId: claimed._id,
+            idempotencyKey: claimed.idempotencyKey,
+            flowLabel: claimed.flowLabel,
+            status: claimed.status,
+            error: errMsg,
+          });
+        }
+      }
+    }
+
+    return summary;
+  } finally {
+    isSyncRunning = false;
+  }
+};
+
+/**
+ * Retry a single queued/failed voucher immediately.
+ */
+const retryQueueItem = async (queueId, companyId = null) => {
+  if (!queueId || !mongoose.Types.ObjectId.isValid(String(queueId))) {
+    return { found: false, message: 'Invalid queued voucher ID.' };
+  }
+  const filter = { _id: queueId };
+  if (companyId) filter.companyId = companyId;
+
+  const doc = await TallyVoucherQueue.findOne(filter);
+  if (!doc) {
+    return { found: false, message: 'Queued voucher not found.' };
+  }
+  if (doc.status === 'Synced') {
+    return { found: true, alreadySynced: true, data: doc };
+  }
+
+  doc.status = 'Pending Sync';
+  doc.nextRetryAt = new Date();
+  await doc.save();
+
+  const syncRes = await syncPendingVouchers({ companyId: doc.companyId || companyId, force: true });
+  const refreshed = await TallyVoucherQueue.findById(doc._id).lean();
+  return { found: true, data: refreshed, syncSummary: syncRes };
+};
+
+/**
+ * Start periodic background auto-sync worker.
+ */
+const startTallyVoucherSyncWorker = (intervalMs = DEFAULT_SYNC_INTERVAL_MS) => {
+  if (process.env.NODE_ENV === 'test') return null;
+  if (syncTimer) return syncTimer;
+
+  const safeInterval = Math.max(5000, Number(intervalMs) || DEFAULT_SYNC_INTERVAL_MS);
+  syncTimer = setInterval(() => {
+    syncPendingVouchers().catch((err) => {
+      console.warn('[Tally Offline Queue] Background sync tick warning:', err.message);
+    });
+  }, safeInterval);
+
+  if (typeof syncTimer.unref === 'function') {
+    syncTimer.unref();
+  }
+
+  // Trigger an initial check shortly after startup
+  setTimeout(() => {
+    syncPendingVouchers().catch(() => {});
+  }, 5000).unref?.();
+
+  console.log(`[Tally Offline Queue] Auto-sync worker started (interval: ${safeInterval / 1000}s).`);
+  return syncTimer;
+};
+
+const stopTallyVoucherSyncWorker = () => {
+  if (syncTimer) {
+    clearInterval(syncTimer);
+    syncTimer = null;
+  }
+};
+
+module.exports = {
+  PENDING_SYNC_VOUCHER_MARKER,
+  isTallyOfflineError,
+  enqueuePendingVoucher,
+  executeOrQueueVoucher,
+  updatePendingQueuePayload,
+  backfillSourceRecord,
+  replayQueuedVoucher,
+  syncPendingVouchers,
+  retryQueueItem,
+  startTallyVoucherSyncWorker,
+  stopTallyVoucherSyncWorker,
+};

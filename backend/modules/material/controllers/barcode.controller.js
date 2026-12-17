@@ -8,40 +8,27 @@ const Notification = require('../../../models/Notification');
 const User = require('../../../models/User');
 const Department = require('../../../models/Department');
 const { emitToUser } = require('../../../config/socket');
+const {
+  PENDING_SYNC_VOUCHER_MARKER,
+  executeOrQueueVoucher,
+  updatePendingQueuePayload,
+} = require('../services/tallyVoucherQueue.service');
+
+const {
+  notifyMaterialUser,
+  getStoreTeamLeadId,
+} = require('../services/materialNotification.service');
 
 const createNotification = async (companyId, userId, type, title, message, transactionId, barcodeId) => {
-  try {
-    const EmployeeNotification = require('../../../models/EmployeeNotification');
-    if (userId) {
-      try {
-        await EmployeeNotification.create({
-          employeeId: userId,
-          title: title || 'Material Notification',
-          body: message || title || 'Material Notification',
-          type: type || 'material',
-          autoType: 'general',
-          isRead: false,
-        });
-      } catch (_) { }
-    }
-
-    const notif = await Notification.create({
-      companyId,
-      title: title || 'Material Notification',
-      description: message || title || 'Material Notification',
-      type: 'general notification',
-      frequency: 'Instant',
-      targetType: 'All Employees',
-      employees: [],
-      status: 'sent',
-      isAuto: true,
-    });
-    if (userId) {
-      emitToUser(userId.toString(), 'notification', notif);
-    }
-  } catch (err) {
-    console.warn('Notification log skipped:', err.message);
-  }
+  return notifyMaterialUser({
+    companyId,
+    userId,
+    type,
+    title,
+    message,
+    transactionId,
+    barcodeId,
+  });
 };
 
 // In-memory Store Configuration cache for synchronous role / authority checks
@@ -299,17 +286,17 @@ exports.getBarcodeDetail = async (req, res) => {
       receipts = [...intRecs, ...extRecs];
     }
 
-    // Check if any actual active pending request exists for this barcode
+    // Check if any actual active pending request exists for this barcode (including Phase 1→2 store_accepted & checklist stages)
     const hasActivePendingClose = closeRequests.some(c => ['pending', 'pending_accounts_approval', 'pending_store_acceptance'].includes(c.status));
     const hasActivePendingTransfer = transfers.some(t => ['pending', 'approved'].includes(t.status));
-    const hasActivePendingReturn = returns.some(r => ['pending', 'initiated', 'handler_assigned', 'collected', 'store_received'].includes(r.status));
-    const hasActivePendingSplit = splits.some(s => s.status === 'pending');
-    const hasActivePendingExchange = exchanges.some(e => e.status === 'pending');
-    const hasActivePendingMerge = merges.some(m => m.status === 'pending');
+    const hasActivePendingReturn = returns.some(r => ['pending', 'initiated', 'handler_assigned', 'collected', 'store_received', 'ready_for_return_checklist', 'escalated'].includes(r.status));
+    const hasActivePendingSplit = splits.some(s => ['pending', 'store_accepted'].includes(s.status));
+    const hasActivePendingExchange = exchanges.some(e => ['pending', 'store_accepted'].includes(e.status));
+    const hasActivePendingMerge = merges.some(m => ['pending', 'store_accepted'].includes(m.status));
     const hasAnyRealPending = hasActivePendingClose || hasActivePendingTransfer || hasActivePendingReturn || hasActivePendingSplit || hasActivePendingExchange || hasActivePendingMerge;
 
     if (!hasAnyRealPending) {
-      if (['pending', 'merge pending', 'split pending', 'return pending', 'exchange pending', 'transfer pending'].includes((bcObj.status || '').toLowerCase())) {
+      if (['pending', 'merge pending', 'split pending', 'return pending', 'exchange pending', 'transfer pending', 'close pending'].includes((bcObj.status || '').toLowerCase())) {
         bcObj.status = 'Active';
         await Barcode.updateOne({ _id: bc._id }, { $set: { status: 'Active' }, $unset: { closeRequest: 1 } }).catch(() => { });
       } else if (bcObj.closeRequest && ['pending', 'pending_accounts_approval', 'pending_store_acceptance'].includes(bcObj.closeRequest.status)) {
@@ -354,43 +341,54 @@ exports.getBarcodesByTransaction = async (req, res) => {
     const MergeRequest = require('../models/MergeRequest');
     const CloseRequest = require('../models/CloseRequest');
     const Transfer = require('../models/Transfer');
+    const SplitRequest = require('../models/SplitRequest');
+    const ExchangeRequest = require('../models/ExchangeRequest');
     const bcCodes = barcodes.map(b => b.barcode).filter(Boolean);
 
-    const pendingReturns = await Return.find({
-      $or: [
-        { barcode: { $in: bcCodes } },
-        { barcodes: { $in: bcCodes } }
-      ],
-      status: { $in: ['pending', 'handler_assigned', 'collected', 'store_received'] }
-    }).lean();
-
-    const pendingMerges = await MergeRequest.find({
-      mergeBarcodes: { $in: bcCodes },
-      status: 'pending'
-    }).lean();
-
-    const pendingCloses = await CloseRequest.find({
-      barcode: { $in: bcCodes },
-      status: { $in: ['pending', 'pending_accounts_approval', 'pending_store_acceptance'] }
-    }).lean();
-
-    const pendingTransfers = await Transfer.find({
-      barcode: { $in: bcCodes },
-      status: { $in: ['pending', 'approved'] }
-    }).lean();
+    const [pendingReturns, pendingMerges, pendingCloses, pendingTransfers, pendingSplits, pendingExchanges] = await Promise.all([
+      Return.find({
+        $or: [
+          { barcode: { $in: bcCodes } },
+          { barcodes: { $in: bcCodes } }
+        ],
+        status: { $in: ['pending', 'initiated', 'handler_assigned', 'collected', 'store_received', 'ready_for_return_checklist', 'escalated'] }
+      }).lean(),
+      MergeRequest.find({
+        mergeBarcodes: { $in: bcCodes },
+        status: { $in: ['pending', 'store_accepted'] }
+      }).lean(),
+      CloseRequest.find({
+        barcode: { $in: bcCodes },
+        status: { $in: ['pending', 'pending_accounts_approval', 'pending_store_acceptance'] }
+      }).lean(),
+      Transfer.find({
+        barcode: { $in: bcCodes },
+        status: { $in: ['pending', 'approved'] }
+      }).lean(),
+      SplitRequest.find({
+        barcode: { $in: bcCodes },
+        status: { $in: ['pending', 'store_accepted'] }
+      }).lean(),
+      ExchangeRequest.find({
+        oldBarcode: { $in: bcCodes },
+        status: { $in: ['pending', 'store_accepted'] }
+      }).lean()
+    ]);
 
     // Auto-sync any barcode in this transaction that does not have an active pending request
-    const pendingReturnSet = new Set(pendingReturns.map(r => r.barcode).filter(Boolean));
-    pendingReturns.forEach(r => (r.barcodes || []).forEach(b => pendingReturnSet.add(typeof b === 'string' ? b : b.barcode)));
-    const pendingMergeSet = new Set(pendingMerges.flatMap(m => m.mergeBarcodes || []));
-    const pendingCloseSet = new Set(pendingCloses.map(c => c.barcode).filter(Boolean));
-    const pendingTransferSet = new Set(pendingTransfers.map(t => t.barcode).filter(Boolean));
+    const pendingReturnSet = new Set(pendingReturns.map(r => String(r.barcode || '').trim().toUpperCase()).filter(Boolean));
+    pendingReturns.forEach(r => (r.barcodes || []).forEach(b => pendingReturnSet.add(String(typeof b === 'string' ? b : b.barcode || '').trim().toUpperCase())));
+    const pendingMergeSet = new Set(pendingMerges.flatMap(m => (m.mergeBarcodes || []).map(x => String(x || '').trim().toUpperCase())));
+    const pendingCloseSet = new Set(pendingCloses.map(c => String(c.barcode || '').trim().toUpperCase()).filter(Boolean));
+    const pendingTransferSet = new Set(pendingTransfers.map(t => String(t.barcode || '').trim().toUpperCase()).filter(Boolean));
+    const pendingSplitSet = new Set(pendingSplits.map(s => String(s.barcode || '').trim().toUpperCase()).filter(Boolean));
+    const pendingExchangeSet = new Set(pendingExchanges.map(e => String(e.oldBarcode || '').trim().toUpperCase()).filter(Boolean));
 
     barcodes.forEach(b => {
       const bCode = (b.barcode || '').trim().toUpperCase();
-      const isActualPending = pendingCloseSet.has(bCode) || pendingReturnSet.has(bCode) || pendingMergeSet.has(bCode) || pendingTransferSet.has(bCode);
+      const isActualPending = pendingCloseSet.has(bCode) || pendingReturnSet.has(bCode) || pendingMergeSet.has(bCode) || pendingTransferSet.has(bCode) || pendingSplitSet.has(bCode) || pendingExchangeSet.has(bCode);
       if (!isActualPending) {
-        if (['pending', 'merge pending', 'split pending', 'return pending', 'exchange pending', 'transfer pending'].includes((b.status || '').toLowerCase())) {
+        if (['pending', 'merge pending', 'split pending', 'return pending', 'exchange pending', 'transfer pending', 'close pending'].includes((b.status || '').toLowerCase())) {
           b.status = 'Active';
           if (b.closeRequest) b.closeRequest = undefined;
           Barcode.updateOne({ _id: b._id }, { $set: { status: 'Active' }, $unset: { closeRequest: 1 } }).catch(() => { });
@@ -419,40 +417,121 @@ exports.getBarcodesByTransaction = async (req, res) => {
   }
 };
 
+// Active/in-flight barcode statuses that keep a parent transaction open
+const IN_FLIGHT_BARCODE_STATUSES = [
+  'Active', 'issued', 'pending_acceptance',
+  'Transfer Pending', 'Return Pending', 'Exchange Pending',
+  'Split Pending', 'Close Pending', 'Merge Pending'
+];
+
+// Atomic barcode lock acquisition: guarantees only ONE action can transition a barcode out of 'Active'
+const acquireBarcodeLock = async (barcodeStr, companyId, pendingStatus, userId, isOverride = false) => {
+  const normalized = barcodeStr ? barcodeStr.trim().toUpperCase() : '';
+  const baseQuery = {
+    barcode: normalized,
+    ...(companyId ? { $or: [{ companyId }, { companyId: null }, { company: companyId }] } : {}),
+    status: 'Active'
+  };
+  if (!isOverride && userId) {
+    baseQuery.owner = userId;
+  }
+  return Barcode.findOneAndUpdate(
+    baseQuery,
+    { $set: { status: pendingStatus } },
+    { new: true }
+  );
+};
+
+// Release barcode lock back to Active on rollback/error
+const releaseBarcodeLock = async (barcodeStr, companyId, expectedPendingStatus) => {
+  const normalized = barcodeStr ? barcodeStr.trim().toUpperCase() : '';
+  if (!normalized) return;
+  await Barcode.updateOne(
+    {
+      barcode: normalized,
+      ...(companyId ? { $or: [{ companyId }, { companyId: null }, { company: companyId }] } : {}),
+      ...(expectedPendingStatus ? { status: expectedPendingStatus } : {})
+    },
+    { $set: { status: 'Active' } }
+  ).catch(() => { });
+};
+
+// Resolve configured store godown name from TallyConfiguration
+const getConfiguredStoreGodown = async (companyId) => {
+  try {
+    if (companyId) {
+      const TallyConfig = require('../../../models/TallyConfiguration');
+      const cfg = await TallyConfig.findOne({ companyId, isActive: { $ne: false } }).select('tallyGodownName').lean();
+      if (cfg && cfg.tallyGodownName) return cfg.tallyGodownName;
+    }
+  } catch (_) { }
+  return process.env.TALLY_STORE_GODOWN || 'GOKUL SHIRGAON';
+};
+
+// Check whether user is authorized for Store operations (Store TL, Store Employee, Store Admin, or Admin)
+const isStoreOperationalUser = async (user, companyId) => {
+  await syncStoreConfigCache();
+  if (isUserStoreApprover(user)) return true;
+  const uRole = String(user?.role || '').toLowerCase().trim();
+  const uAdminType = String(user?.departmentAdminType || user?.adminType || '').toLowerCase().trim();
+  if (['super_admin', 'superadmin', 'company_admin', 'admin', 'store', 'store_admin', 'store_manager', 'tcstr1'].includes(uRole) || user?.scope === 'GLOBAL') {
+    return true;
+  }
+  if (uRole === 'department_admin' && (uAdminType === 'store' || uAdminType === 'warehouse')) {
+    return true;
+  }
+  if (companyId) {
+    try {
+      const StoreConfig = require('../../../models/StoreConfiguration');
+      const cfg = await StoreConfig.findOne({ companyId }).select('teamLead employees').lean();
+      const uid = String(user?._id || user?.id || '');
+      if (cfg) {
+        if (cfg.teamLead && String(cfg.teamLead) === uid) return true;
+        if (Array.isArray(cfg.employees) && cfg.employees.some((e) => String(e) === uid)) return true;
+      }
+    } catch (_) { }
+  }
+  return false;
+};
+
 const checkBarcodePendingActions = async (barcodeStr, companyId) => {
   const normalized = barcodeStr ? barcodeStr.trim().toUpperCase() : '';
   if (!normalized) return null;
 
   const companyQuery = companyId ? { $or: [{ companyId }, { companyId: null }, { company: companyId }] } : {};
 
-  // 1. Check Split
+  // 1. Check Split (both Phase 1 pending and Phase 2 store_accepted)
   const SplitRequest = require('../models/SplitRequest');
-  const pendingSplit = await SplitRequest.findOne({ barcode: normalized, status: 'pending', ...companyQuery });
-  if (pendingSplit) return 'An exchange, split, return, transfer, merge, or close request is already pending for this barcode.';
+  const pendingSplit = await SplitRequest.findOne({ barcode: normalized, status: { $in: ['pending', 'store_accepted'] }, ...companyQuery });
+  if (pendingSplit) return 'A split request is already pending for this barcode.';
 
-  // 2. Check Exchange
+  // 2. Check Exchange (both Phase 1 pending and Phase 2 store_accepted)
   const ExchangeRequest = require('../models/ExchangeRequest');
-  const pendingExchange = await ExchangeRequest.findOne({ oldBarcode: normalized, status: 'pending', ...companyQuery });
-  if (pendingExchange) return 'An exchange, split, return, transfer, merge, or close request is already pending for this barcode.';
+  const pendingExchange = await ExchangeRequest.findOne({ oldBarcode: normalized, status: { $in: ['pending', 'store_accepted'] }, ...companyQuery });
+  if (pendingExchange) return 'An exchange request is already pending for this barcode.';
 
-  // 3. Check Transfer
+  // 3. Check Transfer (both pending mgmt approval and approved awaiting recipient acceptance)
   const Transfer = require('../models/Transfer');
-  const pendingTransfer = await Transfer.findOne({ barcode: normalized, status: 'pending', ...companyQuery });
-  if (pendingTransfer) return 'An exchange, split, return, transfer, merge, or close request is already pending for this barcode.';
+  const pendingTransfer = await Transfer.findOne({ barcode: normalized, status: { $in: ['pending', 'approved'] }, ...companyQuery });
+  if (pendingTransfer) return 'A transfer request is already pending for this barcode.';
 
-  // 4. Check Return
+  // 4. Check Return (all in-flight return statuses including checklist & escalated)
   const Return = require('../models/Return');
-  const pendingReturn = await Return.findOne({ barcode: normalized, status: { $in: ['pending', 'handler_assigned', 'collected', 'store_received'] }, ...companyQuery });
-  if (pendingReturn) return 'An exchange, split, return, transfer, merge, or close request is already pending for this barcode.';
+  const pendingReturn = await Return.findOne({
+    barcode: normalized,
+    status: { $in: ['pending', 'initiated', 'handler_assigned', 'collected', 'store_received', 'ready_for_return_checklist', 'escalated'] },
+    ...companyQuery
+  });
+  if (pendingReturn) return 'A return request is already pending for this barcode.';
 
-  // 5. Check Close
+  // 5. Check Close (all in-flight close approval stages)
   const CloseRequest = require('../models/CloseRequest');
   const pendingClose = await CloseRequest.findOne({ barcode: normalized, status: { $in: ['pending', 'pending_accounts_approval', 'pending_store_acceptance'] }, ...companyQuery });
-  if (pendingClose) return 'An exchange, split, return, transfer, merge, or close request is already pending for this barcode.';
+  if (pendingClose) return 'A close/conversion request is already pending for this barcode.';
 
-  // 6. Check Merge
+  // 6. Check Merge (both Phase 1 pending and Phase 2 store_accepted)
   const MergeRequest = require('../models/MergeRequest');
-  const pendingMerge = await MergeRequest.findOne({ mergeBarcodes: normalized, status: 'pending', ...companyQuery });
+  const pendingMerge = await MergeRequest.findOne({ mergeBarcodes: normalized, status: { $in: ['pending', 'store_accepted'] }, ...companyQuery });
   if (pendingMerge) return 'A merge request is already pending for this barcode.';
 
   return null;
@@ -462,39 +541,60 @@ const checkBarcodePendingActions = async (barcodeStr, companyId) => {
  * Transfer barcode to another user
  */
 exports.transferBarcode = async (req, res) => {
+  let lockAcquired = false;
+  let lockedBarcode = '';
+  const companyId = req.tenant?.companyId || req.user?.companyId || null;
+
   try {
+    await syncStoreConfigCache();
     const { barcode, toUserId, remarks, requiresApproval, gps, photos, managementApprover } = req.body;
     const normalizedBarcode = barcode ? barcode.trim().toUpperCase() : '';
+    if (!normalizedBarcode) return res.status(400).json({ message: 'Barcode is required.' });
 
-    const bc = await Barcode.findOne({ barcode: normalizedBarcode, companyId: req.tenant.companyId }).populate('owner');
-    if (!bc) return res.status(404).json({ message: 'Barcode not found.' });
-    if (bc.status !== 'Active' && bc.status !== 'Exchanged') return res.status(400).json({ message: 'Barcode is not active.' });
-
-    const pendingError = await checkBarcodePendingActions(normalizedBarcode, req.tenant.companyId);
-    if (pendingError) {
-      return res.status(400).json({ message: pendingError });
+    const existingBc = await Barcode.findOne({ barcode: normalizedBarcode, companyId }).populate('owner');
+    if (!existingBc) return res.status(404).json({ message: 'Barcode not found.' });
+    if (existingBc.status !== 'Active') {
+      return res.status(400).json({ message: `Barcode is not Active (current status: ${existingBc.status}).` });
     }
 
-    // Validate that the parent transaction is fully delivered and received by the requester
-    if (bc.transactionId) {
-      const txn = await Transaction.findOne({ transactionId: bc.transactionId, companyId: req.tenant.companyId });
-      if (txn && !['received', 'active', 'partially_returned', 'closed'].includes(txn.status)) {
-        return res.status(400).json({ message: 'Cannot transfer barcode before the material is fully delivered and received.' });
-      }
-    }
-
-    const ownerIdStr = bc.owner ? (bc.owner._id ? bc.owner._id.toString() : bc.owner.toString()) : '';
+    const ownerIdStr = existingBc.owner ? (existingBc.owner._id ? existingBc.owner._id.toString() : existingBc.owner.toString()) : '';
     const currentUserIdStr = req.user._id ? req.user._id.toString() : '';
     const isSuperOrCompanyAdmin = isUserStoreApprover(req.user) || ['super_admin', 'superadmin', 'company_admin'].includes(req.user.role) || req.user.scope === 'GLOBAL';
     if (ownerIdStr && currentUserIdStr && ownerIdStr !== currentUserIdStr && !isSuperOrCompanyAdmin) {
       return res.status(403).json({ message: 'You are not the owner of this barcode.' });
     }
 
-    const User = require('../../../models/User');
     const targetId = toUserId || req.body.targetUserId || req.body.toUser;
-    const fromUser = await User.findOne({ _id: req.user._id, companyId: req.tenant.companyId }).populate('department');
-    const toUser = await User.findOne({ _id: targetId, companyId: req.tenant.companyId }).populate('department');
+    if (!targetId) return res.status(400).json({ message: 'Target recipient user is required.' });
+    if (String(targetId) === currentUserIdStr) {
+      return res.status(400).json({ message: 'Cannot transfer a barcode to yourself.' });
+    }
+
+    // Validate that the parent transaction is fully delivered and received by the requester
+    if (existingBc.transactionId) {
+      const txn = await Transaction.findOne({ transactionId: existingBc.transactionId, companyId });
+      if (txn && !['received', 'active', 'partially_returned', 'closed'].includes(txn.status)) {
+        return res.status(400).json({ message: 'Cannot transfer barcode before the material is fully delivered and received.' });
+      }
+    }
+
+    const pendingError = await checkBarcodePendingActions(normalizedBarcode, companyId);
+    if (pendingError) {
+      return res.status(400).json({ message: pendingError });
+    }
+
+    const User = require('../../../models/User');
+    const fromUser = await User.findOne({ _id: req.user._id, companyId }).populate('department');
+    const toUser = await User.findOne({ _id: targetId, companyId }).populate('department');
     if (!toUser) return res.status(404).json({ message: 'Target user not found.' });
+
+    // ATOMIC LOCK: Claim barcode Active -> Transfer Pending so concurrent requests cannot race
+    const bc = await acquireBarcodeLock(normalizedBarcode, companyId, 'Transfer Pending', req.user._id, isSuperOrCompanyAdmin);
+    if (!bc) {
+      return res.status(400).json({ message: 'Barcode is no longer Active or already locked by another pending action.' });
+    }
+    lockAcquired = true;
+    lockedBarcode = normalizedBarcode;
 
     const extractDeptVal = (userObj) => {
       if (!userObj || !userObj.department) return undefined;
@@ -548,7 +648,7 @@ exports.transferBarcode = async (req, res) => {
     const needsMgmtApproval = isCrossDept || Boolean((requiresApproval || req.body.requiresMgmtApproval) && (managementApprover || req.body.managementApproverId));
 
     const transfer = await Transfer.create({
-      companyId: req.tenant.companyId,
+      companyId,
       transactionId: bc.transactionId,
       barcode: normalizedBarcode,
       fromUser: req.user._id,
@@ -558,7 +658,7 @@ exports.transferBarcode = async (req, res) => {
       type: isCrossDept ? 'cross_department' : 'internal',
       requiresApproval: needsMgmtApproval,
       managementApprover: needsMgmtApproval ? (managementApprover || req.body.managementApproverId) : undefined,
-      status: needsMgmtApproval ? 'pending' : 'approved', // Same dept skips mgmt approval, goes straight to recipient for accept/reject!
+      status: needsMgmtApproval ? 'pending' : 'approved', // Same dept skips mgmt approval, goes straight to recipient for accept/reject
       remarks,
       gps,
       photos: photos || [],
@@ -566,7 +666,6 @@ exports.transferBarcode = async (req, res) => {
       documents: req.body.documents || [],
     });
 
-    bc.status = 'Transfer Pending';
     bc.history.push({
       action: 'Transfer Initiated',
       user: req.user._id,
@@ -590,13 +689,11 @@ exports.transferBarcode = async (req, res) => {
       });
     }
     await bc.save();
+    lockAcquired = false;
 
-    // Notification routing:
-    // 1. For cross-dept transfers (pending mgmt approval): notify ONLY the selected management approver
-    // 2. For same-dept transfers: notify recipient directly
     const targetMgmtId = managementApprover || req.body.managementApproverId;
     if (needsMgmtApproval && targetMgmtId) {
-      await createNotification(req.tenant.companyId,
+      await createNotification(companyId,
         targetMgmtId,
         'transfer_pending_mgmt',
         'Transfer Approval Required',
@@ -605,7 +702,7 @@ exports.transferBarcode = async (req, res) => {
         normalizedBarcode
       );
     } else {
-      await createNotification(req.tenant.companyId,
+      await createNotification(companyId,
         targetId,
         'transfer_initiated',
         'Transfer Request',
@@ -615,25 +712,25 @@ exports.transferBarcode = async (req, res) => {
       );
     }
 
-    // Notify all store admins about this transfer
     try {
-      const storeAdmins = await User.find({ companyId: req.tenant.companyId, role: 'department_admin', departmentAdminType: 'store' });
-      for (const admin of storeAdmins) {
-        await createNotification(req.tenant.companyId,
-          admin._id,
+      const storeLeadId = await getStoreTeamLeadId(companyId);
+      if (storeLeadId) {
+        await createNotification(
+          companyId,
+          storeLeadId,
           'transfer_initiated_store',
           'Material Transfer Initiated',
-          `Material ${barcode} is being transferred from ${req.user.fullName} to ${toUser.fullName} for transaction ${bc.transactionId || 'N/A'}`,
+          `Material ${normalizedBarcode} is being transferred from ${req.user.fullName} to ${toUser.fullName} for transaction ${bc.transactionId || 'N/A'}`,
           bc.transactionId,
-          barcode
+          normalizedBarcode
         );
       }
     } catch (err) {
-      console.error('Error notifying store admins about transfer:', err);
+      console.error('Error notifying store lead about transfer:', err);
     }
 
     await AuditLog.create({
-      companyId: req.tenant.companyId,
+      companyId,
       action: 'TRANSFER_INITIATED',
       entity: 'Barcode',
       entityId: normalizedBarcode,
@@ -642,39 +739,41 @@ exports.transferBarcode = async (req, res) => {
       description: `Material barcode transfer of ${normalizedBarcode} initiated by ${req.user.fullName} to ${toUser.fullName} (${isCrossDept ? 'Cross-Department' : 'Same-Department'}).`,
     });
 
-    console.log('✅ BARCODE TRANSFER SUBMITTED & SAVED IN DB SUCCESSFULLY:', {
-      transferId: transfer._id,
-      barcode: transfer.barcode,
-      fromUser: req.user.fullName,
-      toUser: toUser.fullName,
-      status: transfer.status,
-      type: transfer.type,
-    });
-
     res.json({ message: 'Transfer initiated successfully.', transfer, success: true });
   } catch (error) {
+    if (lockAcquired && lockedBarcode) {
+      await releaseBarcodeLock(lockedBarcode, companyId, 'Transfer Pending');
+    }
     console.error('Transfer error:', error);
     res.status(500).json({ message: 'Server error.' });
   }
 };
 
 exports.handleTransfer = async (req, res) => {
+  let claimedTransferId = null;
+  let postedVoucherForRecovery = null;
+  const companyId = req.tenant?.companyId || req.user?.companyId || null;
+
   try {
+    await syncStoreConfigCache();
     const { transferId, action, reason, gps } = req.body;
 
-    const transfer = await Transfer.findOne({ _id: transferId, companyId: req.tenant.companyId });
+    if (!['accept', 'reject'].includes(action)) {
+      return res.status(400).json({ message: 'Invalid action. Must be "accept" or "reject".' });
+    }
+
+    const transfer = await Transfer.findOne({ _id: transferId, companyId });
     if (!transfer) return res.status(404).json({ message: 'Transfer not found.' });
 
     if (['completed', 'rejected', 'cancelled'].includes(transfer.status)) {
       return res.status(400).json({ message: 'This transfer request has already been processed.' });
     }
 
-    // Check if acting as Management Approver
     const isTargetMgmtApprover = transfer.managementApprover && transfer.managementApprover.toString() === req.user._id.toString();
     const isSuperOrAdmin = isUserStoreApprover(req.user) ||
       ['super_admin', 'superadmin', 'company_admin'].includes(req.user.role) ||
       req.user.scope === 'GLOBAL';
-    const isGeneralManagementRole = (req.user.role === 'department_admin' && req.user.departmentAdminType === 'management') || req.user.role === 'admin' || req.user.role === 'company_admin';
+    const isGeneralManagementRole = (req.user.role === 'department_admin' && req.user.departmentAdminType === 'management') || req.user.role === 'admin' || req.user.role === 'company_admin' || req.user.role === 'management';
 
     // If transfer is cross-department and currently pending management approval
     if (transfer.status === 'pending' && (transfer.type === 'cross_department' || transfer.requiresApproval)) {
@@ -684,12 +783,14 @@ exports.handleTransfer = async (req, res) => {
       }
 
       if (action === 'accept') {
-        transfer.status = 'approved';
-        transfer.approvedBy = req.user._id;
-        transfer.approvedAt = new Date();
-        await transfer.save();
+        const updatedTransfer = await Transfer.findOneAndUpdate(
+          { _id: transfer._id, status: 'pending' },
+          { $set: { status: 'approved', approvedBy: req.user._id, approvedAt: new Date() } },
+          { new: true }
+        );
+        if (!updatedTransfer) return res.status(409).json({ message: 'Transfer has already been processed.' });
 
-        const bc = await Barcode.findOne({ barcode: transfer.barcode, companyId: req.tenant.companyId });
+        const bc = await Barcode.findOne({ barcode: transfer.barcode, companyId });
         if (bc) {
           bc.history.push({
             action: 'Transfer Approved by Management',
@@ -706,7 +807,7 @@ exports.handleTransfer = async (req, res) => {
           await bc.save();
         }
 
-        await createNotification(req.tenant.companyId,
+        await createNotification(companyId,
           transfer.toUser,
           'transfer_approved_mgt',
           'Transfer Approved by Management',
@@ -716,7 +817,7 @@ exports.handleTransfer = async (req, res) => {
         );
 
         await AuditLog.create({
-          companyId: req.tenant.companyId,
+          companyId,
           action: 'TRANSFER_APPROVED',
           entity: 'Transfer',
           entityId: transfer.barcode,
@@ -725,14 +826,16 @@ exports.handleTransfer = async (req, res) => {
           description: `Cross-department material transfer of barcode ${transfer.barcode} approved by management (${req.user.fullName}).`,
         });
 
-        return res.json({ message: 'Transfer approved by management.', transfer });
+        return res.json({ message: 'Transfer approved by management.', transfer: updatedTransfer });
       } else if (action === 'reject') {
-        transfer.status = 'rejected';
-        transfer.rejectedBy = req.user._id;
-        transfer.rejectionReason = reason;
-        await transfer.save();
+        const updatedTransfer = await Transfer.findOneAndUpdate(
+          { _id: transfer._id, status: 'pending' },
+          { $set: { status: 'rejected', rejectedBy: req.user._id, rejectionReason: reason } },
+          { new: true }
+        );
+        if (!updatedTransfer) return res.status(409).json({ message: 'Transfer has already been processed.' });
 
-        const bc = await Barcode.findOne({ barcode: transfer.barcode, companyId: req.tenant.companyId });
+        const bc = await Barcode.findOne({ barcode: transfer.barcode, companyId });
         if (bc) {
           bc.status = 'Active';
           bc.history.push({
@@ -743,7 +846,7 @@ exports.handleTransfer = async (req, res) => {
           await bc.save();
         }
 
-        await createNotification(req.tenant.companyId,
+        await createNotification(companyId,
           transfer.fromUser,
           'transfer_rejected_mgt',
           'Transfer Rejected by Management',
@@ -753,7 +856,7 @@ exports.handleTransfer = async (req, res) => {
         );
 
         await AuditLog.create({
-          companyId: req.tenant.companyId,
+          companyId,
           action: 'TRANSFER_REJECTED',
           entity: 'Transfer',
           entityId: transfer.barcode,
@@ -762,132 +865,247 @@ exports.handleTransfer = async (req, res) => {
           description: `Cross-department material transfer of barcode ${transfer.barcode} rejected by management (${req.user.fullName}): ${reason || 'N/A'}.`,
         });
 
-        return res.json({ message: 'Transfer rejected by management.', transfer });
+        return res.json({ message: 'Transfer rejected by management.', transfer: updatedTransfer });
       }
     }
 
-    // Otherwise, this is the recipient accepting/rejecting (Super Admin / Company Admin can override)
+    // Recipient accepting/rejecting (Super Admin / Company Admin can override)
     if (!isSuperOrAdmin && transfer.toUser.toString() !== req.user._id.toString()) {
       return res.status(403).json({ message: 'You are not authorized to respond to this transfer.' });
     }
 
     if (action === 'accept') {
-      transfer.status = 'completed';
-      if (req.body.photos) {
-        transfer.photos = req.body.photos;
-      }
-      // Save receiving evidence (materialCondition, documents) from ReceivingFormScreen
-      if (req.body.materialCondition) {
-        transfer.materialCondition = req.body.materialCondition;
-      }
-      if (req.body.documents && Array.isArray(req.body.documents)) {
-        transfer.documents = req.body.documents;
-      }
-      const bc = await Barcode.findOne({ barcode: transfer.barcode, companyId: req.tenant.companyId });
-      bc.owner = transfer.toUser;
-      bc.ownerDepartment = transfer.toDepartment;
-      bc.status = 'Active';
-      bc.transferCount += 1;
-      bc.ownershipHistory.push({
-        user: transfer.toUser,
-        department: transfer.toDepartment,
-        action: 'transferred',
-        remarks: 'Transfer accepted',
-      });
-      const receivedCondition = req.body.materialCondition || 'good';
-      bc.history.push({
-        action: 'Transfer Accepted',
-        user: req.user._id,
-        remarks: reason || `Transfer accepted (Condition: ${receivedCondition})`,
-        gps,
-        photos: req.body.photos || []
-      });
-      await bc.save();
-
-      // Update nested barcode owner inside the Transaction document
-      const Transaction = require('../models/Transaction');
-      await Transaction.updateOne(
-        { companyId: req.tenant.companyId, transactionId: transfer.transactionId, 'materials.barcodes.barcode': transfer.barcode },
-        { $set: { 'materials.$[].barcodes.$[bc].owner': transfer.toUser } },
-        { arrayFilters: [{ 'bc.barcode': transfer.barcode }] }
+      // Atomic claim prevents duplicate concurrent acceptance and duplicate Tally vouchers
+      const claimedTransfer = await Transfer.findOneAndUpdate(
+        {
+          _id: transfer._id,
+          status: { $in: ['pending', 'approved'] },
+          tallyOperationState: { $ne: 'posting' }
+        },
+        { $set: { tallyOperationState: 'posting' } },
+        { new: true }
       );
+      if (!claimedTransfer) {
+        return res.status(409).json({ message: 'This transfer is already being processed or has been completed.' });
+      }
+      claimedTransferId = claimedTransfer._id;
+      postedVoucherForRecovery = claimedTransfer.tallyVoucherNumber || null;
+
+      const bc = await Barcode.findOne({ barcode: claimedTransfer.barcode, companyId });
+      if (!bc) {
+        await Transfer.updateOne({ _id: claimedTransfer._id }, { $set: { tallyOperationState: postedVoucherForRecovery ? (postedVoucherForRecovery === PENDING_SYNC_VOUCHER_MARKER ? 'pending_sync' : 'posted') : 'failed' } });
+        return res.status(404).json({ message: 'Associated barcode not found.' });
+      }
 
       const User = require('../../../models/User');
-      const fromUserObj = await User.findOne({ _id: transfer.fromUser, companyId: req.tenant.companyId });
-      const toUserObj = await User.findOne({ _id: transfer.toUser, companyId: req.tenant.companyId });
+      const fromUserObj = await User.findOne({ _id: claimedTransfer.fromUser, companyId });
+      const toUserObj = await User.findOne({ _id: claimedTransfer.toUser, companyId });
 
-      // Notify the sender (who transferred)
-      await createNotification(req.tenant.companyId,
-        transfer.fromUser,
+      // TALLY-FIRST + CRASH RECOVERY: Post Godown Transfer BEFORE mutating barcode ownership in DB
+      let voucherNum = claimedTransfer.tallyVoucherNumber || null;
+      if (!voucherNum) {
+        try {
+          const tallyController = require('./tally.controller');
+          const TransactionModel = require('../models/Transaction');
+          const parentTxn = await TransactionModel.findOne({ transactionId: claimedTransfer.transactionId, companyId });
+          let matchedMat = null;
+          if (parentTxn && Array.isArray(parentTxn.materials)) {
+            matchedMat = parentTxn.materials.find(m =>
+              m.barcodes && m.barcodes.some(b => {
+                const bStr = typeof b === 'string' ? b : (b.barcode || '');
+                return bStr === claimedTransfer.barcode;
+              })
+            );
+          }
+          const materialForTally = [{
+            name: matchedMat ? matchedMat.name : (bc.materialName || 'Unknown Material'),
+            quantity: 1,
+            unit: matchedMat ? matchedMat.unit : (bc.unit || 'pcs'),
+            price: matchedMat ? matchedMat.price : (bc.price || 0),
+            barcodes: [claimedTransfer.barcode]
+          }];
+          const defaultStoreGodown = await getConfiguredStoreGodown(companyId);
+          const sourceGodown = fromUserObj?.fullName || defaultStoreGodown;
+          const destGodown = toUserObj?.fullName || 'Main Location';
+          const transferVoucherDate = claimedTransfer.createdAt || new Date();
+
+          const queueRes = await executeOrQueueVoucher({
+            companyId,
+            idempotencyKey: `transfer:${claimedTransfer._id}`,
+            voucherType: 'GODOWN_TRANSFER',
+            flowLabel: `Barcode Transfer (${claimedTransfer.barcode})`,
+            payload: {
+              narrationId: claimedTransfer._id.toString(),
+              flowType: 'transfer',
+              sourceGodown,
+              destinationGodown: destGodown,
+              materials: materialForTally,
+              voucherDate: transferVoucherDate,
+              companyId,
+            },
+            sourceModel: 'Transfer',
+            sourceId: claimedTransfer._id,
+            queuedBy: req.user?._id,
+            executeFn: () =>
+              tallyController.createTallyGodownTransfer(
+                claimedTransfer._id.toString(),
+                'transfer',
+                sourceGodown,
+                destGodown,
+                materialForTally,
+                transferVoucherDate,
+                companyId
+              ),
+          });
+
+          if (!queueRes.ok) {
+            console.error('Tally godown transfer error during transfer accept:', queueRes.error);
+            await Transfer.updateOne({ _id: claimedTransfer._id }, { $set: { tallyOperationState: 'failed' } });
+            return res.status(400).json({ message: `Tally Godown Transfer failed: ${queueRes.error}. Barcode custody was not changed.` });
+          }
+
+          voucherNum = queueRes.voucherNumber;
+          const transferOpState = queueRes.pendingSync ? 'pending_sync' : 'posted';
+
+          // Persist Tally voucher (or Pending Sync marker) immediately for crash recovery
+          postedVoucherForRecovery = voucherNum;
+          await Transfer.updateOne(
+            { _id: claimedTransfer._id },
+            { $set: { tallyVoucherNumber: voucherNum, tallyOperationState: transferOpState } }
+          );
+        } catch (tallyErr) {
+          console.error('Tally godown transfer error during transfer accept:', tallyErr.message);
+          await Transfer.updateOne({ _id: claimedTransfer._id }, { $set: { tallyOperationState: 'failed' } });
+          return res.status(400).json({ message: `Tally Godown Transfer failed: ${tallyErr.message}. Barcode custody was not changed.` });
+        }
+      }
+
+      // Now commit DB ownership & transfer completion
+      claimedTransfer.status = 'completed';
+      claimedTransfer.tallyVoucherNumber = voucherNum;
+      claimedTransfer.tallyOperationState = voucherNum === PENDING_SYNC_VOUCHER_MARKER ? 'pending_sync' : 'posted';
+      if (Array.isArray(req.body.photos)) {
+        claimedTransfer.photos = req.body.photos
+          .map((p) => (typeof p === 'string' ? { url: p, capturedAt: new Date() } : (p && p.url ? { url: p.url, capturedAt: p.capturedAt || new Date() } : null)))
+          .filter(Boolean);
+      }
+      if (req.body.materialCondition) {
+        const normCond = String(req.body.materialCondition).toLowerCase().trim();
+        if (['good', 'damaged', 'needs_repair'].includes(normCond)) {
+          claimedTransfer.materialCondition = normCond;
+        }
+      }
+      if (Array.isArray(req.body.documents)) {
+        claimedTransfer.documents = req.body.documents
+          .map((d) => (typeof d === 'string'
+            ? { url: d, name: d.split('/').pop() || 'Document', type: 'document', uploadedAt: new Date() }
+            : (d && d.url ? {
+                url: d.url,
+                name: d.name || 'Document',
+                type: d.type || 'document',
+                mime: d.mime || '',
+                size: typeof d.size === 'number' ? d.size : undefined,
+                uploadedAt: d.uploadedAt || new Date(),
+              } : null)))
+          .filter(Boolean);
+      }
+
+      const transferVoucherRemark = `Transfer accepted (Tally Voucher: ${voucherNum})`;
+      const alreadyAppliedToBarcode =
+        bc.owner &&
+        claimedTransfer.toUser &&
+        bc.owner.toString() === claimedTransfer.toUser.toString() &&
+        Array.isArray(bc.ownershipHistory) &&
+        bc.ownershipHistory.some((entry) => entry && entry.remarks === transferVoucherRemark);
+
+      bc.owner = claimedTransfer.toUser;
+      bc.ownerDepartment = claimedTransfer.toDepartment;
+      bc.status = 'Active';
+      if (!alreadyAppliedToBarcode) {
+        bc.transferCount = (Number(bc.transferCount) || 0) + 1;
+        bc.ownershipHistory.push({
+          user: claimedTransfer.toUser,
+          department: claimedTransfer.toDepartment,
+          action: 'transferred',
+          remarks: transferVoucherRemark,
+        });
+        const receivedCondition = claimedTransfer.materialCondition || 'good';
+        const firstPhotoUrl = Array.isArray(claimedTransfer.photos) && claimedTransfer.photos[0]?.url
+          ? claimedTransfer.photos[0].url
+          : '';
+        bc.history.push({
+          action: 'Transfer Accepted',
+          user: req.user._id,
+          remarks: reason || `Transfer accepted (Condition: ${receivedCondition}, Voucher: ${voucherNum})`,
+          gps,
+          photo: firstPhotoUrl,
+        });
+      }
+      await bc.save();
+
+      const TransactionModel = require('../models/Transaction');
+      await TransactionModel.updateOne(
+        { companyId, transactionId: claimedTransfer.transactionId, 'materials.barcodes.barcode': claimedTransfer.barcode },
+        { $set: { 'materials.$[].barcodes.$[bc].owner': claimedTransfer.toUser } },
+        { arrayFilters: [{ 'bc.barcode': claimedTransfer.barcode }] }
+      );
+
+      await claimedTransfer.save();
+
+      await createNotification(companyId,
+        claimedTransfer.fromUser,
         'transfer_success_sender',
         'Material Transferred Successfully',
-        `Material ${bc ? bc.materialName : 'Material'} (Barcode: ${transfer.barcode}) transferred successfully from you to ${toUserObj?.fullName || 'Recipient'}.`,
-        transfer.transactionId,
-        transfer.barcode
+        `Material ${bc.materialName || 'Material'} (Barcode: ${claimedTransfer.barcode}) transferred successfully from you to ${toUserObj?.fullName || 'Recipient'}.`,
+        claimedTransfer.transactionId,
+        claimedTransfer.barcode
       );
-
-      // Notify the recipient (who currently holds it)
-      await createNotification(req.tenant.companyId,
-        transfer.toUser,
+      await createNotification(companyId,
+        claimedTransfer.toUser,
         'transfer_success_recipient',
         'Material Transferred Successfully',
-        `Material ${bc ? bc.materialName : 'Material'} (Barcode: ${transfer.barcode}) transferred successfully to you from ${fromUserObj?.fullName || 'Sender'}.`,
-        transfer.transactionId,
-        transfer.barcode
+        `Material ${bc.materialName || 'Material'} (Barcode: ${claimedTransfer.barcode}) transferred successfully to you from ${fromUserObj?.fullName || 'Sender'}.`,
+        claimedTransfer.transactionId,
+        claimedTransfer.barcode
       );
 
-      // Create Tally Gokul Shirgaon Godown Transfer voucher for the transfer
-      try {
-        const tallyController = require('./tally.controller');
-        const Transaction = require('../models/Transaction');
-        const parentTxn = await Transaction.findOne({ transactionId: transfer.transactionId, companyId: req.tenant.companyId });
-        if (parentTxn) {
-          // Find the material matching this barcode
-          const matchedMat = parentTxn.materials.find(m =>
-            m.barcodes && m.barcodes.some(b => {
-              const bStr = typeof b === 'string' ? b : (b.barcode || '');
-              return bStr === transfer.barcode;
-            })
-          );
-          const materialForTally = [{
-            name: matchedMat ? matchedMat.name : (bc ? bc.materialName : 'Unknown Material'),
-            quantity: 1,
-            unit: matchedMat ? matchedMat.unit : 'pcs',
-            price: matchedMat ? matchedMat.price : 0,
-            barcodes: [transfer.barcode]
-          }];
-          const sourceGodown = fromUserObj?.fullName || 'GOKUL SHIRGAON';
-          const destGodown = toUserObj?.fullName || 'Main Location';
-          const voucherNum = await tallyController.createTallyGodownTransfer(
-            transfer._id.toString(),
-            'transfer',
-            sourceGodown,
-            destGodown,
-            materialForTally,
-            transfer.createdAt || new Date()
-          );
-          if (voucherNum) {
-            console.log(`Tally transfer voucher created: ${voucherNum} for barcode ${transfer.barcode}`);
-          }
-        }
-        await AuditLog.create({
-          companyId: req.tenant.companyId,
-          action: 'TRANSFER_COMPLETED',
-          entity: 'Barcode',
-          entityId: transfer.barcode,
-          user: req.user._id,
-          userName: req.user.fullName,
-          description: `Material barcode ${transfer.barcode} transfer accepted by recipient ${req.user.fullName}. Custody updated.`,
-        });
-      } catch (tallyErr) {
-        console.error('Failed to create Tally godown transfer voucher for transfer:', tallyErr.message);
-      }
-    } else if (action === 'reject') {
-      transfer.status = 'rejected';
-      transfer.rejectedBy = req.user._id;
-      transfer.rejectionReason = reason;
+      await AuditLog.create({
+        companyId,
+        action: 'TRANSFER_COMPLETED',
+        entity: 'Barcode',
+        entityId: claimedTransfer.barcode,
+        user: req.user._id,
+        userName: req.user.fullName,
+        description: `Material barcode ${claimedTransfer.barcode} transfer accepted by recipient ${req.user.fullName}. Tally Voucher: ${voucherNum}. Custody updated.`,
+      });
 
-      const bc = await Barcode.findOne({ barcode: transfer.barcode, companyId: req.tenant.companyId });
+      try {
+        const storeLeadId = await getStoreTeamLeadId(companyId);
+        if (storeLeadId) {
+          await createNotification(
+            companyId,
+            storeLeadId,
+            'transfer_status_update_store',
+            'Material Transferred',
+            `Material ${bc.materialName} (Barcode: ${claimedTransfer.barcode}) was transferred from ${fromUserObj?.fullName || 'Sender'} to ${toUserObj?.fullName || 'Recipient'}.`,
+            claimedTransfer.transactionId,
+            claimedTransfer.barcode
+          );
+        }
+      } catch (_) { }
+
+      return res.json({ message: 'Transfer accepted.', transfer: claimedTransfer, tallyVoucherNumber: voucherNum });
+    } else if (action === 'reject') {
+      const updatedTransfer = await Transfer.findOneAndUpdate(
+        { _id: transfer._id, status: { $in: ['pending', 'approved'] } },
+        { $set: { status: 'rejected', rejectedBy: req.user._id, rejectionReason: reason } },
+        { new: true }
+      );
+      if (!updatedTransfer) {
+        return res.status(409).json({ message: 'This transfer request has already been processed.' });
+      }
+
+      const bc = await Barcode.findOne({ barcode: updatedTransfer.barcode, companyId });
       if (bc) {
         bc.status = 'Active';
         bc.history.push({
@@ -898,56 +1116,36 @@ exports.handleTransfer = async (req, res) => {
         await bc.save();
       }
 
-      await createNotification(req.tenant.companyId,
-        transfer.fromUser,
+      await createNotification(companyId,
+        updatedTransfer.fromUser,
         'transfer_rejected',
         'Transfer Rejected',
-        `Transfer of ${transfer.barcode} was rejected: ${reason}`,
-        transfer.transactionId,
-        transfer.barcode
+        `Transfer of ${updatedTransfer.barcode} was rejected: ${reason}`,
+        updatedTransfer.transactionId,
+        updatedTransfer.barcode
       );
 
       await AuditLog.create({
-        companyId: req.tenant.companyId,
+        companyId,
         action: 'TRANSFER_REJECTED',
         entity: 'Barcode',
-        entityId: transfer.barcode,
+        entityId: updatedTransfer.barcode,
         user: req.user._id,
         userName: req.user.fullName,
-        description: `Material barcode ${transfer.barcode} transfer rejected by recipient ${req.user.fullName}: ${reason || 'N/A'}.`,
+        description: `Material barcode ${updatedTransfer.barcode} transfer rejected by recipient ${req.user.fullName}: ${reason || 'N/A'}.`,
       });
-    }
 
-    // Notify all store admins about this transfer update
-    try {
-      const User = require('../../../models/User');
-      const fromUserObj = await User.findOne({ _id: transfer.fromUser, companyId: req.tenant.companyId });
-      const toUserObj = await User.findOne({ _id: transfer.toUser, companyId: req.tenant.companyId });
-      const storeAdmins = await User.find({ companyId: req.tenant.companyId, role: 'department_admin', departmentAdminType: 'store' });
-      const bc = await Barcode.findOne({ barcode: transfer.barcode, companyId: req.tenant.companyId });
-      for (const admin of storeAdmins) {
-        let msg = `Transfer of barcode ${transfer.barcode} from ${fromUserObj?.fullName || 'Requester'} to ${toUserObj?.fullName || 'Recipient'} was ${action}ed. New Status: ${transfer.status.toUpperCase()}`;
-        if (action === 'accept' && bc) {
-          msg = `Material ${bc.materialName} (Barcode: ${transfer.barcode}) was transferred from ${fromUserObj?.fullName || 'Sender'} to ${toUserObj?.fullName || 'Recipient'}.`;
-        }
-        await createNotification(req.tenant.companyId,
-          admin._id,
-          'transfer_status_update_store',
-          'Material Transferred',
-          msg,
-          transfer.transactionId,
-          transfer.barcode
-        );
-      }
-    } catch (err) {
-      console.error('Error notifying store admins about transfer update:', err);
+      return res.json({ message: 'Transfer rejected.', transfer: updatedTransfer });
     }
-
-    await transfer.save();
-    res.json({ message: `Transfer ${action}ed.`, transfer });
   } catch (error) {
+    if (claimedTransferId) {
+      await Transfer.updateOne(
+        { _id: claimedTransferId, status: { $in: ['pending', 'approved'] } },
+        { $set: { tallyOperationState: postedVoucherForRecovery ? (postedVoucherForRecovery === PENDING_SYNC_VOUCHER_MARKER ? 'pending_sync' : 'posted') : 'failed' } }
+      ).catch(() => { });
+    }
     console.error('Handle transfer error:', error);
-    res.status(550).json({ message: 'Server error.' });
+    res.status(500).json({ message: 'Server error.' });
   }
 };
 
@@ -955,51 +1153,64 @@ exports.handleTransfer = async (req, res) => {
  * Return barcode to store
  */
 exports.returnBarcode = async (req, res) => {
+  let lockAcquired = false;
+  let lockedBarcode = '';
+  const companyId = req.tenant?.companyId || req.user?.companyId || null;
+
   try {
+    await syncStoreConfigCache();
     const { barcode, reason, condition, remarks, gps, photos, returnHandler, handlerId, returnMethod } = req.body;
     const normalizedBarcode = barcode ? barcode.trim().toUpperCase() : '';
+    if (!normalizedBarcode) return res.status(400).json({ message: 'Barcode is required.' });
 
-    const bc = await Barcode.findOne({ barcode: normalizedBarcode, companyId: req.tenant.companyId });
-    if (!bc) return res.status(404).json({ message: 'Barcode not found.' });
-    if (bc.status !== 'Active' && bc.status !== 'Exchanged') {
-      return res.status(400).json({ message: 'Barcode is not active.' });
+    const existingBc = await Barcode.findOne({ barcode: normalizedBarcode, companyId });
+    if (!existingBc) return res.status(404).json({ message: 'Barcode not found.' });
+    if (existingBc.status !== 'Active') {
+      return res.status(400).json({ message: `Barcode is not Active (current status: ${existingBc.status}).` });
     }
 
-    const pendingError = await checkBarcodePendingActions(normalizedBarcode, req.tenant.companyId);
+    const isSuperOrCompanyAdmin = isUserStoreApprover(req.user) || ['super_admin', 'superadmin', 'company_admin', 'admin'].includes(req.user.role) || req.user.scope === 'GLOBAL';
+    if (!isSuperOrCompanyAdmin && existingBc.owner && existingBc.owner.toString() !== req.user._id.toString()) {
+      return res.status(403).json({ message: 'You are not the owner of this barcode.' });
+    }
+
+    const pendingError = await checkBarcodePendingActions(normalizedBarcode, companyId);
     if (pendingError) {
       return res.status(400).json({ message: pendingError });
     }
 
-    // Validate that the parent transaction is fully delivered and received by the requester
-    if (bc.transactionId) {
-      const txn = await Transaction.findOne({ transactionId: bc.transactionId, companyId: req.tenant.companyId });
+    if (existingBc.transactionId) {
+      const txn = await Transaction.findOne({ transactionId: existingBc.transactionId, companyId });
       if (txn && !['received', 'active', 'partially_returned', 'closed'].includes(txn.status)) {
         return res.status(400).json({ message: 'Cannot return barcode before the material is fully delivered and received.' });
       }
     }
 
-    // Resolve target store user from StoreConfiguration
     let targetStoreUserId = null;
-    let targetStoreUserName = 'Store Team Lead';
-
     const StoreConfig = require('../../../models/StoreConfiguration');
-    const storeConfig = await StoreConfig.findOne({ companyId: req.tenant.companyId }).populate('teamLead', 'name fullName');
+    const storeConfig = await StoreConfig.findOne({ companyId }).populate('teamLead', 'name fullName');
     if (storeConfig && storeConfig.teamLead) {
       targetStoreUserId = storeConfig.teamLead._id;
-      targetStoreUserName = storeConfig.teamLead.fullName || storeConfig.teamLead.name;
     } else {
       return res.status(400).json({ message: 'Store configuration or Store Team Lead is missing. Please configure it in the admin panel.' });
     }
 
-    // Handover resolution: Direct to Store vs Transporter Handler
+    // ATOMIC LOCK: Active -> Return Pending
+    const bc = await acquireBarcodeLock(normalizedBarcode, companyId, 'Return Pending', req.user._id, isSuperOrCompanyAdmin);
+    if (!bc) {
+      return res.status(400).json({ message: 'Barcode is no longer Active or already locked by another pending action.' });
+    }
+    lockAcquired = true;
+    lockedBarcode = normalizedBarcode;
+
     const isDirectToStore = returnMethod === 'direct' || (!returnHandler && !handlerId);
     const finalReturnHandler = isDirectToStore ? null : (returnHandler || handlerId);
     const status = finalReturnHandler ? 'handler_assigned' : 'pending';
 
     const returnDoc = await Return.create({
-      companyId: req.tenant.companyId,
+      companyId,
       transactionId: bc.transactionId,
-      barcode,
+      barcode: normalizedBarcode,
       fromUser: req.user._id,
       returnHandler: finalReturnHandler,
       store: targetStoreUserId,
@@ -1013,25 +1224,10 @@ exports.returnBarcode = async (req, res) => {
       documents: req.body.documents || [],
     });
 
-    console.log('📌 [RETURN REQUEST SUBMITTED BY EMPLOYEE]:', {
-      returnId: returnDoc._id,
-      barcode: returnDoc.barcode,
-      fromUser: req.user ? (req.user.fullName || req.user.name || req.user._id) : req.user._id,
-      assignedHandler: finalReturnHandler,
-      targetStore: targetStoreUserId,
-      status: returnDoc.status,
-      isDirectToStore,
-      condition: returnDoc.condition,
-      reason: returnDoc.reason,
-      photosCount: returnDoc.photos ? returnDoc.photos.length : 0,
-      documentsCount: returnDoc.documents ? returnDoc.documents.length : 0,
-      timestamp: new Date().toISOString()
-    });
-
     let handlerUser = null;
     if (finalReturnHandler) {
-      const User = require('../../../models/User');
-      handlerUser = await User.findOne({ _id: finalReturnHandler, companyId: req.tenant.companyId });
+      const UserModel = require('../../../models/User');
+      handlerUser = await UserModel.findOne({ _id: finalReturnHandler, companyId });
     }
 
     bc.history.push({
@@ -1048,30 +1244,30 @@ exports.returnBarcode = async (req, res) => {
       }
     });
     await bc.save();
+    lockAcquired = false;
 
     await AuditLog.create({
-      companyId: req.tenant.companyId,
+      companyId,
       action: 'RETURN_REQUEST',
       entity: 'Barcode',
-      entityId: barcode,
+      entityId: normalizedBarcode,
       user: req.user._id,
       userName: req.user.fullName,
-      description: `Return requested for ${barcode} (Method: ${finalReturnHandler ? 'Via Handler' : 'Direct to Store'})`,
+      description: `Return requested for ${normalizedBarcode} (Method: ${finalReturnHandler ? 'Via Handler' : 'Direct to Store'})`,
     });
 
-    // Notify handler if assigned
     if (finalReturnHandler) {
-      await createNotification(req.tenant.companyId,
+      await createNotification(companyId,
         finalReturnHandler,
         'handler_assigned',
         'Return Delivery Assigned',
-        `You have been assigned to collect and return barcode ${barcode} to store`,
+        `You have been assigned to collect and return barcode ${normalizedBarcode} to store`,
         bc.transactionId,
-        barcode
+        normalizedBarcode
       );
 
       if (bc.transactionId) {
-        const parentTxn = await Transaction.findOne({ transactionId: bc.transactionId, companyId: req.tenant.companyId });
+        const parentTxn = await Transaction.findOne({ transactionId: bc.transactionId, companyId });
         if (parentTxn) {
           parentTxn.handler = finalReturnHandler;
           if (!parentTxn.chatMembers.includes(finalReturnHandler)) {
@@ -1087,38 +1283,21 @@ exports.returnBarcode = async (req, res) => {
         }
       }
     } else {
-      // Direct return to store: notify target store user selected by super admin
       try {
-        const User = require('../../../models/User');
-        const recipients = new Set();
-        if (targetStoreUserId) recipients.add(String(targetStoreUserId));
-
-        const storeAdmins = await User.find({
-          companyId: req.tenant.companyId,
-          $or: [
-            { roleCode: { $in: ['TCSTR1', 'TCST5A', 'TCST8A'] } },
-            { role: { $in: ['store', 'store_admin'] } },
-            { departmentAdminType: 'store' },
-            { adminType: 'store' },
-          ],
-          status: 'active'
-        }).select('_id');
-
-        storeAdmins.forEach(a => recipients.add(String(a._id)));
-
-        for (const adminId of recipients) {
+        const particularStoreUserId = targetStoreUserId || (await getStoreTeamLeadId(companyId));
+        if (particularStoreUserId) {
           await createNotification(
-            req.tenant.companyId,
-            adminId,
+            companyId,
+            particularStoreUserId,
             'return_requested_store',
             'Direct Return Request Submitted',
-            `${req.user.fullName || req.user.name || 'Employee'} submitted a direct return request for barcode ${barcode}. Material awaiting physical store inspection.`,
+            `${req.user.fullName || req.user.name || 'Employee'} submitted a direct return request for barcode ${normalizedBarcode}. Material awaiting physical store inspection.`,
             bc.transactionId,
-            barcode
+            normalizedBarcode
           );
         }
       } catch (notifErr) {
-        console.warn('Could not notify store admins of direct return:', notifErr.message);
+        console.warn('Could not notify store user of direct return:', notifErr.message);
       }
     }
 
@@ -1129,16 +1308,23 @@ exports.returnBarcode = async (req, res) => {
       return: returnDoc
     });
   } catch (error) {
+    if (lockAcquired && lockedBarcode) {
+      await releaseBarcodeLock(lockedBarcode, companyId, 'Return Pending');
+    }
     console.error('Return barcode error:', error);
     res.status(500).json({ message: 'Server error.' });
   }
 };
 
 /**
- * Return Multiple Barcodes in a single bulk request
+ * Return Multiple Barcodes in a single atomic all-or-nothing bulk request
  */
 exports.returnMultipleBarcodes = async (req, res) => {
+  const lockedBarcodes = [];
+  const companyId = req.tenant?.companyId || req.user?.companyId || null;
+
   try {
+    await syncStoreConfigCache();
     const {
       barcodesToReturn,
       barcodes,
@@ -1160,26 +1346,79 @@ exports.returnMultipleBarcodes = async (req, res) => {
       return res.status(400).json({ message: 'No barcodes provided for bulk return.' });
     }
 
+    const normalizedList = bList.map((bItem) => (
+      typeof bItem === 'string' ? bItem.trim().toUpperCase() : String(bItem?.barcode || '').trim().toUpperCase()
+    ));
+    if (normalizedList.some((b) => !b)) {
+      return res.status(400).json({ message: 'All entries in bulk return must contain valid non-empty barcodes.' });
+    }
+    if (new Set(normalizedList).size !== normalizedList.length) {
+      return res.status(400).json({ message: 'Duplicate barcodes found in bulk return request.' });
+    }
+
+    const StoreConfig = require('../../../models/StoreConfiguration');
+    const storeConfig = await StoreConfig.findOne({ companyId }).select('teamLead').lean();
+    if (!storeConfig || !storeConfig.teamLead) {
+      return res.status(400).json({ message: 'Store configuration or Store Team Lead is missing.' });
+    }
+
+    const isSuperOrCompanyAdmin = isUserStoreApprover(req.user) || ['super_admin', 'superadmin', 'company_admin', 'admin'].includes(req.user.role) || req.user.scope === 'GLOBAL';
+
+    // UPFRONT VALIDATION OF EVERY BARCODE (all-or-nothing; zero partial returns)
+    const validatedBarcodes = [];
+    for (const barcodeStr of normalizedList) {
+      const bc = await Barcode.findOne({ barcode: barcodeStr, companyId });
+      if (!bc) {
+        return res.status(400).json({ message: `Barcode "${barcodeStr}" was not found.` });
+      }
+      if (!isSuperOrCompanyAdmin && bc.owner && bc.owner.toString() !== req.user._id.toString()) {
+        return res.status(403).json({ message: `You are not the owner of barcode "${barcodeStr}".` });
+      }
+      if (bc.status !== 'Active') {
+        return res.status(400).json({ message: `Barcode "${barcodeStr}" is not Active (current status: ${bc.status}).` });
+      }
+      const pendingError = await checkBarcodePendingActions(barcodeStr, companyId);
+      if (pendingError) {
+        return res.status(400).json({ message: `Barcode "${barcodeStr}": ${pendingError}` });
+      }
+      if (bc.transactionId) {
+        const txn = await Transaction.findOne({ transactionId: bc.transactionId, companyId });
+        if (txn && !['received', 'active', 'partially_returned', 'closed'].includes(txn.status)) {
+          return res.status(400).json({ message: `Barcode "${barcodeStr}" cannot be returned before its transaction is delivered and received.` });
+        }
+      }
+      validatedBarcodes.push(bc);
+    }
+
+    // ATOMICALLY LOCK ALL BARCODES (rollback all if any single lock loses a race)
+    const lockedDocs = [];
+    for (const bc of validatedBarcodes) {
+      const locked = await acquireBarcodeLock(bc.barcode, companyId, 'Return Pending', req.user._id, isSuperOrCompanyAdmin);
+      if (!locked) {
+        for (const prevBc of lockedBarcodes) {
+          await releaseBarcodeLock(prevBc, companyId, 'Return Pending');
+        }
+        return res.status(409).json({ message: `Barcode "${bc.barcode}" was modified concurrently and cannot be locked for bulk return.` });
+      }
+      lockedBarcodes.push(bc.barcode);
+      lockedDocs.push(locked);
+    }
+
     const finalHandler = returnMethod === 'handler' ? (handlerId || returnHandler) : null;
     const returnStatus = finalHandler ? 'handler_assigned' : 'pending';
     const bulkReturnId = `BULK-RET-${Date.now()}`;
 
     const returnDocs = [];
-
-    for (const bItem of bList) {
-      const barcodeStr = typeof bItem === 'string' ? bItem.trim().toUpperCase() : (bItem.barcode || '').trim().toUpperCase();
-      if (!barcodeStr) continue;
-
-      const bc = await Barcode.findOne({ barcode: barcodeStr, companyId: req.tenant.companyId });
-      if (!bc || bc.status !== 'Active') continue;
-
+    for (const bc of lockedDocs) {
       const returnDoc = await Return.create({
-        companyId: req.tenant.companyId,
+        companyId,
         transactionId: transactionId || bc.transactionId,
         bulkReturnId,
-        barcode: barcodeStr,
+        barcode: bc.barcode,
         fromUser: req.user._id,
         returnHandler: finalHandler,
+        store: storeConfig.teamLead,
+        returnMethod: finalHandler ? 'handler' : 'direct',
         status: returnStatus,
         reason: reason || remarks || 'Bulk Return',
         condition: condition || 'good',
@@ -1195,11 +1434,10 @@ exports.returnMultipleBarcodes = async (req, res) => {
         remarks: remarks || reason || 'Bulk return to store requested',
       });
       await bc.save();
-
       returnDocs.push(returnDoc);
     }
 
-    console.log(`📌 [BULK RETURN SUCCESS]: Submitted ${returnDocs.length} return request(s) for user ${req.user.fullName || req.user.name}`);
+    lockedBarcodes.length = 0;
 
     res.json({
       success: true,
@@ -1208,8 +1446,11 @@ exports.returnMultipleBarcodes = async (req, res) => {
       bulkReturnId
     });
   } catch (error) {
+    for (const bcStr of lockedBarcodes) {
+      await releaseBarcodeLock(bcStr, companyId, 'Return Pending');
+    }
     console.error('Return multiple barcodes error:', error);
-    res.status(500).json({ message: 'Server error during bulk return.', error: error.message });
+    res.status(500).json({ message: 'Server error during bulk return.' });
   }
 };
 
@@ -1217,57 +1458,117 @@ exports.returnMultipleBarcodes = async (req, res) => {
  * Store accepts return — creates Tally Godown Transfer voucher FIRST, then updates DB
  */
 exports.acceptReturn = async (req, res) => {
+  let claimedReturnId = null;
+  let postedVoucherForRecovery = null;
+
   try {
     const { returnId } = req.params;
-    const returnFilter = { _id: returnId };
-    if (req.user?.scope !== 'GLOBAL' && !['super_admin', 'superadmin'].includes(req.user?.role) && req.tenant?.companyId) {
-      returnFilter.companyId = req.tenant.companyId;
+    const companyId = req.tenant?.companyId || req.user?.companyId || null;
+
+    const authorizedStore = await isStoreOperationalUser(req.user, companyId);
+    if (!authorizedStore) {
+      return res.status(403).json({ message: 'Only authorized Store users can accept returns.' });
     }
-    const returnDoc = await Return.findOne(returnFilter);
-    if (!returnDoc) return res.status(404).json({ message: 'Return not found.' });
 
-    const targetCompId = returnDoc.companyId || req.tenant?.companyId;
+    const returnFilter = { _id: returnId };
+    if (req.user?.scope !== 'GLOBAL' && !['super_admin', 'superadmin'].includes(req.user?.role) && companyId) {
+      returnFilter.companyId = companyId;
+    }
 
-    // Lookup the barcode to get material info for Tally
+    const returnDoc = await Return.findOneAndUpdate(
+      {
+        ...returnFilter,
+        status: { $in: ['pending', 'store_received'] },
+        tallyOperationState: { $ne: 'posting' }
+      },
+      { $set: { tallyOperationState: 'posting' } },
+      { new: true }
+    );
+
+    if (!returnDoc) {
+      const existing = await Return.findOne(returnFilter).select('status tallyOperationState');
+      if (!existing) return res.status(404).json({ message: 'Return not found.' });
+      if (existing.tallyOperationState === 'posting') {
+        return res.status(409).json({ message: 'This return is currently being processed.' });
+      }
+      return res.status(400).json({ message: `Return cannot be accepted from "${existing.status}" status.` });
+    }
+
+    claimedReturnId = returnDoc._id;
+    postedVoucherForRecovery = returnDoc.tallyVoucherNumber || null;
+
+    const targetCompId = returnDoc.companyId || companyId;
+
     const bc = await Barcode.findOne({ barcode: returnDoc.barcode, ...(targetCompId ? { companyId: targetCompId } : {}) });
-    if (!bc) return res.status(404).json({ message: `Barcode ${returnDoc.barcode} not found.` });
+    if (!bc) {
+      await Return.updateOne({ _id: returnDoc._id }, { $set: { tallyOperationState: postedVoucherForRecovery ? (postedVoucherForRecovery === PENDING_SYNC_VOUCHER_MARKER ? 'pending_sync' : 'posted') : 'failed' } });
+      return res.status(404).json({ message: `Barcode ${returnDoc.barcode} not found.` });
+    }
 
-    // Lookup the return requester to use their name as source godown
     const returnRequester = await User.findById(returnDoc.fromUser);
     const sourceGodown = returnRequester?.fullName || returnRequester?.name || 'General Employee';
 
-    // TALLY FIRST: Create Godown Transfer voucher (employee godown → store godown) BEFORE any DB changes
-    const tallyController = require('./tally.controller');
-    const storeGodown = process.env.TALLY_STORE_GODOWN || 'GOKUL SHIRGAON';
-    const materials = [{
-      name: bc.materialName || 'Material Item',
-      quantity: 1,
-      unit: bc.unit || 'Nos',
-      price: bc.price || 0,
-      barcodes: [returnDoc.barcode],
-    }];
-
-    const tallyVoucherNumber = await tallyController.createTallyGodownTransfer(
-      returnDoc._id.toString(),
-      'return',
-      sourceGodown,
-      storeGodown,
-      materials,
-      new Date()
-    );
-
-    // HARD FAILURE: If Tally voucher was not created, block the acceptance
+    let tallyVoucherNumber = returnDoc.tallyVoucherNumber || null;
     if (!tallyVoucherNumber) {
-      return res.status(400).json({
-        message: 'Tally voucher creation failed. Cannot accept return without Tally entry. Tally Prime may be offline.',
+      const tallyController = require('./tally.controller');
+      const storeGodown = await getConfiguredStoreGodown(targetCompId);
+      const materials = [{
+        name: bc.materialName || 'Material Item',
+        quantity: 1,
+        unit: bc.unit || 'Nos',
+        price: bc.price || 0,
+        barcodes: [returnDoc.barcode],
+      }];
+      const returnVoucherDate = new Date();
+
+      const queueRes = await executeOrQueueVoucher({
+        companyId: targetCompId,
+        idempotencyKey: `return:${returnDoc._id}`,
+        voucherType: 'GODOWN_TRANSFER',
+        flowLabel: `Material Return (${returnDoc.barcode})`,
+        payload: {
+          narrationId: returnDoc._id.toString(),
+          flowType: 'return',
+          sourceGodown,
+          destinationGodown: storeGodown,
+          materials,
+          voucherDate: returnVoucherDate,
+          companyId: targetCompId,
+        },
+        sourceModel: 'Return',
+        sourceId: returnDoc._id,
+        queuedBy: req.user?._id,
+        executeFn: () =>
+          tallyController.createTallyGodownTransfer(
+            returnDoc._id.toString(),
+            'return',
+            sourceGodown,
+            storeGodown,
+            materials,
+            returnVoucherDate,
+            targetCompId
+          ),
       });
+
+      if (!queueRes.ok) {
+        await Return.updateOne({ _id: returnDoc._id }, { $set: { tallyOperationState: 'failed' } });
+        return res.status(400).json({ message: `Tally voucher creation failed: ${queueRes.error}. Cannot accept return.` });
+      }
+
+      tallyVoucherNumber = queueRes.voucherNumber;
+      const returnOpState = queueRes.pendingSync ? 'pending_sync' : 'posted';
+      postedVoucherForRecovery = tallyVoucherNumber;
+      await Return.updateOne(
+        { _id: returnDoc._id },
+        { $set: { tallyVoucherNumber, tallyOperationState: returnOpState } }
+      );
     }
 
-    // Tally succeeded — now proceed with DB changes
     returnDoc.status = 'ready_for_return_checklist';
     returnDoc.store = req.user._id;
     returnDoc.receivedAt = new Date();
     returnDoc.tallyVoucherNumber = tallyVoucherNumber;
+    returnDoc.tallyOperationState = tallyVoucherNumber === PENDING_SYNC_VOUCHER_MARKER ? 'pending_sync' : 'posted';
     if (req.body.remarks) returnDoc.remarks = req.body.remarks;
     if (req.body.documents) returnDoc.documents = req.body.documents;
     if (req.body.photos) returnDoc.photos = req.body.photos;
@@ -1278,7 +1579,6 @@ exports.acceptReturn = async (req, res) => {
     }
     await returnDoc.save();
 
-    // Update parent transaction to 'ready_for_return_checklist'
     if (returnDoc.transactionId) {
       await Transaction.updateOne(
         { transactionId: returnDoc.transactionId, ...(targetCompId ? { companyId: targetCompId } : {}) },
@@ -1291,7 +1591,6 @@ exports.acceptReturn = async (req, res) => {
       );
     }
 
-    // Sync StoreTask
     const StoreTask = require('../models/StoreTask');
     let storeTask = await StoreTask.findOne({
       $or: [
@@ -1323,6 +1622,8 @@ exports.acceptReturn = async (req, res) => {
     if (storeTask) {
       storeTask.status = 'SUBMITTED_FOR_CHECK';
       storeTask.checklistData = checklistData;
+      storeTask.tallyVoucherNumber = tallyVoucherNumber;
+      storeTask.tallyOperationState = 'posted';
       if (!storeTask.returnIds || storeTask.returnIds.length === 0) {
         storeTask.returnIds = [returnDoc._id];
       }
@@ -1342,6 +1643,8 @@ exports.acceptReturn = async (req, res) => {
         assignedBy: req.user._id,
         status: 'SUBMITTED_FOR_CHECK',
         escalated: true,
+        tallyVoucherNumber,
+        tallyOperationState: 'posted',
         checklistData
       });
     }
@@ -1353,8 +1656,15 @@ exports.acceptReturn = async (req, res) => {
       return: returnDoc,
       transactionId: returnDoc.transactionId || null,
       storeTaskId: storeTask?._id,
+      tallyVoucherNumber
     });
   } catch (error) {
+    if (claimedReturnId) {
+      await Return.updateOne(
+        { _id: claimedReturnId, status: { $in: ['pending', 'store_received'] } },
+        { $set: { tallyOperationState: postedVoucherForRecovery ? (postedVoucherForRecovery === PENDING_SYNC_VOUCHER_MARKER ? 'pending_sync' : 'posted') : 'failed' } }
+      ).catch(() => { });
+    }
     console.error('Accept return error:', error);
     res.status(500).json({ message: 'Server error.' });
   }
@@ -1365,36 +1675,23 @@ exports.acceptReturn = async (req, res) => {
  */
 exports.rejectReturn = async (req, res) => {
   try {
+    await syncStoreConfigCache();
     const { returnId } = req.params;
     const { remarks, reason } = req.body;
     const rejectReason = remarks || reason || 'Rejected by Store / Admin';
 
-    const uRole = String(req.user?.role || '').toLowerCase().trim();
-    const uRoleNorm = uRole.replace(/[-_ ]/g, '');
-    const uRoleCode = String(req.user?.roleCode || '').toUpperCase().trim();
-
-    const isAuthorized = isUserStoreApprover(req.user) ||
-      ['super_admin', 'superadmin', 'company_admin', 'admin', 'store', 'store_admin'].includes(uRole) ||
-      ['superadmin', 'companyadmin', 'admin', 'storeadmin'].includes(uRoleNorm) ||
-      ['TCSA1', 'TCCA1', 'SUPER_ADMIN', 'COMPANY_ADMIN', 'ADMIN', 'STORE_ADMIN', 'TCSTR1'].includes(uRoleCode) ||
-      req.user?.isSuperAdmin === true ||
-      req.user?.isAdmin === true ||
-      req.user?.scope === 'GLOBAL' ||
-      uRole.includes('admin');
-
+    const companyId = req.tenant?.companyId || req.user?.companyId || null;
+    const isAuthorized = await isStoreOperationalUser(req.user, companyId);
     if (!isAuthorized) {
       return res.status(403).json({ message: 'Only Store users or Admins can reject return requests.' });
     }
 
-    const isSuper = req.user?.scope === 'GLOBAL' ||
-      req.user?.isSuperAdmin === true ||
-      ['super_admin', 'superadmin', 'tcsa1'].includes(uRole) ||
-      uRoleNorm === 'superadmin' ||
-      uRoleCode === 'TCSA1';
+    const uRole = String(req.user?.role || '').toLowerCase().trim();
+    const isSuper = req.user?.scope === 'GLOBAL' || req.user?.isSuperAdmin === true || ['super_admin', 'superadmin', 'tcsa1'].includes(uRole);
 
     const returnFilter = { _id: returnId };
-    if (!isSuper && req.tenant?.companyId) {
-      returnFilter.companyId = req.tenant.companyId;
+    if (!isSuper && companyId) {
+      returnFilter.companyId = companyId;
     }
     const returnDoc = await Return.findOne(returnFilter);
     if (!returnDoc) return res.status(404).json({ message: 'Return not found.' });
@@ -1403,7 +1700,11 @@ exports.rejectReturn = async (req, res) => {
       return res.status(400).json({ message: `Return request is already ${returnDoc.status}.` });
     }
 
-    const targetCompId = returnDoc.companyId || req.tenant?.companyId;
+    if (returnDoc.status === 'ready_for_return_checklist' || returnDoc.tallyVoucherNumber) {
+      return res.status(400).json({ message: 'Cannot reject return after Tally Godown Transfer voucher has been posted.' });
+    }
+
+    const targetCompId = returnDoc.companyId || companyId;
 
     returnDoc.status = 'rejected';
     returnDoc.returnHandler = null;
@@ -1417,7 +1718,6 @@ exports.rejectReturn = async (req, res) => {
     }
     await returnDoc.save();
 
-    // Re-activate the barcode so it remains in requester's possession
     const bc = await Barcode.findOne({ barcode: returnDoc.barcode, ...(targetCompId ? { companyId: targetCompId } : {}) });
     if (bc) {
       bc.status = 'Active';
@@ -1445,7 +1745,6 @@ exports.rejectReturn = async (req, res) => {
       } catch (_) { }
     }
 
-    // Notify requester
     try {
       await createNotification(
         targetCompId,
@@ -1473,42 +1772,57 @@ exports.rejectReturn = async (req, res) => {
     res.json({ message: 'Return request rejected successfully.', return: returnDoc });
   } catch (error) {
     console.error('Reject return error:', error);
-    res.status(500).json({ message: 'Server error rejecting return.', error: error.message });
+    res.status(500).json({ message: 'Server error rejecting return.' });
   }
 };
 
 /**
  * Store accepts multiple returns in bulk — creates Tally Godown Transfer voucher(s) FIRST, then updates DB
- * Groups returns by owner (fromUser) and creates one Tally voucher per owner.
  */
 exports.bulkAcceptReturns = async (req, res) => {
+  const claimedReturnIds = [];
+  const targetCompId = req.tenant?.companyId || req.user?.companyId || null;
+
   try {
+    const authorizedStore = await isStoreOperationalUser(req.user, targetCompId);
+    if (!authorizedStore) {
+      return res.status(403).json({ message: 'Only authorized Store users can accept returns.' });
+    }
+
     const { returnIds } = req.body;
     if (!returnIds || !Array.isArray(returnIds) || returnIds.length === 0) {
       return res.status(400).json({ message: 'Invalid or empty returnIds.' });
     }
 
-    const Return = require('../models/Return');
-    const Transaction = require('../models/Transaction');
+    const ReturnModel = require('../models/Return');
+    const TransactionModel = require('../models/Transaction');
     const StoreTask = require('../models/StoreTask');
     const tallyController = require('./tally.controller');
+    const storeGodown = await getConfiguredStoreGodown(targetCompId);
 
-    const targetCompId = req.tenant?.companyId || req.user?.companyId;
-    const storeGodown = process.env.TALLY_STORE_GODOWN || 'GOKUL SHIRGAON';
-
-    // Step 1: Load all return documents
     const allReturnDocs = [];
     for (const returnId of returnIds) {
-      const returnDoc = await Return.findOne({ _id: returnId, ...(targetCompId ? { companyId: targetCompId } : {}) });
-      if (returnDoc) allReturnDocs.push(returnDoc);
+      const returnDoc = await ReturnModel.findOneAndUpdate(
+        {
+          _id: returnId,
+          ...(targetCompId ? { companyId: targetCompId } : {}),
+          status: { $in: ['pending', 'store_received'] },
+          tallyOperationState: { $ne: 'posting' }
+        },
+        { $set: { tallyOperationState: 'posting' } },
+        { new: true }
+      );
+      if (!returnDoc) {
+        if (claimedReturnIds.length > 0) {
+          await ReturnModel.updateMany({ _id: { $in: claimedReturnIds } }, { $set: { tallyOperationState: 'none' } });
+        }
+        return res.status(400).json({ message: `Return "${returnId}" is not found, not in an acceptable state, or already being processed.` });
+      }
+      claimedReturnIds.push(returnDoc._id);
+      allReturnDocs.push(returnDoc);
     }
 
-    if (allReturnDocs.length === 0) {
-      return res.status(404).json({ message: 'No valid returns found.' });
-    }
-
-    // Step 2: Load barcode details for each return and group by owner (fromUser)
-    const ownerGroups = {}; // { userId: { godown, materials: [...], returnDocs: [...] } }
+    const ownerGroups = {};
     for (const rd of allReturnDocs) {
       const bc = await Barcode.findOne({ barcode: rd.barcode, ...(targetCompId ? { companyId: targetCompId } : {}) });
       const ownerKey = rd.fromUser ? rd.fromUser.toString() : 'unknown';
@@ -1532,30 +1846,67 @@ exports.bulkAcceptReturns = async (req, res) => {
       ownerGroups[ownerKey].returnDocs.push(rd);
     }
 
-    // Step 3: TALLY FIRST — Create one Godown Transfer per owner group BEFORE any DB changes
-    const voucherMap = {}; // { ownerKey: voucherNumber }
+    const voucherMap = {};
     for (const [ownerKey, group] of Object.entries(ownerGroups)) {
-      const narrationId = `BULK-RET-${ownerKey}-${Date.now()}`;
-      const tallyVoucherNumber = await tallyController.createTallyGodownTransfer(
-        narrationId,
-        'return',
-        group.godown,
-        storeGodown,
-        group.materials,
-        new Date()
-      );
+      const existingVoucher = group.returnDocs.find(r => r.tallyVoucherNumber)?.tallyVoucherNumber || null;
+      if (existingVoucher) {
+        voucherMap[ownerKey] = existingVoucher;
+        continue;
+      }
 
-      // HARD FAILURE: If any Tally voucher was not created, block the entire operation
-      if (!tallyVoucherNumber) {
+      const narrationId = `BULK-RET-${ownerKey}-${Date.now()}`;
+      const bulkVoucherDate = new Date();
+      const groupReturnIds = group.returnDocs.map((r) => r._id);
+      const bulkKey = `bulk_return:${groupReturnIds.map((id) => String(id)).sort().join(',')}`;
+
+      const queueRes = await executeOrQueueVoucher({
+        companyId: targetCompId,
+        idempotencyKey: bulkKey,
+        voucherType: 'GODOWN_TRANSFER',
+        flowLabel: `Bulk Return (${group.godown})`,
+        payload: {
+          narrationId,
+          flowType: 'return',
+          sourceGodown: group.godown,
+          destinationGodown: storeGodown,
+          materials: group.materials,
+          voucherDate: bulkVoucherDate,
+          companyId: targetCompId,
+        },
+        sourceModel: 'Return',
+        sourceIds: groupReturnIds,
+        queuedBy: req.user?._id,
+        executeFn: () =>
+          tallyController.createTallyGodownTransfer(
+            narrationId,
+            'return',
+            group.godown,
+            storeGodown,
+            group.materials,
+            bulkVoucherDate,
+            targetCompId
+          ),
+      });
+
+      if (!queueRes.ok) {
+        await ReturnModel.updateMany(
+          { _id: { $in: claimedReturnIds }, tallyVoucherNumber: { $in: [null, ''] } },
+          { $set: { tallyOperationState: 'failed' } }
+        );
         return res.status(400).json({
-          message: `Tally voucher creation failed for returns from ${group.godown}. Cannot accept returns without Tally entry. Tally Prime may be offline.`,
+          message: `Tally voucher creation failed for returns from ${group.godown}: ${queueRes.error}`,
         });
       }
 
+      const tallyVoucherNumber = queueRes.voucherNumber;
+      const bulkOpState = queueRes.pendingSync ? 'pending_sync' : 'posted';
       voucherMap[ownerKey] = tallyVoucherNumber;
+      await ReturnModel.updateMany(
+        { _id: { $in: groupReturnIds } },
+        { $set: { tallyVoucherNumber, tallyOperationState: bulkOpState } }
+      );
     }
 
-    // Step 4: Tally succeeded for all groups — now proceed with DB changes
     const acceptedReturns = [];
     for (const [ownerKey, group] of Object.entries(ownerGroups)) {
       for (const returnDoc of group.returnDocs) {
@@ -1563,6 +1914,7 @@ exports.bulkAcceptReturns = async (req, res) => {
         returnDoc.store = req.user._id;
         returnDoc.receivedAt = new Date();
         returnDoc.tallyVoucherNumber = voucherMap[ownerKey];
+        returnDoc.tallyOperationState = voucherMap[ownerKey] === PENDING_SYNC_VOUCHER_MARKER ? 'pending_sync' : 'posted';
         if (req.body.remarks) returnDoc.remarks = req.body.remarks;
         if (req.body.documents) returnDoc.documents = req.body.documents;
         if (req.body.photos) returnDoc.photos = req.body.photos;
@@ -1582,7 +1934,7 @@ exports.bulkAcceptReturns = async (req, res) => {
         acceptedReturns.push(returnDoc);
 
         if (returnDoc.transactionId) {
-          await Transaction.updateOne(
+          await TransactionModel.updateOne(
             { transactionId: returnDoc.transactionId, ...(targetCompId ? { companyId: targetCompId } : {}) },
             { 
               $set: { 
@@ -1595,7 +1947,6 @@ exports.bulkAcceptReturns = async (req, res) => {
       }
     }
 
-    // Find or create StoreTask for these returns
     const primaryTxnId = acceptedReturns.find(r => r && r.transactionId)?.transactionId || null;
     let storeTask = await StoreTask.findOne({
       $or: [
@@ -1606,9 +1957,9 @@ exports.bulkAcceptReturns = async (req, res) => {
     });
 
     if (!storeTask && primaryTxnId) {
-      const pTxn = await Transaction.findOne({ transactionId: primaryTxnId, ...(targetCompId ? { companyId: targetCompId } : {}) });
+      const pTxn = await TransactionModel.findOne({ transactionId: primaryTxnId, ...(targetCompId ? { companyId: targetCompId } : {}) });
       if (pTxn) {
-        storeTask = await StoreTask.findOne({ transactionId: pTxn._id, ...(targetCompId ? { companyId: targetCompId } : {}) });
+        storeTask = await StoreTask.findOne({ transactionId: pTxn._id, taskType: 'RETURN', ...(targetCompId ? { companyId: targetCompId } : {}) });
       }
     }
 
@@ -1629,9 +1980,12 @@ exports.bulkAcceptReturns = async (req, res) => {
       submittedByName: req.user.fullName || req.user.name || 'Store Employee',
     };
 
+    const primaryVoucher = Object.values(voucherMap)[0] || null;
     if (storeTask) {
       storeTask.status = 'SUBMITTED_FOR_CHECK';
       storeTask.checklistData = checklistData;
+      if (primaryVoucher) storeTask.tallyVoucherNumber = primaryVoucher;
+      storeTask.tallyOperationState = 'posted';
       if (!storeTask.returnIds || storeTask.returnIds.length === 0) {
         storeTask.returnIds = returnIds;
       }
@@ -1639,7 +1993,7 @@ exports.bulkAcceptReturns = async (req, res) => {
     } else {
       let targetTxn = null;
       if (primaryTxnId) {
-        targetTxn = await Transaction.findOne({ transactionId: primaryTxnId, ...(targetCompId ? { companyId: targetCompId } : {}) });
+        targetTxn = await TransactionModel.findOne({ transactionId: primaryTxnId, ...(targetCompId ? { companyId: targetCompId } : {}) });
       }
       storeTask = await StoreTask.create({
         companyId: targetCompId,
@@ -1651,9 +2005,13 @@ exports.bulkAcceptReturns = async (req, res) => {
         assignedBy: req.user._id,
         status: 'SUBMITTED_FOR_CHECK',
         escalated: true,
+        tallyVoucherNumber: primaryVoucher,
+        tallyOperationState: 'posted',
         checklistData
       });
     }
+
+    claimedReturnIds.length = 0;
 
     res.json({
       success: true,
@@ -1664,6 +2022,12 @@ exports.bulkAcceptReturns = async (req, res) => {
       storeTaskId: storeTask?._id,
     });
   } catch (error) {
+    if (claimedReturnIds.length > 0) {
+      await Return.updateMany(
+        { _id: { $in: claimedReturnIds }, status: { $in: ['pending', 'store_received'] } },
+        { $set: { tallyOperationState: 'failed' } }
+      ).catch(() => { });
+    }
     console.error('Bulk accept returns error:', error);
     res.status(500).json({ message: 'Server error.' });
   }
@@ -1674,18 +2038,12 @@ exports.bulkAcceptReturns = async (req, res) => {
  */
 exports.handleReturnHandlerAction = async (req, res) => {
   try {
+    await syncStoreConfigCache();
     const { returnId } = req.params;
     const { actionType, remarks } = req.body;
 
     const uRole = String(req.user?.role || '').toLowerCase().trim();
-    const uRoleNorm = uRole.replace(/[-_ ]/g, '');
-    const uRoleCode = String(req.user?.roleCode || '').toUpperCase().trim();
-
-    const isSuper = req.user?.scope === 'GLOBAL' ||
-      req.user?.isSuperAdmin === true ||
-      ['super_admin', 'superadmin', 'tcsa1'].includes(uRole) ||
-      uRoleNorm === 'superadmin' ||
-      uRoleCode === 'TCSA1';
+    const isSuper = req.user?.scope === 'GLOBAL' || req.user?.isSuperAdmin === true || ['super_admin', 'superadmin', 'tcsa1'].includes(uRole);
 
     const returnFilter = { _id: returnId };
     if (!isSuper && req.tenant?.companyId) {
@@ -1702,23 +2060,15 @@ exports.handleReturnHandlerAction = async (req, res) => {
     const isPendingToHandler = returnDoc.pendingHandlerTransfer?.status === 'pending' &&
       toHandlerId && toHandlerId.toString() === req.user._id.toString();
 
-    const isSuperOrAdmin = isSuper ||
-      req.user?.isAdmin === true ||
-      ['superadmin', 'companyadmin', 'admin', 'storeadmin'].includes(uRoleNorm) ||
-      ['super_admin', 'superadmin', 'company_admin', 'admin', 'store', 'store_admin', 'tcsa1', 'tcca1'].includes(uRole) ||
-      ['TCSA1', 'TCCA1', 'SUPER_ADMIN', 'COMPANY_ADMIN', 'ADMIN', 'STORE_ADMIN', 'TCSTR1'].includes(uRoleCode) ||
-      uRole.includes('admin') ||
-      isUserStoreApprover(req.user);
+    const isStore = await isStoreOperationalUser(req.user, targetCompId);
+    const isSuperOrAdmin = isSuper || ['company_admin', 'admin'].includes(uRole);
 
-    const isStore = isSuperOrAdmin || (req.user.role === 'department_admin' && req.user.departmentAdminType === 'store');
-    const isEligibleRole = isSuperOrAdmin || ['team_lead', 'employee'].includes(uRole);
-
-    if (!isSuperOrAdmin && !isEligibleRole && !isAssignedHandler && !isPendingToHandler && !isStore) {
+    if (!isSuperOrAdmin && !isStore && !isAssignedHandler && !isPendingToHandler) {
       return res.status(403).json({ message: 'You are not authorized to perform handler actions for this return.' });
     }
 
-    const User = require('../../../models/User');
-    const currentUser = await User.findById(req.user._id);
+    const UserModel = require('../../../models/User');
+    const currentUser = await UserModel.findById(req.user._id);
     const currentUserName = currentUser ? currentUser.fullName : (isSuperOrAdmin ? 'Admin' : 'Handler');
 
     if (actionType === 'accept_transfer' || ((actionType === 'accept' || actionType === 'approve') && returnDoc.pendingHandlerTransfer?.status === 'pending')) {
@@ -1761,32 +2111,7 @@ exports.handleReturnHandlerAction = async (req, res) => {
         }
       }
     } else if (actionType === 'accept' || actionType === 'approve') {
-      // Direct Store / Admin Acceptance
-      returnDoc.status = 'completed';
-      returnDoc.store = req.user._id;
-      returnDoc.receivedAt = new Date();
-      if (returnDoc.pendingHandlerTransfer) {
-        returnDoc.pendingHandlerTransfer.status = 'accepted';
-        returnDoc.pendingHandlerTransfer.resolvedAt = new Date();
-      }
-
-      const bc = await Barcode.findOne({ barcode: returnDoc.barcode, ...(targetCompId ? { companyId: targetCompId } : {}) });
-      if (bc) {
-        bc.status = 'Returned';
-        bc.owner = req.user._id;
-        bc.history.push({
-          action: 'Returned to Store',
-          user: req.user._id,
-          remarks: remarks || 'Store received and confirmed return',
-          timestamp: new Date()
-        });
-        bc.ownershipHistory.push({
-          user: req.user._id,
-          action: 'returned',
-          remarks: 'Returned to store',
-        });
-        await bc.save();
-      }
+      return res.status(400).json({ message: 'Store return acceptance must go through the Tally-verified accept-return endpoint.' });
     } else if (actionType === 'reject_transfer') {
       if (!returnDoc.pendingHandlerTransfer || returnDoc.pendingHandlerTransfer.status !== 'pending') {
         return res.status(400).json({ message: 'No pending return handler transfer request found.' });
@@ -1798,7 +2123,6 @@ exports.handleReturnHandlerAction = async (req, res) => {
       returnDoc.pendingHandlerTransfer.status = 'rejected';
       returnDoc.pendingHandlerTransfer.rejectReason = remarks || `Return handler transfer rejected by ${currentUserName}`;
       returnDoc.pendingHandlerTransfer.resolvedAt = new Date();
-      // returnHandler remains unchanged (fromHandler)
 
       const bc = await Barcode.findOne({ barcode: returnDoc.barcode, ...(targetCompId ? { companyId: targetCompId } : {}) });
       if (bc) {
@@ -1810,6 +2134,9 @@ exports.handleReturnHandlerAction = async (req, res) => {
         await bc.save();
       }
     } else if (actionType === 'collect') {
+      if (returnDoc.status !== 'handler_assigned') {
+        return res.status(400).json({ message: `Cannot collect return from "${returnDoc.status}" status.` });
+      }
       returnDoc.status = 'collected';
       returnDoc.collectedAt = new Date();
       returnDoc.returnHandler = req.user._id;
@@ -1824,6 +2151,9 @@ exports.handleReturnHandlerAction = async (req, res) => {
         await bc.save();
       }
     } else if (actionType === 'deliver') {
+      if (returnDoc.status !== 'collected') {
+        return res.status(400).json({ message: `Cannot deliver return to store from "${returnDoc.status}" status. Handler must collect first.` });
+      }
       returnDoc.status = 'store_received';
       returnDoc.receivedAt = new Date();
 
@@ -1837,6 +2167,9 @@ exports.handleReturnHandlerAction = async (req, res) => {
         await bc.save();
       }
     } else if (actionType === 'reject' || actionType === 'decline') {
+      if (returnDoc.status === 'ready_for_return_checklist' || returnDoc.tallyVoucherNumber) {
+        return res.status(400).json({ message: 'Cannot reject return after Tally Godown Transfer has been posted.' });
+      }
       const isReverted = !isStore && !isSuperOrAdmin && !!returnDoc.previousHandler;
       let prevHandlerId = returnDoc.previousHandler;
 
@@ -1903,11 +2236,7 @@ exports.handleReturnHandlerAction = async (req, res) => {
     res.json({ message: `Return action ${actionType} completed successfully.`, return: returnDoc });
   } catch (error) {
     console.error('Handle return handler action error:', error);
-    try {
-      const fs = require('fs');
-      fs.writeFileSync('error.log', 'Handle return handler action error:\n' + (error.stack || error.message || String(error)));
-    } catch (e) { }
-    res.status(500).json({ message: 'Server error.', error: error.message });
+    res.status(500).json({ message: 'Server error.' });
   }
 };
 
@@ -1915,7 +2244,12 @@ exports.handleReturnHandlerAction = async (req, res) => {
  * Create split request
  */
 exports.createSplitRequest = async (req, res) => {
+  let lockAcquired = false;
+  let lockedBarcode = '';
+  const companyId = req.tenant?.companyId || req.user?.companyId || null;
+
   try {
+    await syncStoreConfigCache();
     const SplitRequest = require('../models/SplitRequest');
     const { barcode, reason, requestedMaterialName, childItems, photos, gps } = req.body;
 
@@ -1924,30 +2258,37 @@ exports.createSplitRequest = async (req, res) => {
     }
 
     const normalizedBarcode = barcode ? barcode.trim().toUpperCase() : '';
-    const bc = await Barcode.findOne({ barcode: normalizedBarcode, companyId: req.tenant.companyId });
-    if (!bc) return res.status(404).json({ message: 'Barcode not found.' });
-    if (bc.status !== 'Active' && bc.status !== 'Exchanged') return res.status(400).json({ message: 'Barcode is not active.' });
+    const existingBc = await Barcode.findOne({ barcode: normalizedBarcode, companyId });
+    if (!existingBc) return res.status(404).json({ message: 'Barcode not found.' });
+    if (existingBc.status !== 'Active') {
+      return res.status(400).json({ message: `Barcode is not Active (current status: ${existingBc.status}).` });
+    }
 
-    const pendingError = await checkBarcodePendingActions(normalizedBarcode, req.tenant.companyId);
+    const isSuperOrCompanyAdmin = isUserStoreApprover(req.user) || ['super_admin', 'superadmin', 'company_admin', 'admin'].includes(req.user.role) || req.user.scope === 'GLOBAL';
+    if (!isSuperOrCompanyAdmin && existingBc.owner && existingBc.owner.toString() !== req.user._id.toString()) {
+      return res.status(403).json({ message: 'You do not own this barcode.' });
+    }
+
+    const pendingError = await checkBarcodePendingActions(normalizedBarcode, companyId);
     if (pendingError) {
       return res.status(400).json({ message: pendingError });
     }
 
-    // Validate that the parent transaction is fully delivered and received by the requester
-    if (bc.transactionId) {
-      const txn = await Transaction.findOne({ transactionId: bc.transactionId, companyId: req.tenant.companyId });
+    if (existingBc.transactionId) {
+      const txn = await Transaction.findOne({ transactionId: existingBc.transactionId, companyId });
       if (txn && !['received', 'active', 'partially_returned', 'closed'].includes(txn.status)) {
         return res.status(400).json({ message: 'Cannot split barcode before the material is fully delivered and received.' });
       }
     }
 
-    // Check ownership (Super Admin / Company Admin can override)
-    const isSuperOrCompanyAdmin = isUserStoreApprover(req.user) || ['super_admin', 'superadmin', 'company_admin', 'admin'].includes(req.user.role) || req.user.scope === 'GLOBAL';
-    if (!isSuperOrCompanyAdmin && bc.owner && bc.owner.toString() !== req.user._id.toString()) {
-      return res.status(403).json({ message: 'You do not own this barcode.' });
+    // ATOMIC LOCK: Active -> Split Pending
+    const bc = await acquireBarcodeLock(normalizedBarcode, companyId, 'Split Pending', req.user._id, isSuperOrCompanyAdmin);
+    if (!bc) {
+      return res.status(400).json({ message: 'Barcode is no longer Active or already locked by another pending action.' });
     }
+    lockAcquired = true;
+    lockedBarcode = normalizedBarcode;
 
-    // Parse or build childItems
     let finalChildItems = [];
     if (Array.isArray(childItems) && childItems.length > 0) {
       finalChildItems = childItems.map(c => ({
@@ -1969,9 +2310,9 @@ exports.createSplitRequest = async (req, res) => {
     }
 
     const splitReq = await SplitRequest.create({
-      companyId: req.tenant.companyId,
+      companyId,
       transactionId: bc.transactionId,
-      barcode,
+      barcode: normalizedBarcode,
       materialName: bc.materialName,
       requestedMaterialName,
       childItems: finalChildItems,
@@ -1988,9 +2329,13 @@ exports.createSplitRequest = async (req, res) => {
       remarks: reason,
     });
     await bc.save();
+    lockAcquired = false;
 
     res.json({ message: 'Split request submitted to store.', data: splitReq });
   } catch (error) {
+    if (lockAcquired && lockedBarcode) {
+      await releaseBarcodeLock(lockedBarcode, companyId, 'Split Pending');
+    }
     console.error('Create split request error:', error);
     res.status(500).json({ message: 'Server error.' });
   }
@@ -2002,7 +2347,6 @@ exports.createSplitRequest = async (req, res) => {
 exports.getPendingSplitRequests = async (req, res) => {
   try {
     await syncStoreConfigCache();
-    // Only Store users or super admins can view pending split requests
     const isStore = isUserStoreApprover(req.user);
     const filter = { status: { $in: ['pending', 'store_accepted'] }, companyId: req.tenant.companyId };
     if (!isStore) {
@@ -2022,71 +2366,113 @@ exports.getPendingSplitRequests = async (req, res) => {
 
 /**
  * Phase 1: Store accepts split request and creates Tally Autofill Stock Journal voucher
- * Outward entry: parent barcode
- * Inward entry: no barcode (letting client's TDL create it)
  */
 exports.acceptSplitRequest = async (req, res) => {
+  let claimedSplitId = null;
+  let postedVoucherForRecovery = null;
+
   try {
     await syncStoreConfigCache();
     const requestId = req.params.requestId || req.body.requestId;
-    const { storeRemark, godown } = req.body;
+    const { storeRemark } = req.body;
 
     const isStore = isUserStoreApprover(req.user);
     if (!isStore) {
       return res.status(403).json({ message: 'Only Store users can accept split requests.' });
     }
 
-    const companyFilter = req.tenant?.companyId ? { $or: [{ companyId: req.tenant.companyId }, { companyId: null }] } : {};
+    const companyId = req.tenant?.companyId || req.user?.companyId || null;
+    const companyFilter = companyId ? { $or: [{ companyId }, { companyId: null }] } : {};
     const SplitRequest = require('../models/SplitRequest');
-    let splitReq = await SplitRequest.findOne({ _id: requestId, ...companyFilter });
-    if (!splitReq) splitReq = await SplitRequest.findById(requestId);
-    if (!splitReq) return res.status(404).json({ message: 'Split request not found.' });
 
-    if (splitReq.status === 'store_accepted') {
-      return res.json({
-        success: true,
-        message: 'Split request is already accepted by store. Proceed to Phase 2 (scan barcode).',
-        nextPhase: 2,
-        tallyVoucherNumber: splitReq.tallyVoucherNumber,
-        splitReq
+    const splitReq = await SplitRequest.findOneAndUpdate(
+      { _id: requestId, ...companyFilter, status: 'pending', tallyOperationState: { $ne: 'posting' } },
+      { $set: { tallyOperationState: 'posting' } },
+      { new: true }
+    );
+
+    if (!splitReq) {
+      const existing = await SplitRequest.findOne({ _id: requestId, ...companyFilter });
+      if (!existing) return res.status(404).json({ message: 'Split request not found.' });
+      if (existing.status === 'store_accepted') {
+        return res.json({
+          success: true,
+          message: 'Split request is already accepted by store. Proceed to Phase 2 (scan barcode).',
+          nextPhase: 2,
+          tallyVoucherNumber: existing.tallyVoucherNumber,
+          splitReq: existing
+        });
+      }
+      if (existing.tallyOperationState === 'posting') {
+        return res.status(409).json({ message: 'Split request is currently being posted to Tally.' });
+      }
+      return res.status(400).json({ message: `Split request cannot be accepted (current status: ${existing.status}).` });
+    }
+
+    claimedSplitId = splitReq._id;
+    postedVoucherForRecovery = splitReq.tallyVoucherNumber || null;
+
+    const parentBc = await Barcode.findOne({ barcode: splitReq.barcode, ...companyFilter });
+    const UserModel = require('../../../models/User');
+    const requesterUser = await UserModel.findOne({ _id: splitReq.requester, ...companyFilter }) || await UserModel.findById(splitReq.requester);
+    const requesterGodown = requesterUser?.fullName || requesterUser?.name || 'Main Location';
+
+    let tallyVoucherNumber = splitReq.tallyVoucherNumber || null;
+    let tallyVoucherDate = splitReq.tallyVoucherDate || new Date();
+    if (!tallyVoucherNumber) {
+      const tallySplitController = require('./tallySplit.controller');
+      const splitPayload = {
+        parentBarcode: splitReq.barcode,
+        splitQuantity: splitReq.newQuantity || 1,
+        requestedMaterialName: splitReq.requestedMaterialName || splitReq.materialName,
+        godownName: requesterGodown,
+        documentNumber: null,
+        voucherDate: new Date(),
+        companyId,
+        childBarcode: null,
+        childItemsList: splitReq.childItems || []
+      };
+      const queueRes = await executeOrQueueVoucher({
+        companyId,
+        idempotencyKey: `split:${splitReq._id}`,
+        voucherType: 'BARCODE_SPLIT',
+        flowLabel: `Barcode Split (${splitReq.barcode})`,
+        payload: splitPayload,
+        sourceModel: 'SplitRequest',
+        sourceId: splitReq._id,
+        queuedBy: req.user?._id,
+        executeFn: () => tallySplitController.postTallyBarcodeSplit(splitPayload),
       });
+
+      if (!queueRes.ok) {
+        await SplitRequest.updateOne({ _id: splitReq._id }, { $set: { tallyOperationState: 'failed' } });
+        return res.status(400).json({
+          message: `Tally Stock Journal creation failed for split. ${queueRes.error}`
+        });
+      }
+
+      tallyVoucherNumber = queueRes.voucherNumber;
+      tallyVoucherDate = queueRes.voucherDate || new Date();
+      postedVoucherForRecovery = tallyVoucherNumber;
+      await SplitRequest.updateOne(
+        { _id: splitReq._id },
+        {
+          $set: {
+            tallyVoucherNumber,
+            tallyVoucherDate,
+            tallyOperationState: queueRes.pendingSync ? 'pending_sync' : 'posted',
+          },
+        }
+      );
     }
-
-    if (splitReq.status !== 'pending') {
-      return res.status(400).json({ message: `Split request cannot be accepted (current status: ${splitReq.status}).` });
-    }
-
-    // Lookup parent barcode
-    let parentBc = await Barcode.findOne({ barcode: splitReq.barcode, ...companyFilter });
-    if (!parentBc) parentBc = await Barcode.findOne({ barcode: splitReq.barcode });
-
-    // Lookup requester to use their name as Godown (never Gokul Shirgaon)
-    const User = require('../../../models/User');
-    let requesterUser = await User.findOne({ _id: splitReq.requester, ...companyFilter });
-    if (!requesterUser) requesterUser = await User.findById(splitReq.requester);
-    const requesterGodown = requesterUser?.fullName || requesterUser?.name || 'Suraj Ghodake';
-
-    // Generate Tally Prime "Autofill Stock Journal" voucher
-    const tallySplitController = require('./tallySplit.controller');
-    const tallyRes = await tallySplitController.postTallyBarcodeSplit({
-      parentBarcode: splitReq.barcode,
-      splitQuantity: splitReq.newQuantity || 1,
-      requestedMaterialName: splitReq.requestedMaterialName || splitReq.materialName,
-      godownName: requesterGodown,
-      documentNumber: null,
-      voucherDate: new Date(),
-      companyId: req.tenant?.companyId,
-      childBarcode: null,
-      childItemsList: splitReq.childItems || []
-    });
 
     splitReq.status = 'store_accepted';
     splitReq.storeRemark = storeRemark || splitReq.storeRemark || '';
-    splitReq.tallyVoucherNumber = tallyRes.voucherNumber || `SJ-SPLIT-${Date.now().toString().slice(-6)}`;
-    splitReq.tallyVoucherDate = tallyRes.voucherDate || new Date();
+    splitReq.tallyVoucherNumber = tallyVoucherNumber;
+    splitReq.tallyVoucherDate = tallyVoucherDate;
+    splitReq.tallyOperationState = tallyVoucherNumber === PENDING_SYNC_VOUCHER_MARKER ? 'pending_sync' : 'posted';
     await splitReq.save();
 
-    // Update parent barcode history
     if (parentBc) {
       parentBc.history.push({
         action: 'Split Accepted by Store (Phase 1)',
@@ -2096,10 +2482,9 @@ exports.acceptSplitRequest = async (req, res) => {
       await parentBc.save();
     }
 
-    // Real-time notification to requester (socket + push)
     try {
       await createNotification(
-        req.tenant?.companyId,
+        companyId,
         splitReq.requester,
         'split_store_accepted',
         'Split Request Accepted by Store',
@@ -2109,16 +2494,28 @@ exports.acceptSplitRequest = async (req, res) => {
       );
     } catch (_) { }
 
+    const isSplitPendingSync = splitReq.tallyVoucherNumber === PENDING_SYNC_VOUCHER_MARKER;
     res.json({
       success: true,
-      message: 'Split request accepted. Autofill Stock Journal voucher generated in Tally.',
+      message: isSplitPendingSync
+        ? 'Split request accepted offline — Tally voucher queued as Pending Sync. Scan/enter child barcode(s) in Phase 2.'
+        : 'Split request accepted. Autofill Stock Journal voucher generated in Tally.',
       nextPhase: 2,
       tallyVoucherNumber: splitReq.tallyVoucherNumber,
+      pendingSync: isSplitPendingSync,
+      tallySyncStatus: isSplitPendingSync ? 'Pending Sync' : 'Synced',
       splitReq
     });
   } catch (error) {
+    if (claimedSplitId) {
+      const SplitRequest = require('../models/SplitRequest');
+      await SplitRequest.updateOne(
+        { _id: claimedSplitId, status: 'pending' },
+        { $set: { tallyOperationState: postedVoucherForRecovery ? (postedVoucherForRecovery === PENDING_SYNC_VOUCHER_MARKER ? 'pending_sync' : 'posted') : 'failed' } }
+      ).catch(() => { });
+    }
     console.error('Accept split request error:', error);
-    res.status(500).json({ message: 'Server error accepting split request: ' + error.message });
+    res.status(500).json({ message: 'Server error accepting split request.' });
   }
 };
 
@@ -2128,9 +2525,8 @@ exports.acceptSplitRequest = async (req, res) => {
 exports.approveSplitRequest = async (req, res) => {
   try {
     await syncStoreConfigCache();
-    const { requestId, newBarcode, childBarcodes, childItems, materialName, quantity, unit, price, rate, godown, action, reason, storeRemark, phase } = req.body;
+    const { requestId, newBarcode, childBarcodes, childItems, materialName, quantity, unit, price, action, reason, storeRemark, phase } = req.body;
 
-    // Check if client dispatched Phase 1 via approveSplitRequest
     if (phase === 1 || phase === 'accept' || action === 'accept') {
       return exports.acceptSplitRequest(req, res);
     }
@@ -2140,10 +2536,10 @@ exports.approveSplitRequest = async (req, res) => {
       return res.status(403).json({ message: 'Only Store users can approve split requests.' });
     }
 
-    const companyFilter = req.tenant?.companyId ? { $or: [{ companyId: req.tenant.companyId }, { companyId: null }] } : {};
+    const companyId = req.tenant?.companyId || req.user?.companyId || null;
+    const companyFilter = companyId ? { $or: [{ companyId }, { companyId: null }] } : {};
     const SplitRequest = require('../models/SplitRequest');
-    let splitReq = await SplitRequest.findOne({ _id: requestId, ...companyFilter });
-    if (!splitReq) splitReq = await SplitRequest.findById(requestId);
+    const splitReq = await SplitRequest.findOne({ _id: requestId, ...companyFilter });
     if (!splitReq) return res.status(404).json({ message: 'Split request not found.' });
 
     if (splitReq.status === 'approved' || splitReq.status === 'rejected') {
@@ -2158,10 +2554,9 @@ exports.approveSplitRequest = async (req, res) => {
       splitReq.storeRemark = storeRemark || reason || 'Rejected by store';
       await splitReq.save();
 
-      // Update parent barcode history
-      let parentBc = await Barcode.findOne({ barcode: splitReq.barcode, ...companyFilter });
-      if (!parentBc) parentBc = await Barcode.findOne({ barcode: splitReq.barcode });
+      const parentBc = await Barcode.findOne({ barcode: splitReq.barcode, ...companyFilter });
       if (parentBc) {
+        parentBc.status = 'Active';
         parentBc.history.push({
           action: 'Split Rejected',
           user: req.user._id,
@@ -2170,7 +2565,7 @@ exports.approveSplitRequest = async (req, res) => {
         await parentBc.save();
       }
 
-      await createNotification(req.tenant?.companyId,
+      await createNotification(companyId,
         splitReq.requester,
         'split_rejected',
         'Split Request Rejected',
@@ -2182,20 +2577,22 @@ exports.approveSplitRequest = async (req, res) => {
       return res.json({ success: true, message: 'Split request rejected by store.', data: splitReq });
     }
 
-    // Get parent barcode details
-    let parentBc = await Barcode.findOne({ barcode: splitReq.barcode, ...companyFilter }).populate('owner');
-    if (!parentBc) parentBc = await Barcode.findOne({ barcode: splitReq.barcode }).populate('owner');
+    // STRICT 2-PHASE ENFORCEMENT: Phase 1 (Tally Stock Journal) MUST complete before Phase 2
+    if (splitReq.status !== 'store_accepted') {
+      return res.status(400).json({
+        message: 'Phase 1 (Store acceptance and Tally Stock Journal posting) must be completed before Phase 2 barcode activation.'
+      });
+    }
+
+    const parentBc = await Barcode.findOne({ barcode: splitReq.barcode, ...companyFilter }).populate('owner');
     if (!parentBc) return res.status(404).json({ message: 'Parent barcode not found.' });
 
-    // Get requester details
-    const User = require('../../../models/User');
-    let requesterUser = await User.findOne({ _id: splitReq.requester, ...companyFilter });
-    if (!requesterUser) requesterUser = await User.findById(splitReq.requester);
+    const UserModel = require('../../../models/User');
+    const requesterUser = await UserModel.findOne({ _id: splitReq.requester, ...companyFilter }) || await UserModel.findById(splitReq.requester);
     if (!requesterUser) return res.status(404).json({ message: 'Requester not found.' });
 
     const remarkText = storeRemark ? `Store Remark: ${storeRemark}` : (reason || '');
 
-    // Resolve all child items to activate
     let itemsToProcess = [];
     if (Array.isArray(childItems) && childItems.length > 0) {
       itemsToProcess = childItems.map((c, idx) => {
@@ -2220,7 +2617,7 @@ exports.approveSplitRequest = async (req, res) => {
     } else if (Array.isArray(splitReq.childItems) && splitReq.childItems.length > 0) {
       itemsToProcess = splitReq.childItems.map((c, idx) => ({
         materialName: c.materialName || `Child Lot #${idx + 1}`,
-        barcode: (c.barcode || (Array.isArray(childBarcodes) ? childBarcodes[idx] : '') || (idx === 0 ? newBarcode : '')).trim().toUpperCase(),
+        barcode: ((Array.isArray(childBarcodes) && childBarcodes[idx] ? childBarcodes[idx] : '') || (idx === 0 && newBarcode ? newBarcode : '') || c.barcode || '').trim().toUpperCase(),
         quantity: c.quantity || 1,
         unit: c.unit || unit || parentBc.unit || 'Nos',
         price: c.price !== undefined ? c.price : (price || parentBc.price || 0)
@@ -2244,7 +2641,6 @@ exports.approveSplitRequest = async (req, res) => {
       }];
     }
 
-    // Ensure NO child item retains a combined "+" in materialName: expand each into separate children!
     const expandedItems = [];
     itemsToProcess.forEach((it) => {
       if (it.materialName && it.materialName.includes('+')) {
@@ -2265,14 +2661,12 @@ exports.approveSplitRequest = async (req, res) => {
     });
     itemsToProcess = expandedItems;
 
-    // Validate that every child has a valid barcode
     for (let i = 0; i < itemsToProcess.length; i++) {
       if (!itemsToProcess[i].barcode) {
         return res.status(400).json({ message: `Barcode is required for child #${i + 1}: ${itemsToProcess[i].materialName}.` });
       }
     }
 
-    // Check for duplicate barcodes among the children being submitted
     const barcodeSet = new Set();
     for (const it of itemsToProcess) {
       if (barcodeSet.has(it.barcode)) {
@@ -2281,9 +2675,8 @@ exports.approveSplitRequest = async (req, res) => {
       barcodeSet.add(it.barcode);
     }
 
-    // Verify each barcode against DB
     for (const it of itemsToProcess) {
-      const existing = await Barcode.findOne({ barcode: it.barcode });
+      const existing = await Barcode.findOne({ barcode: it.barcode, ...companyFilter });
       if (existing && !['Cancelled', 'Returned'].includes(existing.status)) {
         return res.status(400).json({
           message: `Barcode "${it.barcode}" is already in use by an active item. Please assign a different, unique barcode for ${it.materialName}.`
@@ -2291,24 +2684,35 @@ exports.approveSplitRequest = async (req, res) => {
       }
     }
 
-    // Mark request as approved
-    splitReq.status = 'approved';
-    splitReq.approvedBy = req.user._id;
-    splitReq.approvedAt = new Date();
-    splitReq.newBarcode = itemsToProcess[0].barcode;
-    splitReq.newQuantity = itemsToProcess.reduce((sum, it) => sum + (it.quantity || 1), 0);
-    splitReq.childItems = itemsToProcess;
-    splitReq.storeRemark = storeRemark || '';
-    await splitReq.save();
+    const claimedSplit = await SplitRequest.findOneAndUpdate(
+      { _id: splitReq._id, status: 'store_accepted' },
+      {
+        $set: {
+          status: 'approved',
+          approvedBy: req.user._id,
+          approvedAt: new Date(),
+          newBarcode: itemsToProcess[0].barcode,
+          newQuantity: itemsToProcess.reduce((sum, it) => sum + (it.quantity || 1), 0),
+          childItems: itemsToProcess,
+          storeRemark: storeRemark || ''
+        }
+      },
+      { new: true }
+    );
+    if (!claimedSplit) {
+      return res.status(409).json({ message: 'Split request has already been finalized.' });
+    }
 
-    // Create / reactivate Barcode documents for each child
     const createdBarcodesList = [];
     for (const it of itemsToProcess) {
-      let existingBc = await Barcode.findOne({ barcode: it.barcode });
+      let existingBc = await Barcode.findOne({ barcode: it.barcode, ...companyFilter });
       if (existingBc && ['Cancelled', 'Returned'].includes(existingBc.status)) {
+        existingBc.companyId = companyId || parentBc.companyId;
         existingBc.transactionId = parentBc.transactionId;
         existingBc.transaction = parentBc.transaction;
         existingBc.materialName = it.materialName;
+        existingBc.unit = it.unit || parentBc.unit || 'Nos';
+        existingBc.price = Number(it.price) || 0;
         existingBc.status = 'Active';
         existingBc.owner = splitReq.requester;
         existingBc.ownerDepartment = requesterUser.department;
@@ -2329,10 +2733,13 @@ exports.approveSplitRequest = async (req, res) => {
         createdBarcodesList.push(existingBc);
       } else {
         const newDoc = await Barcode.create({
+          companyId: companyId || parentBc.companyId,
           barcode: it.barcode,
           transactionId: parentBc.transactionId,
           transaction: parentBc.transaction,
           materialName: it.materialName,
+          unit: it.unit || parentBc.unit || 'Nos',
+          price: Number(it.price) || 0,
           status: 'Active',
           owner: splitReq.requester,
           ownerDepartment: requesterUser.department,
@@ -2356,7 +2763,9 @@ exports.approveSplitRequest = async (req, res) => {
 
     const allCreatedBcNumbers = itemsToProcess.map(it => it.barcode).join(', ');
 
-    // Mark parent barcode as split or add to history
+    parentBc.status = 'Active';
+    parentBc.isSplit = true;
+    parentBc.childBarcodes = Array.from(new Set([...(parentBc.childBarcodes || []), ...itemsToProcess.map(it => it.barcode)]));
     parentBc.history.push({
       action: 'Split Approved',
       user: req.user._id,
@@ -2366,18 +2775,15 @@ exports.approveSplitRequest = async (req, res) => {
     });
     await parentBc.save();
 
-    // Update parent Transaction document to include each new child barcode!
-    const Transaction = require('../models/Transaction');
-    let transaction = await Transaction.findOne({ transactionId: parentBc.transactionId, ...companyFilter });
-    if (!transaction && parentBc.transaction) transaction = await Transaction.findById(parentBc.transaction);
-    if (!transaction) transaction = await Transaction.findOne({ transactionId: parentBc.transactionId });
+    const TransactionModel = require('../models/Transaction');
+    let transaction = await TransactionModel.findOne({ transactionId: parentBc.transactionId, ...companyFilter });
+    if (!transaction && parentBc.transaction) transaction = await TransactionModel.findOne({ _id: parentBc.transaction, ...companyFilter });
 
     if (transaction) {
       const parentMaterial = transaction.materials.find(
         m => m.name.toLowerCase() === parentBc.materialName.toLowerCase()
       );
 
-      // Clean up any previously inserted combined "+" material for this parent barcode
       transaction.materials = transaction.materials.filter(m => {
         const isCombinedSplit = (m.name && m.name.includes('+')) && (m.description && m.description.includes(parentBc.barcode));
         return !isCombinedSplit;
@@ -2411,10 +2817,9 @@ exports.approveSplitRequest = async (req, res) => {
       await transaction.save();
     }
 
-    // Notify requester about split completion & new barcode(s)
     try {
       await createNotification(
-        req.tenant?.companyId,
+        companyId,
         splitReq.requester,
         'split_approved',
         'Split Completed: New Barcode(s) Active',
@@ -2422,16 +2827,14 @@ exports.approveSplitRequest = async (req, res) => {
         splitReq.transactionId,
         itemsToProcess[0].barcode
       );
-    } catch (err) {
-      console.error('Error notifying requester about split approval:', err);
-    }
+    } catch (_) { }
 
-    // Notify all store admins about this split creation/transfer
     try {
-      const storeAdmins = await User.find({ companyId: req.tenant.companyId, role: 'department_admin', departmentAdminType: 'store' });
-      for (const admin of storeAdmins) {
-        await createNotification(req.tenant.companyId,
-          admin._id,
+      const storeLeadId = await getStoreTeamLeadId(companyId);
+      if (storeLeadId) {
+        await createNotification(
+          companyId,
+          storeLeadId,
           'split_approved_store',
           'Material Split Created/Transferred',
           `New split child barcode ${newBarcode || itemsToProcess[0]?.barcode || ''} has been created and active from parent barcode ${parentBc.barcode} for transaction ${parentBc.transactionId || 'N/A'}.`,
@@ -2439,9 +2842,7 @@ exports.approveSplitRequest = async (req, res) => {
           newBarcode || itemsToProcess[0]?.barcode || ''
         );
       }
-    } catch (err) {
-      console.error('Error notifying store admins about split approval:', err);
-    }
+    } catch (_) { }
 
     const newBcDoc = createdBarcodesList[0] || null;
     res.json({
@@ -2449,7 +2850,7 @@ exports.approveSplitRequest = async (req, res) => {
       message: 'Split approved and new material created.',
       data: newBcDoc,
       createdBarcodes: createdBarcodesList,
-      splitReq,
+      splitReq: claimedSplit,
       transactionId: transaction?.transactionId || parentBc.transactionId,
     });
   } catch (error) {
@@ -2459,7 +2860,7 @@ exports.approveSplitRequest = async (req, res) => {
         message: `Barcode "${req.body.newBarcode}" already exists in the system. Please enter a different, unique serial number.`,
       });
     }
-    res.status(500).json({ message: error.message || 'Server error.' });
+    res.status(500).json({ message: 'Server error.' });
   }
 };
 
@@ -2567,64 +2968,23 @@ exports.getStoreAvailableBarcodes = async (req, res) => {
 
     const axios = require('axios');
     const xml2js = require('xml2js');
-    const liveTallyUrl = process.env.TALLY_LIVE_URL || 'http://localhost:9000';
+    const { resolveTallyContext, escapeXml } = require('../services/tallyConfig.service');
+    const companyId = req.tenant?.companyId || req.user?.companyId || null;
 
-    // 1. Get active company name from Tally
-    const COMPANY_QUERY_XML = `
-    <ENVELOPE>
-      <HEADER>
-        <VERSION>1</VERSION>
-        <TALLYREQUEST>Export</TALLYREQUEST>
-        <TYPE>Collection</TYPE>
-        <ID>ActiveCompanies</ID>
-      </HEADER>
-      <BODY>
-        <DESC>
-          <STATICVARIABLES>
-            <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
-          </STATICVARIABLES>
-          <TDL>
-            <TDLMESSAGE>
-              <COLLECTION NAME="ActiveCompanies" ISINITIALIZE="Yes">
-                <TYPE>Company</TYPE>
-                <FETCH>Name</FETCH>
-              </COLLECTION>
-            </TDLMESSAGE>
-          </TDL>
-        </DESC>
-      </BODY>
-    </ENVELOPE>`;
+    // 1. Resolve per-company Tally URL & Tally company name dynamically from Store Configuration (or live Tally)
+    const tallyCtx = await resolveTallyContext(companyId);
+    const liveTallyUrl = tallyCtx.tallyUrl;
+    const companyName = tallyCtx.companyName;
 
-    let companyName = '';
-    try {
-      const compResponse = await axios.post(liveTallyUrl, COMPANY_QUERY_XML, {
-        headers: { 'Content-Type': 'application/xml' },
-        timeout: 3000
-      });
-      const parser = new xml2js.Parser({ explicitArray: false });
-      const parsedComp = await parser.parseStringPromise(compResponse.data);
-      const activeCompanyObj = parsedComp?.ENVELOPE?.BODY?.DATA?.COLLECTION?.COMPANY;
-      if (activeCompanyObj) {
-        if (typeof activeCompanyObj === 'string') {
-          companyName = activeCompanyObj;
-        } else if (typeof activeCompanyObj === 'object') {
-          if (activeCompanyObj.NAME) {
-            companyName = typeof activeCompanyObj.NAME === 'object' ? activeCompanyObj.NAME._ : activeCompanyObj.NAME;
-          } else if (activeCompanyObj.$ && activeCompanyObj.$.NAME) {
-            companyName = activeCompanyObj.$.NAME;
-          }
-        }
-      }
-    } catch (err) {
-      console.error('Failed to get active company for barcodes from Tally:', err.message);
-      return res.json({ barcodes: [], message: 'Tally Prime server is unreachable.' });
+    if (tallyCtx.offline) {
+      return res.json({ barcodes: [], message: `Tally Prime server (${liveTallyUrl}) is unreachable.` });
     }
 
     if (!companyName) {
-      return res.json({ barcodes: [], message: 'No active company in Tally.' });
+      return res.json({ barcodes: [], message: 'No Tally company configured in Store Configuration or open in Tally.' });
     }
 
-    const escapedCompanyName = companyName.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const escapedCompanyName = escapeXml(companyName);
 
     // 2. Build XML request to fetch all stock items with BatchAllocations
     // Query stock items
@@ -3566,58 +3926,117 @@ exports.assignReturnHandler = async (req, res) => {
  * Create a Close Request (Requester requests to close/convert a barcode to DC or Invoice)
  */
 exports.createCloseRequest = async (req, res) => {
+  let lockAcquired = false;
+  let lockedBarcode = '';
+  const companyId = req.tenant?.companyId || req.user?.companyId || null;
+
   try {
+    await syncStoreConfigCache();
     const { barcode, documentType, remarks } = req.body;
 
     if (!barcode || !documentType) {
       return res.status(400).json({ message: 'Barcode and Document Type are required.' });
     }
 
-    const Barcode = require('../models/Barcode');
-    const bc = await Barcode.findOne({ barcode, companyId: req.tenant.companyId });
-    if (!bc) return res.status(404).json({ message: 'Barcode not found.' });
-    if (bc.status !== 'Active' && bc.status !== 'Exchanged') return res.status(400).json({ message: 'Barcode is not active.' });
+    const ALLOWED_DOC_TYPES = ['DC Internal', 'DC FOC', 'Invoice'];
+    if (!ALLOWED_DOC_TYPES.includes(documentType)) {
+      return res.status(400).json({ message: `Invalid documentType "${documentType}". Must be one of: ${ALLOWED_DOC_TYPES.join(', ')}.` });
+    }
 
-    const pendingError = await checkBarcodePendingActions(barcode);
+    const normalizedBarcode = barcode ? barcode.trim().toUpperCase() : '';
+    const BarcodeModel = require('../models/Barcode');
+    const existingBc = await BarcodeModel.findOne({ barcode: normalizedBarcode, companyId });
+    if (!existingBc) return res.status(404).json({ message: 'Barcode not found.' });
+    if (existingBc.status !== 'Active') {
+      return res.status(400).json({ message: `Barcode is not Active (current status: ${existingBc.status}).` });
+    }
+
+    const isSuperOrCompanyAdmin = isUserStoreApprover(req.user) || ['super_admin', 'superadmin', 'company_admin', 'admin'].includes(req.user.role) || req.user.scope === 'GLOBAL';
+    if (!isSuperOrCompanyAdmin && existingBc.owner && existingBc.owner.toString() !== req.user._id.toString()) {
+      return res.status(403).json({ message: 'You are not the owner of this barcode.' });
+    }
+
+    const pendingError = await checkBarcodePendingActions(normalizedBarcode, companyId);
     if (pendingError) {
       return res.status(400).json({ message: pendingError });
     }
 
-    // Validate ownership (Allow Super Admin / Company Admin override)
-    const isSuperOrCompanyAdmin = isUserStoreApprover(req.user) || ['super_admin', 'superadmin', 'company_admin', 'admin'].includes(req.user.role) || req.user.scope === 'GLOBAL';
-    if (!isSuperOrCompanyAdmin && bc.owner && bc.owner.toString() !== req.user._id.toString()) {
-      return res.status(403).json({ message: 'You are not the owner of this barcode.' });
-    }
+    let { managementApprover, customerName, photos, gps, documents } = req.body;
+    const trimmedCustomer = customerName ? String(customerName).trim() : '';
 
-    const { managementApprover, customerName, photos, gps, documents } = req.body;
+    // Validate customer against Customer Master first, then fallback to Tally Sundry Debtors
+    if (['DC FOC', 'Invoice'].includes(documentType)) {
+      if (!trimmedCustomer) {
+        return res.status(400).json({ message: `Customer name is required for ${documentType}.` });
+      }
+      let matchedInMaster = false;
+      try {
+        const Customer = require('../../../models/Customer');
+        const escapedName = trimmedCustomer.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const masterQuery = {
+          isActive: { $ne: false },
+          customerName: { $regex: `^${escapedName}$`, $options: 'i' },
+        };
+        if (companyId) masterQuery.companyId = companyId;
+        const foundCustomer = await Customer.findOne(masterQuery).select('_id customerName').lean();
+        if (foundCustomer) {
+          matchedInMaster = true;
+        }
+      } catch (masterErr) {
+        console.warn('Customer Master validation notice:', masterErr.message);
+      }
+
+      if (!matchedInMaster) {
+        try {
+          const tallyDcFocController = require('./tallyDcFoc.controller');
+          if (typeof tallyDcFocController.fetchTallyCustomersList === 'function') {
+            const custResult = await tallyDcFocController.fetchTallyCustomersList(companyId);
+            if (custResult && custResult.success && Array.isArray(custResult.customers)) {
+              const matched = custResult.customers.some(
+                (c) => String(typeof c === 'object' ? (c.name || '') : c).trim().toLowerCase() === trimmedCustomer.toLowerCase()
+              );
+              if (!matched) {
+                return res.status(400).json({
+                  message: `Customer "${trimmedCustomer}" was not found in Customer Master or Tally Prime Sundry Debtors.`
+                });
+              }
+            }
+          }
+        } catch (custErr) {
+          console.warn('Tally customer validation notice:', custErr.message);
+        }
+      }
+    }
 
     // Resolve Team Lead for DC Internal routing
     let assignedTLId = req.body.teamLead || null;
     if (!assignedTLId) {
-      const Transaction = require('../models/Transaction');
-      const parentTxn = await Transaction.findOne({
-        companyId: req.tenant?.companyId || bc.companyId,
-        $or: [{ transactionId: bc.transactionId }, { _id: bc.transaction }]
+      const TransactionModel = require('../models/Transaction');
+      const parentTxn = await TransactionModel.findOne({
+        companyId: companyId || existingBc.companyId,
+        $or: [{ transactionId: existingBc.transactionId }, { _id: existingBc.transaction }]
       }).lean();
       if (parentTxn && parentTxn.teamLead) {
         assignedTLId = parentTxn.teamLead;
       }
     }
+    const UserModel = require('../../../models/User');
     if (!assignedTLId) {
-      const User = require('../../../models/User');
-      const requesterUser = await User.findById(req.user._id).lean();
+      const requesterUser = await UserModel.findById(req.user._id).lean();
       if (requesterUser) {
         if (requesterUser.reportsTo || requesterUser.reportingTo || requesterUser.teamLead) {
           assignedTLId = requesterUser.reportsTo || requesterUser.reportingTo || requesterUser.teamLead;
         } else if (requesterUser.department) {
           const deptId = requesterUser.department._id || requesterUser.department;
-          const deptTL = await User.findOne({
+          const deptTL = await UserModel.findOne({
+            companyId,
             department: deptId,
             $or: [
               { role: { $in: ['team_lead', 'tl'] } },
               { roleCode: { $in: ['TCTL1', 'TL', 'TEAM_LEAD'] } },
               { isTeamLead: true }
             ],
+            _id: { $ne: req.user._id },
             status: 'active'
           }).select('_id').lean();
           if (deptTL) {
@@ -3627,26 +4046,51 @@ exports.createCloseRequest = async (req, res) => {
       }
     }
 
-    // Document Type specific routing
+    // Document Type specific routing (prevent regular employee from bypassing Management by omitting managementApprover)
+    const uRole = String(req.user.role || '').toLowerCase();
+    const isRequesterMgtOrAdmin = uRole === 'management' || (uRole === 'department_admin' && req.user.departmentAdminType === 'management') || isSuperOrCompanyAdmin;
+
     let initialStatus = 'pending';
     if (documentType === 'DC Internal') {
-      const isBypassed = req.user.role === 'team_lead' || req.user.role === 'department_admin' || isSuperOrCompanyAdmin;
+      const isBypassed = uRole === 'team_lead' || uRole === 'department_admin' || isSuperOrCompanyAdmin;
       initialStatus = isBypassed ? 'pending_store_acceptance' : 'pending';
     } else if (documentType === 'DC FOC' || documentType === 'Invoice') {
-      initialStatus = managementApprover ? 'pending' : 'pending_accounts_approval';
+      if (!managementApprover && !isRequesterMgtOrAdmin) {
+        const defaultMgt = await UserModel.findOne({
+          companyId,
+          $or: [
+            { role: 'management' },
+            { role: 'department_admin', departmentAdminType: 'management' }
+          ],
+          _id: { $ne: req.user._id },
+          status: 'active'
+        }).select('_id').lean();
+        if (defaultMgt) {
+          managementApprover = defaultMgt._id;
+        }
+      }
+      initialStatus = managementApprover ? 'pending' : (isRequesterMgtOrAdmin ? 'pending_accounts_approval' : 'pending');
     }
+
+    // ATOMIC LOCK: Active -> Close Pending
+    const bc = await acquireBarcodeLock(normalizedBarcode, companyId, 'Close Pending', req.user._id, isSuperOrCompanyAdmin);
+    if (!bc) {
+      return res.status(400).json({ message: 'Barcode is no longer Active or already locked by another pending action.' });
+    }
+    lockAcquired = true;
+    lockedBarcode = normalizedBarcode;
 
     const CloseRequest = require('../models/CloseRequest');
     const closeReq = await CloseRequest.create({
-      companyId: req.tenant?.companyId || bc.companyId,
+      companyId: companyId || bc.companyId,
       transactionId: bc.transactionId,
-      barcode,
+      barcode: normalizedBarcode,
       documentType,
       remarks,
       requester: req.user._id,
       teamLead: assignedTLId,
       managementApprover: ['DC FOC', 'Invoice'].includes(documentType) ? managementApprover : undefined,
-      customerName: ['DC FOC', 'Invoice'].includes(documentType) ? customerName : undefined,
+      customerName: ['DC FOC', 'Invoice'].includes(documentType) ? trimmedCustomer : undefined,
       status: initialStatus,
       photos,
       gps,
@@ -3659,7 +4103,7 @@ exports.createCloseRequest = async (req, res) => {
       requester: req.user._id,
       teamLead: assignedTLId,
       managementApprover: ['DC FOC', 'Invoice'].includes(documentType) ? managementApprover : undefined,
-      customerName: ['DC FOC', 'Invoice'].includes(documentType) ? customerName : undefined,
+      customerName: ['DC FOC', 'Invoice'].includes(documentType) ? trimmedCustomer : undefined,
       status: initialStatus,
       photos,
       gps,
@@ -3672,21 +4116,57 @@ exports.createCloseRequest = async (req, res) => {
       remarks: `Requested conversion to ${documentType}. ${remarks || ''}`
     });
     await bc.save();
+    lockAcquired = false;
 
-    const Transaction = require('../models/Transaction');
-    const txn = await Transaction.findOne({ companyId: req.tenant.companyId, $or: [{ _id: bc.transaction }, { transactionId: bc.transactionId }] });
+    const TransactionModel = require('../models/Transaction');
+    const txn = await TransactionModel.findOne({ companyId, $or: [{ _id: bc.transaction }, { transactionId: bc.transactionId }] });
     if (txn) {
       txn.timeline.push({
         action: 'Close Requested',
-        description: `Barcode ${barcode} close/conversion request created for ${documentType}`,
+        description: `Barcode ${normalizedBarcode} close/conversion request created for ${documentType}`,
         user: req.user._id,
         timestamp: new Date()
       });
       await txn.save();
     }
 
+    // Notify ONLY the particular assigned approver for this close/conversion request
+    try {
+      const reqName = req.user?.fullName || req.user?.name || 'Employee';
+      if (documentType === 'DC Internal') {
+        const nextApproverId =
+          initialStatus === 'pending_store_acceptance'
+            ? await getStoreTeamLeadId(companyId || bc.companyId)
+            : assignedTLId;
+        if (nextApproverId) {
+          await createNotification(
+            companyId || bc.companyId,
+            nextApproverId,
+            'close_request',
+            'New DC Internal Approval Request',
+            `${reqName} requested DC Internal conversion for barcode ${normalizedBarcode}.`,
+            bc.transactionId,
+            normalizedBarcode
+          );
+        }
+      } else if (['DC FOC', 'Invoice'].includes(documentType) && managementApprover) {
+        await createNotification(
+          companyId || bc.companyId,
+          managementApprover,
+          'close_request',
+          `New ${documentType} Approval Request`,
+          `${reqName} requested ${documentType} conversion for barcode ${normalizedBarcode}${trimmedCustomer ? ` (${trimmedCustomer})` : ''}.`,
+          bc.transactionId,
+          normalizedBarcode
+        );
+      }
+    } catch (_) {}
+
     res.json({ message: 'Barcode close request submitted successfully.', data: closeReq });
   } catch (error) {
+    if (lockAcquired && lockedBarcode) {
+      await releaseBarcodeLock(lockedBarcode, companyId, 'Close Pending');
+    }
     console.error('Create close request error:', error);
     res.status(500).json({ message: 'Server error.' });
   }
@@ -3697,6 +4177,7 @@ exports.createCloseRequest = async (req, res) => {
  */
 exports.getPendingCloseRequests = async (req, res) => {
   try {
+    await syncStoreConfigCache();
     const CloseRequest = require('../models/CloseRequest');
     const companyId = req.tenant?.companyId || req.user?.companyId || null;
     const companyQuery = companyId
@@ -3710,9 +4191,6 @@ exports.getPendingCloseRequests = async (req, res) => {
 
     const isSuperAdmin = userRole === 'super_admin' || userRole === 'superadmin' || userRoleCode === 'TCSA1' || req.user.scope === 'GLOBAL';
     const isCompanyAdmin = userRole === 'company_admin' || userRole === 'admin' || userRoleCode === 'TCCA1';
-    const userName = (req.user.fullName || req.user.name || '').toLowerCase();
-    const userEmail = (req.user.email || '').toLowerCase();
-    const isGokulUser = userName.includes('gokul') || userEmail.includes('gokul');
 
     let isWorkflowAssignedStore = false;
     try {
@@ -3727,11 +4205,11 @@ exports.getPendingCloseRequests = async (req, res) => {
       }
     } catch (e) { }
 
-    const User = require('../../../models/User');
-    const Transaction = require('../models/Transaction');
+    const UserModel = require('../../../models/User');
+    const TransactionModel = require('../models/Transaction');
 
     const [subordinates, tlTxns, assignedCloseReqs] = await Promise.all([
-      User.find({
+      UserModel.find({
         $or: [
           { reportsTo: req.user._id },
           { reportingTo: req.user._id },
@@ -3739,7 +4217,7 @@ exports.getPendingCloseRequests = async (req, res) => {
         ],
         ...companyQuery
       }).select('_id department'),
-      Transaction.find({
+      TransactionModel.find({
         teamLead: req.user._id,
         ...companyQuery
       }).select('transactionId'),
@@ -3753,16 +4231,15 @@ exports.getPendingCloseRequests = async (req, res) => {
     const tlTxnIds = tlTxns.map(t => t.transactionId).filter(Boolean);
     const hasAssignedClose = assignedCloseReqs.length > 0;
 
-    const isStoreAdmin = userRole === 'store' || userRole === 'store_admin' || isGokulUser || isWorkflowAssignedStore || (userRole === 'department_admin' && (adminType === 'store' || adminType === 'warehouse'));
+    const isStoreAdmin = isUserStoreApprover(req.user) || userRole === 'store' || userRole === 'store_admin' || isWorkflowAssignedStore || (userRole === 'department_admin' && (adminType === 'store' || adminType === 'warehouse'));
     const isAccountsAdmin = userRole === 'accounts' || userRole === 'account_admin' || userRole === 'account' || userRoleCode === 'TCACC1' || userRoleCode === 'TCACC2' || userRoleCode === 'ACCOUNT_ADMIN' || (userRole === 'department_admin' && (adminType === 'accounts' || adminType === 'account'));
     const isManagementAdmin = userRole === 'management' || (userRole === 'department_admin' && adminType === 'management');
     const isTeamLead = userRole === 'team_lead' || userRole === 'tl' || userRole === 'teamlead' || userRoleCode === 'TCTL1' || userRoleCode.includes('TL') || Boolean(req.user.isTeamLead) || subordinateIds.length > 0 || tlTxnIds.length > 0 || hasAssignedClose;
 
-    // Find users belonging to the requester's department for department-scoped TL review
     const deptId = (req.user.department?._id || req.user.department)?.toString();
     let deptUsers = [];
     if (deptId) {
-      deptUsers = await User.find({
+      deptUsers = await UserModel.find({
         department: deptId,
         ...companyQuery
       }).select('_id');
@@ -3770,7 +4247,6 @@ exports.getPendingCloseRequests = async (req, res) => {
     const deptUserIds = deptUsers.map(u => u._id);
 
     if (isSuperAdmin || isCompanyAdmin) {
-      // Super Admin and Company Admin see all pending close requests across stages
       query.status = { $in: ['pending', 'pending_accounts_approval', 'pending_store_acceptance'] };
     } else if (isTeamLead) {
       query.status = 'pending';
@@ -3805,7 +4281,7 @@ exports.getPendingCloseRequests = async (req, res) => {
     res.json({ data: requests, requests });
   } catch (error) {
     console.error('Get pending close requests error:', error);
-    res.status(500).json({ message: 'Server error.', error: error.message });
+    res.status(500).json({ message: 'Server error.' });
   }
 };
 
@@ -3813,10 +4289,18 @@ exports.getPendingCloseRequests = async (req, res) => {
  * Handle Close Request approval/rejection (by Team Lead / Management / Accounts / Store / Super Admin)
  */
 exports.handleCloseRequest = async (req, res) => {
+  let claimedCloseId = null;
+  let postedVoucherForRecovery = null;
+
   try {
+    await syncStoreConfigCache();
     const { requestId } = req.params;
     const { action, rejectionReason, storeRemark, invoiceUrl, invoiceNumber } = req.body;
     const companyId = req.tenant?.companyId || req.user?.companyId || null;
+
+    if (!['approve', 'reject'].includes(action)) {
+      return res.status(400).json({ message: 'Invalid action. Must be "approve" or "reject".' });
+    }
 
     const CloseRequest = require('../models/CloseRequest');
     const closeReq = await CloseRequest.findOne({ _id: requestId, ...(companyId ? { companyId } : {}) }).populate('requester');
@@ -3828,15 +4312,21 @@ exports.handleCloseRequest = async (req, res) => {
     const userRole = (req.user.role || '').toLowerCase();
     const userRoleCode = (req.user.roleCode || '').toUpperCase();
     const adminType = (req.user.departmentAdminType || '').toLowerCase();
-    const userName = (req.user.fullName || req.user.name || '').toLowerCase();
-    const userEmail = (req.user.email || '').toLowerCase();
-    const isGokulUser = userName.includes('gokul') || userEmail.includes('gokul');
+
+    const isSuperAdmin = userRole === 'super_admin' || userRole === 'superadmin' || userRoleCode === 'TCSA1' || req.user.scope === 'GLOBAL';
+    const isCompanyAdmin = userRole === 'company_admin' || userRole === 'admin' || userRoleCode === 'TCCA1';
+
+    // Block self-approval (unless super_admin)
+    const requesterIdStr = String(closeReq.requester?._id || closeReq.requester || '');
+    if (action === 'approve' && requesterIdStr && requesterIdStr === String(req.user._id) && !isSuperAdmin) {
+      return res.status(403).json({ message: 'You cannot approve your own close/conversion request.' });
+    }
 
     let isWorkflowAssignedStore = false;
     try {
       const ApprovalWorkflow = require('../../../models/ApprovalWorkflow');
       const storePolicies = await ApprovalWorkflow.find({
-        $or: [{ companyId: req.tenant.companyId }, { company: req.tenant.companyId }],
+        $or: [{ companyId }, { company: companyId }],
         status: 'active',
         'steps.targetUser': req.user._id
       }).lean();
@@ -3845,18 +4335,15 @@ exports.handleCloseRequest = async (req, res) => {
       }
     } catch (e) { }
 
-    const isSuperAdmin = userRole === 'super_admin' || userRole === 'superadmin' || userRoleCode === 'TCSA1' || req.user.scope === 'GLOBAL';
-    const isCompanyAdmin = userRole === 'company_admin' || userRole === 'admin' || userRoleCode === 'TCCA1';
-    const isStoreAdmin = userRole === 'store' || userRole === 'store_admin' || isGokulUser || isWorkflowAssignedStore || (userRole === 'department_admin' && (adminType === 'store' || adminType === 'warehouse'));
+    const isStoreAdmin = isUserStoreApprover(req.user) || userRole === 'store' || userRole === 'store_admin' || isWorkflowAssignedStore || (userRole === 'department_admin' && (adminType === 'store' || adminType === 'warehouse'));
     const isAccountsAdmin = userRole === 'accounts' || userRole === 'account_admin' || userRole === 'account' || userRoleCode === 'TCACC1' || userRoleCode === 'TCACC2' || userRoleCode === 'ACCOUNT_ADMIN' || (userRole === 'department_admin' && (adminType === 'accounts' || adminType === 'account'));
     const isManagementAdmin = userRole === 'management' || (userRole === 'department_admin' && adminType === 'management');
     const isTeamLead = userRole === 'team_lead' || userRole === 'tl' || userRole === 'teamlead' || userRoleCode === 'TCTL1' || userRoleCode.includes('TL') || Boolean(req.user.isTeamLead);
 
-    // Authorization check
     if (!isSuperAdmin && !isCompanyAdmin) {
       if (closeReq.status === 'pending') {
         if (closeReq.documentType === 'DC Internal') {
-          if (isManagementAdmin && !isSuperAdmin && !isCompanyAdmin) {
+          if (isManagementAdmin) {
             return res.status(403).json({ message: 'Management users cannot approve DC Internal requests; only the department Team Lead can approve.' });
           }
           const requesterDept = (closeReq.requester?.department?._id || closeReq.requester?.department)?.toString();
@@ -3869,7 +4356,8 @@ exports.handleCloseRequest = async (req, res) => {
             return res.status(403).json({ message: 'Only the designated Team Lead of the requester\'s department can approve this DC Internal request.' });
           }
         } else if (closeReq.documentType === 'DC FOC' || closeReq.documentType === 'Invoice') {
-          if (!isManagementAdmin || closeReq.managementApprover?.toString() !== req.user._id.toString()) {
+          const isAssignedMgmt = closeReq.managementApprover && closeReq.managementApprover.toString() === req.user._id.toString();
+          if (!isManagementAdmin || (closeReq.managementApprover && !isAssignedMgmt)) {
             return res.status(403).json({ message: `Only the selected Management approver can approve this ${closeReq.documentType} request.` });
           }
         }
@@ -3879,20 +4367,25 @@ exports.handleCloseRequest = async (req, res) => {
         }
       } else if (closeReq.status === 'pending_store_acceptance') {
         if (!isStoreAdmin) {
-          return res.status(403).json({ message: 'Only Store Admin can accept this request.' });
+          return res.status(403).json({ message: 'Only Store Admin / Store Team Lead can accept this request.' });
         }
       }
     }
 
-    const Barcode = require('../models/Barcode');
-    const bc = await Barcode.findOne({ barcode: closeReq.barcode, companyId: req.tenant.companyId });
+    const BarcodeModel = require('../models/Barcode');
+    const bc = await BarcodeModel.findOne({ barcode: closeReq.barcode, companyId });
     if (!bc) return res.status(404).json({ message: 'Associated barcode not found.' });
 
     if (closeReq.status === 'pending') {
       if (action === 'reject') {
-        closeReq.status = 'rejected';
-        closeReq.rejectionReason = rejectionReason || 'Rejected';
+        const updated = await CloseRequest.findOneAndUpdate(
+          { _id: closeReq._id, status: 'pending' },
+          { $set: { status: 'rejected', rejectionReason: rejectionReason || 'Rejected' } },
+          { new: true }
+        );
+        if (!updated) return res.status(409).json({ message: 'Close request has already been processed.' });
 
+        bc.status = 'Active';
         if (bc.closeRequest) {
           bc.closeRequest.status = 'rejected';
           bc.closeRequest.rejectionReason = rejectionReason || 'Rejected';
@@ -3904,8 +4397,8 @@ exports.handleCloseRequest = async (req, res) => {
         });
         await bc.save();
 
-        const Transaction = require('../models/Transaction');
-        const txn = await Transaction.findOne({ companyId: req.tenant.companyId, $or: [{ _id: bc.transaction }, { transactionId: bc.transactionId }] });
+        const TransactionModel = require('../models/Transaction');
+        const txn = await TransactionModel.findOne({ companyId, $or: [{ _id: bc.transaction }, { transactionId: bc.transactionId }] });
         if (txn) {
           txn.timeline.push({
             action: 'Conversion Rejected',
@@ -3915,66 +4408,51 @@ exports.handleCloseRequest = async (req, res) => {
           });
           await txn.save();
         }
-      } else if (action === 'approve') {
-        if (closeReq.documentType === 'DC FOC' || closeReq.documentType === 'Invoice') {
-          // For DC FOC and Invoice, management approval moves to pending_accounts_approval
-          closeReq.status = 'pending_accounts_approval';
-          closeReq.approvedBy = req.user._id;
-          closeReq.approvedAt = new Date();
-
-          if (bc.closeRequest) bc.closeRequest.status = 'pending_accounts_approval';
-          bc.history.push({
-            action: 'Management Approval',
-            user: req.user._id,
-            remarks: `Approved by Management Approver (${req.user.fullName}). Awaiting Accounts Admin review.`
-          });
-          await bc.save();
-
-          const Transaction = require('../models/Transaction');
-          const txn = await Transaction.findOne({ companyId: req.tenant.companyId, $or: [{ _id: bc.transaction }, { transactionId: bc.transactionId }] });
-          if (txn) {
-            txn.timeline.push({
-              action: 'Management Approval',
-              remarks: `Conversion request for barcode ${bc.barcode} to ${closeReq.documentType} approved by Management. Awaiting Accounts Admin review.`,
-              user: req.user._id,
-              timestamp: new Date()
-            });
-            await txn.save();
-          }
-        } else if (closeReq.documentType === 'DC Internal') {
-          // For DC Internal, Team Lead approval moves directly to pending_store_acceptance
-          closeReq.status = 'pending_store_acceptance';
-          closeReq.approvedBy = req.user._id;
-          closeReq.approvedAt = new Date();
-
-          if (bc.closeRequest) bc.closeRequest.status = 'pending_store_acceptance';
-          bc.history.push({
-            action: 'Team Lead Approval',
-            user: req.user._id,
-            remarks: `Approved by Team Lead (${req.user.fullName}). Awaiting Store acceptance.`
-          });
-          await bc.save();
-
-          const Transaction = require('../models/Transaction');
-          const txn = await Transaction.findOne({ companyId: req.tenant.companyId, $or: [{ _id: bc.transaction }, { transactionId: bc.transactionId }] });
-          if (txn) {
-            txn.timeline.push({
-              action: 'Team Lead Approval',
-              remarks: `Conversion request for barcode ${bc.barcode} to DC Internal approved by Team Lead. Awaiting store acceptance.`,
-              user: req.user._id,
-              timestamp: new Date()
-            });
-            await txn.save();
-          }
-        }
+        return res.json({ message: 'Close request rejected successfully.', data: updated });
       } else {
-        return res.status(400).json({ message: 'Invalid action.' });
+        const nextStatus = (closeReq.documentType === 'DC FOC' || closeReq.documentType === 'Invoice')
+          ? 'pending_accounts_approval'
+          : 'pending_store_acceptance';
+        const updated = await CloseRequest.findOneAndUpdate(
+          { _id: closeReq._id, status: 'pending' },
+          { $set: { status: nextStatus, approvedBy: req.user._id, approvedAt: new Date() } },
+          { new: true }
+        );
+        if (!updated) return res.status(409).json({ message: 'Close request has already been processed.' });
+
+        if (bc.closeRequest) bc.closeRequest.status = nextStatus;
+        bc.history.push({
+          action: nextStatus === 'pending_accounts_approval' ? 'Management Approval' : 'Team Lead Approval',
+          user: req.user._id,
+          remarks: nextStatus === 'pending_accounts_approval'
+            ? `Approved by Management Approver (${req.user.fullName}). Awaiting Accounts Admin review.`
+            : `Approved by Team Lead (${req.user.fullName}). Awaiting Store acceptance.`
+        });
+        await bc.save();
+
+        const TransactionModel = require('../models/Transaction');
+        const txn = await TransactionModel.findOne({ companyId, $or: [{ _id: bc.transaction }, { transactionId: bc.transactionId }] });
+        if (txn) {
+          txn.timeline.push({
+            action: nextStatus === 'pending_accounts_approval' ? 'Management Approval' : 'Team Lead Approval',
+            remarks: `Conversion request for barcode ${bc.barcode} to ${closeReq.documentType} approved by ${req.user.fullName}.`,
+            user: req.user._id,
+            timestamp: new Date()
+          });
+          await txn.save();
+        }
+        return res.json({ message: 'Close request approved successfully.', data: updated });
       }
     } else if (closeReq.status === 'pending_accounts_approval') {
       if (action === 'reject') {
-        closeReq.status = 'rejected';
-        closeReq.rejectionReason = rejectionReason || 'Rejected by Accounts';
+        const updated = await CloseRequest.findOneAndUpdate(
+          { _id: closeReq._id, status: 'pending_accounts_approval' },
+          { $set: { status: 'rejected', rejectionReason: rejectionReason || 'Rejected by Accounts' } },
+          { new: true }
+        );
+        if (!updated) return res.status(409).json({ message: 'Close request has already been processed.' });
 
+        bc.status = 'Active';
         if (bc.closeRequest) {
           bc.closeRequest.status = 'rejected';
           bc.closeRequest.rejectionReason = rejectionReason || 'Rejected by Accounts';
@@ -3986,8 +4464,8 @@ exports.handleCloseRequest = async (req, res) => {
         });
         await bc.save();
 
-        const Transaction = require('../models/Transaction');
-        const txn = await Transaction.findOne({ companyId: req.tenant.companyId, $or: [{ _id: bc.transaction }, { transactionId: bc.transactionId }] });
+        const TransactionModel = require('../models/Transaction');
+        const txn = await TransactionModel.findOne({ companyId, $or: [{ _id: bc.transaction }, { transactionId: bc.transactionId }] });
         if (txn) {
           txn.timeline.push({
             action: 'Accounts Rejected',
@@ -3997,16 +4475,25 @@ exports.handleCloseRequest = async (req, res) => {
           });
           await txn.save();
         }
-      } else if (action === 'approve') {
-        // Accounts approves DC FOC or Invoice -> routes to store acceptance
+        return res.json({ message: 'Close request rejected successfully.', data: updated });
+      } else {
         const resolvedInvoiceNumber = invoiceNumber || req.body.documentNumber || '';
         const resolvedInvoiceUrl = invoiceUrl || req.body.url || '';
 
-        closeReq.status = 'pending_store_acceptance';
-        if (resolvedInvoiceUrl) closeReq.invoiceUrl = resolvedInvoiceUrl;
-        if (resolvedInvoiceNumber) closeReq.invoiceNumber = resolvedInvoiceNumber;
-        closeReq.approvedBy = req.user._id;
-        closeReq.approvedAt = new Date();
+        const updated = await CloseRequest.findOneAndUpdate(
+          { _id: closeReq._id, status: 'pending_accounts_approval' },
+          {
+            $set: {
+              status: 'pending_store_acceptance',
+              approvedBy: req.user._id,
+              approvedAt: new Date(),
+              ...(resolvedInvoiceUrl ? { invoiceUrl: resolvedInvoiceUrl } : {}),
+              ...(resolvedInvoiceNumber ? { invoiceNumber: resolvedInvoiceNumber } : {})
+            }
+          },
+          { new: true }
+        );
+        if (!updated) return res.status(409).json({ message: 'Close request has already been processed.' });
 
         if (bc.closeRequest) {
           bc.closeRequest.status = 'pending_store_acceptance';
@@ -4015,9 +4502,8 @@ exports.handleCloseRequest = async (req, res) => {
         }
 
         if (resolvedInvoiceNumber || resolvedInvoiceUrl) {
-          const docName = `Invoice-${resolvedInvoiceNumber || 'Attached'}`;
           bc.documents.push({
-            name: docName,
+            name: `Invoice-${resolvedInvoiceNumber || 'Attached'}`,
             url: resolvedInvoiceUrl || 'N/A',
             type: 'Invoice',
             size: 0,
@@ -4032,8 +4518,8 @@ exports.handleCloseRequest = async (req, res) => {
         });
         await bc.save();
 
-        const Transaction = require('../models/Transaction');
-        const txn = await Transaction.findOne({ companyId: req.tenant.companyId, $or: [{ _id: bc.transaction }, { transactionId: bc.transactionId }] });
+        const TransactionModel = require('../models/Transaction');
+        const txn = await TransactionModel.findOne({ companyId, $or: [{ _id: bc.transaction }, { transactionId: bc.transactionId }] });
         if (txn) {
           txn.timeline.push({
             action: 'Accounts Approval',
@@ -4043,14 +4529,18 @@ exports.handleCloseRequest = async (req, res) => {
           });
           await txn.save();
         }
-      } else {
-        return res.status(400).json({ message: 'Invalid action.' });
+        return res.json({ message: 'Close request approved successfully.', data: updated });
       }
     } else if (closeReq.status === 'pending_store_acceptance') {
       if (action === 'reject') {
-        closeReq.status = 'rejected';
-        closeReq.rejectionReason = rejectionReason || 'Physical inspection rejected by Store';
+        const updated = await CloseRequest.findOneAndUpdate(
+          { _id: closeReq._id, status: 'pending_store_acceptance', tallyOperationState: { $ne: 'posting' } },
+          { $set: { status: 'rejected', rejectionReason: rejectionReason || 'Physical inspection rejected by Store' } },
+          { new: true }
+        );
+        if (!updated) return res.status(409).json({ message: 'Close request is currently being processed or already finalized.' });
 
+        bc.status = 'Active';
         if (bc.closeRequest) {
           bc.closeRequest.status = 'rejected';
           bc.closeRequest.rejectionReason = rejectionReason || 'Rejected by Store';
@@ -4062,8 +4552,8 @@ exports.handleCloseRequest = async (req, res) => {
         });
         await bc.save();
 
-        const Transaction = require('../models/Transaction');
-        const txn = await Transaction.findOne({ companyId: req.tenant.companyId, $or: [{ _id: bc.transaction }, { transactionId: bc.transactionId }] });
+        const TransactionModel = require('../models/Transaction');
+        const txn = await TransactionModel.findOne({ companyId, $or: [{ _id: bc.transaction }, { transactionId: bc.transactionId }] });
         if (txn) {
           txn.timeline.push({
             action: 'Store Rejected',
@@ -4073,89 +4563,154 @@ exports.handleCloseRequest = async (req, res) => {
           });
           await txn.save();
         }
-      } else if (action === 'approve') {
-        let tallyVoucherNum = null;
-        if (closeReq.documentType === 'DC FOC') {
-          try {
-            const tallyDcFocController = require('./tallyDcFoc.controller');
-            tallyVoucherNum = await tallyDcFocController.postTallyDeliveryNote(
-              closeReq.barcode,
-              closeReq.customerName || 'Consumer',
-              null,
-              closeReq.createdAt || new Date(),
-              req.tenant.companyId
-            );
-            console.log(`Tally Delivery Note created: ${tallyVoucherNum} for barcode ${closeReq.barcode}`);
-          } catch (tallyErr) {
-            console.warn('Tally Delivery Note notice:', tallyErr.message);
+        return res.json({ message: 'Close request rejected successfully.', data: updated });
+      } else {
+        // Atomic claim prevents duplicate concurrent Tally Delivery Note / DC Internal postings
+        const claimedClose = await CloseRequest.findOneAndUpdate(
+          { _id: closeReq._id, status: 'pending_store_acceptance', tallyOperationState: { $ne: 'posting' } },
+          { $set: { tallyOperationState: 'posting' } },
+          { new: true }
+        );
+        if (!claimedClose) {
+          return res.status(409).json({ message: 'Close request is currently being processed or already approved.' });
+        }
+        claimedCloseId = claimedClose._id;
+        postedVoucherForRecovery = claimedClose.tallyVoucherNumber || null;
+
+        let tallyVoucherNum = claimedClose.tallyVoucherNumber || null;
+        if (!tallyVoucherNum && claimedClose.documentType === 'DC FOC') {
+          const tallyDcFocController = require('./tallyDcFoc.controller');
+          const dcFocDate = claimedClose.createdAt || new Date();
+          const dcFocCustomer = claimedClose.customerName || 'Consumer';
+          const queueRes = await executeOrQueueVoucher({
+            companyId,
+            idempotencyKey: `dc_foc:${claimedClose._id}`,
+            voucherType: 'DELIVERY_NOTE',
+            flowLabel: `DC FOC Delivery Note (${claimedClose.barcode})`,
+            payload: {
+              barcodeStr: claimedClose.barcode,
+              customerName: dcFocCustomer,
+              documentNumber: null,
+              voucherDate: dcFocDate,
+              companyId,
+            },
+            sourceModel: 'CloseRequest',
+            sourceId: claimedClose._id,
+            queuedBy: req.user?._id,
+            executeFn: () =>
+              tallyDcFocController.postTallyDeliveryNote(
+                claimedClose.barcode,
+                dcFocCustomer,
+                null,
+                dcFocDate,
+                companyId
+              ),
+          });
+          if (!queueRes.ok) {
+            await CloseRequest.updateOne({ _id: claimedClose._id }, { $set: { tallyOperationState: 'failed' } });
+            return res.status(400).json({ message: `Tally Delivery Note creation failed: ${queueRes.error}. Barcode was not closed.` });
           }
-        } else if (closeReq.documentType === 'DC Internal') {
-          try {
-            const tallyController = require('./tally.controller');
-            const User = require('../../../models/User');
-            const fromUserObj = await User.findOne({ _id: closeReq.requester, companyId: req.tenant.companyId });
+          tallyVoucherNum = queueRes.voucherNumber;
+          postedVoucherForRecovery = tallyVoucherNum;
+          await CloseRequest.updateOne(
+            { _id: claimedClose._id },
+            { $set: { tallyVoucherNumber: tallyVoucherNum, tallyOperationState: queueRes.pendingSync ? 'pending_sync' : 'posted' } }
+          );
+        } else if (!tallyVoucherNum && claimedClose.documentType === 'DC Internal') {
+          const tallyController = require('./tally.controller');
+          const UserModel = require('../../../models/User');
+          const fromUserObj = await UserModel.findOne({ _id: claimedClose.requester, companyId });
+          const employeeGodown = fromUserObj?.fullName || 'Main Location';
+          const matchedMat = bc.materialName || 'Unknown Material';
 
-            const employeeGodown = fromUserObj?.fullName || 'Main Location';
-            const matchedMat = bc.materialName || 'Unknown Material';
-
-            const Transaction = require('../models/Transaction');
-            const parentTxn = await Transaction.findOne({ transactionId: bc.transactionId, companyId: req.tenant.companyId });
-            let matchedUnit = bc.unit || 'pcs';
-            let matchedPrice = bc.price || 0;
-            if (parentTxn) {
-              const mMat = parentTxn.materials.find(m =>
-                m.barcodes && m.barcodes.some(b => {
-                  const bStr = typeof b === 'string' ? b : (b.barcode || '');
-                  return bStr === closeReq.barcode;
-                })
-              );
-              if (mMat) {
-                matchedUnit = mMat.unit || matchedUnit;
-                matchedPrice = mMat.price || matchedPrice;
-              }
+          const TransactionModel = require('../models/Transaction');
+          const parentTxn = await TransactionModel.findOne({ transactionId: bc.transactionId, companyId });
+          let matchedUnit = bc.unit || 'pcs';
+          let matchedPrice = bc.price || 0;
+          if (parentTxn) {
+            const mMat = parentTxn.materials.find(m =>
+              m.barcodes && m.barcodes.some(b => {
+                const bStr = typeof b === 'string' ? b : (b.barcode || '');
+                return bStr === claimedClose.barcode;
+              })
+            );
+            if (mMat) {
+              matchedUnit = mMat.unit || matchedUnit;
+              matchedPrice = mMat.price || matchedPrice;
             }
-
-            const materialForTally = [{
-              name: matchedMat,
-              quantity: 1,
-              unit: matchedUnit,
-              price: matchedPrice,
-              barcodes: [closeReq.barcode]
-            }];
-
-            const narrationText = `DC Internal`;
-
-            tallyVoucherNum = await tallyController.createTallyGodownTransfer(
-              narrationText,
-              'return',
-              employeeGodown,
-              employeeGodown,
-              materialForTally,
-              closeReq.createdAt || new Date()
-            );
-            console.log(`Tally DC Internal Transfer voucher created: ${tallyVoucherNum} for barcode ${closeReq.barcode}`);
-          } catch (tallyErr) {
-            console.warn('Tally DC Internal notice:', tallyErr.message);
           }
+
+          const materialForTally = [{
+            name: matchedMat,
+            quantity: 1,
+            unit: matchedUnit,
+            price: matchedPrice,
+            barcodes: [claimedClose.barcode]
+          }];
+          const dcInternalDate = claimedClose.createdAt || new Date();
+
+          const queueRes = await executeOrQueueVoucher({
+            companyId,
+            idempotencyKey: `dc_internal:${claimedClose._id}`,
+            voucherType: 'GODOWN_TRANSFER',
+            flowLabel: `DC Internal (${claimedClose.barcode})`,
+            payload: {
+              narrationId: 'DC Internal',
+              flowType: 'return',
+              sourceGodown: employeeGodown,
+              destinationGodown: employeeGodown,
+              materials: materialForTally,
+              voucherDate: dcInternalDate,
+              companyId,
+            },
+            sourceModel: 'CloseRequest',
+            sourceId: claimedClose._id,
+            queuedBy: req.user?._id,
+            executeFn: () =>
+              tallyController.createTallyGodownTransfer(
+                'DC Internal',
+                'return',
+                employeeGodown,
+                employeeGodown,
+                materialForTally,
+                dcInternalDate,
+                companyId
+              ),
+          });
+          if (!queueRes.ok) {
+            await CloseRequest.updateOne({ _id: claimedClose._id }, { $set: { tallyOperationState: 'failed' } });
+            return res.status(400).json({ message: `Tally DC Internal voucher failed: ${queueRes.error}. Barcode was not closed.` });
+          }
+          tallyVoucherNum = queueRes.voucherNumber;
+          postedVoucherForRecovery = tallyVoucherNum;
+          await CloseRequest.updateOne(
+            { _id: claimedClose._id },
+            { $set: { tallyVoucherNumber: tallyVoucherNum, tallyOperationState: queueRes.pendingSync ? 'pending_sync' : 'posted' } }
+          );
         }
 
-        closeReq.status = 'approved';
-        closeReq.approvedBy = req.user._id;
-        closeReq.approvedAt = new Date();
-        closeReq.storeRemark = storeRemark || '';
+        claimedClose.status = 'approved';
+        claimedClose.approvedBy = req.user._id;
+        claimedClose.approvedAt = new Date();
+        claimedClose.storeRemark = storeRemark || '';
+        if (tallyVoucherNum) claimedClose.tallyVoucherNumber = tallyVoucherNum;
+        claimedClose.tallyOperationState = tallyVoucherNum
+          ? (tallyVoucherNum === PENDING_SYNC_VOUCHER_MARKER ? 'pending_sync' : 'posted')
+          : 'none';
+        await claimedClose.save();
 
         bc.status = 'Closed';
-        bc.owner = req.user._id; // Reassign to store
+        bc.owner = req.user._id;
         if (bc.closeRequest) bc.closeRequest.status = 'approved';
         bc.history.push({
           action: 'Closed',
           user: req.user._id,
-          remarks: `Store accepted and closed RDC, converting to ${closeReq.documentType}${storeRemark ? `. Store Remark: ${storeRemark}` : ''}${tallyVoucherNum ? ` (Tally Voucher: ${tallyVoucherNum})` : ''}`
+          remarks: `Store accepted and closed RDC, converting to ${claimedClose.documentType}${storeRemark ? `. Store Remark: ${storeRemark}` : ''}${tallyVoucherNum ? ` (Tally Voucher: ${tallyVoucherNum})` : ''}`
         });
         await bc.save();
 
-        const Transaction = require('../models/Transaction');
-        const txn = await Transaction.findOne({ companyId: req.tenant.companyId, $or: [{ _id: bc.transaction }, { transactionId: bc.transactionId }] });
+        const TransactionModel = require('../models/Transaction');
+        const txn = await TransactionModel.findOne({ companyId, $or: [{ _id: bc.transaction }, { transactionId: bc.transactionId }] });
         if (txn) {
           txn.materials = txn.materials.map(m => {
             if (m.barcodes) {
@@ -4171,9 +4726,16 @@ exports.handleCloseRequest = async (req, res) => {
           });
 
           txn.closedItems = (txn.closedItems || 0) + 1;
-          txn.activeItems = Math.max(0, (txn.activeItems || 0) - 1);
 
-          if ((txn.returnedItems || 0) + (txn.closedItems || 0) >= txn.totalItems) {
+          // Accurately compute remaining active/in-flight barcodes from Barcode collection
+          const remainingActive = await BarcodeModel.countDocuments({
+            transactionId: txn.transactionId,
+            status: { $in: IN_FLIGHT_BARCODE_STATUSES },
+            ...(companyId ? { companyId } : {})
+          });
+          txn.activeItems = remainingActive;
+
+          if (remainingActive === 0) {
             txn.status = 'closed';
             txn.closedAt = new Date();
             txn.closedBy = req.user._id;
@@ -4188,20 +4750,24 @@ exports.handleCloseRequest = async (req, res) => {
 
           txn.timeline.push({
             action: 'Closed',
-            remarks: `Barcode ${bc.barcode} closed via Store acceptance for ${closeReq.documentType}`,
+            remarks: `Barcode ${bc.barcode} closed via Store acceptance for ${claimedClose.documentType}`,
             user: req.user._id,
             timestamp: new Date()
           });
           await txn.save();
         }
-      } else {
-        return res.status(400).json({ message: 'Invalid action.' });
+
+        return res.json({ message: 'Close request approved successfully.', data: claimedClose, tallyVoucherNumber: tallyVoucherNum });
       }
     }
-
-    await closeReq.save();
-    res.json({ message: `Close request ${action}d successfully.`, data: closeReq });
   } catch (error) {
+    if (claimedCloseId) {
+      const CloseRequest = require('../models/CloseRequest');
+      await CloseRequest.updateOne(
+        { _id: claimedCloseId, status: 'pending_store_acceptance' },
+        { $set: { tallyOperationState: postedVoucherForRecovery ? (postedVoucherForRecovery === PENDING_SYNC_VOUCHER_MARKER ? 'pending_sync' : 'posted') : 'failed' } }
+      ).catch(() => { });
+    }
     console.error('Handle close request error:', error);
     res.status(500).json({ message: 'Server error.' });
   }
@@ -4211,7 +4777,12 @@ exports.handleCloseRequest = async (req, res) => {
  * Create Exchange Request
  */
 exports.createExchangeRequest = async (req, res) => {
+  let lockAcquired = false;
+  let lockedBarcode = '';
+  const companyId = req.tenant?.companyId || req.user?.companyId || null;
+
   try {
+    await syncStoreConfigCache();
     const { oldBarcode, warrantyReason } = req.body;
     const ExchangeRequest = require('../models/ExchangeRequest');
     const normalizedOld = oldBarcode ? oldBarcode.trim().toUpperCase() : '';
@@ -4220,29 +4791,35 @@ exports.createExchangeRequest = async (req, res) => {
       return res.status(400).json({ message: 'All fields (oldBarcode, warrantyReason) are required.' });
     }
 
-    const companyId = req.tenant?.companyId || req.user?.companyId || null;
     const companyQuery = companyId
       ? { $or: [{ companyId }, { companyId: null }, { company: companyId }] }
       : {};
 
-    const oldBc = await Barcode.findOne({ barcode: normalizedOld, ...companyQuery });
-    if (!oldBc) return res.status(404).json({ message: 'Old barcode not found.' });
-    if (oldBc.status !== 'Active' && oldBc.status !== 'Exchanged') return res.status(400).json({ message: 'Only active barcodes can be exchanged.' });
+    const existingOldBc = await Barcode.findOne({ barcode: normalizedOld, ...companyQuery });
+    if (!existingOldBc) return res.status(404).json({ message: 'Old barcode not found.' });
+    if (existingOldBc.status !== 'Active') {
+      return res.status(400).json({ message: `Only Active barcodes can be exchanged (current status: ${existingOldBc.status}).` });
+    }
+
+    const isSuperOrCompanyAdmin = isUserStoreApprover(req.user) || ['super_admin', 'superadmin', 'company_admin', 'admin'].includes(req.user.role) || req.user.scope === 'GLOBAL';
+    if (!isSuperOrCompanyAdmin && existingOldBc.owner && existingOldBc.owner.toString() !== req.user._id.toString()) {
+      return res.status(403).json({ message: 'You are not the owner of this barcode.' });
+    }
 
     const pendingError = await checkBarcodePendingActions(normalizedOld, companyId);
     if (pendingError) {
       return res.status(400).json({ message: pendingError });
     }
 
-    // Verify ownership (Super Admin / Company Admin override)
-    const isSuperOrCompanyAdmin = isUserStoreApprover(req.user) || ['super_admin', 'superadmin', 'company_admin', 'admin'].includes(req.user.role) || req.user.scope === 'GLOBAL';
-    if (!isSuperOrCompanyAdmin && oldBc.owner && oldBc.owner.toString() !== req.user._id.toString()) {
-      return res.status(403).json({ message: 'You are not the owner of this barcode.' });
+    // ATOMIC LOCK: Active -> Exchange Pending
+    const oldBc = await acquireBarcodeLock(normalizedOld, companyId, 'Exchange Pending', req.user._id, isSuperOrCompanyAdmin);
+    if (!oldBc) {
+      return res.status(400).json({ message: 'Barcode is no longer Active or already locked by another pending action.' });
     }
+    lockAcquired = true;
+    lockedBarcode = normalizedOld;
 
     const { newBarcode, photos, gps, documents, newBarcodeMode } = req.body;
-    // mode: 'new' means user selected YES for auto-generate new barcode via TDL (2-phase workflow)
-    // mode: 'existing' means user selected NO and scanned replacement barcode (1-step direct approval)
     const mode = newBarcodeMode ? newBarcodeMode : (newBarcode ? 'existing' : 'new');
     const finalNewBarcode = mode === 'existing' && newBarcode ? newBarcode.trim().toUpperCase() : undefined;
 
@@ -4267,11 +4844,15 @@ exports.createExchangeRequest = async (req, res) => {
       remarks: `Exchange requested. Warranty reason: ${warrantyReason}`,
     });
     await oldBc.save();
+    lockAcquired = false;
 
     res.json({ message: 'Exchange request submitted successfully.', data: exchangeReq });
   } catch (error) {
+    if (lockAcquired && lockedBarcode) {
+      await releaseBarcodeLock(lockedBarcode, companyId, 'Exchange Pending');
+    }
     console.error('Create exchange request error:', error);
-    res.status(500).json({ message: 'Server error: ' + error.message });
+    res.status(500).json({ message: 'Server error.' });
   }
 };
 
@@ -4321,77 +4902,129 @@ exports.getExchangeRequestsByTransaction = async (req, res) => {
 
 /**
  * Phase 1: Store accepts exchange request and creates Tally Autofill Stock Journal voucher
- * Outward entry: old defective barcode (1 unit)
- * Inward entry: if user supplied replacement barcode, that barcode; if not, TDL auto barcode generation
  */
 exports.acceptExchangeRequest = async (req, res) => {
+  let claimedExchId = null;
+  let postedVoucherForRecovery = null;
+
   try {
     await syncStoreConfigCache();
     const requestId = req.params.requestId || req.body.requestId;
-    const { storeRemark, godown } = req.body;
+    const { storeRemark } = req.body;
 
     const isStore = isUserStoreApprover(req.user);
     if (!isStore) {
       return res.status(403).json({ message: 'Only Store users can accept exchange requests.' });
     }
 
-    const companyFilter = req.tenant?.companyId ? { $or: [{ companyId: req.tenant.companyId }, { companyId: null }] } : {};
+    const companyId = req.tenant?.companyId || req.user?.companyId || null;
+    const companyFilter = companyId ? { $or: [{ companyId }, { companyId: null }] } : {};
     const ExchangeRequest = require('../models/ExchangeRequest');
-    let exchangeReq = await ExchangeRequest.findOne({ _id: requestId, ...companyFilter });
-    if (!exchangeReq) exchangeReq = await ExchangeRequest.findById(requestId);
-    if (!exchangeReq) return res.status(404).json({ message: 'Exchange request not found.' });
 
-    if (exchangeReq.status === 'store_accepted') {
-      return res.json({
-        success: true,
-        message: 'Exchange request is already accepted by store. Proceed to Phase 2 (scan replacement barcode).',
-        nextPhase: 2,
-        tallyVoucherNumber: exchangeReq.tallyVoucherNumber,
-        tallyNewBarcode: exchangeReq.newBarcode || exchangeReq.tallyGeneratedBarcode || null,
-        exchangeReq,
+    // Atomic claim prevents concurrent duplicate Tally Stock Journal postings
+    const exchangeReq = await ExchangeRequest.findOneAndUpdate(
+      { _id: requestId, ...companyFilter, status: 'pending', tallyOperationState: { $ne: 'posting' } },
+      { $set: { tallyOperationState: 'posting' } },
+      { new: true }
+    );
+
+    if (!exchangeReq) {
+      const existing = await ExchangeRequest.findOne({ _id: requestId, ...companyFilter });
+      if (!existing) return res.status(404).json({ message: 'Exchange request not found.' });
+      if (existing.status === 'store_accepted') {
+        return res.json({
+          success: true,
+          message: 'Exchange request is already accepted by store. Proceed to Phase 2 (scan replacement barcode).',
+          nextPhase: 2,
+          tallyVoucherNumber: existing.tallyVoucherNumber,
+          tallyNewBarcode: existing.newBarcode || existing.tallyGeneratedBarcode || null,
+          exchangeReq: existing,
+        });
+      }
+      if (existing.tallyOperationState === 'posting') {
+        return res.status(409).json({ message: 'Exchange request is currently being posted to Tally.' });
+      }
+      return res.status(400).json({ message: `Exchange request cannot be accepted (current status: ${existing.status}).` });
+    }
+
+    claimedExchId = exchangeReq._id;
+    postedVoucherForRecovery = exchangeReq.tallyVoucherNumber || null;
+
+    const oldBc = await Barcode.findOne({ barcode: exchangeReq.oldBarcode, ...companyFilter });
+    if (!oldBc) {
+      await ExchangeRequest.updateOne({ _id: exchangeReq._id }, { $set: { tallyOperationState: postedVoucherForRecovery ? (postedVoucherForRecovery === PENDING_SYNC_VOUCHER_MARKER ? 'pending_sync' : 'posted') : 'failed' } });
+      return res.status(404).json({ message: 'Defective old barcode not found.' });
+    }
+
+    const UserModel = require('../../../models/User');
+    const requesterUser = await UserModel.findOne({ _id: exchangeReq.requester, ...companyFilter }) || await UserModel.findById(exchangeReq.requester);
+    const requesterGodown = requesterUser?.fullName || requesterUser?.name || 'Main Location';
+
+    // TALLY FIRST + CRASH RECOVERY
+    let tallyVoucherNumber = exchangeReq.tallyVoucherNumber || null;
+    let tallyVoucherDate = exchangeReq.tallyVoucherDate || new Date();
+    let tallyNewBarcode = exchangeReq.tallyGeneratedBarcode || null;
+
+    if (!tallyVoucherNumber) {
+      const tallyExchangeController = require('./tallyExchange.controller');
+      const exchangePayload = {
+        oldBarcode: exchangeReq.oldBarcode,
+        newBarcode: exchangeReq.newBarcodeMode === 'new' ? null : (exchangeReq.newBarcode || null),
+        godownName: requesterGodown,
+        documentNumber: null,
+        voucherDate: new Date(),
+        companyId,
+        materialName: oldBc.materialName || exchangeReq.materialName,
+      };
+      const queueRes = await executeOrQueueVoucher({
+        companyId,
+        idempotencyKey: `exchange:${exchangeReq._id}`,
+        voucherType: 'BARCODE_EXCHANGE',
+        flowLabel: `Barcode Exchange (${exchangeReq.oldBarcode})`,
+        payload: exchangePayload,
+        sourceModel: 'ExchangeRequest',
+        sourceId: exchangeReq._id,
+        queuedBy: req.user?._id,
+        executeFn: () => tallyExchangeController.postTallyBarcodeExchange(exchangePayload),
       });
+
+      if (!queueRes.ok) {
+        await ExchangeRequest.updateOne({ _id: exchangeReq._id }, { $set: { tallyOperationState: 'failed' } });
+        return res.status(400).json({
+          message: `Tally Stock Journal creation failed for exchange. ${queueRes.error}`
+        });
+      }
+
+      tallyVoucherNumber = queueRes.voucherNumber;
+      tallyVoucherDate = queueRes.voucherDate || new Date();
+      tallyNewBarcode = queueRes.tallyNewBarcode || null;
+      postedVoucherForRecovery = tallyVoucherNumber;
+      await ExchangeRequest.updateOne(
+        { _id: exchangeReq._id },
+        {
+          $set: {
+            tallyVoucherNumber,
+            tallyVoucherDate,
+            tallyGeneratedBarcode: tallyNewBarcode,
+            tallyOperationState: queueRes.pendingSync ? 'pending_sync' : 'posted',
+          },
+        }
+      );
     }
-
-    if (exchangeReq.status !== 'pending') {
-      return res.status(400).json({ message: `Exchange request cannot be accepted (current status: ${exchangeReq.status}).` });
-    }
-
-    // Lookup old barcode
-    let oldBc = await Barcode.findOne({ barcode: exchangeReq.oldBarcode, ...companyFilter });
-    if (!oldBc) oldBc = await Barcode.findOne({ barcode: exchangeReq.oldBarcode });
-    if (!oldBc) return res.status(404).json({ message: 'Defective old barcode not found.' });
-
-    // Lookup requester to use their name as Godown (never Gokul Shirgaon)
-    const User = require('../../../models/User');
-    let requesterUser = await User.findOne({ _id: exchangeReq.requester, ...companyFilter });
-    if (!requesterUser) requesterUser = await User.findById(exchangeReq.requester);
-    const requesterGodown = requesterUser?.fullName || requesterUser?.name || 'Suraj Ghodake';
-
-    // Generate Tally Prime "Autofill Stock Journal" voucher via tallyExchange.controller
-    const tallyExchangeController = require('./tallyExchange.controller');
-    const tallyRes = await tallyExchangeController.postTallyBarcodeExchange({
-      oldBarcode: exchangeReq.oldBarcode,
-      newBarcode: exchangeReq.newBarcodeMode === 'new' ? null : (exchangeReq.newBarcode || null),
-      godownName: requesterGodown,
-      documentNumber: null,
-      voucherDate: new Date(),
-      companyId: req.tenant?.companyId,
-      materialName: oldBc.materialName || exchangeReq.materialName,
-    });
 
     exchangeReq.status = 'store_accepted';
     exchangeReq.storeRemark = storeRemark || exchangeReq.storeRemark || '';
-    exchangeReq.tallyVoucherNumber = tallyRes.voucherNumber || `SJ-EXCH-${Date.now().toString().slice(-6)}`;
-    exchangeReq.tallyVoucherDate = tallyRes.voucherDate || new Date();
-    if (tallyRes.tallyNewBarcode) {
+    exchangeReq.tallyVoucherNumber = tallyVoucherNumber;
+    exchangeReq.tallyVoucherDate = tallyVoucherDate;
+    exchangeReq.tallyOperationState = tallyVoucherNumber === PENDING_SYNC_VOUCHER_MARKER ? 'pending_sync' : 'posted';
+    if (tallyNewBarcode) {
       if (!exchangeReq.newBarcode) {
-        exchangeReq.newBarcode = tallyRes.tallyNewBarcode;
+        exchangeReq.newBarcode = tallyNewBarcode;
       }
-      exchangeReq.tallyGeneratedBarcode = tallyRes.tallyNewBarcode;
+      exchangeReq.tallyGeneratedBarcode = tallyNewBarcode;
     }
     await exchangeReq.save();
 
-    // Update old barcode history
     oldBc.history.push({
       action: 'Exchange Accepted by Store (Phase 1)',
       user: req.user._id,
@@ -4399,10 +5032,9 @@ exports.acceptExchangeRequest = async (req, res) => {
     });
     await oldBc.save();
 
-    // Real-time notification to requester (socket + push)
     try {
       await createNotification(
-        req.tenant?.companyId,
+        companyId,
         exchangeReq.requester,
         'exchange_store_accepted',
         'Exchange Request Accepted by Store',
@@ -4412,17 +5044,29 @@ exports.acceptExchangeRequest = async (req, res) => {
       );
     } catch (_) { }
 
+    const isExchPendingSync = exchangeReq.tallyVoucherNumber === PENDING_SYNC_VOUCHER_MARKER;
     res.json({
       success: true,
-      message: 'Exchange request accepted. Autofill Stock Journal voucher generated in Tally.',
+      message: isExchPendingSync
+        ? 'Exchange request accepted offline — Tally voucher queued as Pending Sync. Scan/enter replacement barcode in Phase 2.'
+        : 'Exchange request accepted. Autofill Stock Journal voucher generated in Tally.',
       nextPhase: 2,
       tallyVoucherNumber: exchangeReq.tallyVoucherNumber,
       tallyNewBarcode: exchangeReq.newBarcode || exchangeReq.tallyGeneratedBarcode || null,
+      pendingSync: isExchPendingSync,
+      tallySyncStatus: isExchPendingSync ? 'Pending Sync' : 'Synced',
       exchangeReq,
     });
   } catch (error) {
+    if (claimedExchId) {
+      const ExchangeRequest = require('../models/ExchangeRequest');
+      await ExchangeRequest.updateOne(
+        { _id: claimedExchId, status: 'pending' },
+        { $set: { tallyOperationState: postedVoucherForRecovery ? (postedVoucherForRecovery === PENDING_SYNC_VOUCHER_MARKER ? 'pending_sync' : 'posted') : 'failed' } }
+      ).catch(() => { });
+    }
     console.error('Accept exchange request error:', error);
-    res.status(500).json({ message: 'Server error accepting exchange request: ' + error.message });
+    res.status(500).json({ message: 'Server error accepting exchange request.' });
   }
 };
 
@@ -4436,7 +5080,6 @@ exports.handleExchangeRequest = async (req, res) => {
     const requestId = paramReqId || req.body.requestId;
     const { action, reason, storeRemark, phase } = req.body;
 
-    // Delegate to Phase 1 acceptance if indicated
     if (phase === 1 || phase === 'accept' || action === 'accept_phase1') {
       return exports.acceptExchangeRequest(req, res);
     }
@@ -4452,8 +5095,7 @@ exports.handleExchangeRequest = async (req, res) => {
       : {};
 
     const ExchangeRequest = require('../models/ExchangeRequest');
-    let exchangeReq = await ExchangeRequest.findOne({ _id: requestId, ...companyQuery });
-    if (!exchangeReq) exchangeReq = await ExchangeRequest.findById(requestId);
+    const exchangeReq = await ExchangeRequest.findOne({ _id: requestId, ...companyQuery });
     if (!exchangeReq) return res.status(404).json({ message: 'Exchange request not found.' });
 
     if (exchangeReq.status === 'approved' || exchangeReq.status === 'rejected') {
@@ -4463,12 +5105,18 @@ exports.handleExchangeRequest = async (req, res) => {
     const oldBc = await Barcode.findOne({ barcode: exchangeReq.oldBarcode, ...companyQuery });
     if (!oldBc) return res.status(404).json({ message: 'Old barcode not found.' });
 
-    const User = require('../../../models/User');
-    let requesterUser = await User.findOne({ _id: exchangeReq.requester, ...companyQuery });
-    if (!requesterUser) requesterUser = await User.findById(exchangeReq.requester);
+    const UserModel = require('../../../models/User');
+    const requesterUser = await UserModel.findOne({ _id: exchangeReq.requester, ...companyQuery }) || await UserModel.findById(exchangeReq.requester);
     if (!requesterUser) return res.status(404).json({ message: 'Requester user not found.' });
 
     if (action === 'accept' || action === 'approve') {
+      // Enforce Phase 1 completion for 2-phase 'new' mode
+      if (exchangeReq.newBarcodeMode !== 'existing' && exchangeReq.status !== 'store_accepted') {
+        return res.status(400).json({
+          message: 'Phase 1 (Store acceptance and Tally Stock Journal posting) must be completed before Phase 2 replacement barcode activation.'
+        });
+      }
+
       const inputBarcode = (req.body.newBarcode || exchangeReq.newBarcode || '').trim().toUpperCase();
       if (!inputBarcode) {
         return res.status(400).json({ message: 'New barcode serial is required for exchange completion.' });
@@ -4477,18 +5125,92 @@ exports.handleExchangeRequest = async (req, res) => {
         return res.status(400).json({ message: 'Replacement barcode serial must be numeric digits only.' });
       }
 
-      const existingNew = await Barcode.findOne({ barcode: inputBarcode });
+      const existingNew = await Barcode.findOne({ barcode: inputBarcode, ...companyQuery });
       if (existingNew && !['Cancelled', 'Returned', 'Exchanged'].includes(existingNew.status)) {
         return res.status(400).json({ message: `Barcode "${inputBarcode}" is already in active use. Please assign a unique replacement barcode.` });
       }
 
-      exchangeReq.status = 'approved';
-      exchangeReq.newBarcode = inputBarcode;
-      exchangeReq.approvedBy = req.user._id;
-      exchangeReq.approvedAt = new Date();
-      exchangeReq.storeRemark = storeRemark || exchangeReq.storeRemark || '';
+      // If single-step 'existing' mode and Tally voucher not yet posted, TALLY-FIRST hard check BEFORE DB mutations!
+      let voucherNum = exchangeReq.tallyVoucherNumber || null;
+      let voucherDate = exchangeReq.tallyVoucherDate || new Date();
+      if (!voucherNum) {
+        const claimedForTally = await ExchangeRequest.findOneAndUpdate(
+          { _id: exchangeReq._id, status: exchangeReq.status, tallyOperationState: { $ne: 'posting' } },
+          { $set: { tallyOperationState: 'posting' } },
+          { new: true }
+        );
+        if (!claimedForTally) {
+          return res.status(409).json({ message: 'Exchange request is currently being processed.' });
+        }
 
-      // 1. Mark old barcode status to 'Exchanged'
+        const tallyExchangeController = require('./tallyExchange.controller');
+        const requesterGodown = requesterUser?.fullName || requesterUser?.name || 'Main Location';
+        const exchangePayload = {
+          oldBarcode: exchangeReq.oldBarcode,
+          newBarcode: inputBarcode,
+          godownName: requesterGodown,
+          documentNumber: null,
+          voucherDate: new Date(),
+          companyId,
+          materialName: oldBc.materialName,
+        };
+        const queueRes = await executeOrQueueVoucher({
+          companyId,
+          idempotencyKey: `exchange:${exchangeReq._id}`,
+          voucherType: 'BARCODE_EXCHANGE',
+          flowLabel: `Barcode Exchange (${exchangeReq.oldBarcode} -> ${inputBarcode})`,
+          payload: exchangePayload,
+          sourceModel: 'ExchangeRequest',
+          sourceId: exchangeReq._id,
+          queuedBy: req.user?._id,
+          executeFn: () => tallyExchangeController.postTallyBarcodeExchange(exchangePayload),
+        });
+
+        if (!queueRes.ok) {
+          await ExchangeRequest.updateOne({ _id: exchangeReq._id }, { $set: { tallyOperationState: 'failed' } });
+          return res.status(400).json({
+            message: `Tally Stock Journal creation failed for exchange. ${queueRes.error}`
+          });
+        }
+        voucherNum = queueRes.voucherNumber;
+        voucherDate = queueRes.voucherDate || new Date();
+        await ExchangeRequest.updateOne(
+          { _id: exchangeReq._id },
+          {
+            $set: {
+              tallyVoucherNumber: voucherNum,
+              tallyVoucherDate: voucherDate,
+              tallyOperationState: queueRes.pendingSync ? 'pending_sync' : 'posted',
+            },
+          }
+        );
+      } else if (voucherNum === PENDING_SYNC_VOUCHER_MARKER) {
+        // Phase 1 was queued offline without a Tally-generated barcode; attach the scanned barcode for replay
+        await updatePendingQueuePayload(`exchange:${exchangeReq._id}`, { newBarcode: inputBarcode }).catch(() => {});
+      }
+
+      // Atomic transition to approved
+      const claimedExch = await ExchangeRequest.findOneAndUpdate(
+        { _id: exchangeReq._id, status: { $in: ['pending', 'store_accepted'] } },
+        {
+          $set: {
+            status: 'approved',
+            newBarcode: inputBarcode,
+            approvedBy: req.user._id,
+            approvedAt: new Date(),
+            storeRemark: storeRemark || exchangeReq.storeRemark || '',
+            tallyVoucherNumber: voucherNum,
+            tallyVoucherDate: voucherDate,
+            tallyOperationState: voucherNum === PENDING_SYNC_VOUCHER_MARKER ? 'pending_sync' : 'posted'
+          }
+        },
+        { new: true }
+      );
+      if (!claimedExch) {
+        return res.status(409).json({ message: 'Exchange request has already been processed.' });
+      }
+
+      // 1. Mark old barcode status to 'Exchanged' (terminal for defective barcode)
       oldBc.status = 'Exchanged';
       oldBc.history.push({
         action: 'Exchanged',
@@ -4504,16 +5226,13 @@ exports.handleExchangeRequest = async (req, res) => {
       });
       await oldBc.save();
 
-      // Keep old barcode and add new barcode in original transaction materials
-      const Transaction = require('../models/Transaction');
-      const originalTxn = await Transaction.findOne({ transactionId: exchangeReq.transactionId, companyId: req.tenant?.companyId });
+      // Update original transaction materials (1-for-1 replacement; do NOT inflate mat.quantity or totalItems!)
+      const TransactionModel = require('../models/Transaction');
+      const originalTxn = await TransactionModel.findOne({ transactionId: exchangeReq.transactionId, companyId });
       if (originalTxn) {
         const docTypeUpper = (originalTxn.documentType || '').toUpperCase();
-        if (docTypeUpper.includes('INVOICE')) {
-          exchangeReq.newDocumentType = 'Invoice';
-        } else {
-          exchangeReq.newDocumentType = 'DC';
-        }
+        claimedExch.newDocumentType = docTypeUpper.includes('INVOICE') ? 'Invoice' : 'DC';
+        await claimedExch.save();
 
         originalTxn.materials = originalTxn.materials.map((mat) => {
           if (mat.barcodes) {
@@ -4525,10 +5244,8 @@ exports.handleExchangeRequest = async (req, res) => {
             if (containsOld) {
               mat.barcodes = mat.barcodes.map((b) => {
                 const bStr = typeof b === 'string' ? b : (b.barcode || b._id?.toString());
-                if (bStr === exchangeReq.oldBarcode) {
-                  if (typeof b === 'object') {
-                    b.status = 'Exchanged';
-                  }
+                if (bStr === exchangeReq.oldBarcode && typeof b === 'object') {
+                  b.status = 'Exchanged';
                 }
                 return b;
               });
@@ -4538,9 +5255,6 @@ exports.handleExchangeRequest = async (req, res) => {
                 status: 'Active',
                 owner: exchangeReq.requester,
               });
-
-              mat.quantity = (mat.quantity || 0) + 1;
-              originalTxn.totalItems = (originalTxn.totalItems || 0) + 1;
             }
           }
           return mat;
@@ -4555,12 +5269,15 @@ exports.handleExchangeRequest = async (req, res) => {
         await originalTxn.save();
       }
 
-      // 2. Create or reactivate the new barcode document as Active in Barcode collection
+      // 2. Create or reactivate the new barcode document as Active in Barcode collection (with companyId!)
       let newBcDoc = null;
       if (existingNew && ['Cancelled', 'Returned', 'Exchanged'].includes(existingNew.status)) {
+        existingNew.companyId = companyId || oldBc.companyId;
         existingNew.transactionId = exchangeReq.transactionId;
         existingNew.transaction = oldBc.transaction;
         existingNew.materialName = oldBc.materialName;
+        existingNew.unit = oldBc.unit || 'pcs';
+        existingNew.price = oldBc.price || 0;
         existingNew.status = 'Active';
         existingNew.owner = exchangeReq.requester;
         existingNew.ownerDepartment = oldBc.ownerDepartment || requesterUser.department;
@@ -4583,10 +5300,13 @@ exports.handleExchangeRequest = async (req, res) => {
         newBcDoc = existingNew;
       } else {
         newBcDoc = await Barcode.create({
+          companyId: companyId || oldBc.companyId,
           barcode: inputBarcode,
           transactionId: exchangeReq.transactionId,
           transaction: oldBc.transaction,
           materialName: oldBc.materialName,
+          unit: oldBc.unit || 'pcs',
+          price: oldBc.price || 0,
           status: 'Active',
           owner: exchangeReq.requester,
           ownerDepartment: oldBc.ownerDepartment || requesterUser.department,
@@ -4613,34 +5333,8 @@ exports.handleExchangeRequest = async (req, res) => {
         });
       }
 
-      // If Tally Autofill Stock Journal voucher was NOT yet created in Phase 1, create it now as fallback
-      if (!exchangeReq.tallyVoucherNumber) {
-        try {
-          const tallyExchangeController = require('./tallyExchange.controller');
-          const requesterGodown = requesterUser?.fullName || requesterUser?.name || 'Suraj Ghodake';
-          const tallyRes = await tallyExchangeController.postTallyBarcodeExchange({
-            oldBarcode: exchangeReq.oldBarcode,
-            newBarcode: inputBarcode,
-            godownName: requesterGodown,
-            documentNumber: null,
-            voucherDate: new Date(),
-            companyId: req.tenant?.companyId,
-            materialName: oldBc.materialName,
-          });
-          if (tallyRes && tallyRes.voucherNumber) {
-            exchangeReq.tallyVoucherNumber = tallyRes.voucherNumber;
-            exchangeReq.tallyVoucherDate = tallyRes.voucherDate || new Date();
-          }
-        } catch (tallyFallbackErr) {
-          console.warn('Fallback Tally exchange voucher notice:', tallyFallbackErr.message);
-        }
-      }
-
-      await exchangeReq.save();
-
-      // Notify requester
       await createNotification(
-        req.tenant?.companyId,
+        companyId,
         exchangeReq.requester,
         'exchange_approved',
         'Exchange Request Approved: Barcode Active',
@@ -4649,13 +5343,12 @@ exports.handleExchangeRequest = async (req, res) => {
         inputBarcode
       );
 
-      // Notify store admins
       try {
-        const storeAdmins = await User.find({ companyId: req.tenant?.companyId, role: 'department_admin', departmentAdminType: 'store' });
-        for (const admin of storeAdmins) {
+        const storeLeadId = await getStoreTeamLeadId(companyId);
+        if (storeLeadId) {
           await createNotification(
-            req.tenant?.companyId,
-            admin._id,
+            companyId,
+            storeLeadId,
             'exchange_approved_store',
             'Material Exchange Completed',
             `Exchange replacement barcode ${inputBarcode} is now active for old barcode ${exchangeReq.oldBarcode} under transaction ${exchangeReq.transactionId}.`,
@@ -4668,7 +5361,7 @@ exports.handleExchangeRequest = async (req, res) => {
       return res.json({
         success: true,
         message: 'Exchange request approved and new barcode activated.',
-        data: exchangeReq,
+        data: claimedExch,
         barcode: newBcDoc,
         transactionDbId: originalTxn ? originalTxn._id : null,
       });
@@ -4680,6 +5373,8 @@ exports.handleExchangeRequest = async (req, res) => {
       exchangeReq.status = 'rejected';
       exchangeReq.storeRemark = storeRemark || reason || 'No reason specified';
 
+      // Restore old barcode back to Active
+      oldBc.status = 'Active';
       oldBc.history.push({
         action: 'Exchange Rejected',
         user: req.user._id,
@@ -4688,7 +5383,7 @@ exports.handleExchangeRequest = async (req, res) => {
       await oldBc.save();
 
       await createNotification(
-        req.tenant?.companyId,
+        companyId,
         exchangeReq.requester,
         'exchange_rejected',
         'Exchange Request Rejected',
@@ -4708,24 +5403,6 @@ exports.handleExchangeRequest = async (req, res) => {
     }
   } catch (error) {
     console.error('Handle exchange request error:', error);
-    res.status(500).json({ message: 'Server error: ' + error.message });
-  }
-};
-
-exports.getExchangeRequestsByTransaction = async (req, res) => {
-  try {
-    await syncStoreConfigCache();
-    if (!isUserStoreApprover(req.user)) {
-      return res.json({ success: true, data: [] });
-    }
-    const { transactionId } = req.params;
-    const ExchangeRequest = require('../models/ExchangeRequest');
-    const requests = await ExchangeRequest.find({ transactionId, companyId: req.tenant.companyId })
-      .populate('requester', 'fullName employeeId department')
-      .populate('approvedBy', 'fullName employeeId');
-    res.json({ success: true, data: requests });
-  } catch (error) {
-    console.error('Error fetching transaction exchange requests:', error);
     res.status(500).json({ message: 'Server error.' });
   }
 };
@@ -4829,11 +5506,11 @@ exports.getUserActiveBarcodes = async (req, res) => {
     const companyId = req.tenant?.companyId || req.user?.companyId || null;
     const companyQuery = companyId ? { $or: [{ companyId }, { companyId: null }, { company: companyId }] } : {};
 
-    // Auto-heal barcodes owned by user that were left in 'Merge Pending' where merge request was already approved
+    // Auto-heal barcodes left in 'Merge Pending' only when NO pending or store_accepted merge exists
     try {
       const MergeRequest = require('../models/MergeRequest');
       const pendingMergeReqs = await MergeRequest.find({
-        status: 'pending',
+        status: { $in: ['pending', 'store_accepted'] },
         requester: userId,
         ...companyQuery
       }).select('mergeBarcodes selectedParentBarcode');
@@ -4880,7 +5557,7 @@ exports.getUserActiveBarcodes = async (req, res) => {
     const barcodes = await Barcode.find({
       ...ownerFilter,
       ...txnFilter,
-      status: { $in: ['Active', 'active', 'ACTIVE', 'Issued', 'issued', 'Exchanged'] },
+      status: { $in: ['Active', 'active', 'ACTIVE', 'Issued', 'issued'] },
       ...companyQuery,
     })
       .select('barcode materialName transactionId unit price createdAt owner status')
@@ -4889,18 +5566,29 @@ exports.getUserActiveBarcodes = async (req, res) => {
     res.json({ success: true, count: barcodes.length, data: barcodes });
   } catch (error) {
     console.error('Error fetching user active barcodes:', error);
-    res.status(500).json({ message: 'Server error fetching active barcodes: ' + error.message });
+    res.status(500).json({ message: 'Server error fetching active barcodes.' });
   }
 };
 
 exports.createMergeRequest = async (req, res) => {
+  const lockedBarcodes = [];
+  const companyId = req.tenant?.companyId || req.user?.companyId || null;
+
   try {
-    const { mergeBarcodes, parentBarcodeMode, selectedParentBarcode, requestedMaterialName, reason, gps, photos, documents } = req.body;
+    await syncStoreConfigCache();
+    const { mergeBarcodes: rawMergeBarcodes, parentBarcodeMode, selectedParentBarcode: rawSelectedParent, requestedMaterialName, reason, gps, photos, documents } = req.body;
     const MergeRequest = require('../models/MergeRequest');
 
-    if (!Array.isArray(mergeBarcodes) || mergeBarcodes.length < 2) {
+    if (!Array.isArray(rawMergeBarcodes) || rawMergeBarcodes.length < 2) {
       return res.status(400).json({ message: 'At least 2 active barcodes must be selected to merge.' });
     }
+
+    const mergeBarcodes = rawMergeBarcodes.map((b) => String(b || '').trim().toUpperCase()).filter(Boolean);
+    if (mergeBarcodes.length < 2 || new Set(mergeBarcodes).size !== mergeBarcodes.length) {
+      return res.status(400).json({ message: 'At least 2 unique non-empty barcodes are required to merge.' });
+    }
+
+    const selectedParentBarcode = rawSelectedParent ? String(rawSelectedParent).trim().toUpperCase() : undefined;
 
     if (!['existing', 'new'].includes(parentBarcodeMode)) {
       return res.status(400).json({ message: 'Invalid parent barcode mode. Must be "existing" or "new".' });
@@ -4916,16 +5604,13 @@ exports.createMergeRequest = async (req, res) => {
       return res.status(400).json({ message: 'Please provide a reason for the merge request.' });
     }
 
-    const companyId = req.tenant?.companyId || req.user?.companyId || null;
     const companyQuery = companyId ? { $or: [{ companyId }, { companyId: null }, { company: companyId }] } : {};
 
-    // Verify all barcodes exist, belong to this user, and are Active
     const barcodeDocs = await Barcode.find({ barcode: { $in: mergeBarcodes }, ...companyQuery });
     if (barcodeDocs.length !== mergeBarcodes.length) {
       return res.status(400).json({ message: 'One or more specified barcodes do not exist.' });
     }
 
-    // Verify all merging barcodes belong strictly to the same transaction
     const firstTxn = String(barcodeDocs[0].transactionId || barcodeDocs[0].transaction || '').trim();
     const diffTxnBc = barcodeDocs.find(
       (b) => String(b.transactionId || b.transaction || '').trim() !== firstTxn
@@ -4941,9 +5626,25 @@ exports.createMergeRequest = async (req, res) => {
       if (!isSuperOrCompanyAdmin && bcDoc.owner && bcDoc.owner.toString() !== req.user._id.toString()) {
         return res.status(403).json({ message: `Barcode ${bcDoc.barcode} does not belong to you.` });
       }
-      if (bcDoc.status !== 'Active' && bcDoc.status !== 'Exchanged') {
+      if (bcDoc.status !== 'Active') {
         return res.status(400).json({ message: `Barcode ${bcDoc.barcode} is not Active (status: ${bcDoc.status}).` });
       }
+      const pendingError = await checkBarcodePendingActions(bcDoc.barcode, companyId);
+      if (pendingError) {
+        return res.status(400).json({ message: `Barcode ${bcDoc.barcode}: ${pendingError}` });
+      }
+    }
+
+    // ATOMIC ALL-OR-NOTHING LOCK on every merging barcode
+    for (const bcStr of mergeBarcodes) {
+      const locked = await acquireBarcodeLock(bcStr, companyId, 'Merge Pending', req.user._id, isSuperOrCompanyAdmin);
+      if (!locked) {
+        for (const prev of lockedBarcodes) {
+          await releaseBarcodeLock(prev, companyId, 'Merge Pending');
+        }
+        return res.status(409).json({ message: `Barcode ${bcStr} was modified concurrently and cannot be locked for merge.` });
+      }
+      lockedBarcodes.push(bcStr);
     }
 
     const firstBc = barcodeDocs[0];
@@ -4962,11 +5663,9 @@ exports.createMergeRequest = async (req, res) => {
       status: 'pending'
     });
 
-    // Update status of all merging barcodes to 'Merge Pending' to lock and hide actions until store resolves
     await Barcode.updateMany(
       { barcode: { $in: mergeBarcodes }, ...companyQuery },
       {
-        $set: { status: 'Merge Pending' },
         $push: {
           history: {
             action: 'Merge Requested',
@@ -4976,31 +5675,49 @@ exports.createMergeRequest = async (req, res) => {
         }
       }
     );
+    lockedBarcodes.length = 0;
 
-    // Send notifications to Store admins
-    const User = require('../../../models/User');
-    const storeAdmins = await User.find({
-      $or: [
-        { role: 'super_admin' },
-        { role: 'department_admin', departmentAdminType: 'store' }
-      ]
-    });
-
-    for (const admin of storeAdmins) {
-      await createNotification(companyId,
-        admin._id,
+    // Notify ONLY the configured Store Team Lead (never broadcast to all super_admins)
+    const storeTeamLeadId = await getStoreTeamLeadId(companyId);
+    if (storeTeamLeadId) {
+      await createNotification(
+        companyId,
+        storeTeamLeadId,
         'merge_request',
         'New Merge Material Request',
         `${req.user.fullName || 'User'} requested to merge barcodes (${mergeBarcodes.join(', ')})`,
         firstBc.transactionId,
         mergeBarcodes[0]
       );
+    } else {
+      const UserModel = require('../../../models/User');
+      const storeAdmin = await UserModel.findOne({
+        ...(companyId ? { companyId } : {}),
+        $or: [
+          { role: 'department_admin', departmentAdminType: 'store' },
+          { role: { $in: ['store', 'store_admin'] } },
+        ],
+      }).select('_id').lean();
+      if (storeAdmin?._id) {
+        await createNotification(
+          companyId,
+          storeAdmin._id,
+          'merge_request',
+          'New Merge Material Request',
+          `${req.user.fullName || 'User'} requested to merge barcodes (${mergeBarcodes.join(', ')})`,
+          firstBc.transactionId,
+          mergeBarcodes[0]
+        );
+      }
     }
 
     res.status(200).json({ success: true, message: 'Merge request submitted successfully.', data: mergeReq });
   } catch (error) {
+    for (const prev of lockedBarcodes) {
+      await releaseBarcodeLock(prev, companyId, 'Merge Pending');
+    }
     console.error('Error creating merge request:', error);
-    res.status(500).json({ message: error.message || 'Server error creating merge request.' });
+    res.status(500).json({ message: 'Server error creating merge request.' });
   }
 };
 
@@ -5024,7 +5741,7 @@ exports.getPendingMergeRequests = async (req, res) => {
     res.json({ success: true, data: requests });
   } catch (error) {
     console.error('Error fetching pending merge requests:', error);
-    res.status(500).json({ message: 'Server error: ' + error.message });
+    res.status(500).json({ message: 'Server error.' });
   }
 };
 
@@ -5047,16 +5764,17 @@ exports.getAllMergeRequests = async (req, res) => {
     res.json({ success: true, data: requests });
   } catch (error) {
     console.error('Error fetching all merge requests:', error);
-    res.status(500).json({ message: 'Server error: ' + error.message });
+    res.status(500).json({ message: 'Server error.' });
   }
 };
 
 /**
  * Phase 1: Accept Merge Request (for parentBarcodeMode === 'new' only)
- * Creates Tally Autofill Stock Journal with TDL auto-generated barcode.
- * Sets status to 'store_accepted' and returns the auto-generated barcode.
  */
 exports.acceptMergeRequest = async (req, res) => {
+  let claimedMergeId = null;
+  let postedVoucherForRecovery = null;
+
   try {
     await syncStoreConfigCache();
     const requestId = req.params.requestId || req.body.requestId;
@@ -5071,65 +5789,102 @@ exports.acceptMergeRequest = async (req, res) => {
     const companyQuery = companyId ? { $or: [{ companyId }, { companyId: null }, { company: companyId }] } : {};
 
     const MergeRequest = require('../models/MergeRequest');
-    const mergeReq = await MergeRequest.findOne({ _id: requestId, ...companyQuery });
-    if (!mergeReq) return res.status(404).json({ message: 'Merge request not found.' });
+    const mergeReq = await MergeRequest.findOneAndUpdate(
+      { _id: requestId, ...companyQuery, status: 'pending', parentBarcodeMode: 'new', tallyOperationState: { $ne: 'posting' } },
+      { $set: { tallyOperationState: 'posting' } },
+      { new: true }
+    );
 
-    // If already store_accepted, return existing data for Phase 2
-    if (mergeReq.status === 'store_accepted') {
-      return res.json({
-        success: true,
-        message: 'Merge request already accepted by store. Proceed to Phase 2 (scan barcode).',
-        nextPhase: 2,
-        tallyVoucherNumber: mergeReq.tallyVoucherNumber,
-        tallyNewBarcode: mergeReq.tallyGeneratedBarcode || null,
-        mergeReq,
+    if (!mergeReq) {
+      const existing = await MergeRequest.findOne({ _id: requestId, ...companyQuery });
+      if (!existing) return res.status(404).json({ message: 'Merge request not found.' });
+      if (existing.status === 'store_accepted') {
+        return res.json({
+          success: true,
+          message: 'Merge request already accepted by store. Proceed to Phase 2 (scan barcode).',
+          nextPhase: 2,
+          tallyVoucherNumber: existing.tallyVoucherNumber,
+          tallyNewBarcode: existing.tallyGeneratedBarcode || null,
+          mergeReq: existing,
+        });
+      }
+      if (existing.parentBarcodeMode !== 'new') {
+        return res.status(400).json({ message: 'Phase 1 acceptance is only applicable for new master barcode mode.' });
+      }
+      if (existing.tallyOperationState === 'posting') {
+        return res.status(409).json({ message: 'Merge request is currently being posted to Tally.' });
+      }
+      return res.status(400).json({ message: `Merge request cannot be accepted (current status: ${existing.status}).` });
+    }
+
+    claimedMergeId = mergeReq._id;
+    postedVoucherForRecovery = mergeReq.tallyVoucherNumber || null;
+
+    const UserModel = require('../../../models/User');
+    const requesterUser = await UserModel.findOne({ _id: mergeReq.requester, ...companyQuery }) || await UserModel.findById(mergeReq.requester);
+    const requesterGodown = requesterUser?.fullName || requesterUser?.name || 'Main Location';
+
+    // TALLY FIRST + CRASH RECOVERY
+    let tallyVoucherNumber = mergeReq.tallyVoucherNumber || null;
+    let tallyVoucherDate = mergeReq.tallyVoucherDate || new Date();
+    let tallyNewBarcode = mergeReq.tallyGeneratedBarcode || null;
+
+    if (!tallyVoucherNumber) {
+      const tallyMergeController = require('./tallyMerge.controller');
+      const mergePayload = {
+        parentBarcode: null,
+        childBarcodes: mergeReq.mergeBarcodes,
+        selectedParentBarcode: null,
+        parentBarcodeMode: 'new',
+        materialName: mergeReq.requestedMaterialName || 'Merged Assembly Lot',
+        godownName: requesterGodown,
+        companyId,
+        newQuantity: mergeReq.newQuantity || mergeReq.totalQuantity || mergeReq.mergeBarcodes.length,
+      };
+      const queueRes = await executeOrQueueVoucher({
+        companyId,
+        idempotencyKey: `merge:${mergeReq._id}`,
+        voucherType: 'BARCODE_MERGE',
+        flowLabel: `Barcode Merge (${(mergeReq.mergeBarcodes || []).join(', ')})`,
+        payload: mergePayload,
+        sourceModel: 'MergeRequest',
+        sourceId: mergeReq._id,
+        queuedBy: req.user?._id,
+        executeFn: () => tallyMergeController.postTallyBarcodeMerge(mergePayload),
       });
-    }
 
-    if (mergeReq.status !== 'pending') {
-      return res.status(400).json({ message: `Merge request cannot be accepted (current status: ${mergeReq.status}).` });
-    }
+      if (!queueRes.ok) {
+        await MergeRequest.updateOne({ _id: mergeReq._id }, { $set: { tallyOperationState: 'failed' } });
+        return res.status(400).json({
+          message: `Tally voucher creation failed. Cannot proceed without Tally entry. ${queueRes.error}`,
+        });
+      }
 
-    // Only 'new' mode requires Phase 1 Tally voucher creation
-    if (mergeReq.parentBarcodeMode !== 'new') {
-      return res.status(400).json({ message: 'Phase 1 acceptance is only applicable for new master barcode mode.' });
-    }
-
-    // Lookup requester user to use their name as Godown
-    const User = require('../../../models/User');
-    let requesterUser = await User.findOne({ _id: mergeReq.requester, ...companyQuery });
-    if (!requesterUser) requesterUser = await User.findById(mergeReq.requester);
-    const requesterGodown = requesterUser?.fullName || requesterUser?.name || 'Suraj Ghodake';
-
-    // Call Tally Merge Controller to post Autofill Stock Journal
-    const tallyMergeController = require('./tallyMerge.controller');
-    const tallyRes = await tallyMergeController.postTallyBarcodeMerge({
-      parentBarcode: null,
-      childBarcodes: mergeReq.mergeBarcodes,
-      selectedParentBarcode: null,
-      parentBarcodeMode: 'new',
-      materialName: mergeReq.requestedMaterialName || 'Merged Assembly Lot',
-      godownName: requesterGodown,
-      companyId: req.tenant?.companyId || companyId,
-      newQuantity: mergeReq.newQuantity || mergeReq.totalQuantity || mergeReq.mergeBarcodes.length,
-    });
-
-    // HARD FAILURE: If Tally voucher creation failed, do NOT proceed
-    if (!tallyRes || tallyRes.success === false) {
-      return res.status(400).json({
-        message: `Tally voucher creation failed. Cannot proceed without Tally entry. ${tallyRes?.error || 'Tally Prime may be offline.'}`,
-      });
+      tallyVoucherNumber = queueRes.voucherNumber;
+      tallyVoucherDate = queueRes.voucherDate || new Date();
+      tallyNewBarcode = queueRes.tallyNewBarcode || null;
+      postedVoucherForRecovery = tallyVoucherNumber;
+      await MergeRequest.updateOne(
+        { _id: mergeReq._id },
+        {
+          $set: {
+            tallyVoucherNumber,
+            tallyVoucherDate,
+            tallyGeneratedBarcode: tallyNewBarcode,
+            tallyOperationState: queueRes.pendingSync ? 'pending_sync' : 'posted',
+          },
+        }
+      );
     }
 
     mergeReq.status = 'store_accepted';
     mergeReq.storeRemark = storeRemark || mergeReq.storeRemark || '';
-    mergeReq.tallyVoucherNumber = tallyRes.voucherNumber || `SJ-MERGE-${Date.now().toString().slice(-6)}`;
-    mergeReq.tallyVoucherDate = tallyRes.voucherDate || new Date();
-    mergeReq.tallyGeneratedBarcode = tallyRes.tallyNewBarcode || null;
+    mergeReq.tallyVoucherNumber = tallyVoucherNumber;
+    mergeReq.tallyVoucherDate = tallyVoucherDate;
+    mergeReq.tallyGeneratedBarcode = tallyNewBarcode;
+    mergeReq.tallyOperationState = tallyVoucherNumber === PENDING_SYNC_VOUCHER_MARKER ? 'pending_sync' : 'posted';
     await mergeReq.save();
 
-    // Update history on all source barcodes
-    const Barcode = require('../models/Barcode');
     await Barcode.updateMany(
       { barcode: { $in: mergeReq.mergeBarcodes }, ...companyQuery },
       {
@@ -5137,16 +5892,15 @@ exports.acceptMergeRequest = async (req, res) => {
           history: {
             action: 'Merge Accepted by Store (Phase 1)',
             user: req.user._id,
-            remarks: `Store accepted merge request. Tally Autofill Stock Journal created. Awaiting physical barcode scanning.`
+            remarks: `Store accepted merge request. Tally Autofill Stock Journal (${tallyVoucherNumber}) created. Awaiting physical barcode scanning.`
           }
         }
       }
     );
 
-    // Notify requester
     try {
       await createNotification(
-        req.tenant?.companyId,
+        companyId,
         mergeReq.requester,
         'merge_store_accepted',
         'Merge Request Accepted by Store',
@@ -5156,31 +5910,43 @@ exports.acceptMergeRequest = async (req, res) => {
       );
     } catch (_) { }
 
+    const isMergePendingSync = mergeReq.tallyVoucherNumber === PENDING_SYNC_VOUCHER_MARKER;
     res.json({
       success: true,
-      message: 'Merge request accepted. Autofill Stock Journal voucher generated in Tally.',
+      message: isMergePendingSync
+        ? 'Merge request accepted offline — Tally voucher queued as Pending Sync. Scan/enter parent barcode in Phase 2.'
+        : 'Merge request accepted. Autofill Stock Journal voucher generated in Tally.',
       nextPhase: 2,
+      tallyVoucherNumber: mergeReq.tallyVoucherNumber,
+      tallyNewBarcode: mergeReq.tallyGeneratedBarcode || null,
+      pendingSync: isMergePendingSync,
+      tallySyncStatus: isMergePendingSync ? 'Pending Sync' : 'Synced',
       mergeReq,
     });
   } catch (error) {
+    if (claimedMergeId) {
+      const MergeRequest = require('../models/MergeRequest');
+      await MergeRequest.updateOne(
+        { _id: claimedMergeId, status: 'pending' },
+        { $set: { tallyOperationState: postedVoucherForRecovery ? (postedVoucherForRecovery === PENDING_SYNC_VOUCHER_MARKER ? 'pending_sync' : 'posted') : 'failed' } }
+      ).catch(() => { });
+    }
     console.error('Accept merge request error:', error);
-    res.status(500).json({ message: 'Server error accepting merge request: ' + error.message });
+    res.status(500).json({ message: 'Server error accepting merge request.' });
   }
 };
 
 /**
  * Approve / Reject Merge Request
- * - For parentBarcodeMode === 'existing': Direct 1-step approval using user-selected parent barcode
- * - For parentBarcodeMode === 'new' with phase === 1: Delegates to acceptMergeRequest
- * - For parentBarcodeMode === 'new' with phase === 2: Finalizes merge with scanned barcode
- * - action === 'reject': Rejects and restores barcodes
  */
 exports.approveMergeRequest = async (req, res) => {
+  let claimedExistingMergeId = null;
+  let postedVoucherForRecovery = null;
+
   try {
     await syncStoreConfigCache();
     const { requestId, action, newBarcode, materialName, storeRemark, reason, phase } = req.body;
 
-    // Delegate to Phase 1 acceptance if indicated
     if (phase === 1 || action === 'accept_phase1') {
       return exports.acceptMergeRequest(req, res);
     }
@@ -5201,15 +5967,26 @@ exports.approveMergeRequest = async (req, res) => {
       return res.status(400).json({ message: 'Merge request is already processed.' });
     }
 
-    // Handle rejection (works for both pending and store_accepted)
+    // Handle rejection — BLOCK after Phase 1 Tally Stock Journal has been posted!
     if (action === 'reject') {
-      mergeReq.status = 'rejected';
-      mergeReq.storeRemark = storeRemark || reason || 'Rejected by store';
-      await mergeReq.save();
+      if (mergeReq.status === 'store_accepted') {
+        return res.status(400).json({
+          message: 'Merge request has already been accepted in Phase 1 with Tally Stock Journal. Rejection is not permitted in Phase 2.'
+        });
+      }
 
-      // Restore status: 'Active' to merging barcodes
+      const rejectedMerge = await MergeRequest.findOneAndUpdate(
+        { _id: mergeReq._id, status: 'pending', tallyOperationState: { $ne: 'posting' } },
+        { $set: { status: 'rejected', storeRemark: storeRemark || reason || 'Rejected by store' } },
+        { new: true }
+      );
+      if (!rejectedMerge) {
+        return res.status(409).json({ message: 'Merge request is currently being processed or already finalized.' });
+      }
+
+      // Restore status: 'Active' to merging barcodes (tenant-scoped)
       await Barcode.updateMany(
-        { barcode: { $in: mergeReq.mergeBarcodes } },
+        { barcode: { $in: mergeReq.mergeBarcodes }, ...companyQuery },
         {
           $set: { status: 'Active' },
           $push: {
@@ -5231,13 +6008,13 @@ exports.approveMergeRequest = async (req, res) => {
         mergeReq.mergeBarcodes[0]
       );
 
-      return res.json({ success: true, message: 'Merge request rejected by store.', data: mergeReq });
+      return res.json({ success: true, message: 'Merge request rejected by store.', data: rejectedMerge });
     }
 
     // --- APPROVAL FLOW ---
 
-    // For 'new' mode, Phase 2: must be in 'store_accepted' status
-    if (mergeReq.parentBarcodeMode === 'new' && phase === 2) {
+    // For 'new' mode Phase 2: must be in 'store_accepted' status
+    if (mergeReq.parentBarcodeMode === 'new' && (phase == 2 || mergeReq.status === 'store_accepted')) {
       if (mergeReq.status !== 'store_accepted') {
         return res.status(400).json({ message: 'Phase 1 must be completed before Phase 2. Current status: ' + mergeReq.status });
       }
@@ -5250,23 +6027,46 @@ exports.approveMergeRequest = async (req, res) => {
         return res.status(400).json({ message: 'Parent barcode serial must be numeric digits only.' });
       }
 
-      // Check if barcode already exists and is active
       const existingBc = await Barcode.findOne({ barcode: inputBarcode, ...companyQuery });
       if (existingBc && !['Cancelled', 'Returned', 'Exchanged', 'Merged'].includes(existingBc.status)) {
         return res.status(400).json({ message: `Barcode ${inputBarcode} is already in active use.` });
       }
 
-      // Fetch all merge barcode documents
       const mergeBarcodeDocs = await Barcode.find({ barcode: { $in: mergeReq.mergeBarcodes }, ...companyQuery }).populate('owner');
       if (mergeBarcodeDocs.length !== mergeReq.mergeBarcodes.length) {
         return res.status(404).json({ message: 'Some merging barcodes could not be found.' });
       }
 
-      const User = require('../../../models/User');
-      const requesterUser = await User.findOne({ _id: mergeReq.requester, ...companyQuery });
+      const UserModel = require('../../../models/User');
+      const requesterUser = await UserModel.findOne({ _id: mergeReq.requester, ...companyQuery }) || await UserModel.findById(mergeReq.requester);
       if (!requesterUser) return res.status(404).json({ message: 'Requester user not found.' });
 
-      // Mark all merge barcodes as Merged
+      // Atomic transition store_accepted -> approved
+      const claimedMerge = await MergeRequest.findOneAndUpdate(
+        { _id: mergeReq._id, status: 'store_accepted' },
+        {
+          $set: {
+            status: 'approved',
+            approvedBy: req.user._id,
+            approvedAt: new Date(),
+            finalParentBarcode: inputBarcode,
+            storeRemark: storeRemark || mergeReq.storeRemark || ''
+          }
+        },
+        { new: true }
+      );
+      if (!claimedMerge) {
+        return res.status(409).json({ message: 'Merge request has already been finalized.' });
+      }
+
+      if (claimedMerge.tallyVoucherNumber === PENDING_SYNC_VOUCHER_MARKER) {
+        // Phase 1 was queued offline; attach the scanned parent barcode so Tally replay matches MongoDB
+        await updatePendingQueuePayload(`merge:${claimedMerge._id}`, {
+          parentBarcode: inputBarcode,
+          parentBarcodeMode: 'existing',
+        }).catch(() => {});
+      }
+
       for (const bDoc of mergeBarcodeDocs) {
         bDoc.status = 'Merged';
         bDoc.history.push({
@@ -5277,36 +6077,64 @@ exports.approveMergeRequest = async (req, res) => {
         await bDoc.save();
       }
 
-      // Create new parent barcode document
       const sampleBc = mergeBarcodeDocs[0];
-      const parentBcDoc = await Barcode.create({
-        companyId: companyId || sampleBc.companyId || null,
-        barcode: inputBarcode,
-        transactionId: sampleBc.transactionId,
-        transaction: sampleBc.transaction,
-        materialName: materialName || mergeReq.requestedMaterialName || sampleBc.materialName,
-        status: 'Active',
-        owner: mergeReq.requester,
-        ownerDepartment: requesterUser.department,
-        parentBarcode: mergeReq.mergeBarcodes.join(','),
-        isSplit: false,
-        ownershipHistory: [{
+      let parentBcDoc = null;
+      if (existingBc && ['Cancelled', 'Returned', 'Exchanged', 'Merged'].includes(existingBc.status)) {
+        existingBc.companyId = companyId || sampleBc.companyId || null;
+        existingBc.transactionId = sampleBc.transactionId;
+        existingBc.transaction = sampleBc.transaction;
+        existingBc.materialName = materialName || mergeReq.requestedMaterialName || sampleBc.materialName;
+        existingBc.status = 'Active';
+        existingBc.owner = mergeReq.requester;
+        existingBc.ownerDepartment = requesterUser.department;
+        existingBc.parentBarcode = mergeReq.mergeBarcodes.join(',');
+        existingBc.isSplit = false;
+        existingBc.isMerged = true;
+        existingBc.mergeChildren = mergeReq.mergeBarcodes;
+        existingBc.ownershipHistory.push({
           user: mergeReq.requester,
           department: requesterUser.department,
           action: 'merge_created',
           remarks: `Created from merging barcodes ${mergeReq.mergeBarcodes.join(', ')}.${storeRemark ? ` Store Remark: ${storeRemark}` : ''}`
-        }],
-        history: [{
+        });
+        existingBc.history.push({
           action: 'Merge Parent Created',
           user: req.user._id,
           remarks: storeRemark || `Created from merge approval of barcodes (${mergeReq.mergeBarcodes.join(', ')})`
-        }]
-      });
+        });
+        await existingBc.save();
+        parentBcDoc = existingBc;
+      } else {
+        parentBcDoc = await Barcode.create({
+          companyId: companyId || sampleBc.companyId || null,
+          barcode: inputBarcode,
+          transactionId: sampleBc.transactionId,
+          transaction: sampleBc.transaction,
+          materialName: materialName || mergeReq.requestedMaterialName || sampleBc.materialName,
+          status: 'Active',
+          owner: mergeReq.requester,
+          ownerDepartment: requesterUser.department,
+          parentBarcode: mergeReq.mergeBarcodes.join(','),
+          isSplit: false,
+          isMerged: true,
+          mergeChildren: mergeReq.mergeBarcodes,
+          ownershipHistory: [{
+            user: mergeReq.requester,
+            department: requesterUser.department,
+            action: 'merge_created',
+            remarks: `Created from merging barcodes ${mergeReq.mergeBarcodes.join(', ')}.${storeRemark ? ` Store Remark: ${storeRemark}` : ''}`
+          }],
+          history: [{
+            action: 'Merge Parent Created',
+            user: req.user._id,
+            remarks: storeRemark || `Created from merge approval of barcodes (${mergeReq.mergeBarcodes.join(', ')})`
+          }]
+        });
+      }
 
-      // Update Transaction materials array
       try {
-        const Transaction = require('../models/Transaction');
-        const txn = await Transaction.findOne({ companyId: req.tenant?.companyId || sampleBc.companyId, $or: [{ _id: sampleBc.transaction }, { transactionId: sampleBc.transactionId }] });
+        const TransactionModel = require('../models/Transaction');
+        const txn = await TransactionModel.findOne({ companyId: companyId || sampleBc.companyId, $or: [{ _id: sampleBc.transaction }, { transactionId: sampleBc.transactionId }] });
         if (txn && txn.materials && txn.materials.length > 0) {
           const targetMat = txn.materials.find(m => m.name === parentBcDoc.materialName) || txn.materials[0];
           if (targetMat) {
@@ -5322,25 +6150,16 @@ exports.approveMergeRequest = async (req, res) => {
         console.warn('Could not attach new parent barcode to transaction materials array:', txnErr.message);
       }
 
-      // Mark MergeRequest as approved
-      mergeReq.status = 'approved';
-      mergeReq.approvedBy = req.user._id;
-      mergeReq.approvedAt = new Date();
-      mergeReq.finalParentBarcode = inputBarcode;
-      mergeReq.storeRemark = storeRemark || mergeReq.storeRemark || '';
-      await mergeReq.save();
-
-      // Auto-close transactions with no remaining active barcodes
       try {
-        const Transaction = require('../models/Transaction');
+        const TransactionModel = require('../models/Transaction');
         const distinctTxnIds = [...new Set(mergeBarcodeDocs.map(b => b.transactionId).filter(Boolean))];
         for (const txId of distinctTxnIds) {
-          const txnDoc = await Transaction.findOne({ transactionId: txId, companyId: req.tenant?.companyId || companyId });
+          const txnDoc = await TransactionModel.findOne({ transactionId: txId, companyId });
           if (txnDoc) {
             const remainingActive = await Barcode.countDocuments({
               transactionId: txId,
-              status: { $in: ['Active', 'issued', 'Exchanged'] },
-              companyId: req.tenant?.companyId || companyId
+              status: { $in: IN_FLIGHT_BARCODE_STATUSES },
+              companyId
             });
             if (remainingActive === 0) {
               txnDoc.status = 'closed';
@@ -5361,7 +6180,7 @@ exports.approveMergeRequest = async (req, res) => {
         console.warn('Could not auto-close merged transactions:', txnCloseErr.message);
       }
 
-      await createNotification(req.tenant?.companyId || companyId,
+      await createNotification(companyId,
         mergeReq.requester,
         'merge_approved',
         'Merge Request Approved',
@@ -5370,79 +6189,115 @@ exports.approveMergeRequest = async (req, res) => {
         inputBarcode
       );
 
-      return res.json({ success: true, message: 'Merge request approved successfully.', data: mergeReq });
+      return res.json({ success: true, message: 'Merge request approved successfully.', data: claimedMerge });
     }
 
-    // For 'existing' mode OR 'new' mode without phase: Direct 1-step approval
-    if (mergeReq.parentBarcodeMode === 'existing' || (mergeReq.parentBarcodeMode !== 'new')) {
-      if (mergeReq.status !== 'pending') {
-        return res.status(400).json({ message: 'Merge request is already processed.' });
+    // For 'existing' mode: Direct 1-step Tally-first approval
+    if (mergeReq.parentBarcodeMode === 'existing') {
+      const claimedMerge = await MergeRequest.findOneAndUpdate(
+        { _id: mergeReq._id, status: 'pending', tallyOperationState: { $ne: 'posting' } },
+        { $set: { tallyOperationState: 'posting' } },
+        { new: true }
+      );
+      if (!claimedMerge) {
+        return res.status(409).json({ message: 'Merge request is currently being processed or already finalized.' });
       }
+      claimedExistingMergeId = claimedMerge._id;
+      postedVoucherForRecovery = claimedMerge.tallyVoucherNumber || null;
 
-      // Determine final parent barcode — use user's selected parent barcode
-      const finalParent = mergeReq.selectedParentBarcode;
-      if (!finalParent || !mergeReq.mergeBarcodes.includes(finalParent)) {
+      const finalParent = claimedMerge.selectedParentBarcode;
+      if (!finalParent || !claimedMerge.mergeBarcodes.includes(finalParent)) {
+        await MergeRequest.updateOne({ _id: claimedMerge._id }, { $set: { tallyOperationState: 'failed' } });
         return res.status(400).json({ message: 'Invalid existing parent barcode in request.' });
       }
 
-      // Fetch all merge barcode documents from DB
-      const mergeBarcodeDocs = await Barcode.find({ barcode: { $in: mergeReq.mergeBarcodes }, ...companyQuery }).populate('owner');
-      if (mergeBarcodeDocs.length !== mergeReq.mergeBarcodes.length) {
+      const mergeBarcodeDocs = await Barcode.find({ barcode: { $in: claimedMerge.mergeBarcodes }, ...companyQuery }).populate('owner');
+      if (mergeBarcodeDocs.length !== claimedMerge.mergeBarcodes.length) {
+        await MergeRequest.updateOne({ _id: claimedMerge._id }, { $set: { tallyOperationState: 'failed' } });
         return res.status(404).json({ message: 'Some merging barcodes could not be found.' });
       }
 
-      const User = require('../../../models/User');
-      const requesterUser = await User.findOne({ _id: mergeReq.requester, ...companyQuery });
-      if (!requesterUser) return res.status(404).json({ message: 'Requester user not found.' });
-
-      // TALLY FIRST: Post Autofill Stock Journal BEFORE any DB changes
-      const tallyMergeController = require('./tallyMerge.controller');
-      const employeeGodown = requesterUser.fullName || requesterUser.name || 'Suraj Ghodake';
-      const parentBcDoc = mergeBarcodeDocs.find(b => b.barcode === finalParent);
-      const tallyRes = await tallyMergeController.postTallyBarcodeMerge({
-        childBarcodes: mergeReq.mergeBarcodes,
-        parentBarcode: finalParent,
-        parentBarcodeMode: 'existing',
-        godownName: employeeGodown,
-        materialName: materialName || parentBcDoc.materialName,
-        voucherDate: mergeReq.createdAt || new Date(),
-        companyId: req.tenant?.companyId || companyId,
-      });
-
-      // HARD FAILURE: If Tally voucher creation failed, do NOT proceed with any DB changes
-      if (!tallyRes || tallyRes.success === false) {
-        return res.status(400).json({
-          message: `Tally voucher creation failed. Cannot proceed without Tally entry. ${tallyRes?.error || 'Tally Prime may be offline.'}`,
-        });
+      const UserModel = require('../../../models/User');
+      const requesterUser = await UserModel.findOne({ _id: claimedMerge.requester, ...companyQuery }) || await UserModel.findById(claimedMerge.requester);
+      if (!requesterUser) {
+        await MergeRequest.updateOne({ _id: claimedMerge._id }, { $set: { tallyOperationState: 'failed' } });
+        return res.status(404).json({ message: 'Requester user not found.' });
       }
 
-      // Tally succeeded — now proceed with DB changes
-      // Mark MergeRequest as approved
-      mergeReq.status = 'approved';
-      mergeReq.approvedBy = req.user._id;
-      mergeReq.approvedAt = new Date();
-      mergeReq.finalParentBarcode = finalParent;
-      mergeReq.storeRemark = storeRemark || '';
-      mergeReq.tallyVoucherNumber = tallyRes.voucherNumber;
-      await mergeReq.save();
+      const parentBcDoc = mergeBarcodeDocs.find(b => b.barcode === finalParent);
 
-      // Process parent barcode
+      // Online-First + Offline Queue ("Pending Sync") + Crash Recovery
+      let voucherNum = claimedMerge.tallyVoucherNumber || null;
+      if (!voucherNum) {
+        const tallyMergeController = require('./tallyMerge.controller');
+        const employeeGodown = requesterUser.fullName || requesterUser.name || 'Main Location';
+        const mergePayload = {
+          childBarcodes: claimedMerge.mergeBarcodes,
+          parentBarcode: finalParent,
+          parentBarcodeMode: 'existing',
+          godownName: employeeGodown,
+          materialName: materialName || parentBcDoc.materialName,
+          voucherDate: claimedMerge.createdAt || new Date(),
+          companyId,
+        };
+        const queueRes = await executeOrQueueVoucher({
+          companyId,
+          idempotencyKey: `merge:${claimedMerge._id}`,
+          voucherType: 'BARCODE_MERGE',
+          flowLabel: `Barcode Merge (${claimedMerge.mergeBarcodes.join(', ')} -> ${finalParent})`,
+          payload: mergePayload,
+          sourceModel: 'MergeRequest',
+          sourceId: claimedMerge._id,
+          queuedBy: req.user?._id,
+          executeFn: () => tallyMergeController.postTallyBarcodeMerge(mergePayload),
+        });
+
+        if (!queueRes.ok) {
+          await MergeRequest.updateOne({ _id: claimedMerge._id }, { $set: { tallyOperationState: 'failed' } });
+          return res.status(400).json({
+            message: `Tally voucher creation failed. Cannot proceed without Tally entry. ${queueRes.error}`,
+          });
+        }
+
+        voucherNum = queueRes.voucherNumber;
+        postedVoucherForRecovery = voucherNum;
+        await MergeRequest.updateOne(
+          { _id: claimedMerge._id },
+          {
+            $set: {
+              tallyVoucherNumber: voucherNum,
+              tallyOperationState: queueRes.pendingSync ? 'pending_sync' : 'posted',
+            },
+          }
+        );
+      }
+
+      claimedMerge.status = 'approved';
+      claimedMerge.approvedBy = req.user._id;
+      claimedMerge.approvedAt = new Date();
+      claimedMerge.finalParentBarcode = finalParent;
+      claimedMerge.storeRemark = storeRemark || '';
+      claimedMerge.tallyVoucherNumber = voucherNum;
+      claimedMerge.tallyOperationState = voucherNum === PENDING_SYNC_VOUCHER_MARKER ? 'pending_sync' : 'posted';
+      await claimedMerge.save();
+
+      const otherBarcodes = claimedMerge.mergeBarcodes.filter(b => b !== finalParent);
       if (materialName) {
         parentBcDoc.materialName = materialName;
       }
       parentBcDoc.status = 'Active';
-      parentBcDoc.owner = mergeReq.requester;
+      parentBcDoc.owner = claimedMerge.requester;
       parentBcDoc.ownerDepartment = requesterUser.department;
       parentBcDoc.isLocked = false;
+      parentBcDoc.isMerged = true;
+      parentBcDoc.mergeChildren = Array.from(new Set([...(parentBcDoc.mergeChildren || []), ...otherBarcodes]));
       parentBcDoc.history.push({
         action: 'Merged Parent Barcode',
         user: req.user._id,
-        remarks: `Merged materials absorbed barcodes: ${mergeReq.mergeBarcodes.filter(b => b !== finalParent).join(', ')}.${storeRemark ? ` Store Remark: ${storeRemark}` : ''}`
+        remarks: `Merged materials absorbed barcodes: ${otherBarcodes.join(', ')}.${storeRemark ? ` Store Remark: ${storeRemark}` : ''}`
       });
       await parentBcDoc.save();
 
-      // Mark other barcodes as Merged
-      const otherBarcodes = mergeReq.mergeBarcodes.filter(b => b !== finalParent);
       for (const bCode of otherBarcodes) {
         const bDoc = mergeBarcodeDocs.find(b => b.barcode === bCode);
         if (bDoc) {
@@ -5456,20 +6311,16 @@ exports.approveMergeRequest = async (req, res) => {
         }
       }
 
-      // Auto-close transactions with no remaining active barcodes
       try {
-        const Transaction = require('../models/Transaction');
+        const TransactionModel = require('../models/Transaction');
         const distinctTxnIds = [...new Set(mergeBarcodeDocs.map(b => b.transactionId).filter(Boolean))];
         for (const txId of distinctTxnIds) {
-          const txnDoc = await Transaction.findOne({
-            transactionId: txId,
-            companyId: req.tenant?.companyId || companyId
-          });
+          const txnDoc = await TransactionModel.findOne({ transactionId: txId, companyId });
           if (txnDoc) {
             const remainingActive = await Barcode.countDocuments({
               transactionId: txId,
-              status: { $in: ['Active', 'issued', 'Exchanged'] },
-              companyId: req.tenant?.companyId || companyId
+              status: { $in: IN_FLIGHT_BARCODE_STATUSES },
+              companyId
             });
             if (remainingActive === 0) {
               txnDoc.status = 'closed';
@@ -5490,27 +6341,32 @@ exports.approveMergeRequest = async (req, res) => {
         console.warn('Could not auto-close merged transactions:', txnCloseErr.message);
       }
 
-      // Notify requester of approval
-      await createNotification(req.tenant?.companyId || companyId,
-        mergeReq.requester,
+      await createNotification(companyId,
+        claimedMerge.requester,
         'merge_approved',
         'Merge Request Approved',
         `Store approved your merge request. Parent barcode is ${finalParent}.`,
-        mergeReq.transactionId,
+        claimedMerge.transactionId,
         finalParent
       );
 
-      return res.json({ success: true, message: 'Merge request approved successfully.', data: mergeReq });
+      return res.json({ success: true, message: 'Merge request approved successfully.', data: claimedMerge });
     }
 
-    // For 'new' mode without phase specified — must go through Phase 1 first
     if (mergeReq.status === 'pending') {
       return exports.acceptMergeRequest(req, res);
     }
 
     return res.status(400).json({ message: 'Invalid merge request state. Please complete Phase 1 first.' });
   } catch (error) {
+    if (claimedExistingMergeId) {
+      const MergeRequest = require('../models/MergeRequest');
+      await MergeRequest.updateOne(
+        { _id: claimedExistingMergeId, status: 'pending' },
+        { $set: { tallyOperationState: postedVoucherForRecovery ? (postedVoucherForRecovery === PENDING_SYNC_VOUCHER_MARKER ? 'pending_sync' : 'posted') : 'failed' } }
+      ).catch(() => { });
+    }
     console.error('Error approving merge request:', error);
-    res.status(500).json({ message: error.message || 'Server error approving merge request.' });
+    res.status(500).json({ message: 'Server error approving merge request.' });
   }
 };

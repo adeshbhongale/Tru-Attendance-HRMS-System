@@ -1,8 +1,15 @@
 const axios = require('axios');
 const xml2js = require('xml2js');
-const { resolveTallyConfig } = require('../../../services/tallyConfigService');
 const Barcode = require('../models/Barcode');
 const tallyController = require('./tally.controller');
+const {
+  cleanTallyXml: cleanXml,
+  escapeXml,
+  fetchTallyStockItems,
+  matchStockItemFromList,
+  resolveTallyContext,
+  parseTallyImportResponse,
+} = require('../services/tallyConfig.service');
 
 /**
  * Standalone Tally Prime Voucher Controller for Barcode Split (Phase 1)
@@ -132,11 +139,7 @@ exports.postTallyBarcodeSplit = async (
   childItemsList
 ) => {
   try {
-    const tallyCfg = await resolveTallyConfig(
-      typeof parentBarcodeOrOpts === 'object' && parentBarcodeOrOpts !== null ? parentBarcodeOrOpts.companyId : companyId
-    );
-    const liveTallyUrl = tallyCfg.tallyUrl;
-    const esc = (str) => (str || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const esc = escapeXml;
 
     // Normalize arguments (supports object parameter or positional parameters)
     let opts = {};
@@ -159,61 +162,10 @@ exports.postTallyBarcodeSplit = async (
     const parentBarcode = (opts.parentBarcode || '').trim().toUpperCase();
     const targetCompId = opts.companyId;
 
-    // 1. Resolve Active Tally Company Name dynamically (prefers Office Setup TallyConfiguration)
-    let companyName = tallyCfg.companyName || process.env.TALLY_COMPANY_NAME || '';
-    if (!companyName) {
-      try {
-        const COMP_QUERY = `
-        <ENVELOPE>
-          <HEADER>
-            <VERSION>1</VERSION>
-            <TALLYREQUEST>Export</TALLYREQUEST>
-            <TYPE>Collection</TYPE>
-            <ID>ActiveCompanies</ID>
-          </HEADER>
-          <BODY>
-            <DESC>
-              <STATICVARIABLES>
-                <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
-              </STATICVARIABLES>
-              <TDL>
-                <TDLMESSAGE>
-                  <COLLECTION NAME="ActiveCompanies" ISINITIALIZE="Yes">
-                    <TYPE>Company</TYPE>
-                    <FETCH>Name</FETCH>
-                  </COLLECTION>
-                </TDLMESSAGE>
-              </TDL>
-            </DESC>
-          </BODY>
-        </ENVELOPE>`;
-
-        const compResponse = await axios.post(liveTallyUrl, COMP_QUERY, {
-          headers: { 'Content-Type': 'text/xml' },
-          timeout: 3000
-        });
-
-        const parser = new xml2js.Parser({ explicitArray: false });
-        const parsedComp = await parser.parseStringPromise(compResponse.data);
-        const activeCompanyObj = parsedComp?.ENVELOPE?.BODY?.DATA?.COLLECTION?.COMPANY;
-        if (activeCompanyObj) {
-          if (typeof activeCompanyObj === 'string') {
-            companyName = activeCompanyObj;
-          } else if (typeof activeCompanyObj === 'object') {
-            if (activeCompanyObj.NAME) {
-              companyName = typeof activeCompanyObj.NAME === 'object' ? activeCompanyObj.NAME._ : activeCompanyObj.NAME;
-            } else if (activeCompanyObj.$ && activeCompanyObj.$.NAME) {
-              companyName = activeCompanyObj.$.NAME;
-            }
-          }
-        }
-      } catch (compErr) {
-        console.warn('Could not dynamically query active Tally company, using fallback:', compErr.message);
-      }
-    }
-    if (!companyName) {
-      companyName = 'TCSL DEMO';
-    }
+    // 1. Resolve per-company Tally URL & Company Name dynamically from Store Configuration (or live Tally)
+    const tallyCtx = await resolveTallyContext(targetCompId, { requireCompany: true });
+    const liveTallyUrl = tallyCtx.tallyUrl;
+    const companyName = tallyCtx.companyName;
 
     // 2. Format Voucher Date
     const vDate = opts.voucherDate || new Date();
@@ -242,7 +194,7 @@ exports.postTallyBarcodeSplit = async (
     const rawGodown = (opts.godownName || '').trim();
 
     // Fetch the dynamically configured store godown name
-    const storeGodownName = (await tallyController.resolveTallyGodownName('', companyName)).toLowerCase();
+    const storeGodownName = (tallyCtx.defaultGodown || 'GOKUL SHIRGAON').toLowerCase();
 
     const isStoreGodown = (g) => {
       const low = (g || '').toLowerCase();
@@ -272,12 +224,13 @@ exports.postTallyBarcodeSplit = async (
       targetGodown = 'General Employee';
     }
 
-    // Ensure requester godown exists in Tally Prime
-    try {
-      if (tallyController.ensureTallyGodownExists) {
-        await tallyController.ensureTallyGodownExists(companyName, targetGodown);
-      }
-    } catch (_) { }
+    // Ensure requester godown exists & fetch Tally stock items ONCE in parallel
+    const [, stockItemsList] = await Promise.all([
+      tallyController.ensureTallyGodownExists
+        ? tallyController.ensureTallyGodownExists(companyName, targetGodown, liveTallyUrl).catch(() => {})
+        : Promise.resolve(),
+      fetchTallyStockItems(liveTallyUrl, companyName, 2500).catch(() => []),
+    ]);
 
     // 5. Build Child Items List
     let childItems = [];
@@ -326,24 +279,18 @@ exports.postTallyBarcodeSplit = async (
       } catch (_) { }
     }
 
-    // 6. Resolve exact Stock Item Names with Live Tally (to avoid silent dropping)
-    if (tallyController.resolveTallyItemName) {
-      try {
-        const resolvedP = await tallyController.resolveTallyItemName(parentItemName);
-        if (resolvedP && resolvedP.name) {
-          parentItemName = resolvedP.name;
-          if (resolvedP.unit) unit = resolvedP.unit;
-        }
-      } catch (_) { }
+    // 6. Resolve exact Stock Item Names in memory using fetched live Tally items
+    const resolvedP = matchStockItemFromList(parentItemName, stockItemsList);
+    if (resolvedP && resolvedP.name) {
+      parentItemName = resolvedP.name;
+      if (resolvedP.unit) unit = resolvedP.unit;
+    }
 
-      for (let i = 0; i < childItems.length; i++) {
-        try {
-          const resolvedC = await tallyController.resolveTallyItemName(childItems[i].materialName);
-          if (resolvedC && resolvedC.name) {
-            childItems[i].materialName = resolvedC.name;
-            if (resolvedC.unit) childItems[i].unit = resolvedC.unit;
-          }
-        } catch (_) { }
+    for (let i = 0; i < childItems.length; i++) {
+      const resolvedC = matchStockItemFromList(childItems[i].materialName, stockItemsList);
+      if (resolvedC && resolvedC.name) {
+        childItems[i].materialName = resolvedC.name;
+        if (resolvedC.unit) childItems[i].unit = resolvedC.unit;
       }
     }
 
@@ -539,119 +486,114 @@ exports.postTallyBarcodeSplit = async (
     </ENVELOPE>`;
 
     try {
-      console.log(`Posting Tally "${voucherTypeName}" for Split: Parent=${parentBarcode}, Total Outward=${totalOutwardQty} ${unit}, Children Count=${childItems.length}, Godown="${targetGodown}", Company="${companyName}"`);
+      console.log(`Posting Tally "${voucherTypeName}" for Split: Parent=${parentBarcode}, Total Outward=${totalOutwardQty} ${unit}, Children Count=${childItems.length}, Godown="${targetGodown}", Company="${companyName}", URL=${liveTallyUrl}`);
       const voucherRes = await axios.post(liveTallyUrl, xmlPayload, {
         headers: { 'Content-Type': 'text/xml' },
         timeout: 6000
       });
 
-      const cleanTallyXml = (str) =>
-        String(str || '').replace(/&(?!amp;|lt;|gt;|quot;|apos;|#\d+;|#x[0-9a-fA-F]+;)/gi, '&amp;').replace(/&nbsp;/gi, ' ');
-      const parser = new xml2js.Parser({ explicitArray: false, ignoreAttrs: false, strict: false });
-      const parsed = await parser.parseStringPromise(cleanTallyXml(voucherRes.data));
-
-      const importResult = parsed?.ENVELOPE?.BODY?.DATA?.IMPORTRESULT;
-      let confirmedVoucherNum = voucherNum;
-
-      if (importResult) {
-        if (importResult.VCHNUMBER) {
-          confirmedVoucherNum = typeof importResult.VCHNUMBER === 'string' ? importResult.VCHNUMBER : (importResult.VCHNUMBER?._ || voucherNum);
-          console.log(`Tally Voucher created directly confirmed with VCHNUMBER: ${confirmedVoucherNum}`);
-        }
-        const lineError = importResult.LINEERROR;
-        if (lineError) {
-          const errorText = typeof lineError === 'string' ? lineError : (lineError?._ || JSON.stringify(lineError));
-          console.warn('Tally Import Line Error:', errorText);
-        }
+      const confirmation = await parseTallyImportResponse(voucherRes.data, {
+        companyName,
+        tallyUrl: liveTallyUrl,
+        fallbackVoucherNum: voucherNum,
+      });
+      const importResult = confirmation.importResult;
+      let confirmedVoucherNum = confirmation.directVoucherNumber || voucherNum;
+      if (confirmation.directVoucherNumber) {
+        console.log(`Tally Split Voucher confirmed immediately in "${companyName}" with VCHNUMBER: ${confirmedVoucherNum}`);
       }
 
-      // Query Tally to retrieve the created voucher and any TDL auto-generated batch numbers
+      // Query Tally ONLY if any child barcode is still unresolved or voucher number wasn't returned directly
       const generatedChildBarcodes = [];
-      try {
-        await new Promise(r => setTimeout(r, 400));
-        const queryXml = `
-        <ENVELOPE>
-          <HEADER>
-            <VERSION>1</VERSION>
-            <TALLYREQUEST>Export</TALLYREQUEST>
-            <TYPE>Collection</TYPE>
-            <ID>MatchedVouchers</ID>
-          </HEADER>
-          <BODY>
-            <DESC>
-              <STATICVARIABLES>
-                <SVCURRENTCOMPANY>${esc(companyName)}</SVCURRENTCOMPANY>
-                <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
-              </STATICVARIABLES>
-              <TDL>
-                <TDLMESSAGE>
-                  <COLLECTION NAME="MatchedVouchers" ISINITIALIZE="Yes">
-                    <TYPE>Voucher</TYPE>
-                    <FETCH>VoucherNumber,AllInventoryEntries.List,InventoryEntriesIn.List,BatchAllocations.List</FETCH>
-                    <FILTER>NarrationFilter</FILTER>
-                  </COLLECTION>
-                  <SYSTEM NAME="NarrationFilter" TYPE="Formula">$Narration contains $$String:"${esc(parentBarcode)}"</SYSTEM>
-                </TDLMESSAGE>
-              </TDL>
-            </DESC>
-          </BODY>
-        </ENVELOPE>`;
+      const hasAllChildBarcodes = childItems.every(c => c.barcode && /^\d+$/.test(c.barcode));
+      const needsVoucherQuery = !hasAllChildBarcodes || !confirmation.directVoucherNumber;
+      if (needsVoucherQuery) {
+        const parser = new xml2js.Parser({ explicitArray: false, ignoreAttrs: false, strict: false });
+        try {
+          const queryXml = `
+          <ENVELOPE>
+            <HEADER>
+              <VERSION>1</VERSION>
+              <TALLYREQUEST>Export</TALLYREQUEST>
+              <TYPE>Collection</TYPE>
+              <ID>MatchedVouchers</ID>
+            </HEADER>
+            <BODY>
+              <DESC>
+                <STATICVARIABLES>
+                  <SVCURRENTCOMPANY>${esc(companyName)}</SVCURRENTCOMPANY>
+                  <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
+                </STATICVARIABLES>
+                <TDL>
+                  <TDLMESSAGE>
+                    <COLLECTION NAME="MatchedVouchers" ISINITIALIZE="Yes">
+                      <TYPE>Voucher</TYPE>
+                      <FETCH>VoucherNumber,AllInventoryEntries.List,InventoryEntriesIn.List,BatchAllocations.List</FETCH>
+                      <FILTER>NarrationFilter</FILTER>
+                    </COLLECTION>
+                    <SYSTEM NAME="NarrationFilter" TYPE="Formula">$Narration contains $$String:"${esc(parentBarcode)}"</SYSTEM>
+                  </TDLMESSAGE>
+                </TDL>
+              </DESC>
+            </BODY>
+          </ENVELOPE>`;
 
-        const queryRes = await axios.post(liveTallyUrl, queryXml, {
-          headers: { 'Content-Type': 'application/xml' },
-          timeout: 4000
-        });
-
-        const parsedQuery = await parser.parseStringPromise(cleanTallyXml(queryRes.data));
-        const rawVoucher = parsedQuery?.ENVELOPE?.BODY?.DATA?.COLLECTION?.VOUCHER;
-        const vouchers = Array.isArray(rawVoucher) ? rawVoucher : (rawVoucher ? [rawVoucher] : []);
-        if (vouchers.length > 0) {
-          const vObj = vouchers[vouchers.length - 1];
-          const vNumObj = vObj.VOUCHERNUMBER;
-          const vNum = typeof vNumObj === 'string' ? vNumObj : (vNumObj?._ || '');
-          if (vNum) {
-            confirmedVoucherNum = vNum;
-            console.log(`Queried confirmed Tally Voucher Number: ${confirmedVoucherNum}`);
-          }
-
-          // Extract batch allocations for inward entries
-          const inEntries = vObj['INVENTORYENTRIESIN.LIST'] || vObj['ALLINVENTORYENTRIES.LIST'];
-          const entriesList = Array.isArray(inEntries) ? inEntries : (inEntries ? [inEntries] : []);
-          entriesList.forEach((entry) => {
-            const bAlloc = entry['BATCHALLOCATIONS.LIST'];
-            const bList = Array.isArray(bAlloc) ? bAlloc : (bAlloc ? [bAlloc] : []);
-            bList.forEach((b) => {
-              const bName = typeof b.BATCHNAME === 'string' ? b.BATCHNAME : (b.BATCHNAME?._ || '');
-              const cleanBName = String(bName || '').trim();
-              if (cleanBName && cleanBName !== parentBarcode && cleanBName.toLowerCase() !== 'primary batch' && /^\d+$/.test(cleanBName)) {
-                if (!generatedChildBarcodes.includes(cleanBName)) {
-                  generatedChildBarcodes.push(cleanBName);
-                }
-              }
-            });
+          const queryRes = await axios.post(liveTallyUrl, queryXml, {
+            headers: { 'Content-Type': 'application/xml' },
+            timeout: 2500
           });
 
-          if (generatedChildBarcodes.length > 0) {
-            console.log(`Tally TDL auto-generated child barcodes from voucher:`, generatedChildBarcodes);
-            if (sReq && isDbConnected) {
-              try {
-                if (!sReq.newBarcode && generatedChildBarcodes[0]) {
-                  sReq.newBarcode = generatedChildBarcodes[0];
+          const parsedQuery = await parser.parseStringPromise(cleanXml(queryRes.data));
+          const rawVoucher = parsedQuery?.ENVELOPE?.BODY?.DATA?.COLLECTION?.VOUCHER;
+          const vouchers = Array.isArray(rawVoucher) ? rawVoucher : (rawVoucher ? [rawVoucher] : []);
+          if (vouchers.length > 0) {
+            const vObj = vouchers[vouchers.length - 1];
+            const vNumObj = vObj.VOUCHERNUMBER;
+            const vNum = typeof vNumObj === 'string' ? vNumObj : (vNumObj?._ || '');
+            if (vNum) {
+              confirmedVoucherNum = vNum;
+              console.log(`Queried confirmed Tally Voucher Number: ${confirmedVoucherNum}`);
+            }
+
+            // Extract batch allocations for inward entries
+            const inEntries = vObj['INVENTORYENTRIESIN.LIST'] || vObj['ALLINVENTORYENTRIES.LIST'];
+            const entriesList = Array.isArray(inEntries) ? inEntries : (inEntries ? [inEntries] : []);
+            entriesList.forEach((entry) => {
+              const bAlloc = entry['BATCHALLOCATIONS.LIST'];
+              const bList = Array.isArray(bAlloc) ? bAlloc : (bAlloc ? [bAlloc] : []);
+              bList.forEach((b) => {
+                const bName = typeof b.BATCHNAME === 'string' ? b.BATCHNAME : (b.BATCHNAME?._ || '');
+                const cleanBName = String(bName || '').trim();
+                if (cleanBName && cleanBName !== parentBarcode && cleanBName.toLowerCase() !== 'primary batch' && /^\d+$/.test(cleanBName)) {
+                  if (!generatedChildBarcodes.includes(cleanBName)) {
+                    generatedChildBarcodes.push(cleanBName);
+                  }
                 }
-                if (Array.isArray(sReq.childItems) && sReq.childItems.length > 0) {
-                  generatedChildBarcodes.forEach((gCode, gIdx) => {
-                    if (sReq.childItems[gIdx]) {
-                      sReq.childItems[gIdx].barcode = gCode;
-                    }
-                  });
-                }
-                await sReq.save().catch(() => { });
-              } catch (_) { }
+              });
+            });
+
+            if (generatedChildBarcodes.length > 0) {
+              console.log(`Tally TDL auto-generated child barcodes from voucher:`, generatedChildBarcodes);
+              if (sReq && isDbConnected) {
+                try {
+                  if (!sReq.newBarcode && generatedChildBarcodes[0]) {
+                    sReq.newBarcode = generatedChildBarcodes[0];
+                  }
+                  if (Array.isArray(sReq.childItems) && sReq.childItems.length > 0) {
+                    generatedChildBarcodes.forEach((gCode, gIdx) => {
+                      if (sReq.childItems[gIdx]) {
+                        sReq.childItems[gIdx].barcode = gCode;
+                      }
+                    });
+                  }
+                  await sReq.save().catch(() => { });
+                } catch (_) { }
+              }
             }
           }
+        } catch (qErr) {
+          console.warn('Could not query TDL-generated batch allocations from Tally (non-critical):', qErr.message);
         }
-      } catch (qErr) {
-        console.warn('Could not query TDL-generated batch allocations from Tally (non-critical):', qErr.message);
       }
 
       if (generatedChildBarcodes.length === 0) {
@@ -670,19 +612,18 @@ exports.postTallyBarcodeSplit = async (
         result: importResult || { status: 'Created in Tally' }
       };
     } catch (postErr) {
-      console.warn('Tally Prime communication warning (offline or mock):', postErr.message);
+      console.error('Tally Prime split voucher creation FAILED:', postErr.message);
       return {
-        success: true,
-        voucherNumber: voucherNum,
-        voucherDate: new Date(),
-        notice: 'Tally voucher generated offline'
+        success: false,
+        voucherNumber: null,
+        error: `Tally voucher creation failed: ${postErr.message}`
       };
     }
   } catch (err) {
     console.error('Error creating Tally Stock Journal for Split:', err);
     return {
       success: false,
-      voucherNumber: `SJ-SPLIT-${Date.now().toString().slice(-6)}`,
+      voucherNumber: null,
       error: err.message
     };
   }

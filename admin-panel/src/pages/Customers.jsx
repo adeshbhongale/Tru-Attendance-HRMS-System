@@ -938,7 +938,7 @@ const Customers = () => {
             <Building2 className="w-5 h-5" />
           </div>
           <div>
-            <p className="text-[11px] font-bold uppercase tracking-wider text-slate-400">Total Customers</p>
+            <p className="text-[11px] font-bold tracking-wider text-slate-400">Total Customers</p>
             <p className="text-xl font-extrabold text-slate-900 leading-tight mt-0.5">{stats.totalCustomers}</p>
           </div>
         </div>
@@ -948,7 +948,7 @@ const Customers = () => {
             <Layers className="w-5 h-5" />
           </div>
           <div>
-            <p className="text-[11px] font-bold uppercase tracking-wider text-slate-400">Production Sections</p>
+            <p className="text-[11px] font-bold tracking-wider text-slate-400">Production Sections</p>
             <p className="text-xl font-extrabold text-slate-900 leading-tight mt-0.5">
               {stats.totalSections}
             </p>
@@ -960,7 +960,7 @@ const Customers = () => {
             <Wrench className="w-5 h-5" />
           </div>
           <div>
-            <p className="text-[11px] font-bold uppercase tracking-wider text-slate-400">Installed Machines</p>
+            <p className="text-[11px] font-bold tracking-wider text-slate-400">Installed Machines</p>
             <p className="text-xl font-extrabold text-slate-900 leading-tight mt-0.5">
               {stats.totalMachines}
             </p>
@@ -1011,7 +1011,7 @@ const Customers = () => {
           <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse">
               <thead>
-                <tr className="bg-indigo-50/70 border-b border-indigo-100 text-[11px] font-bold text-indigo-900/80 uppercase tracking-wider">
+                <tr className="bg-indigo-50/70 border-b border-indigo-100 text-[11px] font-bold text-indigo-900/80 tracking-wider">
                   <th className="px-4 py-3">Company Name</th>
                   <th className="px-3.5 py-3">GSTIN & PAN</th>
                   <th className="px-3.5 py-3">Contact Details</th>

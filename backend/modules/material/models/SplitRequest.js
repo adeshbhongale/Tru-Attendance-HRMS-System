@@ -35,8 +35,15 @@ const splitRequestSchema = new mongoose.Schema(
     storeRemark: { type: String, default: '' },
     tallyVoucherNumber: { type: String },
     tallyVoucherDate: { type: Date },
+    tallyOperationState: {
+      type: String,
+      enum: ['none', 'posting', 'posted', 'pending_sync', 'failed'],
+      default: 'none',
+    },
   },
   { timestamps: true }
 );
+
+splitRequestSchema.index({ companyId: 1, barcode: 1, status: 1 });
 
 module.exports = mongoose.model('SplitRequest', splitRequestSchema);

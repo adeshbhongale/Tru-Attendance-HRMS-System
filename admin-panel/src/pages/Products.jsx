@@ -1222,7 +1222,7 @@ const Products = () => {
               <div className="flex items-center gap-2 flex-wrap">
                 <span className={levelStyle.titleClass}>{node.name}</span>
                 <span
-                  className={`px-1.5 py-0.5 rounded text-[9px] font-bold uppercase tracking-wide ${levelStyle.tagClass}`}
+                  className={`px-1.5 py-0.5 rounded text-[9px] font-bold tracking-wide ${levelStyle.tagClass}`}
                 >
                   {levelStyle.tagLabel}
                 </span>
@@ -1252,7 +1252,7 @@ const Products = () => {
             {node.directCount > 0 && (
               <div className="bg-white rounded-xl border border-slate-200/90 overflow-hidden shadow-2xs">
                 {node.children.length > 0 && (
-                  <div className="px-4 py-2 bg-slate-100/90 text-[10px] font-extrabold text-slate-600 uppercase tracking-wider border-b border-slate-200 flex items-center justify-between gap-2">
+                  <div className="px-4 py-2 bg-slate-100/90 text-[10px] font-extrabold text-slate-600 tracking-wider border-b border-slate-200 flex items-center justify-between gap-2">
                     <span>Direct Items in {node.name}</span>
                     <span className="px-2 py-0.5 rounded-full bg-white text-slate-700 border border-slate-200">
                       {node.directCount} {node.directCount === 1 ? 'item' : 'items'}
@@ -1355,7 +1355,7 @@ const Products = () => {
         {/* Left Category Navigation Sidebar (Desktop) */}
         <aside className="hidden lg:flex lg:flex-col w-64 shrink-0 border-r border-slate-200 bg-slate-50/60">
           <div className="px-4 py-3 border-b border-slate-200/80 flex items-center justify-between">
-            <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+            <span className="text-[11px] font-bold tracking-wider text-slate-500">
               Categories
             </span>
             <span className="text-[11px] font-semibold text-slate-400">
@@ -1679,7 +1679,7 @@ const Products = () => {
 
                   {/* Statutory / GST Details */}
                   <div className="pt-2 border-t border-slate-100 space-y-3">
-                    <h5 className="font-extrabold text-slate-800 text-[11px] uppercase tracking-wider">Statutory & GST Details</h5>
+                    <h5 className="font-extrabold text-slate-800 text-[11px] tracking-wider">Statutory & GST Details</h5>
                     <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                       <div>
                         <label className="block font-semibold text-slate-700 mb-1">GST Applicability</label>
@@ -1885,7 +1885,7 @@ const Products = () => {
 
                   {/* Additional, Batch & Outward Auto-Fill Details */}
                   <div className="pt-2 border-t border-slate-100 space-y-3">
-                    <h5 className="font-extrabold text-slate-800 text-[11px] uppercase tracking-wider">Additional, Batch & Outward Details</h5>
+                    <h5 className="font-extrabold text-slate-800 text-[11px] tracking-wider">Additional, Batch & Outward Details</h5>
                     <div className="flex items-center gap-5 flex-wrap">
                       <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-700 cursor-pointer">
                         <input
@@ -1957,7 +1957,7 @@ const Products = () => {
 
                   {/* Opening & Closing Balances */}
                   <div className="pt-2 border-t border-slate-100 space-y-3">
-                    <h5 className="font-extrabold text-slate-800 text-[11px] uppercase tracking-wider">Opening & Closing Balance</h5>
+                    <h5 className="font-extrabold text-slate-800 text-[11px] tracking-wider">Opening & Closing Balance</h5>
                     <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                       <div>
                         <label className="block font-semibold text-slate-700 mb-1">Opening Quantity</label>
@@ -2029,7 +2029,7 @@ const Products = () => {
 
                   {/* Costing, Valuation & Standard Pricing */}
                   <div className="pt-2 border-t border-slate-100 space-y-3">
-                    <h5 className="font-extrabold text-slate-800 text-[11px] uppercase tracking-wider">Costing, Valuation & Pricing</h5>
+                    <h5 className="font-extrabold text-slate-800 text-[11px] tracking-wider">Costing, Valuation & Pricing</h5>
                     <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                       <div>
                         <label className="block font-semibold text-slate-700 mb-1">Costing Method</label>
@@ -2300,7 +2300,7 @@ const Products = () => {
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                   {/* Left: General & Additional Details */}
                   <div className="rounded-2xl border border-slate-200 p-4 space-y-3 bg-slate-50/40">
-                    <h4 className="font-extrabold text-slate-800 text-[11px] uppercase tracking-wider border-b border-slate-200 pb-1.5">
+                    <h4 className="font-extrabold text-slate-800 text-[11px] tracking-wider border-b border-slate-200 pb-1.5">
                       General & Additional Details
                     </h4>
                     <div className="grid grid-cols-2 gap-y-2 gap-x-3">
@@ -2366,7 +2366,7 @@ const Products = () => {
 
                   {/* Right: Statutory Details */}
                   <div className="rounded-2xl border border-slate-200 p-4 space-y-3 bg-slate-50/40">
-                    <h4 className="font-extrabold text-slate-800 text-[11px] uppercase tracking-wider border-b border-slate-200 pb-1.5">
+                    <h4 className="font-extrabold text-slate-800 text-[11px] tracking-wider border-b border-slate-200 pb-1.5">
                       Statutory & GST Details
                     </h4>
                     <div className="grid grid-cols-2 gap-y-2 gap-x-3">
@@ -2425,31 +2425,31 @@ const Products = () => {
 
                 {/* Opening & Closing Balances */}
                 <div className="rounded-2xl border border-slate-200 p-4 bg-white">
-                  <h4 className="font-extrabold text-slate-800 text-[11px] uppercase tracking-wider border-b border-slate-100 pb-1.5 mb-3">
+                  <h4 className="font-extrabold text-slate-800 text-[11px] tracking-wider border-b border-slate-100 pb-1.5 mb-3">
                     Opening, Closing & Movement Balances
                   </h4>
                   <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
                     <div className="p-3 rounded-xl bg-slate-50 border border-slate-200/70">
-                      <div className="text-[10px] font-bold uppercase text-slate-500">Opening Balance</div>
+                      <div className="text-[10px] font-bold text-slate-500">Opening Balance</div>
                       <div className="text-sm font-extrabold text-slate-900 mt-0.5">{viewingProduct.openingQty || '—'}</div>
                       <div className="text-[11px] font-semibold text-slate-500">
                         Rate: {viewingProduct.openingRate || '—'} • Value: {Number(viewingProduct.openingValue || 0).toFixed(2)}
                       </div>
                     </div>
                     <div className="p-3 rounded-xl bg-emerald-50/50 border border-emerald-200/70">
-                      <div className="text-[10px] font-bold uppercase text-emerald-700">Closing Balance</div>
+                      <div className="text-[10px] font-bold text-emerald-700">Closing Balance</div>
                       <div className="text-sm font-extrabold text-emerald-900 mt-0.5">{viewingProduct.closingStock || '—'}</div>
                       <div className="text-[11px] font-semibold text-emerald-700/80">
                         Rate: {viewingProduct.closingRate || '—'} • Value: {Number(viewingProduct.closingValue || 0).toFixed(2)}
                       </div>
                     </div>
                     <div className="p-3 rounded-xl bg-slate-50 border border-slate-200/70">
-                      <div className="text-[10px] font-bold uppercase text-slate-500">Inward</div>
+                      <div className="text-[10px] font-bold text-slate-500">Inward</div>
                       <div className="text-sm font-extrabold text-slate-900 mt-0.5">{viewingProduct.inwardQty || '—'}</div>
                       <div className="text-[11px] font-semibold text-slate-500">Value: {Number(viewingProduct.inwardValue || 0).toFixed(2)}</div>
                     </div>
                     <div className="p-3 rounded-xl bg-slate-50 border border-slate-200/70">
-                      <div className="text-[10px] font-bold uppercase text-slate-500">Outward</div>
+                      <div className="text-[10px] font-bold text-slate-500">Outward</div>
                       <div className="text-sm font-extrabold text-slate-900 mt-0.5">{viewingProduct.outwardQty || '—'}</div>
                       <div className="text-[11px] font-semibold text-slate-500">Value: {Number(viewingProduct.outwardValue || 0).toFixed(2)}</div>
                     </div>
@@ -2459,7 +2459,7 @@ const Products = () => {
                 {/* Supporting Images Gallery */}
                 {getSupportingImages(viewingProduct).length > 0 && (
                   <div className="rounded-2xl border border-slate-200 p-4 bg-white">
-                    <h4 className="font-extrabold text-slate-800 text-[11px] uppercase tracking-wider border-b border-slate-100 pb-1.5 mb-2.5">
+                    <h4 className="font-extrabold text-slate-800 text-[11px] tracking-wider border-b border-slate-100 pb-1.5 mb-2.5">
                       Supporting Images ({getSupportingImages(viewingProduct).length})
                     </h4>
                     <div className="flex items-center gap-2.5 flex-wrap">
@@ -2485,13 +2485,13 @@ const Products = () => {
                   <div className="rounded-2xl border border-slate-200 p-4 space-y-2 bg-slate-50/40">
                     {viewingProduct.description && (
                       <div>
-                        <span className="text-[10px] font-bold uppercase text-slate-500">Description: </span>
+                        <span className="text-[10px] font-bold text-slate-500">Description: </span>
                         <span className="text-slate-800 font-semibold">{viewingProduct.description}</span>
                       </div>
                     )}
                     {viewingProduct.notes && (
                       <div>
-                        <span className="text-[10px] font-bold uppercase text-slate-500">Notes: </span>
+                        <span className="text-[10px] font-bold text-slate-500">Notes: </span>
                         <span className="text-slate-800 font-semibold">{viewingProduct.notes}</span>
                       </div>
                     )}

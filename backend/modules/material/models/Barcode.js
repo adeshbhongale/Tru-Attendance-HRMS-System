@@ -141,10 +141,16 @@ const barcodeSchema = new mongoose.Schema(
     // Complete history
     history: [historySchema],
 
-    // Split tracking
+    // Split / Exchange / Merge tracking
     parentBarcode: { type: String, default: null },
     childBarcodes: [{ type: String }],
     isSplit: { type: Boolean, default: false },
+    isExchangeChild: { type: Boolean, default: false },
+    exchangeFrom: { type: String, default: null },
+    isMerged: { type: Boolean, default: false },
+    mergeChildren: [{ type: String }],
+    unit: { type: String, default: 'Nos', trim: true },
+    price: { type: Number, default: 0 },
 
     // Transfer count
     transferCount: { type: Number, default: 0 },
@@ -161,10 +167,11 @@ const barcodeSchema = new mongoose.Schema(
       },
       photos: [{ url: String, capturedAt: { type: Date, default: Date.now } }],
       documents: [{
-        name: String,
-        url: String,
-        type: String,
-        size: Number,
+        name: { type: String },
+        url: { type: String },
+        type: { type: String },
+        mime: { type: String },
+        size: { type: Number },
         uploadedAt: { type: Date, default: Date.now }
       }],
       requester: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
@@ -180,5 +187,10 @@ const barcodeSchema = new mongoose.Schema(
     timestamps: true,
   }
 );
+
+barcodeSchema.index({ companyId: 1, status: 1 });
+barcodeSchema.index({ companyId: 1, owner: 1, status: 1 });
+barcodeSchema.index({ companyId: 1, transactionId: 1, status: 1 });
+barcodeSchema.index({ parentBarcode: 1 });
 
 module.exports = mongoose.model('Barcode', barcodeSchema);

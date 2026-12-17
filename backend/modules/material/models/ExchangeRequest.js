@@ -29,6 +29,11 @@ const exchangeRequestSchema = new mongoose.Schema(
     tallyVoucherNumber: { type: String },
     tallyVoucherDate: { type: Date },
     tallyGeneratedBarcode: { type: String },
+    tallyOperationState: {
+      type: String,
+      enum: ['none', 'posting', 'posted', 'pending_sync', 'failed'],
+      default: 'none',
+    },
     returnStatus: {
       type: String,
       enum: ['none', 'returned_to_store', 'accepted_by_store'],
@@ -37,5 +42,7 @@ const exchangeRequestSchema = new mongoose.Schema(
   },
   { timestamps: true }
 );
+
+exchangeRequestSchema.index({ companyId: 1, oldBarcode: 1, status: 1 });
 
 module.exports = mongoose.model('ExchangeRequest', exchangeRequestSchema);

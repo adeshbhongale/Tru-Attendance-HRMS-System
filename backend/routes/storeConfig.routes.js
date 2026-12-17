@@ -2,6 +2,7 @@ const express = require('express');
 const {
   getStoreConfig,
   upsertStoreConfig,
+  previewTallyConnection,
 } = require('../controllers/storeConfig.controller');
 
 const router = express.Router();
@@ -14,5 +15,10 @@ router.use(protect);
 router.route('/')
   .get(getStoreConfig)
   .post(authorize('superadmin', 'TCSA1', 'admin', 'company_admin'), upsertStoreConfig);
+
+// Preview live Tally connection, open companies, and godowns from Store Config page
+router.route('/tally-preview')
+  .get(authorize('superadmin', 'TCSA1', 'admin', 'company_admin'), previewTallyConnection)
+  .post(authorize('superadmin', 'TCSA1', 'admin', 'company_admin'), previewTallyConnection);
 
 module.exports = router;

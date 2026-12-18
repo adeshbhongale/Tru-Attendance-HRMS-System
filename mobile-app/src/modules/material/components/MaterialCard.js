@@ -2,15 +2,10 @@ import React from 'react';
 import { View, Text, TouchableOpacity, StyleSheet } from 'react-native';
 import { Calendar, Package, ChevronRight, User, Layers } from 'lucide-react-native';
 import StatusBadge from './StatusBadge';
+import { formatIndianDate } from '../utils/dateFormat';
 
 const MaterialCard = ({ item, onPress }) => {
-  const dateStr = item.createdAt
-    ? new Date(item.createdAt).toLocaleDateString('en-IN', {
-        day: '2-digit',
-        month: 'short',
-        year: 'numeric',
-      })
-    : 'N/A';
+  const dateStr = formatIndianDate(item.createdAt, 'N/A');
 
   const itemCount = item.materials ? item.materials.length : 0;
   const requesterName = item.requester?.fullName || item.requester?.name || 'Unknown User';

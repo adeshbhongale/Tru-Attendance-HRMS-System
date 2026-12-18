@@ -46,6 +46,7 @@ import MaterialHeader from '../components/MaterialHeader';
 import MaterialImageZoomModal, { isImageAttachment } from '../components/MaterialImageZoomModal';
 import MaterialModuleFooter from '../components/MaterialModuleFooter';
 import StatusBadge from '../components/StatusBadge';
+import { formatIndianDate, formatIndianDateTime } from '../utils/dateFormat';
 
 const resolveMaterialDocUrl = (entry) => {
   if (!entry) return '';
@@ -238,10 +239,10 @@ const MaterialDetailScreen = ({ route, navigation }) => {
             setBarcodes(allBc);
 
             // Auto-sync status: If all barcodes are merged, returned, or closed, transaction is Closed
-            if (['received', 'active', 'partially_returned', 'completed'].includes((txnData.status || '').toLowerCase())) {
+            if (txnData && ['received', 'active', 'partially_returned', 'completed'].includes((txnData.status || '').toLowerCase())) {
               const hasActiveBc = allBc.some(b => ['active', 'issued', 'exchanged'].includes((b.status || '').toLowerCase()));
               if (!hasActiveBc) {
-                txnData.status = 'closed';
+                setTxn({ ...txnData, status: 'closed' });
               }
             }
           }
@@ -301,9 +302,13 @@ const MaterialDetailScreen = ({ route, navigation }) => {
             try {
               setActionLoading(true);
               const targetId = txn?._id || txn?.id || id;
-              await materialApi.rejectReceipt(targetId, 'Rejected by requester upon direct delivery');
-              Alert.alert('Rejected', 'Material receipt rejected and cancelled.');
-              fetchDetails();
+              const res = await materialApi.rejectReceipt(targetId, 'Rejected by requester upon direct delivery');
+              if (res && res.success !== false) {
+                Alert.alert('Rejected', res.message || 'Material receipt rejected and cancelled.');
+                fetchDetails();
+              } else {
+                Alert.alert('Error', (res && res.message) || 'Failed to reject receipt.');
+              }
             } catch (err) {
               Alert.alert('Error', (err.response && err.response.data && err.response.data.message) || err.message);
             } finally {
@@ -392,10 +397,7 @@ const MaterialDetailScreen = ({ route, navigation }) => {
     if (!isTxnReceived) return []; // In-transit / under delivery -> Barcode actions locked
 
     const currentUserIdStr = extractIdStr(currentUser) || extractIdStr(currentUser?.user) || extractIdStr(currentUser?.data);
-    const userRole = (currentUser?.role || currentUser?.user?.role || '').toLowerCase();
-    const isSuperAdminOrStore = ['super_admin', 'admin', 'company_admin', 'store'].includes(userRole) ||
-      (currentUser?.departmentAdminType === 'store') ||
-      (currentUser?.department && String(currentUser.department.name || currentUser.department).toLowerCase().includes('store'));
+    if (!currentUserIdStr) return [];
 
     return barcodes.filter((bcItem) => {
       if (!bcItem) return false;
@@ -415,17 +417,17 @@ const MaterialDetailScreen = ({ route, navigation }) => {
       const hasMergePending = pendingMergesList.some(m => (m.mergeBarcodes || []).map(mb => (typeof mb === 'string' ? mb : mb.barcode || '').trim().toUpperCase()).includes(bCode));
       if (hasMergePending) return false;
 
-      if (isSuperAdminOrStore) return true;
-
+      // Strictly require current user to be the actual owner/custodian of the active barcode
+      // (Store TL / Store users must NOT see Merge or Return All buttons on another employee's active barcodes)
       const ownerIdStr = extractIdStr(bcItem.owner);
-      if (ownerIdStr && currentUserIdStr) {
+      if (ownerIdStr) {
         return ownerIdStr === currentUserIdStr;
       }
       const reqIdStr = extractIdStr(txn?.requester);
-      if (reqIdStr && currentUserIdStr) {
+      if (reqIdStr) {
         return reqIdStr === currentUserIdStr;
       }
-      return true;
+      return false;
     });
   };
 
@@ -974,7 +976,7 @@ const MaterialDetailScreen = ({ route, navigation }) => {
         action: `Step ${stepNum++}: Request Created`,
         by: requesterName,
         status: 'COMPLETED',
-        date: txn.createdAt ? new Date(txn.createdAt).toLocaleString() : 'Done',
+        date: txn.createdAt ? formatIndianDateTime(txn.createdAt, 'Done') : 'Done',
         remarks: txn.description || txn.remarks || 'Material request submitted.',
       });
     }
@@ -1000,7 +1002,7 @@ const MaterialDetailScreen = ({ route, navigation }) => {
         action: `Step ${stepNum++}: ${actTitle}`,
         by: (tItem.user && getCleanName(tItem.user, 'Authorized Staff')) || 'System',
         status: isReject ? 'REJECTED' : 'COMPLETED',
-        date: tItem.timestamp ? new Date(tItem.timestamp).toLocaleString() : '',
+        date: tItem.timestamp ? formatIndianDateTime(tItem.timestamp, '') : '',
         remarks: rem || 'Action completed successfully.',
       });
     });
@@ -1013,7 +1015,7 @@ const MaterialDetailScreen = ({ route, navigation }) => {
           action: `Step ${stepNum++}: Team Lead Approved`,
           by: teamLeadName,
           status: 'COMPLETED',
-          date: tlApproval && tlApproval.timestamp ? new Date(tlApproval.timestamp).toLocaleString() : 'Approved',
+          date: tlApproval && tlApproval.timestamp ? formatIndianDateTime(tlApproval.timestamp, 'Approved') : 'Approved',
           remarks: txn.tlRemarks || 'Reviewed and forwarded by Team Lead.',
         });
       }
@@ -1025,7 +1027,7 @@ const MaterialDetailScreen = ({ route, navigation }) => {
           action: `Step ${stepNum++}: Management Authorized`,
           by: managementName,
           status: 'COMPLETED',
-          date: mgtApproval && mgtApproval.timestamp ? new Date(mgtApproval.timestamp).toLocaleString() : 'Authorized',
+          date: mgtApproval && mgtApproval.timestamp ? formatIndianDateTime(mgtApproval.timestamp, 'Authorized') : 'Authorized',
           remarks: txn.managementRemarks || 'Approved by Management Authority.',
         });
       }
@@ -1036,7 +1038,7 @@ const MaterialDetailScreen = ({ route, navigation }) => {
           action: `Step ${stepNum++}: Store Accepted & Dispatched`,
           by: storeName,
           status: 'COMPLETED',
-          date: storeApproval && storeApproval.timestamp ? new Date(storeApproval.timestamp).toLocaleString() : 'Dispatched',
+          date: storeApproval && storeApproval.timestamp ? formatIndianDateTime(storeApproval.timestamp, 'Dispatched') : 'Dispatched',
           remarks: txn.dispatchRemarks || 'Barcodes assigned and issued from warehouse.',
         });
       }
@@ -1476,7 +1478,7 @@ const MaterialDetailScreen = ({ route, navigation }) => {
               <Calendar size={16} color="#64748b" />
               <Text style={styles.infoLabel}>Created Date:</Text>
               <Text style={styles.infoVal}>
-                {txn.createdAt ? new Date(txn.createdAt).toLocaleDateString() : 'N/A'}
+                {formatIndianDate(txn.createdAt, 'N/A')}
               </Text>
             </View>
 
@@ -1485,7 +1487,7 @@ const MaterialDetailScreen = ({ route, navigation }) => {
                 <Calendar size={16} color="#64748b" />
                 <Text style={styles.infoLabel}>Exp. Return Date:</Text>
                 <Text style={[styles.infoVal, { color: '#2563eb', fontWeight: '700' }]}>
-                  {new Date(txn.dueDate).toLocaleDateString()}
+                  {formatIndianDate(txn.dueDate, 'N/A')}
                 </Text>
               </View>
             ) : null}
@@ -1619,7 +1621,7 @@ const MaterialDetailScreen = ({ route, navigation }) => {
                         </View>
                         {mat.price ? (
                           <Text style={{ fontSize: 11, fontWeight: '700', color: '#16a34a', marginTop: 2 }}>
-                            ₹{mat.price.toLocaleString('en-IN')} / {mat.unit || 'unit'}
+                            ₹{Number(mat.price).toLocaleString('en-IN')} / {mat.unit || 'unit'}
                           </Text>
                         ) : null}
                       </View>
@@ -1955,7 +1957,7 @@ const MaterialDetailScreen = ({ route, navigation }) => {
                         >
                           <User size={14} color={isSel ? '#ffffff' : '#64748b'} />
                           <Text style={[styles.handlerChipText, isSel && styles.handlerChipTextActive]}>
-                            {h.fullName || h.name || h.employeeId}
+                            {h.fullName || h.name || 'Employee'}
                           </Text>
                         </TouchableOpacity>
                       );

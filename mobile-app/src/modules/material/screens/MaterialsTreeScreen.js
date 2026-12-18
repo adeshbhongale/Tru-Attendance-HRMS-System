@@ -67,7 +67,8 @@ const MaterialsTreeScreen = ({ navigation }) => {
 
     effectiveTxns.forEach((txn) => {
       const tId = txn.transactionId || '';
-      const deptName = txn.department?.name || txn.department || '';
+      const rawDept = txn.department?.name || (typeof txn.department === 'string' ? txn.department : '');
+      const deptName = rawDept && !/^[0-9a-fA-F]{24}$/.test(String(rawDept).trim()) ? String(rawDept).trim() : '';
       const reqName = txn.requester?.fullName || txn.requester?.name || userObj?.fullName || 'Active Requester';
 
       if (Array.isArray(txn.materials)) {
@@ -145,7 +146,10 @@ const MaterialsTreeScreen = ({ navigation }) => {
             unit: b.unit || grp.unit,
             ownerName: b.owner?.fullName || b.owner?.name || userObj?.fullName || 'Active Requester',
             ownerEmployeeId: b.owner?.employeeId || '',
-            departmentName: b.ownerDepartment?.name || b.ownerDepartment || '',
+            departmentName: (() => {
+              const raw = b.ownerDepartment?.name || (typeof b.ownerDepartment === 'string' ? b.ownerDepartment : '');
+              return raw && !/^[0-9a-fA-F]{24}$/.test(String(raw).trim()) ? String(raw).trim() : '';
+            })(),
             transactionId: b.transactionId || '',
             isSplit: Boolean(b.isSplit),
             splitFrom: b.parentBarcode || b.splitFrom || null,

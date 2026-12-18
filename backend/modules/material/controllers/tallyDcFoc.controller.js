@@ -1,4 +1,3 @@
-const axios = require('axios');
 const xml2js = require('xml2js');
 const Barcode = require('../models/Barcode');
 const tallyController = require('./tally.controller');
@@ -6,10 +5,18 @@ const {
   cleanTallyXml,
   escapeXml: escXml,
   fetchTallyGodowns,
+  fetchTallyStockItems,
   matchGodownFromList,
+  matchStockItemFromList,
   resolveTallyContext,
   parseTallyImportResponse,
+  postTallyXml,
+  fetchTallyDayBookVoucher,
 } = require('../services/tallyConfig.service');
+
+// 5-minute cache for individual customer ledger details so repeated DC FOC vouchers avoid extra Tally roundtrips
+const customerLedgerCache = new Map();
+const CUSTOMER_CACHE_TTL_MS = 5 * 60 * 1000;
 
 exports.fetchTallyCustomersList = async (companyId = null) => {
   const ctx = await resolveTallyContext(companyId);
@@ -38,9 +45,10 @@ exports.fetchTallyCustomersList = async (companyId = null) => {
     </BODY>
   </ENVELOPE>`;
 
-  const ledgerResponse = await axios.post(liveTallyUrl, LEDGER_QUERY, {
-    headers: { 'Content-Type': 'text/xml' },
-    timeout: 4000
+  const ledgerResponse = await postTallyXml(liveTallyUrl, LEDGER_QUERY, {
+    contentType: 'text/xml',
+    timeout: 15000,
+    companyId,
   });
 
   let customers = [];
@@ -95,14 +103,28 @@ exports.postTallyDeliveryNote = async (barcodeStr, customerName, documentNumber,
   const companyName = ctx.companyName;
   const parser = new xml2js.Parser({ explicitArray: false, ignoreAttrs: false, strict: false });
 
-  // 2. Fetch customer master details from Tally Prime
-  const CUSTOMER_QUERY = `
+  // 2. Fetch customer master details from Tally Prime using fast Object export (~95ms vs 15s Collection scan)
+  let addressLines = [];
+  let stateName = 'Goa';
+  let gstin = '';
+  let gstRegType = 'Consumer';
+
+  const custCacheKey = `${liveTallyUrl}::${companyName.trim().toLowerCase()}::${String(customerName || '').trim().toLowerCase()}`;
+  const cachedCust = process.env.NODE_ENV !== 'test' ? customerLedgerCache.get(custCacheKey) : null;
+  if (cachedCust && cachedCust.expiresAt > Date.now()) {
+    addressLines = [...cachedCust.addressLines];
+    stateName = cachedCust.stateName;
+    gstin = cachedCust.gstin;
+    gstRegType = cachedCust.gstRegType;
+  } else {
+    const CUSTOMER_QUERY = `
   <ENVELOPE>
     <HEADER>
       <VERSION>1</VERSION>
       <TALLYREQUEST>Export</TALLYREQUEST>
-      <TYPE>Collection</TYPE>
-      <ID>LedgerDetailCollection</ID>
+      <TYPE>Object</TYPE>
+      <SUBTYPE>Ledger</SUBTYPE>
+      <ID TYPE="Name">${escXml((customerName || '').trim())}</ID>
     </HEADER>
     <BODY>
       <DESC>
@@ -110,68 +132,77 @@ exports.postTallyDeliveryNote = async (barcodeStr, customerName, documentNumber,
           <SVCURRENTCOMPANY>${escXml(companyName.trim())}</SVCURRENTCOMPANY>
           <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
         </STATICVARIABLES>
-        <TDL>
-          <TDLMESSAGE>
-            <COLLECTION NAME="LedgerDetailCollection" ISINITIALIZE="Yes">
-              <TYPE>Ledger</TYPE>
-              <FETCH>NAME, PARENT, ADDRESS, PARTYGSTIN, GSTREGISTRATIONTYPE, COUNTRYNAME, STATENAME, PINCODE, LEDGSTREGDETAILS.LIST</FETCH>
-              <FILTER>LedgerFilter</FILTER>
-            </COLLECTION>
-            <SYSTEM NAME="LedgerFilter" TYPE="Formula">$Name = "${escXml((customerName || '').trim())}"</SYSTEM>
-          </TDLMESSAGE>
-        </TDL>
+        <FETCHLIST>
+          <FETCH>Name</FETCH>
+          <FETCH>Parent</FETCH>
+          <FETCH>Address</FETCH>
+          <FETCH>PartyGSTIN</FETCH>
+          <FETCH>GSTRegistrationType</FETCH>
+          <FETCH>CountryName</FETCH>
+          <FETCH>StateName</FETCH>
+          <FETCH>PinCode</FETCH>
+          <FETCH>LedGSTRegDetails.List</FETCH>
+        </FETCHLIST>
       </DESC>
     </BODY>
   </ENVELOPE>`;
 
-  let addressLines = [];
-  let stateName = 'Goa';
-  let gstin = '';
-  let gstRegType = 'Consumer';
+    try {
+      const custResponse = await postTallyXml(liveTallyUrl, CUSTOMER_QUERY, {
+        contentType: 'text/xml',
+        timeout: 5000,
+        companyId,
+      });
 
-  try {
-    const custResponse = await axios.post(liveTallyUrl, CUSTOMER_QUERY, {
-      headers: { 'Content-Type': 'text/xml' },
-      timeout: 3000
-    });
+      const parsedCust = await parser.parseStringPromise(cleanTallyXml(custResponse.data));
+      const ledgerObj =
+        parsedCust?.ENVELOPE?.BODY?.DATA?.TALLYMESSAGE?.LEDGER ||
+        parsedCust?.ENVELOPE?.BODY?.DATA?.COLLECTION?.LEDGER;
+      if (ledgerObj) {
+        if (ledgerObj['ADDRESS.LIST']) {
+          const rawAddr = ledgerObj['ADDRESS.LIST'].ADDRESS;
+          const addrs = Array.isArray(rawAddr) ? rawAddr : (rawAddr ? [rawAddr] : []);
+          addressLines = addrs.map(a => typeof a === 'object' ? a._ : a).filter(Boolean);
+        }
+        const pincode = ledgerObj.PINCODE?._ || ledgerObj.PINCODE || '';
+        if (pincode && !addressLines.some(line => line.includes(pincode))) {
+          addressLines.push(pincode);
+        }
 
-    const parsedCust = await parser.parseStringPromise(cleanTallyXml(custResponse.data));
-    const ledgerObj = parsedCust?.ENVELOPE?.BODY?.DATA?.COLLECTION?.LEDGER;
-    if (ledgerObj) {
-      if (ledgerObj['ADDRESS.LIST']) {
-        const rawAddr = ledgerObj['ADDRESS.LIST'].ADDRESS;
-        const addrs = Array.isArray(rawAddr) ? rawAddr : (rawAddr ? [rawAddr] : []);
-        addressLines = addrs.map(a => typeof a === 'object' ? a._ : a).filter(Boolean);
-      }
-      const pincode = ledgerObj.PINCODE?._ || ledgerObj.PINCODE || '';
-      if (pincode && !addressLines.some(line => line.includes(pincode))) {
-        addressLines.push(pincode);
-      }
+        gstin = ledgerObj.PARTYGSTIN?._ || ledgerObj.PARTYGSTIN || '';
+        gstRegType = ledgerObj.GSTREGISTRATIONTYPE?._ || ledgerObj.GSTREGISTRATIONTYPE || 'Consumer';
 
-      gstin = ledgerObj.PARTYGSTIN?._ || ledgerObj.PARTYGSTIN || '';
-      gstRegType = ledgerObj.GSTREGISTRATIONTYPE?._ || ledgerObj.GSTREGISTRATIONTYPE || 'Consumer';
-
-      if (ledgerObj['LEDGSTREGDETAILS.LIST']) {
-        const regDetails = Array.isArray(ledgerObj['LEDGSTREGDETAILS.LIST'])
-          ? ledgerObj['LEDGSTREGDETAILS.LIST'][0]
-          : ledgerObj['LEDGSTREGDETAILS.LIST'];
-        if (regDetails) {
-          if (regDetails.STATE) {
-            stateName = typeof regDetails.STATE === 'object' ? regDetails.STATE._ : regDetails.STATE;
-          }
-          if (!gstin && regDetails.GSTIN) {
-            gstin = typeof regDetails.GSTIN === 'object' ? regDetails.GSTIN._ : regDetails.GSTIN;
-          }
-          if (gstRegType === 'Consumer' && regDetails.GSTREGISTRATIONTYPE) {
-            gstRegType = typeof regDetails.GSTREGISTRATIONTYPE === 'object'
-              ? regDetails.GSTREGISTRATIONTYPE._
-              : regDetails.GSTREGISTRATIONTYPE;
+        if (ledgerObj['LEDGSTREGDETAILS.LIST']) {
+          const regDetails = Array.isArray(ledgerObj['LEDGSTREGDETAILS.LIST'])
+            ? ledgerObj['LEDGSTREGDETAILS.LIST'][0]
+            : ledgerObj['LEDGSTREGDETAILS.LIST'];
+          if (regDetails && typeof regDetails === 'object') {
+            if (regDetails.STATE) {
+              stateName = typeof regDetails.STATE === 'object' ? regDetails.STATE._ : regDetails.STATE;
+            }
+            if (!gstin && regDetails.GSTIN) {
+              gstin = typeof regDetails.GSTIN === 'object' ? regDetails.GSTIN._ : regDetails.GSTIN;
+            }
+            if (gstRegType === 'Consumer' && regDetails.GSTREGISTRATIONTYPE) {
+              gstRegType = typeof regDetails.GSTREGISTRATIONTYPE === 'object'
+                ? regDetails.GSTREGISTRATIONTYPE._
+                : regDetails.GSTREGISTRATIONTYPE;
+            }
           }
         }
+        if (process.env.NODE_ENV !== 'test') {
+          customerLedgerCache.set(custCacheKey, {
+            addressLines: [...addressLines],
+            stateName,
+            gstin,
+            gstRegType,
+            expiresAt: Date.now() + CUSTOMER_CACHE_TTL_MS,
+          });
+        }
       }
+    } catch (custErr) {
+      console.warn(`Could not fetch details for customer ${customerName} from Tally:`, custErr.message);
     }
-  } catch (custErr) {
-    console.warn(`Could not fetch details for customer ${customerName} from Tally:`, custErr.message);
   }
 
   // 3. Fetch barcode details from Tally or MongoDB
@@ -189,19 +220,30 @@ exports.postTallyDeliveryNote = async (barcodeStr, customerName, documentNumber,
   let unit = bc.unit || 'Nos';
   let price = bc.price || 1000;
 
-  try {
-    const tallyDetails = await tallyController.getBarcodeTallyDetails(barcodeStr, companyId);
-    if (tallyDetails) {
-      if (tallyDetails.itemName) itemName = tallyDetails.itemName;
-      // Do NOT overwrite godownName if we resolved it to the employee's name from MongoDB
-      if (tallyDetails.godown && !(bc.owner && bc.owner.fullName)) {
-        godownName = tallyDetails.godown;
+  // Resolve exact Tally stock item name & unit via cached StockItems list (0ms cache hit; avoids slow full-DB barcode scans)
+  if (itemName) {
+    try {
+      const stockItemsList = await fetchTallyStockItems(liveTallyUrl, companyName, 5000).catch(() => []);
+      const sMatch = matchStockItemFromList(itemName, stockItemsList);
+      if (sMatch) {
+        itemName = sMatch.name;
+        if (sMatch.unit) unit = sMatch.unit;
       }
-      if (tallyDetails.unit) unit = tallyDetails.unit;
-      if (tallyDetails.price !== undefined && tallyDetails.price !== null) price = tallyDetails.price;
+    } catch (_) {}
+  } else {
+    try {
+      const tallyDetails = await tallyController.getBarcodeTallyDetails(barcodeStr, companyId);
+      if (tallyDetails) {
+        if (tallyDetails.itemName) itemName = tallyDetails.itemName;
+        if (tallyDetails.godown && !(bc.owner && bc.owner.fullName)) {
+          godownName = tallyDetails.godown;
+        }
+        if (tallyDetails.unit) unit = tallyDetails.unit;
+        if (tallyDetails.price !== undefined && tallyDetails.price !== null) price = tallyDetails.price;
+      }
+    } catch (err) {
+      console.warn(`Could not fetch live Tally details for barcode ${barcodeStr}, using fallback database details.`);
     }
-  } catch (err) {
-    console.warn(`Could not fetch live Tally details for barcode ${barcodeStr}, using fallback database details.`);
   }
 
   // Match against live Tally godowns or ensure the employee godown exists in Tally so Delivery Note never fails with "Godown does not exist"
@@ -234,12 +276,16 @@ exports.postTallyDeliveryNote = async (barcodeStr, customerName, documentNumber,
 
   const esc = (str) => (str || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
+  const safeDocNumber = (documentNumber && String(documentNumber).trim())
+    ? String(documentNumber).trim()
+    : `DC-FOC-${(barcodeStr || Date.now().toString().slice(-6))}`;
+
   const escCustomer = esc(customerName);
   const escItemName = esc(itemName);
   const escGodown = esc(godownName);
   const escBarcode = esc(barcodeStr);
   const escUnit = esc(unit);
-  const escDocNumber = esc(documentNumber);
+  const escDocNumber = esc(safeDocNumber);
   const escGstin = esc(gstin);
   const escGstRegType = esc(gstRegType);
   const escState = esc(stateName);
@@ -278,13 +324,11 @@ exports.postTallyDeliveryNote = async (barcodeStr, customerName, documentNumber,
             <PARTYGSTIN>${escGstin}</PARTYGSTIN>
             
             <!-- Despatch/Delivery Details -->
-            <BASICSHIPPEDBY>Trucode Company</BASICSHIPPEDBY>
+            <BASICSHIPPEDBY>${esc(companyName)}</BASICSHIPPEDBY>
             <BASICSHIPDOCUMENTNO>${escDocNumber}</BASICSHIPDOCUMENTNO>
             <BASICSHIPDESTINATION>${escState}</BASICSHIPDESTINATION>
-            <BASICCARRIERNAME>Trucode Transporter</BASICCARRIERNAME>
-            <BASICBILLOFLADINGNO>TR-LR-${escDocNumber}</BASICBILLOFLADINGNO>
+            <BASICBILLOFLADINGNO>LR-${escDocNumber}</BASICBILLOFLADINGNO>
             <BASICBILLOFLADINGDATE>${dateStr}</BASICBILLOFLADINGDATE>
-            <BASICSHIPVEHICLENO>MH-09-TR-1234</BASICSHIPVEHICLENO>
             
             <!-- Order Details -->
             <BASICORDERREF>ORD-${escBarcode}</BASICORDERREF>
@@ -329,7 +373,6 @@ exports.postTallyDeliveryNote = async (barcodeStr, customerName, documentNumber,
               <AMOUNT>${price}</AMOUNT>
               <ACTUALQTY>1 ${escUnit}</ACTUALQTY>
               <BILLEDQTY>1 ${escUnit}</BILLEDQTY>
-              <TRACKINGNUMBER>&#4; Not Applicable</TRACKINGNUMBER>
               <BATCHALLOCATIONS.LIST>
                 <GODOWNNAME>${escGodown}</GODOWNNAME>
                 <BATCHNAME>${escBarcode}</BATCHNAME>
@@ -337,7 +380,6 @@ exports.postTallyDeliveryNote = async (barcodeStr, customerName, documentNumber,
                 <ACTUALQTY>1 ${escUnit}</ACTUALQTY>
                 <BILLEDQTY>1 ${escUnit}</BILLEDQTY>
                 <ORDERNO>1</ORDERNO>
-                <TRACKINGNUMBER>&#4; Not Applicable</TRACKINGNUMBER>
               </BATCHALLOCATIONS.LIST>
               <ACCOUNTINGALLOCATIONS.LIST>
                 <LEDGERNAME>${esc(salesLedgerName)}</LEDGERNAME>
@@ -352,11 +394,33 @@ exports.postTallyDeliveryNote = async (barcodeStr, customerName, documentNumber,
   </ENVELOPE>`;
 
   console.log(`Posting Tally Delivery Note for barcode ${barcodeStr} to customer ${customerName} (Company: "${companyName}", URL: ${liveTallyUrl})...`);
-  const voucherRes = await axios.post(liveTallyUrl, xmlPayload, {
-    headers: { 'Content-Type': 'text/xml' },
-    timeout: 6000
+  const voucherRes = await postTallyXml(liveTallyUrl, xmlPayload, {
+    contentType: 'text/xml',
+    timeout: 15000,
+    companyId,
   });
 
   const confirmation = await parseTallyImportResponse(voucherRes.data, { companyName, tallyUrl: liveTallyUrl });
-  return confirmation.confirmedVoucherNumber || true;
+  const hasNumericMasterId = /^\d+$/.test(String(confirmation.lastCreatedVchId || '').trim());
+
+  // Always check fast single-day Day Book (~250ms) when Tally returned a numeric MASTERID, because Tally Automatic
+  // Voucher Numbering assigns the real Delivery Note number (e.g. #199) even when IMPORTRESULT echoes our fallback tag.
+  if (hasNumericMasterId || !confirmation.directVoucherNumber) {
+    const dayBookMatch = await fetchTallyDayBookVoucher({
+      tallyUrl: liveTallyUrl,
+      companyName,
+      companyId,
+      dateStr,
+      voucherTypeName: dcFocVoucherType,
+      narrationMatch: barcodeStr,
+      lastVchId: confirmation.lastCreatedVchId,
+      timeoutMs: 6000,
+    });
+    if (dayBookMatch && dayBookMatch.voucherNumber) {
+      console.log(`Extracted Tally Delivery Note voucher number for ${barcodeStr}: ${dayBookMatch.voucherNumber}`);
+      return dayBookMatch.voucherNumber;
+    }
+  }
+
+  return confirmation.directVoucherNumber || confirmation.confirmedVoucherNumber || true;
 };

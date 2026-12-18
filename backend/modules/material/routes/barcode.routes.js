@@ -30,6 +30,7 @@ router.get('/list/merge-requests', barcodeController.getAllMergeRequests);
 router.get('/merge-requests/pending', requirePermission('approval:view'), barcodeController.getPendingMergeRequests);
 
 router.post('/transfer', requirePermission('transfer:create'), barcodeController.transferBarcode);
+router.put('/transfer/:transferId/cancel', requirePermission('transfer:create'), barcodeController.cancelTransfer);
 router.post('/handle-transfer', requirePermission('transfer:create', 'transfer:approve'), barcodeController.handleTransfer);
 router.post('/return', barcodeController.returnBarcode);
 router.post('/returns', barcodeController.returnBarcode);
@@ -44,8 +45,11 @@ router.post('/split-requests/:requestId/accept', requirePermission('approval:app
 router.post('/split-requests/accept', requirePermission('approval:approve'), barcodeController.acceptSplitRequest);
 router.post('/approve-split', requirePermission('approval:approve'), barcodeController.approveSplitRequest);
 router.post('/close-request', requirePermission('barcode:view'), barcodeController.createCloseRequest);
+router.put('/close-requests/:requestId/cancel', requirePermission('barcode:view'), barcodeController.cancelCloseRequest);
 router.post('/close-requests/:requestId/respond', requirePermission('approval:approve'), barcodeController.handleCloseRequest);
 router.post('/exchange-request', requirePermission('material:view'), barcodeController.createExchangeRequest);
+router.post('/exchange-requests/:requestId/return-defective', requirePermission('material:view'), barcodeController.returnDefectiveExchangedBarcode);
+router.put('/:barcode/clear-quarantine', requirePermission('approval:approve'), barcodeController.clearBarcodeQuarantine);
 router.post('/exchange-requests/:requestId/accept', requirePermission('approval:approve'), barcodeController.acceptExchangeRequest);
 router.post('/exchange-requests/accept', requirePermission('approval:approve'), barcodeController.acceptExchangeRequest);
 router.post('/exchange-requests/:requestId/respond', requirePermission('approval:approve'), barcodeController.handleExchangeRequest);

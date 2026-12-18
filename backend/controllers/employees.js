@@ -83,7 +83,30 @@ exports.getEmployees = async (req, res, next) => {
             ];
         }
 
+        // Fast slim projection for cross-department dropdown pickers (mobile & material forms)
+        if (allDepartments === 'true') {
+            let slimQuery = User.find(filter)
+                .select('_id name fullName firstName lastName email mobile employeeId employeeIdCode role roleCode roleLevel department departmentAdminType isTeamLead isActive status companyId company reportsTo reportingTo responsibilityCodes')
+                .populate('department', 'name code')
+                .sort('-createdAt')
+                .lean();
+            if (limit) {
+                slimQuery = slimQuery.limit(Number(limit));
+            }
+            const slimEmployees = await slimQuery;
+            const formatted = slimEmployees.map((emp) => ({
+                ...emp,
+                fullName: emp.fullName || emp.name || `${emp.firstName || ''} ${emp.lastName || ''}`.trim(),
+            }));
+            return res.status(200).json({
+                success: true,
+                count: formatted.length,
+                data: formatted,
+            });
+        }
+
         let query = User.find(filter)
+            .select('-password -resetPasswordToken -resetPasswordExpire')
             .populate('department', 'name code')
             .populate('shift')
             .populate('workingPlace')
@@ -93,7 +116,8 @@ exports.getEmployees = async (req, res, next) => {
             .populate('gradeRef')
             .populate('reportsTo', 'name fullName email role roleCode employeeId')
             .populate('responsibilities')
-            .sort('-createdAt');
+            .sort('-createdAt')
+            .lean();
 
         if (limit) {
             query = query.limit(Number(limit));
@@ -111,7 +135,7 @@ exports.getEmployees = async (req, res, next) => {
                 date: { $gte: todayStart, $lt: todayEnd },
                 "punchIn.time": { $exists: true },
                 "punchOut.time": { $exists: false }
-            }),
+            }).select('user').lean(),
             Leave.aggregate([
                 { $match: { companyId, status: 'Approved' } },
                 { $group: { _id: '$user', count: { $sum: 1 } } }
@@ -124,15 +148,12 @@ exports.getEmployees = async (req, res, next) => {
             return acc;
         }, {});
 
-        const employeesWithStatus = employees.map(emp => {
-            const empObj = emp.toObject();
-            return {
-                ...empObj,
-                fullName: emp.fullName || emp.name,
-                isOnline: onlineUserIds.has(emp._id.toString()),
-                approvedLeaves: leaveMap[emp._id.toString()] || 0
-            };
-        });
+        const employeesWithStatus = employees.map(emp => ({
+            ...emp,
+            fullName: emp.fullName || emp.name,
+            isOnline: onlineUserIds.has(emp._id.toString()),
+            approvedLeaves: leaveMap[emp._id.toString()] || 0
+        }));
 
         res.status(200).json({
             success: true,
@@ -394,7 +415,7 @@ exports.updateEmployee = async (req, res, next) => {
 
         const allowedFields = [
           'name', 'email', 'mobile', 'employeeIdCode', 'department', 'designation', 'shift', 'workingPlace', 'holidayPolicyId', 'gender', 'status', 'employmentStatus', 'payrollEnabled',
-          'joiningDate', 'roleLevel', 'roleGrade', 'roleCode', 'role', 'company', 'levelRef', 'gradeRef', 'reportsTo',
+          'joiningDate', 'leavingDate', 'roleLevel', 'roleGrade', 'roleCode', 'role', 'company', 'levelRef', 'gradeRef', 'reportsTo',
           'approver', 'responsibilities', 'responsibilityCodes', 'dataScope', 'address', 'dob', 'bloodGroup',
           'referenceName1', 'referenceNumber1', 'referenceName2', 'referenceNumber2', 'documents'
         ];
@@ -527,13 +548,34 @@ exports.updateEmployee = async (req, res, next) => {
         const statusLower = String(updateData.status || employee.status || '').toLowerCase();
         const isDeactivated = ['inactive', 'terminated', 'suspended', 'locked'].includes(statusLower);
 
+        // Material Movement Exit Clearance check before deactivating/terminating an employee
+        const wasAlreadyInactive = ['inactive', 'terminated', 'suspended', 'locked'].includes(String(employee.status || '').toLowerCase());
+        const isSuperOverride = req.body.forceExit === true || req.body.forceExit === 'true';
+        if (isDeactivated && !wasAlreadyInactive && !isSuperOverride) {
+            const clearance = await computeEmployeeMaterialClearance(employee._id, req.tenant.companyId);
+            if (!clearance.cleared) {
+                return res.status(409).json({
+                    success: false,
+                    message: 'Cannot deactivate employee: outstanding Material Movement custody or pending operations must be cleared first (or pass forceExit=true for Super Admin override).',
+                    clearance,
+                });
+            }
+        }
+
         Object.assign(employee, updateData);
         await employee.save();
 
-        // Keep HR Employee record in sync for employmentStatus & payrollEnabled
+        // Keep HR Employee record in sync for employmentStatus, payrollEnabled, status & leavingDate
         const hrSyncFields = {};
         if (updateData.employmentStatus) hrSyncFields.employmentStatus = updateData.employmentStatus;
         if (updateData.payrollEnabled !== undefined) hrSyncFields.payrollEnabled = updateData.payrollEnabled;
+        if (updateData.status) {
+            const st = String(updateData.status).toUpperCase();
+            if (['ACTIVE', 'INACTIVE', 'TERMINATED'].includes(st)) hrSyncFields.status = st;
+        }
+        if (updateData.leavingDate !== undefined) {
+            hrSyncFields.leavingDate = updateData.leavingDate ? new Date(updateData.leavingDate) : null;
+        }
         if (Object.keys(hrSyncFields).length > 0) {
             await Employee.updateOne(
                 { companyId: req.tenant.companyId, userId: employee._id },
@@ -659,6 +701,19 @@ exports.deleteEmployee = async (req, res, next) => {
         const empCode = user.employeeIdCode || user.employeeId;
         const effectiveCompanyId = user.companyId || user.company || req.tenant.companyId;
 
+        // Guard: prevent permanent deletion while employee holds active barcodes or pending material operations
+        const forceDelete = req.query.forceDelete === 'true' || req.body?.forceDelete === true;
+        if (!forceDelete) {
+            const clearance = await computeEmployeeMaterialClearance(user._id, effectiveCompanyId);
+            if (!clearance.cleared) {
+                return res.status(409).json({
+                    success: false,
+                    message: 'Cannot delete employee: active Material Movement barcodes or pending operations exist. Clear custody first or pass forceDelete=true.',
+                    clearance,
+                });
+            }
+        }
+
         // 1. Unlink any subordinate employees who report to this employee
         await User.updateMany(
             { companyId: effectiveCompanyId, reportsTo: user._id },
@@ -698,6 +753,79 @@ exports.deleteEmployee = async (req, res, next) => {
         });
     } catch (err) {
         res.status(400).json({ success: false, message: err.message });
+    }
+};
+
+/**
+ * Compute complete Material Movement exit clearance status for an employee.
+ */
+async function computeEmployeeMaterialClearance(userId, companyId) {
+    const Barcode = require('../modules/material/models/Barcode');
+    const Transaction = require('../modules/material/models/Transaction');
+    const Transfer = require('../modules/material/models/Transfer');
+    const Return = require('../modules/material/models/Return');
+    const StoreConfiguration = require('../models/StoreConfiguration');
+
+    const compFilter = companyId ? { companyId } : {};
+    const IN_FLIGHT_BARCODE_STATUSES = [
+        'Active', 'issued', 'pending_acceptance',
+        'Transfer Pending', 'Return Pending', 'Exchange Pending',
+        'Split Pending', 'Close Pending', 'Merge Pending',
+    ];
+    const OPEN_TXN_STATUSES = [
+        'submitted', 'tl_approved', 'mgt_approved', 'ready_for_dispatch',
+        'ready_for_dispatch_checklist', 'ready_for_return_checklist',
+        'store_accepted', 'handler_assigned', 'dispatched', 'received',
+        'active', 'partially_returned',
+    ];
+
+    const [activeBarcodes, pendingTransfers, pendingReturns, openHandlerTxns, storeCfg] = await Promise.all([
+        Barcode.find({ ...compFilter, owner: userId, status: { $in: IN_FLIGHT_BARCODE_STATUSES } })
+            .select('barcode materialName status transactionId')
+            .lean(),
+        Transfer.find({ ...compFilter, $or: [{ fromUser: userId }, { toUser: userId }], status: { $in: ['pending', 'approved'] } })
+            .select('barcode status fromUser toUser transactionId')
+            .lean(),
+        Return.find({ ...compFilter, $or: [{ fromUser: userId }, { returnHandler: userId }], status: { $in: ['pending', 'handler_assigned', 'collected', 'store_received', 'ready_for_return_checklist', 'escalated'] } })
+            .select('barcode status transactionId')
+            .lean(),
+        Transaction.find({ ...compFilter, handler: userId, status: { $in: OPEN_TXN_STATUSES } })
+            .select('transactionId status')
+            .lean(),
+        StoreConfiguration.findOne({ ...compFilter, teamLead: userId }).select('_id').lean(),
+    ]);
+
+    const cleared =
+        activeBarcodes.length === 0 &&
+        pendingTransfers.length === 0 &&
+        pendingReturns.length === 0 &&
+        openHandlerTxns.length === 0 &&
+        !storeCfg;
+
+    return {
+        cleared,
+        activeBarcodesCount: activeBarcodes.length,
+        activeBarcodes,
+        pendingTransfersCount: pendingTransfers.length,
+        pendingTransfers,
+        pendingReturnsCount: pendingReturns.length,
+        pendingReturns,
+        openHandlerTransactionsCount: openHandlerTxns.length,
+        openHandlerTransactions: openHandlerTxns,
+        isConfiguredStoreTeamLead: Boolean(storeCfg),
+    };
+}
+
+// @desc    Get Material Movement exit clearance status for an employee
+// @route   GET /api/employees/:id/material-clearance
+// @access  Private/Admin
+exports.getEmployeeMaterialClearance = async (req, res) => {
+    try {
+        const companyId = req.tenant?.companyId || req.user?.companyId || null;
+        const clearance = await computeEmployeeMaterialClearance(req.params.id, companyId);
+        return res.status(200).json({ success: true, data: clearance });
+    } catch (err) {
+        return res.status(500).json({ success: false, message: err.message });
     }
 };
 

@@ -109,6 +109,11 @@ const transactionSchema = new mongoose.Schema(
       default: '',
       trim: true,
     },
+    printerInfo: {
+      printerType: { type: String, default: '', trim: true },
+      serialNumber: { type: String, default: '', trim: true },
+      barcode: { type: String, default: '', trim: true },
+    },
     jobCardPhoto: {
       type: String,
       default: '',
@@ -163,6 +168,16 @@ const transactionSchema = new mongoose.Schema(
       type: String,
       enum: ['DC', 'RDC', 'Invoice', 'Emergency Send'],
       default: 'RDC',
+    },
+    documentNumber: {
+      type: String,
+      default: '',
+      trim: true,
+    },
+    dcType: {
+      type: String,
+      default: '',
+      trim: true,
     },
     priority: {
       type: String,
@@ -242,6 +257,13 @@ const transactionSchema = new mongoose.Schema(
     tallyStatus: { type: String, default: 'pending' },
     storeRemark: { type: String, default: '' },
     idempotencyKey: { type: String, default: undefined },
+    workflowSnapshot: {
+      policyId: { type: mongoose.Schema.Types.ObjectId, ref: 'ApprovalWorkflow', default: null },
+      policyName: { type: String, default: '' },
+      numApprovalSteps: { type: Number, default: null },
+      dispatchMethod: { type: String, default: '' },
+      capturedAt: { type: Date, default: null },
+    },
   },
   {
     timestamps: true,
@@ -260,7 +282,7 @@ transactionSchema.index(
 
 // Auto generate transaction ID: RDC-YYYY-NNNNNN
 transactionSchema.pre('save', async function (next) {
-  if (this.materials && this.materials.length > 0) {
+  if (Array.isArray(this.materials)) {
     this.grandTotal = this.materials.reduce((sum, m) => sum + ((m.price || 0) * (m.quantity || 0)), 0);
   }
   if (!this.transactionId) {

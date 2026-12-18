@@ -29,6 +29,7 @@ import materialApi from '../api/materialApi';
 import MaterialHeader from '../components/MaterialHeader';
 import MaterialModuleFooter from '../components/MaterialModuleFooter';
 import StatusBadge from '../components/StatusBadge';
+import { formatIndianDateTime } from '../utils/dateFormat';
 
 const getCleanUserRemarks = (str) => {
   if (!str) return 'N/A';
@@ -113,7 +114,15 @@ const BarcodeDetailScreen = ({ route, navigation }) => {
 
   // Extract current barcode string and current transaction id
   const currentBarcodeStr = String(bc.barcode || barcode || '').toUpperCase().trim();
-  const currentTxnId = String(bc.transactionId || (bc.transaction && bc.transaction.transactionId) || '').trim();
+  const currentTxnId = String(bc.transactionId || (bc.transaction && bc.transaction.transactionId) || data.currentTransactionId || '').trim();
+
+  // Strict matcher so historical records from earlier transactions never pollute a re-issued barcode
+  const isForCurrentTxn = (rec) => {
+    if (!rec) return false;
+    if (!currentTxnId) return true;
+    const recTxnId = String(rec.transactionId || '').trim();
+    return Boolean(recTxnId) && recTxnId === currentTxnId;
+  };
 
   // Extract raw status strings
   const rawStatus = (bc.status || '').toString().toLowerCase();
@@ -121,13 +130,16 @@ const BarcodeDetailScreen = ({ route, navigation }) => {
 
   // Check if material is currently under delivery (in-transit with handler / awaiting receiving)
   const isBarcodeInTransit = ['in_transit', 'dispatched', 'pending_acceptance', 'pending_dispatch'].includes(rawStatus);
-  const pendingReturnInTransit = returns.some(r => (String(r.barcode || '').toUpperCase().trim() === currentBarcodeStr || (r.barcodes || []).map(rb => String(typeof rb === 'string' ? rb : rb.barcode || '').toUpperCase().trim()).includes(currentBarcodeStr)) && ['handler_assigned', 'collected', 'store_received'].includes((r.status || '').toLowerCase()));
+  const pendingReturnInTransit = returns.some(r =>
+    isForCurrentTxn(r) &&
+    (String(r.barcode || '').toUpperCase().trim() === currentBarcodeStr || (r.barcodes || []).map(rb => String(typeof rb === 'string' ? rb : rb.barcode || '').toUpperCase().trim()).includes(currentBarcodeStr)) &&
+    ['handler_assigned', 'collected', 'store_received', 'ready_for_return_checklist', 'escalated'].includes((r.status || '').toLowerCase())
+  );
   const isUnderDelivery = isBarcodeInTransit || pendingReturnInTransit;
   const isFromExchange = Boolean(
     bc.isExchangeChild ||
     bc.exchangeFrom ||
-    (bc.history || []).some(h => (h.action || '').toLowerCase() === 'exchange child created') ||
-    exchanges.some(e => e.status === 'approved' && String(e.newBarcode || '').toUpperCase().trim() === currentBarcodeStr && String(e.oldBarcode || '').toUpperCase().trim() !== currentBarcodeStr)
+    exchanges.some(e => isForCurrentTxn(e) && e.status === 'approved' && String(e.newBarcode || '').toUpperCase().trim() === currentBarcodeStr && String(e.oldBarcode || '').toUpperCase().trim() !== currentBarcodeStr)
   );
 
   // Helper to extract clean user name and avoid ObjectIds or raw ID strings
@@ -198,8 +210,7 @@ const BarcodeDetailScreen = ({ route, navigation }) => {
   // Detect latest completed transfer for the current transaction lifecycle only
   const completedTransfers = transfers.filter((t) => {
     if (!t || t.status !== 'completed') return false;
-    if (currentTxnId && t.transactionId && String(t.transactionId).trim() !== currentTxnId) return false;
-    return true;
+    return isForCurrentTxn(t);
   });
   const latestCompletedTransfer = completedTransfers.length > 0 ? completedTransfers[0] : null;
   const latestTransfer = transfers && transfers.length > 0 ? transfers[0] : null;
@@ -249,13 +260,13 @@ const BarcodeDetailScreen = ({ route, navigation }) => {
     (bc.transaction && bc.transaction.department && getDeptValue(bc.transaction.department)) ||
     'Operations & Store';
 
-  // Detect any pending action on this specific barcode (Transfer, Return, Exchange, Split, Merge, Close/Conversion)
-  const pendingTransfer = transfers.find(t => String(t.barcode || '').toUpperCase().trim() === currentBarcodeStr && ['pending', 'approved'].includes(t.status));
-  const pendingReturn = returns.find(r => (String(r.barcode || '').toUpperCase().trim() === currentBarcodeStr || (r.barcodes || []).map(rb => String(typeof rb === 'string' ? rb : rb.barcode || '').toUpperCase().trim()).includes(currentBarcodeStr)) && ['pending', 'initiated', 'handler_assigned', 'collected', 'store_received'].includes(r.status));
-  const pendingExchange = exchanges.find(e => (String(e.oldBarcode || '').toUpperCase().trim() === currentBarcodeStr || String(e.newBarcode || '').toUpperCase().trim() === currentBarcodeStr) && e.status === 'pending');
-  const pendingSplit = splits.find(s => String(s.barcode || '').toUpperCase().trim() === currentBarcodeStr && ['pending', 'store_accepted'].includes(s.status));
-  const pendingMerge = merges.find(m => (m.mergeBarcodes || []).map(mb => String(typeof mb === 'string' ? mb : mb.barcode || '').toUpperCase().trim()).includes(currentBarcodeStr) && m.status === 'pending');
-  const pendingClose = (closeRequests || []).find(c => String(c.barcode || '').toUpperCase().trim() === currentBarcodeStr && ['pending', 'pending_accounts_approval', 'pending_store_acceptance'].includes(c.status));
+  // Detect any pending action on this specific barcode in its current transaction lifecycle
+  const pendingTransfer = transfers.find(t => isForCurrentTxn(t) && String(t.barcode || '').toUpperCase().trim() === currentBarcodeStr && ['pending', 'approved'].includes(t.status));
+  const pendingReturn = returns.find(r => isForCurrentTxn(r) && (String(r.barcode || '').toUpperCase().trim() === currentBarcodeStr || (r.barcodes || []).map(rb => String(typeof rb === 'string' ? rb : rb.barcode || '').toUpperCase().trim()).includes(currentBarcodeStr)) && ['pending', 'initiated', 'handler_assigned', 'collected', 'store_received', 'ready_for_return_checklist', 'escalated'].includes(r.status));
+  const pendingExchange = exchanges.find(e => isForCurrentTxn(e) && (String(e.oldBarcode || '').toUpperCase().trim() === currentBarcodeStr || String(e.newBarcode || '').toUpperCase().trim() === currentBarcodeStr) && ['pending', 'store_accepted'].includes(e.status));
+  const pendingSplit = splits.find(s => isForCurrentTxn(s) && String(s.barcode || '').toUpperCase().trim() === currentBarcodeStr && ['pending', 'store_accepted'].includes(s.status));
+  const pendingMerge = merges.find(m => (!m.transactionId || isForCurrentTxn(m)) && (m.mergeBarcodes || []).map(mb => String(typeof mb === 'string' ? mb : mb.barcode || '').toUpperCase().trim()).includes(currentBarcodeStr) && ['pending', 'store_accepted'].includes(m.status));
+  const pendingClose = (closeRequests || []).find(c => isForCurrentTxn(c) && String(c.barcode || '').toUpperCase().trim() === currentBarcodeStr && ['pending', 'pending_accounts_approval', 'pending_store_acceptance'].includes(c.status));
 
   const activePendingAction = pendingTransfer || pendingReturn || pendingExchange || pendingSplit || pendingMerge || pendingClose;
   const hasPendingAction = Boolean(activePendingAction);
@@ -273,12 +284,19 @@ const BarcodeDetailScreen = ({ route, navigation }) => {
               ? (pendingClose.documentType === 'Invoice' ? 'Invoice Conversion' : `${pendingClose.documentType || 'DC'} Conversion`)
               : null;
 
-  // Resolve completed or approved invoice conversion details (Show Invoice Number only, never document)
+  // Resolve completed or approved invoice conversion details for the CURRENT transaction only
   const invoiceCloseRecord = (closeRequests || []).find(
-    c => String(c.barcode || '').toUpperCase().trim() === currentBarcodeStr &&
+    c => isForCurrentTxn(c) &&
+      String(c.barcode || '').toUpperCase().trim() === currentBarcodeStr &&
       c.documentType === 'Invoice' &&
       (c.invoiceNumber || ['approved', 'closed', 'pending_store_acceptance'].includes(c.status))
   ) || (bc.closeRequest?.documentType === 'Invoice' ? bc.closeRequest : null);
+
+  const completedCloseRecord = (closeRequests || []).find(
+    c => isForCurrentTxn(c) &&
+      String(c.barcode || '').toUpperCase().trim() === currentBarcodeStr &&
+      ['approved', 'closed'].includes((c.status || '').toLowerCase())
+  ) || (bc.closeRequest && ['approved', 'closed'].includes((bc.closeRequest.status || '').toLowerCase()) ? bc.closeRequest : null);
 
   const resolvedInvoiceNumber =
     invoiceCloseRecord?.invoiceNumber ||
@@ -428,16 +446,19 @@ const BarcodeDetailScreen = ({ route, navigation }) => {
   }
 
   // Returned to Central Store detection
-  // Ignore historical completed returns from earlier transactions when a barcode is re-dispatched and Active/In-Transit
-  const hasCurrentTxnCompletedReturn = returns.some((r) => {
+  // Strictly require currentTxnId match so historical returns from previous transactions never mark a re-issued or converted barcode as Returned
+  const hasCurrentTxnCompletedReturn = Boolean(currentTxnId) && returns.some((r) => {
     if (!r || !['completed', 'closed'].includes((r.status || '').toLowerCase())) return false;
-    if (currentTxnId && r.transactionId && String(r.transactionId).trim() !== currentTxnId) return false;
-    return true;
+    const retTxnId = String(r.transactionId || '').trim();
+    return Boolean(retTxnId) && retTxnId === currentTxnId;
   });
   const isReturnedToStore =
     rawStatus === 'returned' ||
-    (rawStatus === 'closed' && (bc.returnedToStore || (bc.status || '').toLowerCase().includes('return'))) ||
-    (rawStatus !== 'active' && !isUnderDelivery && hasCurrentTxnCompletedReturn);
+    (rawStatus === 'closed' && Boolean(bc.returnedToStore)) ||
+    (!['active', 'issued', 'closed'].includes(rawStatus) && !isUnderDelivery && hasCurrentTxnCompletedReturn);
+
+  // Closed via DC / Invoice conversion (distinct from Returned to Store)
+  const isClosedByConversion = rawStatus === 'closed' && !isReturnedToStore;
 
   // Transfer pending detection
   const isTransferPending =
@@ -1157,6 +1178,20 @@ const BarcodeDetailScreen = ({ route, navigation }) => {
                     This material has been physically returned and accepted into Central Store inventory. Barcode operations are closed.
                   </Text>
                 </View>
+              ) : isClosedByConversion ? (
+                <View style={{ backgroundColor: '#eef2ff', borderWidth: 1, borderColor: '#c7d2fe', padding: 14, borderRadius: 10, marginBottom: 12 }}>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, marginBottom: 4 }}>
+                    <FileText size={18} color="#4338ca" />
+                    <Text style={{ fontSize: 13, fontWeight: '800', color: '#3730a3' }}>
+                      Barcode Closed ({completedCloseRecord?.documentType || bc.closeRequest?.documentType || 'Converted'})
+                    </Text>
+                  </View>
+                  <Text style={{ fontSize: 12, color: '#312e81', lineHeight: 18 }}>
+                    {resolvedInvoiceNumber
+                      ? `This barcode has been converted and closed under Invoice #${resolvedInvoiceNumber}. Barcode actions are closed.`
+                      : 'This barcode has been converted and closed. Barcode operations are no longer active.'}
+                  </Text>
+                </View>
               ) : isTransferPending ? (
                 <View style={{ backgroundColor: '#fff7ed', borderWidth: 1, borderColor: '#fed7aa', padding: 14, borderRadius: 10, marginBottom: 12 }}>
                   <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, marginBottom: 4 }}>
@@ -1270,7 +1305,7 @@ const BarcodeDetailScreen = ({ route, navigation }) => {
             ) : (
               <View style={styles.timelineList}>
                 {timelineHistory.map((item, index) => {
-                  const dateStr = item.timestamp ? new Date(item.timestamp).toLocaleString() : '';
+                  const dateStr = item.timestamp ? formatIndianDateTime(item.timestamp, '') : '';
                   const uObj = item.user || {};
                   const userName = uObj.fullName || uObj.name || 'System';
                   const isPending = item.status === 'PENDING';

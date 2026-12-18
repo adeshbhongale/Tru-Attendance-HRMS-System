@@ -3,23 +3,35 @@ import api from '../../../api/axios';
 // Shared error normalizer so every caller receives { success, message, ...data }
 const toResult = (err) => ({
   success: false,
-  message: (err.response && err.response.data && err.response.data.message) || err.message || 'Request failed.',
+  message: (err && err.response && err.response.data && err.response.data.message) || (err && err.message) || 'Request failed.',
 });
 
 const materialApi = {
   // ===================== Dashboard & Metrics =====================
   getDashboardMetrics: async () => {
     try {
-      const res = await api.get('/transactions', { params: { limit: 100 } });
-      const txns = Array.isArray(res.data && res.data.data) ? res.data.data : (Array.isArray(res.data) ? res.data : []);
-      const activeRequests = txns.filter(t => ['submitted', 'tl_approved', 'mgt_approved', 'dispatched', 'received'].includes(t.status)).length;
+      const [txnRes, barcodeRes] = await Promise.all([
+        api.get('/transactions', { params: { limit: 100 } }),
+        api.get('/barcodes/my-active').catch(() => null),
+      ]);
+      const txns = Array.isArray(txnRes.data && txnRes.data.data) ? txnRes.data.data : (Array.isArray(txnRes.data) ? txnRes.data : []);
+      const activeStatuses = [
+        'submitted', 'tl_approved', 'mgt_approved',
+        'ready_for_dispatch', 'ready_for_dispatch_checklist', 'ready_for_return_checklist',
+        'store_accepted', 'handler_assigned', 'dispatched', 'received', 'active', 'partially_returned'
+      ];
+      const activeRequests = txns.filter(t => activeStatuses.includes(t.status)).length;
       const pendingApprovals = txns.filter(t => ['submitted', 'tl_approved'].includes(t.status)).length;
       const dispatchedCount = txns.filter(t => t.status === 'dispatched').length;
+      const activeBarcodes = Array.isArray(barcodeRes?.data?.data) ? barcodeRes.data.data : [];
+      const barcodesInHand = typeof barcodeRes?.data?.count === 'number'
+        ? barcodeRes.data.count
+        : activeBarcodes.length;
       return {
         success: true,
         data: {
           activeRequests,
-          barcodesInHand: txns.length,
+          barcodesInHand,
           pendingApprovals,
           dispatchedCount,
           recentTransactions: txns.slice(0, 5)
@@ -27,7 +39,8 @@ const materialApi = {
       };
     } catch (err) {
       return {
-        success: true,
+        success: false,
+        message: toResult(err).message,
         data: { activeRequests: 0, barcodesInHand: 0, pendingApprovals: 0, dispatchedCount: 0, recentTransactions: [] }
       };
     }
@@ -101,14 +114,16 @@ const materialApi = {
   // ===================== Transactions =====================
   getTransactions: async (params = {}) => {
     try {
+      const { tab, status, ...rest } = params;
       const queryParams = {
-        status: params.tab || params.status || 'all',
-        ...params
+        ...rest,
+        status: status || tab || 'all',
+        ...(tab ? { tab } : {}),
       };
       const res = await api.get('/transactions', { params: queryParams });
       return res.data;
     } catch (err) {
-      return { success: true, data: [] };
+      return { success: false, message: toResult(err).message, data: [] };
     }
   },
 
@@ -117,7 +132,7 @@ const materialApi = {
       const res = await api.get('/transactions', { params: { tab: 'pending' } });
       return res.data;
     } catch (err) {
-      return { success: true, data: [] };
+      return { success: false, message: toResult(err).message, data: [] };
     }
   },
 
@@ -247,12 +262,9 @@ const materialApi = {
       return res.data;
     } catch (err) {
       return {
-        success: true,
-        context: {
-          dispatchMethod: 'HANDLER',
-          featureFlags: { assignHandler: true, directDispatch: true },
-          uiPermissions: { showAssignHandler: true, showDirectDispatch: true }
-        }
+        success: false,
+        message: toResult(err).message,
+        context: null,
       };
     }
   },
@@ -273,7 +285,7 @@ const materialApi = {
       const res = await api.get('/barcodes', { params });
       return res.data;
     } catch (err) {
-      return { success: true, data: [] };
+      return { success: false, message: toResult(err).message, data: [] };
     }
   },
 
@@ -283,7 +295,7 @@ const materialApi = {
       const res = await api.get('/barcodes/my-active');
       return res.data;
     } catch (err) {
-      return { success: true, count: 0, data: [] };
+      return { success: false, message: toResult(err).message, count: 0, data: [] };
     }
   },
 
@@ -293,7 +305,7 @@ const materialApi = {
       const res = await api.get(`/barcodes/transaction/${transactionId}`);
       return res.data;
     } catch (err) {
-      return { success: true, barcodes: [] };
+      return { success: false, message: toResult(err).message, barcodes: [] };
     }
   },
   getTransactionBarcodes: function (transactionId) { return this.getBarcodesByTransaction(transactionId); },
@@ -346,12 +358,15 @@ const materialApi = {
       const res = await api.post(`/barcodes/split-requests/${requestId}/accept`, payload);
       return res.data;
     } catch (err) {
-      try {
-        const fallbackRes = await api.post('/barcodes/approve-split', { requestId, action: 'accept', phase: 1, ...payload });
-        return fallbackRes.data;
-      } catch (err2) {
-        return toResult(err2);
+      if (err?.response?.status === 404) {
+        try {
+          const fallbackRes = await api.post('/barcodes/split-requests/accept', { requestId, ...payload });
+          return fallbackRes.data;
+        } catch (err2) {
+          return toResult(err2);
+        }
       }
+      return toResult(err);
     }
   },
 
@@ -381,12 +396,15 @@ const materialApi = {
       const res = await api.post(`/barcodes/merge-requests/${requestId}/accept`, payload);
       return res.data;
     } catch (err) {
-      try {
-        const fallbackRes = await api.post('/barcodes/accept-merge', { requestId, ...payload });
-        return fallbackRes.data;
-      } catch (err2) {
-        return toResult(err2);
+      if (err?.response?.status === 404) {
+        try {
+          const fallbackRes = await api.post('/barcodes/accept-merge', { requestId, ...payload });
+          return fallbackRes.data;
+        } catch (err2) {
+          return toResult(err2);
+        }
       }
+      return toResult(err);
     }
   },
 
@@ -416,12 +434,15 @@ const materialApi = {
       const res = await api.post(`/barcodes/exchange-requests/${requestId}/accept`, payload);
       return res.data;
     } catch (err) {
-      try {
-        const fallbackRes = await api.post('/barcodes/approve-exchange', { requestId, action: 'accept', phase: 1, ...payload });
-        return fallbackRes.data;
-      } catch (err2) {
-        return toResult(err2);
+      if (err?.response?.status === 404) {
+        try {
+          const fallbackRes = await api.post('/barcodes/exchange-requests/accept', { requestId, ...payload });
+          return fallbackRes.data;
+        } catch (err2) {
+          return toResult(err2);
+        }
       }
+      return toResult(err);
     }
   },
 
@@ -522,7 +543,7 @@ const materialApi = {
       const res = await api.get('/barcodes/list/transfers', { params });
       return res.data;
     } catch (err) {
-      return { success: true, data: [] };
+      return { success: false, message: toResult(err).message, data: [] };
     }
   },
 
@@ -531,7 +552,7 @@ const materialApi = {
       const res = await api.get('/barcodes/list/splits');
       return res.data;
     } catch (err) {
-      return { success: true, data: [] };
+      return { success: false, message: toResult(err).message, data: [] };
     }
   },
 
@@ -540,7 +561,7 @@ const materialApi = {
       const res = await api.get('/barcodes/list/returns', { params });
       return res.data;
     } catch (err) {
-      return { success: true, data: [] };
+      return { success: false, message: toResult(err).message, data: [] };
     }
   },
 
@@ -566,7 +587,7 @@ const materialApi = {
       const res = await api.get('/barcodes/list/close-requests');
       return res.data;
     } catch (err) {
-      return { success: true, data: [] };
+      return { success: false, message: toResult(err).message, data: [] };
     }
   },
 
@@ -575,7 +596,7 @@ const materialApi = {
       const res = await api.get('/barcodes/list/exchange-requests');
       return res.data;
     } catch (err) {
-      return { success: true, data: [] };
+      return { success: false, message: toResult(err).message, data: [] };
     }
   },
 
@@ -584,7 +605,7 @@ const materialApi = {
       const res = await api.get('/barcodes/list/merge-requests');
       return res.data;
     } catch (err) {
-      return { success: true, data: [] };
+      return { success: false, message: toResult(err).message, data: [] };
     }
   },
 
@@ -594,7 +615,7 @@ const materialApi = {
       const res = await api.get('/barcodes/pending/transfers');
       return res.data;
     } catch (err) {
-      return { success: true, data: [] };
+      return { success: false, message: toResult(err).message, data: [] };
     }
   },
 
@@ -603,7 +624,7 @@ const materialApi = {
       const res = await api.get('/barcodes/split-requests/pending');
       return res.data;
     } catch (err) {
-      return { success: true, data: [] };
+      return { success: false, message: toResult(err).message, data: [] };
     }
   },
 
@@ -612,7 +633,7 @@ const materialApi = {
       const res = await api.get('/barcodes/returns/pending');
       return res.data;
     } catch (err) {
-      return { success: true, data: [] };
+      return { success: false, message: toResult(err).message, data: [] };
     }
   },
 
@@ -621,7 +642,7 @@ const materialApi = {
       const res = await api.get('/barcodes/close-requests/pending');
       return res.data;
     } catch (err) {
-      return { success: true, data: [] };
+      return { success: false, message: toResult(err).message, data: [] };
     }
   },
 
@@ -630,7 +651,7 @@ const materialApi = {
       const res = await api.get('/barcodes/exchange-requests/pending');
       return res.data;
     } catch (err) {
-      return { success: true, data: [] };
+      return { success: false, message: toResult(err).message, data: [] };
     }
   },
 
@@ -639,13 +660,9 @@ const materialApi = {
       const res = await api.get('/barcodes/merge-requests/pending');
       return res.data;
     } catch (err) {
-      return { success: true, data: [] };
+      return { success: false, message: toResult(err).message, data: [] };
     }
   },
-
-  // Convenience list wrappers used by TransferListScreen / ReturnListScreen
-  getTransfersList: function () { return this.getAllTransfers(); },
-  getReturnsList: function () { return this.getAllReturns(); },
 
   // ===================== Master Data =====================
   getDepartments: async () => {
@@ -702,12 +719,21 @@ const materialApi = {
   },
 
   // Users & Reference Data
+  getCurrentUser: async () => {
+    try {
+      const res = await api.get('/auth/me').catch(() => api.get('/employees/me'));
+      return res.data;
+    } catch (err) {
+      return toResult(err);
+    }
+  },
+
   getUsers: async () => {
     try {
       const res = await api.get('/employees?limit=1000&allDepartments=true');
       return res.data;
     } catch (err) {
-      return { success: true, data: [] };
+      return { success: false, message: toResult(err).message, data: [] };
     }
   },
 
@@ -716,7 +742,7 @@ const materialApi = {
       const res = await api.get('/material/store-tasks/employees');
       return res.data;
     } catch (err) {
-      return { success: true, data: [] };
+      return { success: false, message: toResult(err).message, data: [] };
     }
   },
 

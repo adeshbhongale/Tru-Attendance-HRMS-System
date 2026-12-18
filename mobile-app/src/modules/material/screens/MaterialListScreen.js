@@ -16,6 +16,7 @@ import { Search, Layers, Calendar } from 'lucide-react-native';
 import MaterialHeader from '../components/MaterialHeader';
 import MaterialModuleFooter from '../components/MaterialModuleFooter';
 import materialApi from '../api/materialApi';
+import { formatIndianDate } from '../utils/dateFormat';
 
 const TABS = [
   { key: 'all', label: 'All' },
@@ -512,8 +513,8 @@ const MaterialListScreen = ({ route, navigation }) => {
             const progress = calculateProgress(item);
             const reqName = getRequesterName(item);
             const empId = getRequesterEmpId(item);
-            const createdDate = item.createdAt ? new Date(item.createdAt).toLocaleDateString() : '';
-            const dueDateFormatted = item.dueDate ? new Date(item.dueDate).toLocaleDateString() : 'N/A';
+            const createdDate = formatIndianDate(item.createdAt, '');
+            const dueDateFormatted = formatIndianDate(item.dueDate, 'N/A');
 
             return (
               <TouchableOpacity
@@ -541,7 +542,6 @@ const MaterialListScreen = ({ route, navigation }) => {
                 <View style={styles.cardBody}>
                   <View style={styles.infoCol}>
                     <Text style={styles.requesterName}>{reqName}</Text>
-                    {empId ? <Text style={styles.employeeId}>{empId}</Text> : null}
                   </View>
 
                   <View style={styles.dateCol}>

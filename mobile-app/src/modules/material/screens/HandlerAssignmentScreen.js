@@ -1,5 +1,5 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { Calendar, ChevronDown, Send, ShieldCheck, User, X } from 'lucide-react-native';
+import { Calendar, ChevronDown, Lock, Send, ShieldCheck, User, X } from 'lucide-react-native';
 import { useEffect, useState } from 'react';
 import {
   ActivityIndicator,
@@ -15,6 +15,17 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import materialApi from '../api/materialApi';
 import MaterialHeader from '../components/MaterialHeader';
+import { formatIndianDateTime } from '../utils/dateFormat';
+import {
+  FormScreenShell,
+  FormContextCard,
+  FormSectionCard,
+  FormField,
+  FormStickyFooter,
+  FormHeaderBadge,
+  formStyles,
+  FORM_UI,
+} from '../components/MaterialFormUI';
 
 const HandlerAssignmentScreen = ({ route, navigation }) => {
   const transactionId = route.params?.id || route.params?.transactionId || '';
@@ -148,136 +159,124 @@ const HandlerAssignmentScreen = ({ route, navigation }) => {
   };
 
   return (
-    <SafeAreaView style={styles.container}>
+    <FormScreenShell>
       <MaterialHeader
-        title="Assign Delivery Handler"
-        subtitle={`Transaction Voucher: ${transactionId || 'N/A'}`}
+        title="Assign Handler"
+        subtitle={`Voucher #${transactionId || 'N/A'}`}
         navigation={navigation}
+        rightElement={<FormHeaderBadge label="TRANSIT" tone="indigo" />}
       />
 
       {loading ? (
         <View style={styles.centerBox}>
-          <ActivityIndicator size="large" color="#2563eb" />
+          <ActivityIndicator size="large" color={FORM_UI.primary} />
           <Text style={styles.loadingText}>Loading Handlers List...</Text>
         </View>
       ) : (
-        <ScrollView contentContainerStyle={styles.scrollContent}>
-          <View style={styles.card}>
-            {/* Handler Picker */}
-            <Text style={styles.fieldLabel}>SELECT DELIVERY HANDLER *</Text>
-
-            {/* Dropdown Selector Box matching StoreDispatchScreen.js */}
-            <TouchableOpacity
-              style={styles.handlerSelectBox}
-              onPress={() => setHandlerModalVisible(true)}
+        <>
+          <ScrollView
+            contentContainerStyle={formStyles.scrollContent}
+            keyboardShouldPersistTaps="handled"
+            showsVerticalScrollIndicator={false}
+          >
+            {/* Compact Voucher Context Card */}
+            <FormContextCard
+              title={`Voucher #${transactionId || 'N/A'}`}
+              badge="READY"
+              badgeTone="blue"
+              accentColor={FORM_UI.primary}
             >
-              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10, flex: 1 }}>
-                <User size={18} color="#2563eb" />
-                <View style={{ flex: 1 }}>
-                  <Text style={{ fontSize: 13, color: '#0f172a', fontWeight: '700' }} numberOfLines={1}>
+              <Text style={formStyles.contextMetaText}>
+                Assign a store runner or logistics handler for physical transit.
+              </Text>
+            </FormContextCard>
+
+            {/* Section 01: Handler & Schedule */}
+            <FormSectionCard step="01" title="Handler & Schedule">
+              <FormField label="Select Handler" required>
+                <TouchableOpacity
+                  style={formStyles.selectBtn}
+                  onPress={() => setHandlerModalVisible(true)}
+                  activeOpacity={0.8}
+                >
+                  <User size={17} color={FORM_UI.primary} />
+                  <View style={{ flex: 1 }}>
+                    <Text
+                      style={
+                        handlers.find((u) => (u._id || u.id) === selectedHandlerId)
+                          ? formStyles.selectText
+                          : formStyles.selectPlaceholder
+                      }
+                      numberOfLines={1}
+                    >
+                      {(() => {
+                        const h = handlers.find((u) => (u._id || u.id) === selectedHandlerId);
+                        return h ? (h.fullName || h.name) : 'Select Handler...';
+                      })()}
+                    </Text>
                     {(() => {
                       const h = handlers.find((u) => (u._id || u.id) === selectedHandlerId);
-                      return h ? (h.fullName || h.name) : 'Select Delivery Handler...';
+                      return h ? (
+                        <Text style={{ fontSize: 11, color: '#64748b' }} numberOfLines={1}>
+                          {h.department?.name || h.designation || 'Staff Member'}
+                        </Text>
+                      ) : null;
                     })()}
-                  </Text>
-                  {(() => {
-                    const h = handlers.find((u) => (u._id || u.id) === selectedHandlerId);
-                    return h ? (
-                      <Text style={{ fontSize: 11, color: '#64748b' }}>
-                        {h.department?.name || h.designation || `ID: ${h.employeeId || 'EMP'}`}
-                      </Text>
-                    ) : null;
-                  })()}
+                  </View>
+                  <ChevronDown size={17} color="#64748b" />
+                </TouchableOpacity>
+              </FormField>
+
+              <FormField label="Expected Delivery Date & Time" required hint="Auto +24h" last>
+                <View style={[formStyles.selectBtn, styles.readOnlyInputRow]}>
+                  <Calendar size={17} color="#64748b" />
+                  <TextInput
+                    style={styles.readOnlyText}
+                    placeholder="19-Dec-2026, 10:00 AM"
+                    placeholderTextColor="#94a3b8"
+                    value={formatIndianDateTime(expectedDeliveryDate, expectedDeliveryDate)}
+                    editable={false}
+                  />
+                  <Lock size={14} color="#94a3b8" />
                 </View>
-              </View>
-              <ChevronDown size={18} color="#64748b" />
-            </TouchableOpacity>
+              </FormField>
+            </FormSectionCard>
 
-            {/* <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.hScroll}>
-              {handlers.map((h) => {
-                const hid = h._id || h.id;
-                const hName = h.fullName || h.name || 'Staff Member';
-                const deptName = h.department?.name || h.designation || 'Logistics';
-                const isSelected = selectedHandlerId === hid;
+            {/* Section 02: Handling Instructions */}
+            <FormSectionCard step="02" title="Handling Instructions" subtitle="Optional">
+              <FormField label="Delivery Instructions / Remarks" hint="Optional" last>
+                <TextInput
+                  style={formStyles.textArea}
+                  multiline
+                  numberOfLines={3}
+                  placeholder="Add specific handling or dispatch instructions..."
+                  placeholderTextColor="#94a3b8"
+                  value={remarks}
+                  onChangeText={setRemarks}
+                />
+              </FormField>
+            </FormSectionCard>
+          </ScrollView>
 
-                return (
-                  <TouchableOpacity
-                    key={hid}
-                    style={[styles.handlerChip, isSelected && styles.handlerChipActive]}
-                    onPress={() => setSelectedHandlerId(hid)}
-                  >
-                    <User size={16} color={isSelected ? '#ffffff' : '#64748b'} />
-                    <View>
-                      <Text style={[styles.chipTitle, isSelected && styles.chipTitleActive]}>
-                        {hName}
-                      </Text>
-                      <Text style={[styles.chipSub, isSelected && styles.chipSubActive]}>
-                        {deptName}
-                      </Text>
-                    </View>
-                  </TouchableOpacity>
-                );
-              })}
-            </ScrollView> */}
-
-            {/* Expected Delivery Date */}
-            <Text style={styles.fieldLabel}>EXPECTED DELIVERY DATE & TIME *</Text>
-            <View style={styles.inputRow}>
-              <Calendar size={18} color="#64748b" />
-              <TextInput
-                style={styles.textInput}
-                placeholder="YYYY-MM-DD THH:mm (e.g. 2026-08-01 10:00)"
-                placeholderTextColor="#94a3b8"
-                value={expectedDeliveryDate}
-              // onChangeText={setExpectedDeliveryDate}
-              />
-            </View>
-
-            {/* Instruction / Remarks */}
-            <Text style={styles.fieldLabel}>DELIVERY INSTRUCTIONS / REMARKS</Text>
-            <TextInput
-              style={styles.textArea}
-              multiline
-              numberOfLines={3}
-              placeholder="Add specific handling or dispatch instructions..."
-              placeholderTextColor="#94a3b8"
-              value={remarks}
-              onChangeText={setRemarks}
-            />
-
-            {/* Action Buttons */}
-            <View style={styles.btnRow}>
-              <TouchableOpacity
-                style={styles.cancelBtn}
-                onPress={() => navigation.goBack()}
-              >
-                <Text style={styles.cancelBtnText}>Cancel</Text>
-              </TouchableOpacity>
-
-              <TouchableOpacity
-                style={styles.submitBtn}
-                onPress={handleSubmit}
-                disabled={submitting}
-              >
-                {submitting ? (
-                  <ActivityIndicator color="#ffffff" size="small" />
-                ) : (
-                  <>
-                    <Send size={16} color="#ffffff" />
-                    <Text style={styles.submitBtnText}>Assign & Notify Handler</Text>
-                  </>
-                )}
-              </TouchableOpacity>
-            </View>
-          </View>
-        </ScrollView>
+          {/* Sticky Footer */}
+          <FormStickyFooter
+            onCancel={() => navigation.goBack()}
+            cancelLabel="Cancel"
+            onSubmit={handleSubmit}
+            submitLabel="Assign & Notify Handler"
+            submitIcon={<Send size={16} color="#ffffff" />}
+            submitTone="primary"
+            submitting={submitting}
+            submitDisabled={submitting}
+          />
+        </>
       )}
 
-      {/* Sourcing Handler Selection Modal */}
+      {/* Handler Selection Modal */}
       <Modal visible={handlerModalVisible} animationType="slide" transparent={false}>
         <SafeAreaView style={{ flex: 1, backgroundColor: '#ffffff' }}>
           <View style={styles.modalHeader}>
-            <Text style={styles.modalTitle}>Select Delivery Handler</Text>
+            <Text style={styles.modalTitle}>Select Handler</Text>
             <TouchableOpacity onPress={() => setHandlerModalVisible(false)}>
               <X size={20} color="#0f172a" />
             </TouchableOpacity>
@@ -312,11 +311,11 @@ const HandlerAssignmentScreen = ({ route, navigation }) => {
                       setHandlerModalVisible(false);
                     }}
                   >
-                    <User size={18} color="#2563eb" />
+                    <User size={18} color={FORM_UI.primary} />
                     <View style={{ flex: 1, marginLeft: 10 }}>
                       <Text style={styles.empName}>{h.fullName || h.name}</Text>
                       <Text style={styles.empSub}>
-                        {h.department?.name || h.designation || 'Logistics'} • ID: {h.employeeId || 'EMP'}
+                        {h.department?.name || h.designation || 'Logistics'}
                       </Text>
                     </View>
                     {isSelected && <ShieldCheck size={18} color="#16a34a" />}
@@ -324,16 +323,27 @@ const HandlerAssignmentScreen = ({ route, navigation }) => {
                 );
               })}
             {handlers.length === 0 && (
-              <Text style={{ padding: 14, color: '#94a3b8', fontSize: 13 }}>No eligible delivery handlers available.</Text>
+              <Text style={{ padding: 14, color: '#94a3b8', fontSize: 13 }}>No eligible handlers available.</Text>
             )}
           </ScrollView>
         </SafeAreaView>
       </Modal>
-    </SafeAreaView>
+    </FormScreenShell>
   );
 };
 
 const styles = StyleSheet.create({
+  readOnlyInputRow: {
+    backgroundColor: '#f1f5f9',
+    borderColor: '#e2e8f0',
+  },
+  readOnlyText: {
+    flex: 1,
+    fontSize: 13.5,
+    fontWeight: '600',
+    color: '#475569',
+    paddingVertical: 0,
+  },
   container: {
     flex: 1,
     backgroundColor: '#f8fafc',

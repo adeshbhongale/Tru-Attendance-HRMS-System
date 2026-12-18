@@ -24,21 +24,9 @@ import MaterialModuleFooter from '../components/MaterialModuleFooter';
 import BarcodeScannerModal from '../components/BarcodeScannerModal';
 import StatusBadge from '../components/StatusBadge';
 import materialApi from '../api/materialApi';
+import { formatIndianDate } from '../utils/dateFormat';
 
-const formatDate = (dateStr) => {
-  if (!dateStr) return '';
-  try {
-    const d = new Date(dateStr);
-    if (isNaN(d.getTime())) return '';
-    return d.toLocaleDateString('en-GB', {
-      day: '2-digit',
-      month: 'short',
-      year: 'numeric',
-    });
-  } catch (_) {
-    return '';
-  }
-};
+const formatDate = (dateStr) => formatIndianDate(dateStr, '');
 
 const MaterialDashboardScreen = ({ navigation }) => {
   const [loading, setLoading] = useState(true);

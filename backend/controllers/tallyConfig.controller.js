@@ -83,23 +83,19 @@ exports.testTallyUrl = async (req, res) => {
         openNames[0] ||
         '';
       if (godownsCompany) {
-        const [gList, vtList, slList] = await Promise.all([
-          fetchTallyGodowns(result.tallyUrl, godownsCompany, 4000).catch((e) => {
-            console.warn('testTallyUrl godown fetch warning:', e.message);
-            return [];
-          }),
-          fetchTallyVoucherTypes(result.tallyUrl, godownsCompany, 4000).catch((e) => {
-            console.warn('testTallyUrl voucherTypes fetch warning:', e.message);
-            return [];
-          }),
-          fetchTallySalesLedgers(result.tallyUrl, godownsCompany, 4500).catch((e) => {
-            console.warn('testTallyUrl salesLedgers fetch warning:', e.message);
-            return [];
-          }),
-        ]);
-        godowns = gList;
-        voucherTypes = vtList;
-        salesLedgers = slList;
+        // Sequential calls prevent TallyPrime single-threaded concurrency crashes
+        godowns = await fetchTallyGodowns(result.tallyUrl, godownsCompany, 15000, { forceRefresh: true }).catch((e) => {
+          console.warn('testTallyUrl godown fetch warning:', e.message);
+          return [];
+        });
+        voucherTypes = await fetchTallyVoucherTypes(result.tallyUrl, godownsCompany, 15000).catch((e) => {
+          console.warn('testTallyUrl voucherTypes fetch warning:', e.message);
+          return [];
+        });
+        salesLedgers = await fetchTallySalesLedgers(result.tallyUrl, godownsCompany, 15000).catch((e) => {
+          console.warn('testTallyUrl salesLedgers fetch warning:', e.message);
+          return [];
+        });
       }
     }
 
@@ -153,11 +149,10 @@ exports.fetchGodownsForCompany = async (req, res) => {
       });
     }
 
-    const [godowns, voucherTypes, salesLedgers] = await Promise.all([
-      fetchTallyGodowns(targetUrl, targetCompany, 4000).catch(() => []),
-      fetchTallyVoucherTypes(targetUrl, targetCompany, 4000).catch(() => []),
-      fetchTallySalesLedgers(targetUrl, targetCompany, 4500).catch(() => []),
-    ]);
+    // Sequential calls prevent TallyPrime single-threaded concurrency crashes
+    const godowns = await fetchTallyGodowns(targetUrl, targetCompany, 15000, { forceRefresh: true }).catch(() => []);
+    const voucherTypes = await fetchTallyVoucherTypes(targetUrl, targetCompany, 15000).catch(() => []);
+    const salesLedgers = await fetchTallySalesLedgers(targetUrl, targetCompany, 15000).catch(() => []);
     return res.status(200).json({
       success: true,
       tallyUrl: targetUrl,

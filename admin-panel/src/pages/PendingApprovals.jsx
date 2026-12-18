@@ -686,10 +686,9 @@ const PendingApprovals = () => {
   const [splitPhase, setSplitPhase] = useState(1); // 1 = Accept & Tally Stock Journal, 2 = Scan Barcode & Split Remark
   const [processing, setProcessing] = useState(false);
 
-  // Invoice Document Upload State (for close_request_accounts approval)
+  // Invoice Document Upload State (for close_request_accounts approval — supports multiple PDF/Image uploads)
   const [invoiceNumber, setInvoiceNumber] = useState('');
-  const [invoiceUrl, setInvoiceUrl] = useState('');
-  const [invoiceFileName, setInvoiceFileName] = useState('');
+  const [invoiceFiles, setInvoiceFiles] = useState([]);
   const [uploadingInvoice, setUploadingInvoice] = useState(false);
   const [activeDownloadBtn, setActiveDownloadBtn] = useState(null); // 'header' | 'bottom' | null
   const downloadingClaimPdf = Boolean(activeDownloadBtn);
@@ -730,8 +729,7 @@ const PendingApprovals = () => {
     setNewSplitBarcode('');
     setSplitPhase(1);
     setInvoiceNumber('');
-    setInvoiceUrl('');
-    setInvoiceFileName('');
+    setInvoiceFiles([]);
     setUploadingInvoice(false);
   };
 
@@ -766,8 +764,12 @@ const PendingApprovals = () => {
       setNewSplitBarcode(item?.raw?.newBarcode || item?.raw?.childItems?.[0]?.barcode || '');
     }
     setInvoiceNumber(item?.raw?.invoiceNumber || '');
-    setInvoiceUrl(item?.raw?.invoiceUrl || '');
-    setInvoiceFileName(item?.raw?.invoiceNumber ? `Invoice-${item.raw.invoiceNumber}` : '');
+    const existingInvFiles = Array.isArray(item?.raw?.invoiceFiles) && item.raw.invoiceFiles.length > 0
+      ? item.raw.invoiceFiles.filter((f) => f && f.url)
+      : (item?.raw?.invoiceUrl
+          ? [{ name: item?.raw?.invoiceNumber ? `Invoice-${item.raw.invoiceNumber}` : 'Tax Invoice Document', url: item.raw.invoiceUrl, type: '' }]
+          : []);
+    setInvoiceFiles(existingInvFiles);
     setUploadingInvoice(false);
   };
 
@@ -847,28 +849,74 @@ const PendingApprovals = () => {
   };
 
   const handleInvoiceUpload = async (e) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
+    const selectedFiles = Array.from(e.target.files || []);
+    if (e.target) e.target.value = '';
+    if (selectedFiles.length === 0) return;
 
-    if (file.size > 10 * 1024 * 1024) {
-      toast.error('File size exceeds 10MB limit.');
-      return;
+    const validFiles = [];
+    for (const file of selectedFiles) {
+      const mime = String(file.type || '').toLowerCase();
+      const nameLower = String(file.name || '').toLowerCase();
+      const isAllowedFormat =
+        mime === 'application/pdf' ||
+        mime.startsWith('image/') ||
+        /\.(pdf|png|jpe?g|webp|gif|bmp)$/i.test(nameLower);
+      if (!isAllowedFormat) {
+        toast.error(`${file.name}: Only PDF and Image formats are allowed for Tax Invoices.`);
+        continue;
+      }
+      if (file.size > 15 * 1024 * 1024) {
+        toast.error(`${file.name} exceeds the 15MB limit.`);
+        continue;
+      }
+      validFiles.push(file);
     }
+    if (validFiles.length === 0) return;
 
     setUploadingInvoice(true);
     try {
-      const formData = new FormData();
-      formData.append('file', file);
+      const uploaded = [];
+      const failedNames = [];
 
-      const res = await api.post('/upload', formData, {
-        headers: { 'Content-Type': 'multipart/form-data' },
-      });
+      for (const file of validFiles) {
+        try {
+          const formData = new FormData();
+          formData.append('file', file);
 
-      const url = res.data?.url || res.data?.fileUrl || res.data?.data?.url || '';
-      if (!url) throw new Error('No URL returned from server.');
-      setInvoiceUrl(url);
-      setInvoiceFileName(file.name);
-      toast.success('Invoice document uploaded successfully!');
+          const res = await api.post('/upload', formData, {
+            headers: { 'Content-Type': 'multipart/form-data' },
+          });
+
+          const dataObj = res.data?.data || res.data || {};
+          const url = dataObj.url || res.data?.url || res.data?.fileUrl || '';
+          if (!url) throw new Error('No URL returned from server.');
+          uploaded.push({
+            name: file.name || dataObj.name || 'Tax Invoice',
+            url,
+            type: file.type || dataObj.type || (String(file.name || '').toLowerCase().endsWith('.pdf') ? 'application/pdf' : 'image'),
+            size: file.size || dataObj.size || 0,
+          });
+        } catch (fileErr) {
+          console.error(`Invoice upload failed for ${file.name}:`, fileErr);
+          failedNames.push(file.name);
+        }
+      }
+
+      if (uploaded.length > 0) {
+        setInvoiceFiles((prev) => {
+          const existingUrls = new Set(prev.map((f) => f.url));
+          const uniqueNew = uploaded.filter((f) => !existingUrls.has(f.url));
+          return [...prev, ...uniqueNew];
+        });
+        toast.success(
+          uploaded.length === 1
+            ? 'Tax invoice document uploaded successfully!'
+            : `${uploaded.length} tax invoice documents uploaded successfully!`
+        );
+      }
+      if (failedNames.length > 0) {
+        toast.error(`Failed to upload: ${failedNames.join(', ')}`);
+      }
     } catch (err) {
       console.error('Invoice upload failed:', err);
       toast.error(err.response?.data?.message || 'Failed to upload invoice document.');
@@ -1597,15 +1645,36 @@ const PendingApprovals = () => {
             return;
           }
         } else if (selectedItem.type === 'exchange') {
-          // Exchange request approval (accept) / rejection
+          // 2-Phase Warranty Exchange: Phase 1 (Accept & Tally) -> Phase 2 (Scan Replacement Barcode)
+          const rawEx = selectedItem.raw || {};
+          const needsPhase1 = actionType === 'approve' && rawEx.status === 'pending' && rawEx.newBarcodeMode !== 'existing';
+          if (needsPhase1) {
+            const p1Res = await api.post(`/barcodes/exchange-requests/${selectedItem._id}/accept`, {
+              storeRemark: adminNote || 'Accepted by Store Admin',
+            }).catch(() => api.post(`/material/barcodes/exchange-requests/${selectedItem._id}/accept`, {
+              storeRemark: adminNote || 'Accepted by Store Admin',
+            }));
+            const generatedBc = p1Res?.data?.tallyGeneratedBarcode || p1Res?.data?.data?.tallyGeneratedBarcode || '';
+            setExchanges(prev => prev.map(e => e._id === selectedItem._id ? { ...e, status: 'store_accepted', tallyGeneratedBarcode: generatedBc } : e));
+            setSelectedItem(prev => prev ? { ...prev, raw: { ...prev.raw, status: 'store_accepted', tallyGeneratedBarcode: generatedBc } } : prev);
+            if (generatedBc) setNewSplitBarcode(generatedBc);
+            toast.success('Phase 1 complete (Tally Stock Journal posted). Now scan/confirm the replacement numeric barcode to complete Phase 2.');
+            return;
+          }
+          const finalNewBc = (newSplitBarcode || rawEx.newBarcode || rawEx.tallyGeneratedBarcode || '').trim();
+          if (actionType === 'approve' && !finalNewBc) {
+            toast.error('Please enter or scan the replacement numeric barcode.');
+            return;
+          }
           const payload = {
             action: actionType === 'approve' ? 'accept' : 'reject',
+            newBarcode: actionType === 'approve' ? finalNewBc : undefined,
             storeRemark: adminNote || (actionType === 'approve' ? 'Approved by Admin' : 'Rejected by Admin'),
             reason: adminNote || (actionType === 'approve' ? 'Approved by Admin' : 'Rejected by Admin')
           };
           await api.post(`/barcodes/exchange-requests/${selectedItem._id}/respond`, payload)
             .catch(() => api.post(`/material/barcodes/exchange-requests/${selectedItem._id}/respond`, payload));
-          toast.success(`Warranty exchange request ${actionType === 'approve' ? 'accepted' : 'rejected'} successfully!`);
+          toast.success(`Warranty exchange request ${actionType === 'approve' ? 'completed' : 'rejected'} successfully!`);
           setExchanges(prev => prev.filter(e => e._id !== selectedItem._id));
         } else if (selectedItem.type === 'merge') {
           // Merge request approval / rejection
@@ -1868,13 +1937,15 @@ const PendingApprovals = () => {
           }
         } else if (selectedItem.type === 'close_request_accounts') {
           // Close / Conversion request (DC FOC / Invoice) -> Accounts Approval
+          const primaryInvoiceUrl = invoiceFiles[0]?.url || '';
           const payload = {
             action: actionType === 'approve' ? 'approve' : 'reject',
             rejectionReason: adminNote || (actionType === 'reject' ? 'Rejected by Accounts' : undefined),
             invoiceNumber: actionType === 'approve' ? (invoiceNumber.trim() || undefined) : undefined,
             documentNumber: actionType === 'approve' ? (invoiceNumber.trim() || undefined) : undefined,
-            invoiceUrl: actionType === 'approve' ? (invoiceUrl.trim() || undefined) : undefined,
-            url: actionType === 'approve' ? (invoiceUrl.trim() || undefined) : undefined,
+            invoiceUrl: actionType === 'approve' ? (primaryInvoiceUrl || undefined) : undefined,
+            url: actionType === 'approve' ? (primaryInvoiceUrl || undefined) : undefined,
+            invoiceFiles: actionType === 'approve' && invoiceFiles.length > 0 ? invoiceFiles : undefined,
             remarks: adminNote || (actionType === 'approve' ? 'Approved by Accounts Admin' : undefined),
           };
           await api.post(`/barcodes/close-requests/${selectedItem._id}/respond`, payload)
@@ -2077,8 +2148,8 @@ const PendingApprovals = () => {
       };
     }),
 
-    // 5. Warranty Barcode Exchange Requests
-    ...exchanges.filter(e => e.status === 'pending').map(e => {
+    // 5. Warranty Barcode Exchange Requests (include store_accepted awaiting Phase 2 barcode scan)
+    ...exchanges.filter(e => ['pending', 'store_accepted'].includes(e.status)).map(e => {
       const reqName = e.requester?.fullName || e.requester?.name || 'Requester';
       return {
         _id: e._id,
@@ -4403,26 +4474,35 @@ const PendingApprovals = () => {
                       )}
 
                       {/* Attached Invoice Details (if approved by Accounts) */}
-                      {(detailItem.raw?.invoiceNumber || detailItem.raw?.invoiceUrl) && (
+                      {(detailItem.raw?.invoiceNumber || detailItem.raw?.invoiceUrl || (Array.isArray(detailItem.raw?.invoiceFiles) && detailItem.raw.invoiceFiles.length > 0)) && (
                         <div className="p-4 bg-emerald-50/60 rounded-2xl border border-emerald-200/60 space-y-2 text-xs">
                           <span className="text-[10px] font-extrabold text-emerald-800 tracking-wider block">Accounts Invoice Documentation</span>
                           {detailItem.raw?.invoiceNumber && (
                             <p className="text-slate-700 font-bold m-0">Invoice / Ref No: <span className="text-emerald-900 font-extrabold">{detailItem.raw.invoiceNumber}</span></p>
                           )}
-                          {detailItem.raw?.invoiceUrl && (
-                            <div className="pt-1">
-                              <a
-                                href={getViewableProofUrl(detailItem.raw.invoiceUrl, 'Tax_Invoice.pdf')}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                onClick={(e) => openProofDocument(detailItem.raw.invoiceUrl, 'Tax_Invoice.pdf', e)}
-                                className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-white hover:bg-emerald-100/50 border border-emerald-300 rounded-xl text-[11px] font-extrabold text-emerald-700 transition-all shadow-sm"
-                              >
-                                <FileText size={13} />
-                                <span>View Uploaded Tax Invoice / Challan</span>
-                              </a>
-                            </div>
-                          )}
+                          {(() => {
+                            const invDocs = Array.isArray(detailItem.raw?.invoiceFiles) && detailItem.raw.invoiceFiles.length > 0
+                              ? detailItem.raw.invoiceFiles.filter((f) => f && f.url)
+                              : (detailItem.raw?.invoiceUrl ? [{ name: 'Tax_Invoice.pdf', url: detailItem.raw.invoiceUrl }] : []);
+                            if (invDocs.length === 0) return null;
+                            return (
+                              <div className="pt-1 flex flex-wrap gap-2">
+                                {invDocs.map((doc, idx) => (
+                                  <a
+                                    key={doc.url || idx}
+                                    href={getViewableProofUrl(doc.url, doc.name || `Tax_Invoice_${idx + 1}.pdf`)}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    onClick={(e) => openProofDocument(doc.url, doc.name || `Tax_Invoice_${idx + 1}.pdf`, e)}
+                                    className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-white hover:bg-emerald-100/50 border border-emerald-300 rounded-xl text-[11px] font-extrabold text-emerald-700 transition-all shadow-sm"
+                                  >
+                                    <FileText size={13} />
+                                    <span>{doc.name || `View Tax Invoice #${idx + 1}`}</span>
+                                  </a>
+                                ))}
+                              </div>
+                            );
+                          })()}
                         </div>
                       )}
                     </div>
@@ -4738,6 +4818,26 @@ const PendingApprovals = () => {
                   </div>
                 )}
 
+                {/* Warranty Exchange Phase 2 Replacement Barcode Scan */}
+                {selectedItem.type === 'exchange' && actionType === 'approve' && (selectedItem.raw?.status === 'store_accepted' || selectedItem.raw?.newBarcodeMode === 'existing') && (
+                  <div className="p-4 bg-emerald-50/70 rounded-2xl border border-emerald-200 space-y-2.5 text-xs">
+                    <label className="text-xs font-extrabold text-emerald-900 flex items-center gap-1.5">
+                      <Barcode size={15} className="text-emerald-600" />
+                      Replacement Numeric Barcode <span className="text-rose-500">*</span>
+                    </label>
+                    <input
+                      type="text"
+                      value={newSplitBarcode}
+                      onChange={(e) => setNewSplitBarcode(e.target.value.replace(/[^0-9]/g, ''))}
+                      placeholder="Scan or enter pure numeric replacement barcode..."
+                      className="w-full px-3.5 py-2.5 bg-white border-2 border-emerald-300 rounded-xl text-sm font-extrabold text-emerald-950 font-mono tracking-wider outline-none focus:border-emerald-600"
+                    />
+                    <p className="text-[10.5px] text-emerald-700 font-medium m-0">
+                      Phase 2: Confirms the physical replacement barcode, marks old barcode Exchanged, and activates this replacement unit.
+                    </p>
+                  </div>
+                )}
+
                 {/* Accounts Invoice & Document Attachment Section (ONLY for Invoice type) */}
                 {selectedItem.type === 'close_request_accounts' && actionType === 'approve' && String(selectedItem?.raw?.documentType || '').toLowerCase() === 'invoice' && (
                   <div className="p-4 bg-indigo-50/70 rounded-2xl border border-indigo-100 space-y-3 text-xs">
@@ -4762,67 +4862,77 @@ const PendingApprovals = () => {
                       />
                     </div>
 
-                    <div className="space-y-1">
+                    <div className="space-y-2">
                       <label className="text-[11px] font-bold text-slate-700 block">
-                        Upload Invoice / Challan Document (PDF, Word, Excel, Images, Any Format)
+                        Upload Tax Invoice Documents (Multiple PDF / Image Files Supported)
                       </label>
 
-                      {invoiceUrl ? (
-                        <div className="flex items-center justify-between p-2.5 bg-white border border-emerald-200 rounded-xl">
-                          <div className="flex items-center gap-2 truncate">
-                            <CheckCircle2 size={16} className="text-emerald-600 flex-shrink-0" />
-                            <a
-                              href={invoiceUrl}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="text-xs font-bold text-indigo-600 hover:underline truncate"
+                      {invoiceFiles.length > 0 && (
+                        <div className="space-y-1.5">
+                          {invoiceFiles.map((invFile, idx) => (
+                            <div
+                              key={invFile.url || idx}
+                              className="flex items-center justify-between p-2.5 bg-white border border-emerald-200 rounded-xl"
                             >
-                              {invoiceFileName || 'Uploaded Invoice Document'}
-                            </a>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setInvoiceUrl('');
-                              setInvoiceFileName('');
-                            }}
-                            className="p-1 text-slate-400 hover:text-rose-600 rounded-lg transition-colors ml-2 flex-shrink-0"
-                            title="Remove document"
-                          >
-                            <Trash2 size={14} />
-                          </button>
-                        </div>
-                      ) : (
-                        <div className="relative">
-                          <input
-                            type="file"
-                            id="invoice-file-upload"
-                            accept=".pdf,.doc,.docx,.xls,.xlsx,.csv,image/*,*/*"
-                            onChange={handleInvoiceUpload}
-                            disabled={uploadingInvoice}
-                            className="hidden"
-                          />
-                          <label
-                            htmlFor="invoice-file-upload"
-                            className={`w-full p-3 bg-white border-2 border-dashed rounded-xl flex items-center justify-center gap-2 cursor-pointer transition-all ${uploadingInvoice
-                              ? 'border-indigo-300 bg-indigo-50/50 text-indigo-600 cursor-wait'
-                              : 'border-slate-300 hover:border-indigo-400 hover:bg-slate-50 text-slate-600'
-                              }`}
-                          >
-                            {uploadingInvoice ? (
-                              <>
-                                <div className="w-4 h-4 border-2 border-indigo-600 border-t-transparent rounded-full animate-spin" />
-                                <span className="text-xs font-bold">Uploading document...</span>
-                              </>
-                            ) : (
-                              <>
-                                <UploadCloud size={16} className="text-indigo-600" />
-                                <span className="text-xs font-bold">Attach Invoice / Bill Document (PDF, Word, Excel, Any Format)</span>
-                              </>
-                            )}
-                          </label>
+                              <div className="flex items-center gap-2 min-w-0 flex-1">
+                                <CheckCircle2 size={15} className="text-emerald-600 flex-shrink-0" />
+                                <a
+                                  href={getViewableProofUrl(invFile.url, invFile.name || `Tax_Invoice_${idx + 1}.pdf`)}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  onClick={(e) => openProofDocument(invFile.url, invFile.name || `Tax_Invoice_${idx + 1}.pdf`, e)}
+                                  className="text-xs font-bold text-indigo-600 hover:underline truncate"
+                                >
+                                  {invFile.name || `Tax Invoice #${idx + 1}`}
+                                </a>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => setInvoiceFiles((prev) => prev.filter((_, i) => i !== idx))}
+                                className="p-1 text-slate-400 hover:text-rose-600 rounded-lg transition-colors ml-2 flex-shrink-0"
+                                title="Remove document"
+                              >
+                                <Trash2 size={14} />
+                              </button>
+                            </div>
+                          ))}
                         </div>
                       )}
+
+                      <div className="relative">
+                        <input
+                          type="file"
+                          id="invoice-file-upload"
+                          multiple
+                          accept="application/pdf,.pdf,image/*"
+                          onChange={handleInvoiceUpload}
+                          disabled={uploadingInvoice}
+                          className="hidden"
+                        />
+                        <label
+                          htmlFor="invoice-file-upload"
+                          className={`w-full p-3 bg-white border-2 border-dashed rounded-xl flex items-center justify-center gap-2 cursor-pointer transition-all ${uploadingInvoice
+                            ? 'border-indigo-300 bg-indigo-50/50 text-indigo-600 cursor-wait'
+                            : 'border-slate-300 hover:border-indigo-400 hover:bg-slate-50 text-slate-600'
+                            }`}
+                        >
+                          {uploadingInvoice ? (
+                            <>
+                              <div className="w-4 h-4 border-2 border-indigo-600 border-t-transparent rounded-full animate-spin" />
+                              <span className="text-xs font-bold">Uploading tax invoice(s)...</span>
+                            </>
+                          ) : (
+                            <>
+                              <UploadCloud size={16} className="text-indigo-600" />
+                              <span className="text-xs font-bold">
+                                {invoiceFiles.length > 0
+                                  ? `Add More Tax Invoices (PDF / Images) — ${invoiceFiles.length} attached`
+                                  : 'Attach Tax Invoice(s) in PDF or Image Format'}
+                              </span>
+                            </>
+                          )}
+                        </label>
+                      </div>
                     </div>
                   </div>
                 )}

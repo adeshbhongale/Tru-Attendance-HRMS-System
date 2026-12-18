@@ -29,23 +29,9 @@ import MaterialHeader from '../components/MaterialHeader';
 import MaterialModuleFooter from '../components/MaterialModuleFooter';
 import StatusBadge from '../components/StatusBadge';
 import materialApi from '../api/materialApi';
+import { formatIndianDateTime } from '../utils/dateFormat';
 
-const safeDateTime = (dateStr) => {
-  if (!dateStr) return '';
-  try {
-    const d = new Date(dateStr);
-    if (isNaN(d.getTime())) return '';
-    return d.toLocaleDateString('en-GB', {
-      day: '2-digit',
-      month: 'short',
-      year: 'numeric',
-      hour: '2-digit',
-      minute: '2-digit',
-    });
-  } catch (_) {
-    return '';
-  }
-};
+const safeDateTime = (dateStr) => formatIndianDateTime(dateStr, '');
 
 const getConditionStyle = (cond) => {
   const c = String(cond || 'good').toLowerCase();
@@ -73,6 +59,31 @@ const FILTER_TABS = [
   { id: 'rejected', label: 'Rejected' },
 ];
 
+const cleanDisplayStr = (val) => {
+  if (!val) return '';
+  const s = typeof val === 'object' ? (val.name || val.fullName || '') : String(val);
+  const t = String(s || '').trim();
+  if (!t || /^[0-9a-fA-F]{24}$/.test(t)) return '';
+  return t;
+};
+
+const extractBarcodeList = (item) => {
+  if (!item) return [];
+  const raw = [];
+  if (typeof item.barcode === 'string' && item.barcode.trim()) {
+    raw.push(item.barcode.trim());
+  } else if (item.barcode && typeof item.barcode === 'object' && item.barcode.barcode) {
+    raw.push(String(item.barcode.barcode).trim());
+  }
+  if (Array.isArray(item.barcodes)) {
+    item.barcodes.forEach((b) => {
+      const code = typeof b === 'string' ? b.trim() : String(b?.barcode || b?.code || '').trim();
+      if (code) raw.push(code);
+    });
+  }
+  return [...new Set(raw.filter(Boolean))];
+};
+
 const ReturnListScreen = ({ navigation }) => {
   const [returns, setReturns] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -86,11 +97,14 @@ const ReturnListScreen = ({ navigation }) => {
     try {
       setLoading(true);
 
-      // Load logged-in user details
+      // Load logged-in user details (handle both flat and nested user payload)
       let userObj = null;
       try {
         const uStr = await AsyncStorage.getItem('user');
-        if (uStr) userObj = JSON.parse(uStr);
+        if (uStr) {
+          const parsed = JSON.parse(uStr);
+          userObj = parsed?.user || parsed?.data || parsed;
+        }
       } catch (_) {}
 
       const cachedUserId = await AsyncStorage.getItem('userId');
@@ -98,7 +112,7 @@ const ReturnListScreen = ({ navigation }) => {
       setCurrentUser(userObj);
       setCurrentUserId(String(targetUserId));
 
-      // Fetch returns for the logged-in user
+      // Fetch returns strictly for the logged-in employee
       const res = await materialApi.getReturnsList({
         userOnly: true,
         userId: targetUserId,
@@ -108,25 +122,22 @@ const ReturnListScreen = ({ navigation }) => {
         ? res.data
         : (Array.isArray(res?.returns) ? res.returns : (Array.isArray(res) ? res : []));
 
-      // Client-side guard: strictly ensure return belongs to logged-in user
-      const myId = String(targetUserId);
-      const myEmpId = String(userObj?.employeeId || '').trim().toLowerCase();
-      const myName = String(userObj?.fullName || userObj?.name || '').trim().toLowerCase();
+      // Client-side guard: strictly match by logged-in employee ID (fallback to employeeId only if userId missing)
+      const myId = String(targetUserId).trim();
+      const myEmpId = String(userObj?.employeeId || userObj?.employeeIdCode || '').trim().toLowerCase();
 
       const userReturns = list.filter((r) => {
-        if (!myId && !myEmpId && !myName) return true;
-        const fromId = String(r.fromUser?._id || r.fromUser?.id || r.fromUser || '');
-        const handlerId = String(r.returnHandler?._id || r.returnHandler?.id || r.returnHandler || '');
-        const fromEmp = String(r.fromUser?.employeeId || '').trim().toLowerCase();
-        const handlerEmp = String(r.returnHandler?.employeeId || '').trim().toLowerCase();
-        const fromName = String(r.fromUser?.fullName || r.fromUser?.name || '').trim().toLowerCase();
-        const handlerName = String(r.returnHandler?.fullName || r.returnHandler?.name || '').trim().toLowerCase();
-
-        return (
-          (Boolean(myId) && (fromId === myId || handlerId === myId)) ||
-          (Boolean(myEmpId) && (fromEmp === myEmpId || handlerEmp === myEmpId)) ||
-          (Boolean(myName) && (fromName === myName || handlerName === myName))
-        );
+        const fromId = String(r.fromUser?._id || r.fromUser?.id || (typeof r.fromUser === 'string' ? r.fromUser : '')).trim();
+        const handlerId = String(r.returnHandler?._id || r.returnHandler?.id || (typeof r.returnHandler === 'string' ? r.returnHandler : '')).trim();
+        if (myId) {
+          return fromId === myId || handlerId === myId;
+        }
+        if (myEmpId) {
+          const fromEmp = String(r.fromUser?.employeeId || r.fromUser?.employeeIdCode || '').trim().toLowerCase();
+          const handlerEmp = String(r.returnHandler?.employeeId || r.returnHandler?.employeeIdCode || '').trim().toLowerCase();
+          return fromEmp === myEmpId || handlerEmp === myEmpId;
+        }
+        return false;
       });
 
       setReturns(userReturns);
@@ -141,19 +152,23 @@ const ReturnListScreen = ({ navigation }) => {
 
   useEffect(() => {
     fetchReturns();
-  }, []);
+    const unsub = navigation?.addListener ? navigation.addListener('focus', fetchReturns) : null;
+    return () => {
+      if (unsub) unsub();
+    };
+  }, [navigation]);
 
   // Summary Metrics for user returns
   const metrics = useMemo(() => {
     const total = returns.length;
     const pending = returns.filter((r) =>
-      ['pending', 'handler_assigned'].includes(String(r.status || '').toLowerCase())
+      ['pending', 'handler_assigned', 'escalated'].includes(String(r.status || '').toLowerCase())
     ).length;
     const inTransit = returns.filter((r) =>
       ['collected'].includes(String(r.status || '').toLowerCase())
     ).length;
     const received = returns.filter((r) =>
-      ['store_received', 'completed'].includes(String(r.status || '').toLowerCase())
+      ['store_received', 'ready_for_return_checklist', 'completed'].includes(String(r.status || '').toLowerCase())
     ).length;
     return { total, pending, inTransit, received };
   }, [returns]);
@@ -167,13 +182,13 @@ const ReturnListScreen = ({ navigation }) => {
       list = list.filter((r) => {
         const s = String(r.status || '').toLowerCase();
         if (selectedFilter === 'pending') {
-          return ['pending', 'handler_assigned'].includes(s);
+          return ['pending', 'handler_assigned', 'escalated'].includes(s);
         }
         if (selectedFilter === 'collected') {
           return s === 'collected';
         }
         if (selectedFilter === 'store_received') {
-          return ['store_received', 'received'].includes(s);
+          return ['store_received', 'ready_for_return_checklist', 'received'].includes(s);
         }
         if (selectedFilter === 'completed') {
           return s === 'completed';
@@ -189,7 +204,7 @@ const ReturnListScreen = ({ navigation }) => {
     const q = (searchQuery || '').trim().toLowerCase();
     if (q) {
       list = list.filter((r) => {
-        const barcodeMatch = (r.barcode || '').toLowerCase().includes(q);
+        const barcodeMatch = extractBarcodeList(r).join(' ').toLowerCase().includes(q);
         const matMatch = (r.materialName || '').toLowerCase().includes(q);
         const txnMatch = (r.transactionId || r.bulkReturnId || '').toLowerCase().includes(q);
         const userMatch = (
@@ -211,22 +226,28 @@ const ReturnListScreen = ({ navigation }) => {
 
   const renderReturnCard = ({ item }) => {
     const fromUserName =
-      item.fromUser?.fullName || item.fromUser?.name || currentUser?.fullName || 'My Account';
-    const fromUserEmpId = item.fromUser?.employeeId ? ` (${item.fromUser.employeeId})` : '';
-    const fromUserDept =
-      item.fromUser?.department?.name ||
-      (typeof item.fromUser?.department === 'string' ? item.fromUser?.department : '');
+      cleanDisplayStr(item.fromUser?.fullName || item.fromUser?.name) ||
+      cleanDisplayStr(currentUser?.fullName || currentUser?.name) ||
+      'My Account';
+    const fromUserDept = cleanDisplayStr(item.fromUser?.department);
 
-    const handlerName = item.returnHandler?.fullName || item.returnHandler?.name;
-    const storeName = item.store?.fullName || item.store?.name;
+    const handlerName = cleanDisplayStr(item.returnHandler?.fullName || item.returnHandler?.name);
+    const storeName = cleanDisplayStr(item.store?.fullName || item.store?.name);
     const condStyle = getConditionStyle(item.condition);
     const dateFormatted = safeDateTime(item.createdAt);
+    const barcodeNumbers = extractBarcodeList(item);
+    const primaryBarcode = barcodeNumbers[0] || '';
+    const displayBarcodeText = barcodeNumbers.length > 0 ? barcodeNumbers.join(', ') : 'N/A';
 
     return (
       <TouchableOpacity
         style={styles.card}
         activeOpacity={0.7}
-        onPress={() => navigation.navigate('BarcodeDetailScreen', { barcode: item.barcode })}
+        onPress={() => {
+          if (primaryBarcode) {
+            navigation.navigate('BarcodeDetailScreen', { barcode: primaryBarcode });
+          }
+        }}
       >
         {/* Top Row: Material Name & Status */}
         <View style={styles.topRow}>
@@ -246,7 +267,7 @@ const ReturnListScreen = ({ navigation }) => {
         <View style={styles.identifierRow}>
           <View style={styles.barcodeBox}>
             <QrCode size={15} color="#dc2626" />
-            <Text style={styles.barcodeText}>{item.barcode}</Text>
+            <Text style={styles.barcodeText}>{displayBarcodeText}</Text>
           </View>
 
           {Boolean(item.transactionId || item.bulkReturnId) && (
@@ -267,7 +288,6 @@ const ReturnListScreen = ({ navigation }) => {
           <Text style={styles.infoLabel}>Returned By:</Text>
           <Text style={styles.infoValue} numberOfLines={1}>
             {fromUserName}
-            {fromUserEmpId}
             {fromUserDept ? ` • ${fromUserDept}` : ''}
           </Text>
         </View>
@@ -325,14 +345,6 @@ const ReturnListScreen = ({ navigation }) => {
         title="My Store Returns"
         subtitle="Your warehouse return logs & inspection status"
         navigation={navigation}
-        rightElement={
-          <TouchableOpacity
-            onPress={() => navigation.navigate('ReturnMaterialScreen')}
-            style={styles.newBtn}
-          >
-            <RotateCcw size={18} color="#ffffff" />
-          </TouchableOpacity>
-        }
       />
 
       {/* Metrics Banner */}

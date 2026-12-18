@@ -138,7 +138,7 @@ exports.login = async (req, res, next) => {
     }
 
     const statusUpper = (user.status || '').toUpperCase();
-    if (statusUpper === 'DISABLED' || statusUpper === 'TERMINATED' || statusUpper === 'SUSPENDED' || statusUpper === 'LOCKED') {
+    if (statusUpper === 'DISABLED' || statusUpper === 'TERMINATED' || statusUpper === 'SUSPENDED' || statusUpper === 'LOCKED' || statusUpper === 'INACTIVE') {
       return res.status(401).json({ success: false, message: `Account status is ${statusUpper}. Access denied.` });
     }
 

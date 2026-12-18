@@ -1,4 +1,3 @@
-const axios = require('axios');
 const Barcode = require('../models/Barcode');
 const tallyController = require('./tally.controller');
 const {
@@ -9,6 +8,8 @@ const {
   matchGodownFromList,
   resolveTallyContext,
   parseTallyImportResponse,
+  postTallyXml,
+  fetchTallyDayBookVoucher,
 } = require('../services/tallyConfig.service');
 
 /**
@@ -96,14 +97,14 @@ exports.postTallyBarcodeMerge = async (opts) => {
       targetGodown = 'General Employee';
     }
 
-    // Fetch godowns & stock items ONCE in parallel and ensure target godown exists
-    const [godownsList, stockItemsList] = await Promise.all([
-      fetchTallyGodowns(liveTallyUrl, companyName, 2500).catch(() => []),
-      fetchTallyStockItems(liveTallyUrl, companyName, 2500).catch(() => []),
-      tallyController.ensureTallyGodownExists
-        ? tallyController.ensureTallyGodownExists(companyName, targetGodown, liveTallyUrl).catch(() => {})
-        : Promise.resolve(),
-    ]);
+    // Fetch godowns & stock items SEQUENTIALLY (backed by 5m cache) & only create godown if missing
+    const godownsList = await fetchTallyGodowns(liveTallyUrl, companyName, 15000).catch(() => []);
+    const existingGodown = matchGodownFromList(targetGodown, godownsList, tallyCtx.defaultGodown);
+    if (!existingGodown.matched && tallyController.ensureTallyGodownExists) {
+      await tallyController.ensureTallyGodownExists(companyName, targetGodown, liveTallyUrl, targetCompId).catch(() => {});
+      godownsList.push(targetGodown);
+    }
+    const stockItemsList = await fetchTallyStockItems(liveTallyUrl, companyName, 15000).catch(() => []);
 
     const resolvedP = matchStockItemFromList(itemName, stockItemsList);
     if (resolvedP && resolvedP.name) {
@@ -227,9 +228,10 @@ exports.postTallyBarcodeMerge = async (opts) => {
 
     try {
       console.log(`Posting Tally "${voucherTypeName}" for Merge: Children=[${childBarcodes.join(',')}], Parent=${parentBarcode}, Item="${itemName}", Godown="${targetGodown}", Company="${companyName}", URL=${liveTallyUrl}`);
-      const voucherRes = await axios.post(liveTallyUrl, xmlPayload, {
-        headers: { 'Content-Type': 'text/xml' },
-        timeout: 6000,
+      const voucherRes = await postTallyXml(liveTallyUrl, xmlPayload, {
+        contentType: 'text/xml',
+        timeout: 15000,
+        companyId: targetCompId,
       });
 
       const confirmation = await parseTallyImportResponse(voucherRes.data, {
@@ -237,7 +239,25 @@ exports.postTallyBarcodeMerge = async (opts) => {
         tallyUrl: liveTallyUrl,
         fallbackVoucherNum: voucherNum,
       });
-      const confirmedVoucherNum = confirmation.directVoucherNumber || voucherNum;
+      let confirmedVoucherNum = confirmation.directVoucherNumber || voucherNum;
+
+      const hasNumericMasterId = /^\d+$/.test(String(confirmation.lastCreatedVchId || '').trim());
+      if (hasNumericMasterId || !confirmation.directVoucherNumber) {
+        const dayBookMatch = await fetchTallyDayBookVoucher({
+          tallyUrl: liveTallyUrl,
+          companyName,
+          companyId: targetCompId,
+          dateStr,
+          voucherTypeName,
+          narrationMatch: parentBarcode || childBarcodes[0],
+          lastVchId: confirmation.lastCreatedVchId,
+          timeoutMs: 6000,
+        });
+        if (dayBookMatch && dayBookMatch.voucherNumber) {
+          confirmedVoucherNum = dayBookMatch.voucherNumber;
+          console.log(`Extracted Tally Merge voucher number in "${companyName}": ${confirmedVoucherNum}`);
+        }
+      }
 
       return {
         success: true,

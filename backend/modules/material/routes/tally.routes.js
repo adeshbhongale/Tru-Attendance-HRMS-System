@@ -10,6 +10,8 @@ const {
   escapeXml,
   fetchTallyOpenCompanies,
   resolveTallyContext,
+  postTallyXml,
+  getTallyDateWindow,
 } = require('../services/tallyConfig.service');
 const TallyVoucherQueue = require('../models/TallyVoucherQueue');
 const {
@@ -43,6 +45,13 @@ const requireStoreOrAdmin = async (req, res, next) => {
 };
 
 router.use(protect);
+
+// Live Local Windows Tally Bridge Agent online status
+router.get('/agent-status', requireStoreOrAdmin, (req, res) => {
+  const { getTallyAgentStatus } = require('../services/tallyBridge.service');
+  const companyId = req.tenant?.companyId || req.user?.companyId || null;
+  return res.json({ success: true, ...getTallyAgentStatus(companyId) });
+});
 
 // Real-time proxy endpoint querying the company's live Tally Prime server
 router.get('/inventory', tallyController.getLiveInventory);
@@ -251,7 +260,6 @@ router.post('/pending-sync/:id/retry', requireStoreOrAdmin, async (req, res) => 
 
 router.get('/material-vouchers', requireStoreOrAdmin, async (req, res) => {
   try {
-    const axios = require('axios');
     const xml2js = require('xml2js');
     const companyId = req.tenant?.companyId || req.user?.companyId || null;
     const ctx = await resolveTallyContext(companyId, {
@@ -261,38 +269,53 @@ router.get('/material-vouchers', requireStoreOrAdmin, async (req, res) => {
     const liveTallyUrl = ctx.tallyUrl;
     const companyName = escapeXml(ctx.companyName);
 
+    // Strictly bound date range (default last 7 days, max 31 days) to prevent full-company OOM crash in Tally
+    const now = new Date();
+    const toDateObj = req.query.toDate ? new Date(req.query.toDate) : now;
+    const validTo = Number.isNaN(toDateObj.getTime()) ? now : toDateObj;
+    const defaultFrom = new Date(validTo.getTime() - 7 * 24 * 60 * 60 * 1000);
+    const fromDateObj = req.query.fromDate ? new Date(req.query.fromDate) : defaultFrom;
+    const validFrom = Number.isNaN(fromDateObj.getTime()) ? defaultFrom : fromDateObj;
+    const maxSpanMs = 31 * 24 * 60 * 60 * 1000;
+    const clampedFrom = (validTo.getTime() - validFrom.getTime() > maxSpanMs)
+      ? new Date(validTo.getTime() - maxSpanMs)
+      : validFrom;
+    const fmtYmd = (d) => `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`;
+    const svFromDate = fmtYmd(clampedFrom);
+    const svToDate = fmtYmd(validTo);
+
     const queryXml = `
     <ENVELOPE>
       <HEADER>
         <VERSION>1</VERSION>
         <TALLYREQUEST>Export</TALLYREQUEST>
-        <TYPE>Collection</TYPE>
-        <ID>AllStockJournals</ID>
+        <TYPE>Data</TYPE>
+        <ID>Day Book</ID>
       </HEADER>
       <BODY>
         <DESC>
           <STATICVARIABLES>
             <SVCURRENTCOMPANY>${companyName}</SVCURRENTCOMPANY>
             <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
+            <SVCURRENTDATE>${svToDate}</SVCURRENTDATE>
+            <SVFROMDATE>${svFromDate}</SVFROMDATE>
+            <SVTODATE>${svToDate}</SVTODATE>
           </STATICVARIABLES>
-          <TDL>
-            <TDLMESSAGE>
-              <COLLECTION NAME="AllStockJournals" ISINITIALIZE="Yes">
-                <TYPE>Voucher</TYPE>
-                <FETCH>Date, VoucherTypeName, VoucherNumber, Narration, InventoryEntries, InventoryEntriesIn, InventoryEntriesOut, AllInventoryEntries</FETCH>
-              </COLLECTION>
-            </TDLMESSAGE>
-          </TDL>
         </DESC>
       </BODY>
     </ENVELOPE>`;
 
-    const tRes = await axios.post(liveTallyUrl, queryXml, { headers: { 'Content-Type': 'text/xml' } });
+    const tRes = await postTallyXml(liveTallyUrl, queryXml, {
+      contentType: 'text/xml',
+      timeout: 8000,
+      companyId,
+    });
     const rawXml = typeof tRes.data === 'string' ? tRes.data : String(tRes.data);
     const parser = new xml2js.Parser({ explicitArray: false, ignoreAttrs: false, strict: false });
     const parsed = await parser.parseStringPromise(rawXml.replace(/&(?!(amp|lt|gt|quot|apos);)/g, '&amp;'));
-    const rawVouchers = parsed?.ENVELOPE?.BODY?.DATA?.COLLECTION?.VOUCHER;
-    const allVouchers = Array.isArray(rawVouchers) ? rawVouchers : (rawVouchers ? [rawVouchers] : []);
+    const rawMsgs = parsed?.ENVELOPE?.BODY?.IMPORTDATA?.REQUESTDATA?.TALLYMESSAGE || parsed?.ENVELOPE?.BODY?.DATA?.TALLYMESSAGE || [];
+    const msgList = Array.isArray(rawMsgs) ? rawMsgs : (rawMsgs ? [rawMsgs] : []);
+    const allVouchers = msgList.map(m => m?.VOUCHER).filter(Boolean);
 
     const mmsVouchers = allVouchers.filter(v => {
       const n = typeof v.NARRATION === 'string' ? v.NARRATION : (v.NARRATION?._ || '');

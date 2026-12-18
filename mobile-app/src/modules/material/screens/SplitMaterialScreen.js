@@ -11,11 +11,21 @@ import {
   Image,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { Camera, Scissors, Send, Plus, Trash2, Database, User, Package, AlertCircle, CheckCircle2, MapPin, X } from 'lucide-react-native';
+import { Camera, Scissors, Plus, Trash2, Database, User, Package, AlertCircle, CheckCircle2, MapPin, X, ChevronDown } from 'lucide-react-native';
 import MaterialHeader from '../components/MaterialHeader';
 import GeoCameraModal from '../components/GeoCameraModal';
-import TallyMaterialSelectModal from '../components/TallyMaterialSelectModal';
+import ProductMasterSelectModal from '../components/ProductMasterSelectModal';
 import MaterialImageZoomModal from '../components/MaterialImageZoomModal';
+import {
+  FormScreenShell,
+  FormContextCard,
+  FormSectionCard,
+  FormField,
+  FormStickyFooter,
+  FormHeaderBadge,
+  formStyles,
+  FORM_UI,
+} from '../components/MaterialFormUI';
 import materialApi from '../api/materialApi';
 
 const SplitMaterialScreen = ({ route, navigation }) => {
@@ -92,7 +102,7 @@ const SplitMaterialScreen = ({ route, navigation }) => {
       return;
     }
     if (!resolvedSplitName) {
-      Alert.alert('Validation Error', 'Please select the split material name from Tally or enter custom material name.');
+      Alert.alert('Validation Error', 'Please select the split material name from Product Master or enter custom material name.');
       return;
     }
     for (let i = 0; i < additionalItems.length; i++) {
@@ -182,230 +192,250 @@ const SplitMaterialScreen = ({ route, navigation }) => {
   };
 
   return (
-    <SafeAreaView style={styles.container}>
+    <FormScreenShell>
       <MaterialHeader
         title="Split Material Serial"
-        subtitle="Propose dividing a serialized unit into child lots"
+        subtitle="Divide a serialized unit into child lots"
         navigation={navigation}
+        rightElement={<FormHeaderBadge label="2-PHASE" tone="indigo" />}
       />
 
-      <ScrollView contentContainerStyle={styles.scrollContent}>
-        {/* Step 1: Primary Barcode Details (Read-only) */}
-        <Text style={styles.sectionLabel}>1. PRIMARY BARCODE DETAILS</Text>
-        <View style={[styles.card, loadingDetail && { opacity: 0.6 }]}>
-          <View style={styles.detailRow}>
-            <Package size={18} color="#7c3aed" />
-            <Text style={styles.barcodeTitle}>{initialBarcode || 'NO BARCODE'}</Text>
-          </View>
-          <View style={styles.infoGridRow}>
-            <View style={{ flex: 1 }}>
-              <Text style={styles.infoLabelText}>MATERIAL NAME</Text>
-              <Text style={styles.infoValue}>{bc.materialName || 'Loading...'}</Text>
-            </View>
-            <View style={{ flex: 1 }}>
-              <Text style={styles.infoLabelText}>CURRENT OWNER</Text>
-              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-                <User size={12} color="#64748b" />
-                <Text style={styles.infoValue}>{ownerName}</Text>
-              </View>
-            </View>
-          </View>
-        </View>
+      <ScrollView
+        contentContainerStyle={formStyles.scrollContent}
+        keyboardShouldPersistTaps="handled"
+        showsVerticalScrollIndicator={false}
+      >
+        {/* Compact Primary Barcode Context Card */}
+        <FormContextCard
+          title={bc.materialName || 'Loading material...'}
+          badge={initialBarcode || 'NO BARCODE'}
+          badgeTone="indigo"
+          accentColor={FORM_UI.primary}
+          style={loadingDetail ? { opacity: 0.65 } : null}
+        >
+          <Text style={formStyles.contextMetaText}>
+            Owner: <Text style={formStyles.contextMetaBold}>{ownerName}</Text>
+            {'  •  '}
+            Status: <Text style={formStyles.contextMetaBold}>{bc.status || 'Active'}</Text>
+          </Text>
+        </FormContextCard>
 
-        {/* Step 2: Primary Split Item Specification */}
-        <Text style={styles.sectionLabel}>2. SPLIT MATERIAL NAME *</Text>
-        {!useOtherMaterial ? (
-          <>
-            <TouchableOpacity style={styles.tallyPickerBtn} onPress={() => setTallyModalVisible(true)}>
-              <Database size={16} color="#4f46e5" />
-              <Text style={[styles.tallyPickerText, !splitMaterialName && { color: '#94a3b8' }]} numberOfLines={1}>
-                {splitMaterialName || 'Search Tally inventory item...'}
+        {/* Section 01: Primary Split Material */}
+        <FormSectionCard
+          step="01"
+          title="Primary Split Material"
+          required
+          rightAction={
+            <TouchableOpacity
+              style={formStyles.pillActionBtn}
+              onPress={() => {
+                if (!useOtherMaterial) {
+                  setUseOtherMaterial(true);
+                  setSplitMaterialName('');
+                } else {
+                  setUseOtherMaterial(false);
+                  setOtherMaterialName('');
+                }
+              }}
+            >
+              <Text style={formStyles.pillActionText}>
+                {useOtherMaterial ? 'Use Master' : 'Other'}
               </Text>
             </TouchableOpacity>
-            <TouchableOpacity onPress={() => { setUseOtherMaterial(true); setSplitMaterialName(''); }}>
-              <Text style={styles.otherLinkText}>Material not in Tally? Choose Other Material ➔</Text>
-            </TouchableOpacity>
-          </>
-        ) : (
-          <>
-            <TextInput
-              style={styles.input}
-              placeholder="Enter custom material name..."
-              placeholderTextColor="#94a3b8"
-              value={otherMaterialName}
-              onChangeText={setOtherMaterialName}
-            />
-            <TouchableOpacity onPress={() => { setUseOtherMaterial(false); setOtherMaterialName(''); }}>
-              <Text style={styles.otherLinkText}>⬅ Back to Tally Inventory Search</Text>
-            </TouchableOpacity>
-          </>
-        )}
-
-        {/* Step 3: Additional Split Items */}
-        <View style={styles.sectionHeaderRow}>
-          <Text style={styles.sectionLabel}>3. ADDITIONAL SPLIT ITEMS (OPTIONAL)</Text>
-          <TouchableOpacity onPress={handleAddAdditionalItem} style={styles.addRowBtn}>
-            <Plus size={14} color="#2563eb" />
-            <Text style={styles.addRowBtnText}>Add Row</Text>
-          </TouchableOpacity>
-        </View>
-
-        {additionalItems.length === 0 ? (
-          <Text style={styles.hintText}>No additional items. Tap "Add Row" to include extra materials produced by this split.</Text>
-        ) : (
-          additionalItems.map((item, idx) => (
-            <View key={idx} style={styles.additionalCard}>
-              <View style={styles.additionalHeader}>
-                <Text style={styles.additionalIndex}>#{idx + 1}</Text>
-                <TouchableOpacity
-                  onPress={() => handleAdditionalItemChange(idx, { isOther: !item.isOther })}
-                  style={styles.miniToggle}
-                >
-                  <Text style={styles.miniToggleText}>{item.isOther ? 'Use Tally' : 'Other'}</Text>
-                </TouchableOpacity>
-                <TouchableOpacity onPress={() => handleRemoveAdditionalItem(idx)}>
-                  <Trash2 size={16} color="#ef4444" />
-                </TouchableOpacity>
-              </View>
-
-              {item.isOther ? (
-                <TextInput
-                  style={styles.itemInput}
-                  placeholder="Custom material name..."
-                  placeholderTextColor="#94a3b8"
-                  value={item.otherName}
-                  onChangeText={(v) => handleAdditionalItemChange(idx, { otherName: v })}
-                />
-              ) : (
-                <TouchableOpacity
-                  style={styles.tallyPickerSmall}
-                  onPress={() => {
-                    setActiveAdditionalIndex(idx);
-                    setTallyModalVisible(true);
-                  }}
-                >
-                  <Database size={14} color="#4f46e5" />
-                  <Text style={[styles.tallyPickerSmallText, !item.name && { color: '#94a3b8' }]} numberOfLines={1}>
-                    {item.name || 'Select Tally item...'}
-                  </Text>
-                </TouchableOpacity>
-              )}
-            </View>
-          ))
-        )}
-
-        {/* Step 4: Reason / Remarks */}
-        <Text style={styles.sectionLabel}>4. REASON / REMARKS FOR SPLIT *</Text>
-        <TextInput
-          style={styles.textArea}
-          multiline
-          numberOfLines={3}
-          placeholder="e.g., Spooling 100m cable into two 50m segments for separate site installs..."
-          placeholderTextColor="#94a3b8"
-          value={reason}
-          onChangeText={setReason}
-        />
-
-        {/* Step 5: Live Proof Photos */}
-        <View style={styles.sectionHeaderRow}>
-          <Text style={styles.sectionLabel}>
-            5. LIVE PROOF PHOTOS {capturedPhotos.length > 0 ? `(${capturedPhotos.length})` : ''} *
-          </Text>
-          {capturedPhotos.length > 0 && (
-            <TouchableOpacity
-              style={styles.addPhotoTopBtn}
-              onPress={() => setGeoCameraVisible(true)}
-              activeOpacity={0.7}
-            >
-              <Plus size={14} color="#7c3aed" />
-              <Text style={styles.addPhotoTopBtnText}>Add More</Text>
-            </TouchableOpacity>
-          )}
-        </View>
-
-        {capturedPhotos.length === 0 ? (
-          /* Compact initial capture button */
-          <TouchableOpacity
-            style={styles.initialCaptureBtn}
-            onPress={() => setGeoCameraVisible(true)}
-            activeOpacity={0.7}
+          }
+        >
+          <FormField
+            label={useOtherMaterial ? 'Custom Material Name' : 'Select Child Material Name'}
+            required
+            last
           >
-            <Camera size={20} color="#7c3aed" />
-            <Text style={styles.initialCaptureBtnText}>+ Capture Live Photo Proof</Text>
-          </TouchableOpacity>
-        ) : (
-          /* Photo Tray with Thumbnails, Remove Badges, and Add More Tile */
-          <View style={styles.photosTrayWrapper}>
-            <View style={styles.photosTrayGrid}>
+            {!useOtherMaterial ? (
+              <TouchableOpacity
+                style={formStyles.selectBtn}
+                onPress={() => setTallyModalVisible(true)}
+                activeOpacity={0.8}
+              >
+                <Database size={16} color={FORM_UI.primary} />
+                <Text
+                  style={splitMaterialName ? formStyles.selectText : formStyles.selectPlaceholder}
+                  numberOfLines={1}
+                >
+                  {splitMaterialName || 'Search Product Master item...'}
+                </Text>
+                <ChevronDown size={16} color="#64748b" />
+              </TouchableOpacity>
+            ) : (
+              <TextInput
+                style={formStyles.input}
+                placeholder="Enter custom material name..."
+                placeholderTextColor="#94a3b8"
+                value={otherMaterialName}
+                onChangeText={setOtherMaterialName}
+              />
+            )}
+            <Text style={styles.switchHint}>
+              {useOtherMaterial
+                ? 'Tap "Use Master" above to pick from Product Master.'
+                : 'Tap "Other" above to type a custom material name.'}
+            </Text>
+          </FormField>
+        </FormSectionCard>
+
+        {/* Section 02: Additional Split Items */}
+        <FormSectionCard
+          step="02"
+          title="Additional Split Items"
+          subtitle="Optional extra items produced by this split"
+          rightAction={
+            <TouchableOpacity onPress={handleAddAdditionalItem} style={formStyles.pillActionBtn}>
+              <Plus size={14} color={FORM_UI.primary} />
+              <Text style={formStyles.pillActionText}>Add Row</Text>
+            </TouchableOpacity>
+          }
+        >
+          {additionalItems.length === 0 ? (
+            <Text style={styles.hintText}>
+              No additional items added. Tap "+ Add Row" to include extra materials produced by this split.
+            </Text>
+          ) : (
+            additionalItems.map((item, idx) => (
+              <View
+                key={idx}
+                style={[styles.additionalCard, idx === additionalItems.length - 1 && { marginBottom: 0 }]}
+              >
+                <View style={styles.additionalHeader}>
+                  <Text style={styles.additionalIndex}>Extra Child #{idx + 1}</Text>
+                  <TouchableOpacity
+                    onPress={() => handleAdditionalItemChange(idx, { isOther: !item.isOther })}
+                    style={styles.miniToggle}
+                  >
+                    <Text style={styles.miniToggleText}>{item.isOther ? 'Use Master' : 'Other'}</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity onPress={() => handleRemoveAdditionalItem(idx)} style={{ padding: 4 }}>
+                    <Trash2 size={15} color="#dc2626" />
+                  </TouchableOpacity>
+                </View>
+
+                {item.isOther ? (
+                  <TextInput
+                    style={formStyles.input}
+                    placeholder="Custom material name..."
+                    placeholderTextColor="#94a3b8"
+                    value={item.otherName}
+                    onChangeText={(v) => handleAdditionalItemChange(idx, { otherName: v })}
+                  />
+                ) : (
+                  <TouchableOpacity
+                    style={formStyles.selectBtn}
+                    onPress={() => {
+                      setActiveAdditionalIndex(idx);
+                      setTallyModalVisible(true);
+                    }}
+                  >
+                    <Database size={15} color={FORM_UI.primary} />
+                    <Text
+                      style={item.name ? formStyles.selectText : formStyles.selectPlaceholder}
+                      numberOfLines={1}
+                    >
+                      {item.name || 'Select Product Master item...'}
+                    </Text>
+                    <ChevronDown size={15} color="#64748b" />
+                  </TouchableOpacity>
+                )}
+              </View>
+            ))
+          )}
+        </FormSectionCard>
+
+        {/* Section 03: Reason & Live Proof Photos */}
+        <FormSectionCard
+          step="03"
+          title="Reason & Live Proof Photos"
+          required
+          rightAction={
+            capturedPhotos.length > 0 ? (
+              <FormHeaderBadge label={`${capturedPhotos.length} GPS Photo${capturedPhotos.length > 1 ? 's' : ''}`} tone="green" />
+            ) : null
+          }
+        >
+          <FormField label="Reason / Remarks for Split" required>
+            <TextInput
+              style={formStyles.textArea}
+              multiline
+              numberOfLines={3}
+              placeholder="e.g., Spooling 100m cable into two 50m segments for separate site installs..."
+              placeholderTextColor="#94a3b8"
+              value={reason}
+              onChangeText={setReason}
+            />
+          </FormField>
+
+          <FormField label="Live Proof Photos" required hint="GPS Verified" last>
+            <View style={formStyles.photoStrip}>
               {capturedPhotos.map((photo, pIdx) => (
-                <View key={pIdx} style={styles.photoThumbCard}>
+                <View key={pIdx} style={formStyles.photoThumbWrap}>
                   <TouchableOpacity
                     activeOpacity={0.85}
                     style={{ width: '100%', height: '100%' }}
                     onPress={() => setZoomPhoto({ uri: photo.url, title: `Split Proof Photo #${pIdx + 1}` })}
                   >
-                    <Image source={{ uri: photo.url }} style={styles.photoThumbImage} />
+                    <Image source={{ uri: photo.url }} style={formStyles.photoThumb} />
                   </TouchableOpacity>
                   <TouchableOpacity
-                    style={styles.photoRemoveBadge}
+                    style={formStyles.photoRemoveBtn}
                     onPress={() => handleRemovePhoto(pIdx)}
                     hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
                     activeOpacity={0.8}
                   >
                     <X size={12} color="#ffffff" />
                   </TouchableOpacity>
-                  <View style={styles.photoIndexBadge} pointerEvents="none">
-                    <Text style={styles.photoIndexBadgeText}>#{pIdx + 1}</Text>
+                  <View style={formStyles.gpsBadge} pointerEvents="none">
+                    <Text style={formStyles.gpsBadgeText}>#{pIdx + 1} GPS</Text>
                   </View>
                 </View>
               ))}
 
-              {/* Add More Tile right beside the captured thumbnails */}
               <TouchableOpacity
-                style={styles.addPhotoTile}
+                style={formStyles.addPhotoTile}
                 onPress={() => setGeoCameraVisible(true)}
-                activeOpacity={0.7}
+                activeOpacity={0.75}
               >
-                <Camera size={22} color="#7c3aed" />
-                <Text style={styles.addPhotoTileText}>+ Add Photo</Text>
+                <Camera size={20} color={FORM_UI.primary} />
+                <Text style={formStyles.addPhotoText}>+ Photo</Text>
               </TouchableOpacity>
             </View>
 
-            {/* GPS checkpoint info line */}
-            <View style={styles.gpsSummaryRow}>
-              <MapPin size={12} color="#16a34a" />
-              <Text style={styles.gpsSummaryText} numberOfLines={1}>
-                {capturedPhotos[capturedPhotos.length - 1]?.gps?.address ||
-                  `GPS: ${capturedPhotos[capturedPhotos.length - 1]?.gps?.lat || 18.52}°N, ${capturedPhotos[capturedPhotos.length - 1]?.gps?.lng || 73.85}°E`}
-              </Text>
-            </View>
-          </View>
-        )}
-
-        {/* Submit */}
-        <TouchableOpacity
-          onPress={handleSubmitSplitRequest}
-          disabled={submitting || isSubmitted}
-          style={[styles.submitBtn, (submitting || isSubmitted) && { opacity: 0.6 }]}
-        >
-          {submitting ? (
-            <ActivityIndicator color="#ffffff" />
-          ) : (
-            <>
-              <Scissors size={18} color="#ffffff" />
-              <Send size={16} color="#ffffff" />
-              <Text style={styles.submitBtnText}>Submit Split Request to Store</Text>
-            </>
-          )}
-        </TouchableOpacity>
+            {capturedPhotos.length > 0 && (
+              <View style={styles.gpsSummaryRow}>
+                <MapPin size={13} color="#16a34a" />
+                <Text style={styles.gpsSummaryText} numberOfLines={1}>
+                  {capturedPhotos[capturedPhotos.length - 1]?.gps?.address ||
+                    `GPS: ${capturedPhotos[capturedPhotos.length - 1]?.gps?.lat || 18.52}°N, ${capturedPhotos[capturedPhotos.length - 1]?.gps?.lng || 73.85}°E`}
+                </Text>
+              </View>
+            )}
+          </FormField>
+        </FormSectionCard>
 
         <Text style={styles.footerNote}>
-          The original barcode is locked from further actions until Store Admin approves or rejects this request.
+          Original barcode stays locked until Store Admin approves or rejects this request.
         </Text>
       </ScrollView>
 
-      {/* Tally Inventory Picker */}
-      <TallyMaterialSelectModal
+      {/* Sticky Footer */}
+      <FormStickyFooter
+        onCancel={() => navigation.goBack()}
+        cancelLabel="Cancel"
+        onSubmit={handleSubmitSplitRequest}
+        submitLabel="Submit Split Request"
+        submitIcon={<Scissors size={16} color="#ffffff" />}
+        submitTone="primary"
+        submitting={submitting}
+        submitDisabled={submitting || isSubmitted}
+      />
+
+      {/* Product Master Picker */}
+      <ProductMasterSelectModal
         visible={tallyModalVisible}
         onClose={() => {
           setTallyModalVisible(false);
@@ -449,7 +479,7 @@ const SplitMaterialScreen = ({ route, navigation }) => {
         title={zoomPhoto?.title || 'Photo Preview'}
         onClose={() => setZoomPhoto(null)}
       />
-    </SafeAreaView>
+    </FormScreenShell>
   );
 };
 
@@ -572,43 +602,48 @@ const styles = StyleSheet.create({
     fontWeight: 'bold',
     color: '#2563eb',
   },
+  switchHint: {
+    fontSize: 11.5,
+    color: '#64748b',
+    marginTop: 6,
+  },
   hintText: {
-    fontSize: 11,
-    color: '#94a3b8',
-    fontStyle: 'italic',
+    fontSize: 12,
+    color: '#64748b',
+    lineHeight: 17,
   },
   additionalCard: {
-    backgroundColor: '#ffffff',
-    borderRadius: 10,
-    padding: 10,
+    backgroundColor: '#f8fafc',
+    borderRadius: 11,
+    padding: 11,
     borderWidth: 1,
     borderColor: '#e2e8f0',
-    marginBottom: 8,
+    marginBottom: 10,
     gap: 8,
   },
   additionalHeader: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 10,
+    gap: 8,
   },
   additionalIndex: {
-    fontSize: 12,
+    fontSize: 12.5,
     fontWeight: '800',
-    color: '#7c3aed',
+    color: '#4f46e5',
     flex: 1,
   },
   miniToggle: {
-    backgroundColor: '#f1f5f9',
+    backgroundColor: '#eef2ff',
     paddingHorizontal: 10,
-    paddingVertical: 5,
-    borderRadius: 6,
+    paddingVertical: 4,
+    borderRadius: 7,
     borderWidth: 1,
-    borderColor: '#cbd5e1',
+    borderColor: '#c7d2fe',
   },
   miniToggleText: {
-    fontSize: 10,
+    fontSize: 11,
     fontWeight: '700',
-    color: '#475569',
+    color: '#4f46e5',
   },
   itemInput: {
     height: 42,
@@ -744,37 +779,21 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 6,
-    paddingTop: 4,
+    marginTop: 10,
+    paddingTop: 8,
     borderTopWidth: 1,
     borderTopColor: '#f1f5f9',
   },
   gpsSummaryText: {
-    fontSize: 11,
-    color: '#64748b',
+    fontSize: 11.5,
+    color: '#475569',
     flex: 1,
   },
-  submitBtn: {
-    height: 52,
-    backgroundColor: '#7c3aed',
-    borderRadius: 12,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 8,
-    marginTop: 20,
-  },
-  submitBtnText: {
-    color: '#ffffff',
-    fontSize: 15,
-    fontWeight: 'bold',
-  },
   footerNote: {
-    fontSize: 11,
-    color: '#94a3b8',
+    fontSize: 11.5,
+    color: '#64748b',
     textAlign: 'center',
-    marginTop: 10,
-    marginBottom: 30,
-    fontStyle: 'italic',
+    marginBottom: 8,
   },
 });
 

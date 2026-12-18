@@ -772,28 +772,29 @@ const getWorkflowContext = async (moduleName, transactionPayload = {}, requester
         }
       ];
 
-  const approvalSteps = [];
   const rawApprovalFiltered = allRawSteps.filter(st => st.stepType === 'APPROVAL' || !st.stepType || ['STORE', 'SPLIT', 'EXCHANGE', 'MERGE', 'DC_INTERNAL', 'DC_FOC', 'INVOICE', 'CLOSE'].includes(st.stepType));
-  for (const s of rawApprovalFiltered) {
-    const candidates = await getCandidateApprovers(s, requesterUser || {});
-    approvalSteps.push({
-      stepIndex: s.stepIndex,
-      stepName: s.stepName || `Approval Step ${s.stepIndex}`,
-      stepType: s.stepType || 'APPROVAL',
-      approverRule: s.approverRule || s.approverType || 'IMMEDIATE_MANAGER',
-      targetCategory: s.targetCategory || null,
-      targetRole: s.targetRole || null,
-      targetLevelNumber: s.targetLevelNumber || null,
-      targetUser: s.targetUser || null,
-      candidates: candidates.map(c => ({
-        id: c._id ? c._id.toString() : c.id,
-        name: c.name || c.fullName,
-        label: `${c.name || c.fullName} (${c.role || 'Approver'})`,
-        role: c.role,
-        department: c.department
-      }))
-    });
-  }
+  const approvalSteps = await Promise.all(
+    rawApprovalFiltered.map(async (s) => {
+      const candidates = await getCandidateApprovers(s, requesterUser || {});
+      return {
+        stepIndex: s.stepIndex,
+        stepName: s.stepName || `Approval Step ${s.stepIndex}`,
+        stepType: s.stepType || 'APPROVAL',
+        approverRule: s.approverRule || s.approverType || 'IMMEDIATE_MANAGER',
+        targetCategory: s.targetCategory || null,
+        targetRole: s.targetRole || null,
+        targetLevelNumber: s.targetLevelNumber || null,
+        targetUser: s.targetUser || null,
+        candidates: candidates.map(c => ({
+          id: c._id ? c._id.toString() : c.id,
+          name: c.name || c.fullName,
+          label: `${c.name || c.fullName} (${c.role || 'Approver'})`,
+          role: c.role,
+          department: c.department
+        }))
+      };
+    })
+  );
 
   return {
     workflowId: workflow ? workflow._id : null,

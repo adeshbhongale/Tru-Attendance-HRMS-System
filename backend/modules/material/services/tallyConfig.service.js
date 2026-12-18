@@ -1,6 +1,9 @@
+const http = require('http');
+const https = require('https');
 const axios = require('axios');
 const xml2js = require('xml2js');
 const mongoose = require('mongoose');
+const { isTallyAgentOnline, sendXmlViaTallyAgent } = require('./tallyBridge.service');
 
 const DEFAULT_TALLY_URL = 'http://localhost:9000';
 const DEFAULT_STORE_GODOWN = 'GOKUL SHIRGAON';
@@ -8,6 +11,108 @@ const DEFAULT_STORE_GODOWN = 'GOKUL SHIRGAON';
 // Lightweight per-company StoreConfiguration cache (10s TTL; bypassed in test env)
 const storeConfigCache = new Map();
 const STORE_CONFIG_TTL_MS = 10000;
+
+// Master list caches (Godowns & StockItems) to prevent hammering Tally on every voucher (5m TTL; bypassed in test env)
+const godownsCache = new Map();
+const stockItemsCache = new Map();
+const MASTER_CACHE_TTL_MS = 5 * 60 * 1000;
+
+// Shared non-keep-alive agents: TallyPrime's embedded HTTP server stalls/leaks on Node HTTP/1.1 keep-alive reuse
+const tallyHttpAgent = new http.Agent({ keepAlive: false });
+const tallyHttpsAgent = new https.Agent({ keepAlive: false });
+
+// Strict per-Tally-URL FIFO serial queue (concurrency = 1) to protect TallyPrime's single-threaded engine from MAV crashes
+const tallySerialQueues = new Map();
+
+const enqueueTallyTask = (queueKey, taskFn) => {
+  const prev = tallySerialQueues.get(queueKey) || Promise.resolve();
+  const next = prev.then(taskFn, taskFn);
+  const tail = next.then(
+    () => {
+      if (tallySerialQueues.get(queueKey) === tail) tallySerialQueues.delete(queueKey);
+    },
+    () => {
+      if (tallySerialQueues.get(queueKey) === tail) tallySerialQueues.delete(queueKey);
+    }
+  );
+  tallySerialQueues.set(queueKey, tail);
+  return next;
+};
+
+/**
+ * Single safe transport for ALL TallyPrime XML calls:
+ * - Enforces concurrency = 1 per tallyUrl (FIFO serial queue)
+ * - Forces Connection: close & keepAlive: false
+ * - Uses Local Windows WebSocket Bridge Agent when online, otherwise Direct HTTP
+ */
+const postTallyXml = async (rawTallyUrl, xmlPayload, options = {}) => {
+  const tallyUrl = normalizeTallyUrl(rawTallyUrl) || normalizeTallyUrl(process.env.TALLY_LIVE_URL) || DEFAULT_TALLY_URL;
+  const isTest = process.env.NODE_ENV === 'test';
+  const requestedTimeout = Number(options.timeout) || 12000;
+  // Never inflate fast helper timeouts or exceed 18s per Tally HTTP call (keeps every workflow well under the 25s limit)
+  const effectiveTimeout = isTest ? requestedTimeout : Math.min(Math.max(requestedTimeout, 2500), 18000);
+  const contentType = options.contentType || 'application/xml; charset=utf-8';
+  const companyId = options.companyId || null;
+
+  return enqueueTallyTask(tallyUrl, async () => {
+    if (companyId && isTallyAgentOnline(companyId)) {
+      const bridgeData = await sendXmlViaTallyAgent(companyId, xmlPayload, {
+        tallyUrl,
+        timeoutMs: effectiveTimeout,
+      });
+      return { data: bridgeData, status: 200, viaBridge: true };
+    }
+
+    const controller = new AbortController();
+    const hardTimer = setTimeout(() => controller.abort(), effectiveTimeout + 500);
+    try {
+      return await axios.post(tallyUrl, xmlPayload, {
+        headers: {
+          'Content-Type': contentType,
+          Connection: 'close',
+        },
+        httpAgent: tallyHttpAgent,
+        httpsAgent: tallyHttpsAgent,
+        timeout: effectiveTimeout,
+        signal: controller.signal,
+        responseType: 'text',
+      });
+    } finally {
+      clearTimeout(hardTimer);
+    }
+  });
+};
+
+const recordCachedTallyGodown = (rawTallyUrl, companyName, godownName) => {
+  if (!godownName || process.env.NODE_ENV === 'test') return;
+  const tallyUrl = normalizeTallyUrl(rawTallyUrl) || DEFAULT_TALLY_URL;
+  const key = `${tallyUrl}::${String(companyName || '').trim().toLowerCase()}`;
+  const entry = godownsCache.get(key);
+  if (entry && Array.isArray(entry.data)) {
+    const clean = String(godownName).trim();
+    if (clean && !entry.data.some((g) => g.toLowerCase() === clean.toLowerCase())) {
+      entry.data.push(clean);
+    }
+  }
+};
+
+const IST_WINDOW_FORMATTER = new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'Asia/Kolkata',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+});
+
+const getTallyDateWindow = (voucherDate = new Date(), daysPad = 2) => {
+  const base = voucherDate instanceof Date && !Number.isNaN(voucherDate.getTime())
+    ? new Date(voucherDate.getTime())
+    : new Date();
+  const fmt = (d) => IST_WINDOW_FORMATTER.format(d).replace(/-/g, '');
+  const msPerDay = 24 * 60 * 60 * 1000;
+  const from = new Date(base.getTime() - daysPad * msPerDay);
+  const to = new Date(base.getTime() + daysPad * msPerDay);
+  return { svFromDate: fmt(from), svToDate: fmt(to) };
+};
 
 const escapeXml = (str) =>
   String(str ?? '')
@@ -101,11 +206,11 @@ const extractActiveCompaniesFromXml = async (xmlData) => {
 /**
  * Query Tally Prime for all currently open/loaded companies at a given URL.
  */
-const fetchTallyOpenCompanies = async (rawTallyUrl, timeoutMs = 2500) => {
+const fetchTallyOpenCompanies = async (rawTallyUrl, timeoutMs = 8000) => {
   const tallyUrl = normalizeTallyUrl(rawTallyUrl) || normalizeTallyUrl(process.env.TALLY_LIVE_URL) || DEFAULT_TALLY_URL;
   try {
-    const response = await axios.post(tallyUrl, ACTIVE_COMPANIES_XML, {
-      headers: { 'Content-Type': 'text/xml' },
+    const response = await postTallyXml(tallyUrl, ACTIVE_COMPANIES_XML, {
+      contentType: 'text/xml',
       timeout: timeoutMs,
     });
     const companies = await extractActiveCompaniesFromXml(response.data);
@@ -132,8 +237,16 @@ const fetchTallyOpenCompanies = async (rawTallyUrl, timeoutMs = 2500) => {
 /**
  * Query Tally Prime for all godowns inside a specific company.
  */
-const fetchTallyGodowns = async (rawTallyUrl, companyName = '', timeoutMs = 3000) => {
+const fetchTallyGodowns = async (rawTallyUrl, companyName = '', timeoutMs = 6000, { forceRefresh = false } = {}) => {
   const tallyUrl = normalizeTallyUrl(rawTallyUrl) || normalizeTallyUrl(process.env.TALLY_LIVE_URL) || DEFAULT_TALLY_URL;
+  const cacheKey = `${tallyUrl}::${String(companyName || '').trim().toLowerCase()}`;
+  const bypassCache = forceRefresh || process.env.NODE_ENV === 'test';
+  if (!bypassCache) {
+    const cached = godownsCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      return [...cached.data];
+    }
+  }
   const svCompanyTag = companyName
     ? `\n            <SVCURRENTCOMPANY>${escapeXml(companyName.trim())}</SVCURRENTCOMPANY>`
     : '';
@@ -162,8 +275,8 @@ const fetchTallyGodowns = async (rawTallyUrl, companyName = '', timeoutMs = 3000
       </BODY>
     </ENVELOPE>`;
 
-  const res = await axios.post(tallyUrl, queryXml, {
-    headers: { 'Content-Type': 'text/xml' },
+  const res = await postTallyXml(tallyUrl, queryXml, {
+    contentType: 'text/xml',
     timeout: timeoutMs,
   });
   const parser = new xml2js.Parser({ explicitArray: false, ignoreAttrs: false, strict: false });
@@ -174,7 +287,11 @@ const fetchTallyGodowns = async (rawTallyUrl, companyName = '', timeoutMs = 3000
     .map((g) => (g && g.$ && g.$.NAME) || extractText(g?.NAME) || '')
     .map((n) => n.trim())
     .filter(Boolean);
-  return [...new Set(names)];
+  const uniqueNames = [...new Set(names)];
+  if (!bypassCache) {
+    godownsCache.set(cacheKey, { data: uniqueNames, expiresAt: Date.now() + MASTER_CACHE_TTL_MS });
+  }
+  return [...uniqueNames];
 };
 
 /**
@@ -210,8 +327,8 @@ const fetchTallyVoucherTypes = async (rawTallyUrl, companyName = '', timeoutMs =
       </BODY>
     </ENVELOPE>`;
 
-  const res = await axios.post(tallyUrl, queryXml, {
-    headers: { 'Content-Type': 'text/xml' },
+  const res = await postTallyXml(tallyUrl, queryXml, {
+    contentType: 'text/xml',
     timeout: timeoutMs,
   });
   const parser = new xml2js.Parser({ explicitArray: false, ignoreAttrs: false, strict: false });
@@ -258,8 +375,8 @@ const fetchTallySalesLedgers = async (rawTallyUrl, companyName = '', timeoutMs =
       </BODY>
     </ENVELOPE>`;
 
-  const res = await axios.post(tallyUrl, queryXml, {
-    headers: { 'Content-Type': 'text/xml' },
+  const res = await postTallyXml(tallyUrl, queryXml, {
+    contentType: 'text/xml',
     timeout: timeoutMs,
   });
   const parser = new xml2js.Parser({ explicitArray: false, ignoreAttrs: false, strict: false });
@@ -281,8 +398,16 @@ const fetchTallySalesLedgers = async (rawTallyUrl, companyName = '', timeoutMs =
 /**
  * Query Tally Prime for all stock items (Name + BaseUnits) inside a specific company.
  */
-const fetchTallyStockItems = async (rawTallyUrl, companyName, timeoutMs = 2500) => {
+const fetchTallyStockItems = async (rawTallyUrl, companyName, timeoutMs = 6000, { forceRefresh = false } = {}) => {
   const tallyUrl = normalizeTallyUrl(rawTallyUrl) || normalizeTallyUrl(process.env.TALLY_LIVE_URL) || DEFAULT_TALLY_URL;
+  const cacheKey = `${tallyUrl}::${String(companyName || '').trim().toLowerCase()}`;
+  const bypassCache = forceRefresh || process.env.NODE_ENV === 'test';
+  if (!bypassCache) {
+    const cached = stockItemsCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.data.map((i) => ({ ...i }));
+    }
+  }
   const svCompanyTag = companyName
     ? `\n            <SVCURRENTCOMPANY>${escapeXml(companyName.trim())}</SVCURRENTCOMPANY>`
     : '';
@@ -311,8 +436,8 @@ const fetchTallyStockItems = async (rawTallyUrl, companyName, timeoutMs = 2500) 
       </BODY>
     </ENVELOPE>`;
 
-  const response = await axios.post(tallyUrl, xmlPayload, {
-    headers: { 'Content-Type': 'application/xml' },
+  const response = await postTallyXml(tallyUrl, xmlPayload, {
+    contentType: 'application/xml',
     timeout: timeoutMs,
   });
   const parser = new xml2js.Parser({ explicitArray: false, ignoreAttrs: false, strict: false });
@@ -320,7 +445,7 @@ const fetchTallyStockItems = async (rawTallyUrl, companyName, timeoutMs = 2500) 
   const rawItems = parsedData?.ENVELOPE?.BODY?.DATA?.COLLECTION?.STOCKITEM || [];
   const stockItems = Array.isArray(rawItems) ? rawItems : (rawItems ? [rawItems] : []);
 
-  return stockItems
+  const mapped = stockItems
     .map((item) => {
       const name = (item?.$?.NAME && String(item.$.NAME).trim()) || extractText(item?.NAME);
       let unit = extractText(item?.BASEUNITS) || 'pcs';
@@ -328,6 +453,11 @@ const fetchTallyStockItems = async (rawTallyUrl, companyName, timeoutMs = 2500) 
       return { name: name.trim(), unit };
     })
     .filter((i) => i.name);
+
+  if (!bypassCache) {
+    stockItemsCache.set(cacheKey, { data: mapped, expiresAt: Date.now() + MASTER_CACHE_TTL_MS });
+  }
+  return mapped.map((i) => ({ ...i }));
 };
 
 /**
@@ -420,6 +550,8 @@ const matchGodownFromList = (inputGodown, godownsList = [], defaultGodown = DEFA
 };
 
 const invalidateTallyConfigCache = (companyId = null) => {
+  godownsCache.clear();
+  stockItemsCache.clear();
   if (!companyId) {
     storeConfigCache.clear();
   } else {
@@ -670,7 +802,9 @@ const parseTallyImportResponse = async (rawXml, { companyName = '', tallyUrl = '
   }
 
   const directVoucherNumber = extractText(importResult.VCHNUMBER);
-  const lastCreatedVchId = extractText(parsed?.ENVELOPE?.BODY?.DESC?.CMPINFOEX?.IDINFO?.LASTCREATEDVCHID);
+  const lastCreatedVchId =
+    extractText(importResult.LASTVCHID) ||
+    extractText(parsed?.ENVELOPE?.BODY?.DESC?.CMPINFOEX?.IDINFO?.LASTCREATEDVCHID);
   const confirmedVoucherNumber = directVoucherNumber || lastCreatedVchId || fallbackVoucherNum || '';
 
   return {
@@ -684,6 +818,110 @@ const parseTallyImportResponse = async (rawXml, { companyName = '', tallyUrl = '
     importResult,
     parsed,
   };
+};
+
+/**
+ * Fast, crash-safe single-day TallyPrime Day Book lookup using Tally's built-in
+ * <TYPE>Data</TYPE><ID>Day Book</ID> report with <SVCURRENTDATE>YYYYMMDD</SVCURRENTDATE>.
+ *
+ * Unlike <COLLECTION><TYPE>Voucher</TYPE> (which ignores SVFROMDATE/SVTODATE in TallyPrime
+ * and scans ALL 25,000+ vouchers in the company causing 25s+ timeouts and MAV crashes),
+ * Day Book exports ONLY the requested date in ~0.5–1.5s.
+ */
+const fetchTallyDayBookVoucher = async ({
+  tallyUrl,
+  companyName,
+  companyId = null,
+  dateStr = '',
+  voucherTypeName = '',
+  narrationMatch = '',
+  lastVchId = '',
+  timeoutMs = 8000,
+} = {}) => {
+  try {
+    const targetDate = /^\d{8}$/.test(String(dateStr || '').trim())
+      ? String(dateStr).trim()
+      : IST_WINDOW_FORMATTER.format(new Date()).replace(/-/g, '');
+    const svCompanyTag = companyName
+      ? `\n        <SVCURRENTCOMPANY>${escapeXml(companyName.trim())}</SVCURRENTCOMPANY>`
+      : '';
+    const dayBookXml = `<ENVELOPE>
+  <HEADER>
+    <VERSION>1</VERSION>
+    <TALLYREQUEST>Export</TALLYREQUEST>
+    <TYPE>Data</TYPE>
+    <ID>Day Book</ID>
+  </HEADER>
+  <BODY>
+    <DESC>
+      <STATICVARIABLES>
+        <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>${svCompanyTag}
+        <SVCURRENTDATE>${targetDate}</SVCURRENTDATE>
+        <SVFROMDATE>${targetDate}</SVFROMDATE>
+        <SVTODATE>${targetDate}</SVTODATE>
+      </STATICVARIABLES>
+    </DESC>
+  </BODY>
+</ENVELOPE>`;
+
+    const res = await postTallyXml(tallyUrl, dayBookXml, {
+      contentType: 'text/xml',
+      timeout: timeoutMs,
+      companyId,
+    });
+    const raw = typeof res.data === 'string' ? res.data : String(res.data || '');
+    const blocks = [...raw.matchAll(/<VOUCHER\b[^>]*>([\s\S]*?)<\/VOUCHER>/gi)];
+    if (blocks.length === 0) return null;
+
+    const getTag = (block, tag) => {
+      const m = block.match(new RegExp(`<${tag}[^>]*>([\\s\\S]*?)<\\/${tag}>`, 'i'));
+      return m ? m[1].replace(/<[^>]+>/g, '').trim() : '';
+    };
+    const extractBatches = (xmlStr) =>
+      [...new Set([...xmlStr.matchAll(/<BATCHNAME[^>]*>([^<]+)<\/BATCHNAME>/gi)].map((x) => x[1].trim()).filter(Boolean))];
+
+    const parsedVouchers = blocks.map((m) => {
+      const block = m[1];
+      const inXml = [...block.matchAll(/<INVENTORYENTRIESIN\.LIST>([\s\S]*?)<\/INVENTORYENTRIESIN\.LIST>/gi)].map((x) => x[1]).join('\n');
+      return {
+        masterId: getTag(block, 'MASTERID'),
+        voucherNumber: getTag(block, 'VOUCHERNUMBER'),
+        vchType: getTag(block, 'VOUCHERTYPENAME'),
+        narration: getTag(block, 'NARRATION'),
+        date: getTag(block, 'DATE'),
+        inBatches: extractBatches(inXml || block),
+        allBatches: extractBatches(block),
+      };
+    });
+
+    const targetMasterId = String(lastVchId || '').trim();
+    const targetNarr = String(narrationMatch || '').trim().toLowerCase();
+    const targetType = String(voucherTypeName || '').trim().toLowerCase();
+
+    // 1. Exact MASTERID === LASTVCHID match (100% deterministic in live TallyPrime)
+    let matched = null;
+    if (targetMasterId && /^\d+$/.test(targetMasterId)) {
+      matched = parsedVouchers.find((v) => v.masterId === targetMasterId) || null;
+    }
+
+    // 2. Fallback: match narration (+ optional voucherTypeName), taking the latest matching voucher
+    if (!matched && targetNarr) {
+      const narrMatches = parsedVouchers.filter((v) => {
+        const narrOk = v.narration.toLowerCase().includes(targetNarr) || v.allBatches.some((b) => b.toLowerCase() === targetNarr);
+        const typeOk = !targetType || v.vchType.toLowerCase() === targetType;
+        return narrOk && typeOk;
+      });
+      if (narrMatches.length > 0) {
+        matched = narrMatches[narrMatches.length - 1];
+      }
+    }
+
+    if (!matched) return null;
+    return matched;
+  } catch (err) {
+    console.warn(`Day Book voucher lookup warning (non-fatal): ${err.message}`);
+    return null;
+  }
 };
 
 module.exports = {
@@ -706,4 +944,8 @@ module.exports = {
   getStoreTallyConfig,
   resolveTallyContext,
   parseTallyImportResponse,
+  postTallyXml,
+  recordCachedTallyGodown,
+  getTallyDateWindow,
+  fetchTallyDayBookVoucher,
 };

@@ -100,6 +100,18 @@ const TallyVoucherQueueSchema = new mongoose.Schema(
       default: Date.now,
       index: true,
     },
+    needsReconciliation: {
+      type: Boolean,
+      default: false,
+    },
+    reconciledAt: {
+      type: Date,
+      default: null,
+    },
+    reconciledNote: {
+      type: String,
+      default: '',
+    },
     queuedBy: {
       type: mongoose.Schema.Types.ObjectId,
       ref: 'User',

@@ -155,6 +155,12 @@ const barcodeSchema = new mongoose.Schema(
     // Transfer count
     transferCount: { type: Number, default: 0 },
 
+    // Return condition & quarantine guard (prevents damaged/missing re-dispatch)
+    quarantined: { type: Boolean, default: false, index: true },
+    returnCondition: { type: String, default: '' },
+    quarantineClearedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+    quarantineClearedAt: { type: Date, default: null },
+
     // Close / DC Conversion Request schema
     closeRequest: {
       documentType: { type: String, enum: ['DC Internal', 'DC FOC', 'Invoice'] },
@@ -178,8 +184,15 @@ const barcodeSchema = new mongoose.Schema(
       managementApprover: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
       customerName: { type: String },
       invoiceUrl: { type: String },
+      invoiceFiles: [{
+        name: { type: String, default: '' },
+        url: { type: String },
+        type: { type: String, default: '' },
+        size: { type: Number, default: 0 },
+        uploadedAt: { type: Date, default: Date.now }
+      }],
       invoiceNumber: { type: String },
-      status: { type: String, enum: ['pending', 'pending_accounts_approval', 'pending_store_acceptance', 'approved', 'rejected'], default: 'pending' },
+      status: { type: String, enum: ['pending', 'pending_accounts_approval', 'pending_store_acceptance', 'approved', 'rejected', 'cancelled'], default: 'pending' },
       rejectionReason: { type: String }
     }
   },

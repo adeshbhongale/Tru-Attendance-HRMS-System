@@ -28,6 +28,16 @@ import materialApi from '../api/materialApi';
 import GeoCameraModal from '../components/GeoCameraModal';
 import MaterialHeader from '../components/MaterialHeader';
 import MaterialImageZoomModal from '../components/MaterialImageZoomModal';
+import {
+  FormScreenShell,
+  FormContextCard,
+  FormSectionCard,
+  FormField,
+  FormStickyFooter,
+  FormHeaderBadge,
+  formStyles,
+  FORM_UI,
+} from '../components/MaterialFormUI';
 
 const ReceivingFormScreen = ({ route, navigation }) => {
   const { id, mode = 'receive', transferId } = route.params || {};
@@ -39,10 +49,10 @@ const ReceivingFormScreen = ({ route, navigation }) => {
 
   // Mode banner config matching ReceivingForm.jsx supported modes
   const MODE_CONFIG = {
-    'receive': { title: 'Receive Materials', actionLabel: 'ACCEPT MATERIALS', hint: 'Verify each dispatched barcode physically and confirm custody.' },
-    'handler-pickup': { title: 'Handler Store Pickup', actionLabel: 'CONFIRM COLLECT FROM STORE', hint: 'Confirm you have collected the assigned packages from the Store warehouse.' },
-    'store-return': { title: 'Store Return Inspection', actionLabel: 'CONFIRM STORE ACCEPTANCE', hint: 'Physically inspect the returning materials and accept into warehouse.' },
-    'transfer-accept': { title: 'Accept Barcode Transfer', actionLabel: 'CONFIRM TRANSFER ACCEPTANCE', hint: 'Accept incoming custody for the listed barcode(s).' },
+    'receive': { title: 'Receive Materials', actionLabel: 'Accept Materials', hint: 'Verify each dispatched barcode physically and confirm custody.' },
+    'handler-pickup': { title: 'Handler Store Pickup', actionLabel: 'Confirm Pickup', hint: 'Confirm you have collected the assigned packages from the Store warehouse.' },
+    'store-return': { title: 'Store Return Inspection', actionLabel: 'Accept Return', hint: 'Physically inspect the returning materials and accept into warehouse.' },
+    'transfer-accept': { title: 'Accept Barcode Transfer', actionLabel: 'Accept Transfer', hint: 'Accept incoming custody for the listed barcode(s).' },
   };
   const activeMode = MODE_CONFIG[mode] ? mode : 'receive';
 
@@ -692,7 +702,7 @@ const ReceivingFormScreen = ({ route, navigation }) => {
 
           const isStoreTLUser = (currentUserIdStr && txnStoreIdStr && currentUserIdStr === txnStoreIdStr) ||
             (currentUserIdStr && tlIdStr && currentUserIdStr === tlIdStr) ||
-            ['store_team_lead', 'tcsa1', 'super_admin', 'superadmin', 'company_admin', 'admin', 'store', 'store_admin', 'team_lead'].includes(uRole) ||
+            ['store_team_lead', 'tcsa1', 'super_admin', 'superadmin', 'company_admin', 'admin', 'store_admin', 'team_lead'].includes(uRole) ||
             ['storeteamlead', 'superadmin', 'companyadmin', 'admin', 'storeadmin', 'teamlead'].includes(uRoleNorm) ||
             ['TCSA1', 'TCCA1', 'SUPER_ADMIN', 'COMPANY_ADMIN', 'ADMIN', 'STORE_ADMIN', 'TCSTR1'].includes(uRoleCode) ||
             uRole.includes('team_lead') ||
@@ -802,7 +812,7 @@ const ReceivingFormScreen = ({ route, navigation }) => {
       }
 
       const res = await materialApi.receiveTransaction(targetTxId, payload);
-      if (res && (res.transaction || res.message)) {
+      if (res && res.success !== false && (res.transaction || res.message)) {
         setIsSubmitted(true);
         Alert.alert(
           'Success',
@@ -891,169 +901,223 @@ const ReceivingFormScreen = ({ route, navigation }) => {
   }
 
   return (
-    <SafeAreaView style={styles.container}>
+    <FormScreenShell>
       <MaterialHeader
         title={MODE_CONFIG[activeMode].title}
         subtitle={`Voucher #${txn.transactionId || 'RDC-RECEIVE'}`}
         navigation={navigation}
+        rightElement={<FormHeaderBadge label="VERIFY" tone="green" />}
       />
 
-      <ScrollView contentContainerStyle={styles.scrollContent}>
-        {/* Mode Hint Banner */}
-        <View style={styles.modeBanner}>
-          <ShieldCheck size={16} color="#1e40af" />
-          <Text style={styles.modeBannerText}>{MODE_CONFIG[activeMode].hint}</Text>
-        </View>
+      <ScrollView
+        contentContainerStyle={formStyles.scrollContent}
+        keyboardShouldPersistTaps="handled"
+        showsVerticalScrollIndicator={false}
+      >
+        {/* Compact Mode Context Card */}
+        <FormContextCard
+          title="Physical Custody Verification"
+          badge={`${barcodes.length} Item${barcodes.length === 1 ? '' : 's'}`}
+          badgeTone="blue"
+          accentColor={FORM_UI.success}
+        >
+          <Text style={formStyles.contextMetaText}>{MODE_CONFIG[activeMode].hint}</Text>
+        </FormContextCard>
 
         {/* Send-Back Reason Banner (if previously rejected by Store TL) */}
         {storeTask && storeTask.sendBackReason ? (
-          <View style={{ backgroundColor: '#fffbeb', borderWidth: 1, borderColor: '#fde68a', borderRadius: 10, padding: 12, marginBottom: 12 }}>
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, marginBottom: 4 }}>
-              <ShieldCheck size={16} color="#b45309" />
-              <Text style={{ fontSize: 13, fontWeight: '700', color: '#b45309' }}>
+          <View style={[formStyles.noticeAmber, { marginBottom: 14 }]}>
+            <ShieldCheck size={17} color="#b45309" style={{ marginTop: 1 }} />
+            <View style={{ flex: 1 }}>
+              <Text style={{ fontSize: 13, fontWeight: '800', color: '#b45309' }}>
                 Sent Back by Store Team Lead
               </Text>
+              <Text style={{ fontSize: 12, color: '#92400e', marginTop: 2 }}>
+                Reason: {storeTask.sendBackReason}
+              </Text>
+              <Text style={{ fontSize: 11.5, color: '#78350f', marginTop: 3 }}>
+                Please correct the inspection details or attachments and re-submit for approval.
+              </Text>
             </View>
-            <Text style={{ fontSize: 12, color: '#92400e' }}>
-              Reason: {storeTask.sendBackReason}
-            </Text>
-            <Text style={{ fontSize: 11, color: '#78350f', marginTop: 4 }}>
-              Please correct the material inspection details or attachments and re-submit for approval.
-            </Text>
           </View>
         ) : null}
 
-        {/* Header Summary Card */}
-        <View style={styles.card}>
-          <Text style={styles.sectionTitle}>PER-BARCODE RECEIVING VERIFICATION</Text>
-          <Text style={styles.sectionSub}>
-            Each material needs its condition verified, live photo proof, and receiving remarks.
-          </Text>
+        {/* Section 01: Common Receiving Remark */}
+        <FormSectionCard step="01" title="Common Receiving Remark" required>
+          <FormField label="Receiving Remark / Inspection Notes" required last>
+            <TextInput
+              style={formStyles.textArea}
+              multiline
+              numberOfLines={3}
+              value={commonRemark}
+              onChangeText={setCommonRemark}
+              placeholder="Add one common receiving remark for all listed materials..."
+              placeholderTextColor="#94a3b8"
+            />
+          </FormField>
+        </FormSectionCard>
 
-          {/* Common Receiving Remark */}
-          <Text style={styles.fieldLabel}>COMMON RECEIVING REMARK / PURPOSE *</Text>
-          <TextInput
-            style={styles.textArea}
-            multiline
-            numberOfLines={3}
-            value={commonRemark}
-            onChangeText={setCommonRemark}
-            placeholder="Add one common receiving remark for all listed materials..."
-            placeholderTextColor="#94a3b8"
-          />
-        </View>
-
-        {/* Per Barcode / Material Items List */}
-        <View style={styles.card}>
-          <Text style={styles.sectionTitle}>MATERIAL VERIFICATION LIST ({barcodes.length})</Text>
-
+        {/* Section 02: Per-Barcode Inspection */}
+        <FormSectionCard step="02" title={`Per-Barcode Inspection (${barcodes.length})`}>
           {barcodes.map((item, idx) => {
             const key = item.barcode || item._id || `item-${idx}`;
             const itemDomKey = `material-item-${key}-${idx}`;
             const evidence = barcodeEvidence[key] || { condition: 'good', photos: [] };
 
             return (
-              <View key={itemDomKey} style={styles.materialItemBox}>
+              <View
+                key={itemDomKey}
+                style={[styles.materialItemBox, idx === barcodes.length - 1 && { marginBottom: 0 }]}
+              >
                 <View style={styles.itemHeader}>
-                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                    <Package size={16} color="#2563eb" />
-                    <Text style={styles.itemBarcodeText}>{item.barcode}</Text>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1 }}>
+                    <Package size={15} color={FORM_UI.primary} />
+                    <Text style={styles.itemBarcodeText} numberOfLines={1}>
+                      {item.barcode}
+                    </Text>
                   </View>
-                  <Text style={styles.itemOwnerText}>Custodian: {requesterName}</Text>
+                  <Text style={styles.itemOwnerText} numberOfLines={1}>
+                    {requesterName}
+                  </Text>
                 </View>
 
                 <Text style={styles.itemNameText}>{item.materialName || 'Material Unit'}</Text>
 
-                {/* Material Condition Dropdown / Segment */}
-                <Text style={styles.subLabel}>MATERIAL CONDITION *</Text>
-                <View style={styles.segmentedRow}>
+                {/* Material Condition Segment */}
+                <Text style={styles.subLabel}>Material Condition *</Text>
+                <View style={formStyles.segmentedTrack}>
                   <TouchableOpacity
-                    style={[styles.segmentBtn, evidence.condition === 'good' && styles.segmentGood]}
+                    style={[
+                      formStyles.segmentedBtn,
+                      evidence.condition === 'good' && styles.segmentGood,
+                    ]}
                     onPress={() => updateEvidence(key, { condition: 'good' })}
                   >
-                    <Text style={[styles.segmentText, evidence.condition === 'good' && styles.segmentTextActive]}>
-                      Good Condition
+                    <Text
+                      style={[
+                        formStyles.segmentedText,
+                        evidence.condition === 'good' && formStyles.segmentedTextActive,
+                      ]}
+                      numberOfLines={1}
+                    >
+                      Good
                     </Text>
                   </TouchableOpacity>
 
                   <TouchableOpacity
-                    style={[styles.segmentBtn, evidence.condition === 'damaged' && styles.segmentDamaged]}
+                    style={[
+                      formStyles.segmentedBtn,
+                      evidence.condition === 'damaged' && styles.segmentDamaged,
+                    ]}
                     onPress={() => updateEvidence(key, { condition: 'damaged' })}
                   >
-                    <Text style={[styles.segmentText, evidence.condition === 'damaged' && styles.segmentTextActive]}>
-                      Box Damaged
+                    <Text
+                      style={[
+                        formStyles.segmentedText,
+                        evidence.condition === 'damaged' && formStyles.segmentedTextActive,
+                      ]}
+                      numberOfLines={1}
+                    >
+                      Damaged
                     </Text>
                   </TouchableOpacity>
 
                   <TouchableOpacity
-                    style={[styles.segmentBtn, evidence.condition === 'needs_repair' && styles.segmentRepair]}
+                    style={[
+                      formStyles.segmentedBtn,
+                      evidence.condition === 'needs_repair' && styles.segmentRepair,
+                    ]}
                     onPress={() => updateEvidence(key, { condition: 'needs_repair' })}
                   >
-                    <Text style={[styles.segmentText, evidence.condition === 'needs_repair' && styles.segmentTextActive]}>
-                      Unit Defective
+                    <Text
+                      style={[
+                        formStyles.segmentedText,
+                        evidence.condition === 'needs_repair' && formStyles.segmentedTextActive,
+                      ]}
+                      numberOfLines={1}
+                    >
+                      Defective
                     </Text>
                   </TouchableOpacity>
                 </View>
 
                 {/* Live Photo Verification per Barcode */}
-                <View style={styles.photoContainer}>
-                  <View style={styles.photoHeaderRow}>
-                    <Text style={styles.subLabel}>LIVE PHOTO VERIFICATION ({evidence.photos.length}) *</Text>
-                    <TouchableOpacity
-                      style={styles.capturePhotoBtn}
-                      onPress={() => {
-                        setActiveBarcode(key);
-                        setCameraModalVisible(true);
-                      }}
-                    >
-                      <Camera size={14} color="#2563eb" />
-                      <Text style={styles.capturePhotoBtnText}>Capture Live Photo</Text>
-                    </TouchableOpacity>
-                  </View>
-
-                  {/* Photo Thumbnails */}
-                  {evidence.photos.length > 0 && (
-                    <View style={styles.photoRow}>
-                      {evidence.photos.map((photo, pIdx) => (
-                        <View key={pIdx} style={styles.thumbWrapper}>
-                          <TouchableOpacity
-                            activeOpacity={0.85}
-                            onPress={() => setZoomPhoto({ uri: photo.url, title: `Evidence Photo #${pIdx + 1}` })}
-                          >
-                            <Image source={{ uri: photo.url }} style={styles.photoThumb} />
-                          </TouchableOpacity>
-                          <TouchableOpacity
-                            style={styles.removeThumbBadge}
-                            onPress={() => handleRemoveBarcodePhoto(key, pIdx)}
-                          >
-                            <X size={10} color="#ffffff" />
-                          </TouchableOpacity>
-                        </View>
-                      ))}
+                <Text style={styles.subLabel}>Live Photo Verification ({evidence.photos.length}) *</Text>
+                <View style={formStyles.photoStrip}>
+                  {evidence.photos.map((photo, pIdx) => (
+                    <View key={pIdx} style={formStyles.photoThumbWrap}>
+                      <TouchableOpacity
+                        activeOpacity={0.85}
+                        style={{ width: '100%', height: '100%' }}
+                        onPress={() => setZoomPhoto({ uri: photo.url, title: `Evidence Photo #${pIdx + 1}` })}
+                      >
+                        <Image source={{ uri: photo.url }} style={formStyles.photoThumb} />
+                      </TouchableOpacity>
+                      <View style={formStyles.gpsBadge} pointerEvents="none">
+                        <Text style={formStyles.gpsBadgeText}>GPS OK</Text>
+                      </View>
+                      <TouchableOpacity
+                        style={formStyles.photoRemoveBtn}
+                        onPress={() => handleRemoveBarcodePhoto(key, pIdx)}
+                      >
+                        <X size={12} color="#ffffff" />
+                      </TouchableOpacity>
                     </View>
-                  )}
+                  ))}
+
+                  <TouchableOpacity
+                    style={formStyles.addPhotoTile}
+                    onPress={() => {
+                      setActiveBarcode(key);
+                      setCameraModalVisible(true);
+                    }}
+                    activeOpacity={0.8}
+                  >
+                    <Camera size={20} color={FORM_UI.primary} />
+                    <Text style={formStyles.addPhotoText}>+ Photo</Text>
+                  </TouchableOpacity>
                 </View>
               </View>
             );
           })}
-        </View>
+        </FormSectionCard>
 
-        {/* Global Document & Live Photo Upload Section */}
-        <View style={styles.card}>
-          <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 4 }}>
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-              <Paperclip size={16} color="#2563eb" />
-              <Text style={styles.sectionTitle}>ATTACH DOCUMENTS & LIVE PHOTOS</Text>
-            </View>
-            <View style={styles.counterBadge}>
-              <Text style={styles.counterBadgeText}>{commonDocuments.length} file(s)</Text>
-            </View>
+        {/* Section 03: Documents & Challan Photos */}
+        <FormSectionCard
+          step="03"
+          title="Documents & Challan Photos"
+          rightAction={
+            <FormHeaderBadge
+              label={commonDocuments.length > 0 ? `${commonDocuments.length} File${commonDocuments.length > 1 ? 's' : ''}` : 'Optional'}
+              tone={commonDocuments.length > 0 ? 'blue' : 'slate'}
+            />
+          }
+        >
+          <View style={formStyles.docBtnRow}>
+            <TouchableOpacity
+              style={[formStyles.docBtn, uploadingDoc && { opacity: 0.6 }]}
+              onPress={handlePickDocumentFile}
+              disabled={uploadingDoc}
+            >
+              {uploadingDoc ? (
+                <ActivityIndicator size="small" color={FORM_UI.primary} />
+              ) : (
+                <Upload size={15} color={FORM_UI.primary} />
+              )}
+              <Text style={formStyles.docBtnText}>
+                {uploadingDoc ? 'Uploading...' : 'Upload File'}
+              </Text>
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              style={formStyles.docBtn}
+              onPress={() => setDocCameraVisible(true)}
+            >
+              <Camera size={15} color={FORM_UI.primary} />
+              <Text style={formStyles.docBtnText}>Live Photo</Text>
+            </TouchableOpacity>
           </View>
-          <Text style={styles.sectionSub}>
-            Attach delivery challans, receiving slips, or capture live camera photos of returning items (Multiple files supported).
-          </Text>
 
-          {/* List of uploaded documents & live photos */}
           {commonDocuments.map((doc, dIdx) => {
             const docName = doc.name || '';
             const docUrl = doc.url || '';
@@ -1063,27 +1127,27 @@ const ReceivingFormScreen = ({ route, navigation }) => {
             const isImg = !isPdf && !isWord && !isExcel && (doc.type === 'image' || docUrl.startsWith('data:image') || /\.(jpg|jpeg|png|webp|gif)($|\?)/i.test(docUrl));
 
             return (
-              <View key={dIdx} style={styles.docItemCard}>
+              <View key={dIdx} style={formStyles.docItemRow}>
                 {isImg && docUrl ? (
                   <TouchableOpacity
                     activeOpacity={0.85}
                     onPress={() => setZoomPhoto({ uri: docUrl, title: doc.name || `Attachment #${dIdx + 1}` })}
                   >
-                    <Image source={{ uri: docUrl }} style={{ width: 42, height: 42, borderRadius: 6, backgroundColor: '#000000' }} />
+                    <Image source={{ uri: docUrl }} style={{ width: 34, height: 34, borderRadius: 6 }} />
                   </TouchableOpacity>
                 ) : (
                   <View style={[styles.docTypeBadge, isPdf ? { backgroundColor: '#fee2e2' } : isWord ? { backgroundColor: '#e0e7ff' } : { backgroundColor: '#f1f5f9' }]}>
-                    <FileText size={18} color={isPdf ? '#dc2626' : isWord ? '#4338ca' : '#2563eb'} />
+                    <FileText size={16} color={isPdf ? '#dc2626' : isWord ? '#4338ca' : FORM_UI.primary} />
                   </View>
                 )}
                 <TouchableOpacity
-                  style={{ flex: 1, marginLeft: 10 }}
+                  style={{ flex: 1 }}
                   activeOpacity={isImg && docUrl ? 0.75 : 1}
                   onPress={() => {
                     if (isImg && docUrl) setZoomPhoto({ uri: docUrl, title: doc.name || `Attachment #${dIdx + 1}` });
                   }}
                 >
-                  <Text style={{ fontSize: 13, fontWeight: '700', color: '#1e293b' }} numberOfLines={1}>
+                  <Text style={formStyles.docItemName} numberOfLines={1}>
                     {doc.name || `Attachment #${dIdx + 1}`}
                   </Text>
                   <Text style={{ fontSize: 11, color: '#64748b' }}>
@@ -1092,66 +1156,25 @@ const ReceivingFormScreen = ({ route, navigation }) => {
                   </Text>
                 </TouchableOpacity>
                 <TouchableOpacity onPress={() => handleRemoveDocument(dIdx)} style={{ padding: 6 }}>
-                  <Trash2 size={16} color="#dc2626" />
+                  <Trash2 size={15} color="#dc2626" />
                 </TouchableOpacity>
               </View>
             );
           })}
-
-          {/* Direct Buttons: Upload Document + Capture Live Photo */}
-          <View style={{ flexDirection: 'row', gap: 10, marginTop: 10 }}>
-            <TouchableOpacity
-              style={[styles.attachActionBtn, uploadingDoc && { opacity: 0.6 }]}
-              onPress={handlePickDocumentFile}
-              disabled={uploadingDoc}
-            >
-              {uploadingDoc ? (
-                <ActivityIndicator size="small" color="#2563eb" />
-              ) : (
-                <Upload size={15} color="#2563eb" />
-              )}
-              <Text style={styles.attachActionBtnText}>
-                {uploadingDoc ? 'Uploading...' : 'Upload File'}
-              </Text>
-            </TouchableOpacity>
-
-            <TouchableOpacity
-              style={[styles.attachActionBtn, { borderColor: '#16a34a', backgroundColor: '#f0fdf4' }]}
-              onPress={() => setDocCameraVisible(true)}
-            >
-              <Camera size={15} color="#16a34a" />
-              <Text style={[styles.attachActionBtnText, { color: '#16a34a' }]}>
-                Live Photo
-              </Text>
-            </TouchableOpacity>
-          </View>
-        </View>
-
-        {/* Action Buttons */}
-        <View style={styles.actionRow}>
-          <TouchableOpacity
-            style={styles.cancelBtn}
-            onPress={() => navigation.goBack()}
-          >
-            <Text style={styles.cancelBtnText}>Cancel</Text>
-          </TouchableOpacity>
-
-          <TouchableOpacity
-            style={[styles.submitBtn, (submitting || isSubmitted) && { opacity: 0.6 }]}
-            onPress={handleSubmitReceiving}
-            disabled={submitting || isSubmitted}
-          >
-            {submitting ? (
-              <ActivityIndicator color="#ffffff" />
-            ) : (
-              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                <ShieldCheck size={18} color="#ffffff" />
-                <Text style={styles.submitBtnText}>{MODE_CONFIG[activeMode].actionLabel}</Text>
-              </View>
-            )}
-          </TouchableOpacity>
-        </View>
+        </FormSectionCard>
       </ScrollView>
+
+      {/* Sticky Footer */}
+      <FormStickyFooter
+        onCancel={() => navigation.goBack()}
+        cancelLabel="Cancel"
+        onSubmit={handleSubmitReceiving}
+        submitLabel={MODE_CONFIG[activeMode].actionLabel}
+        submitIcon={<ShieldCheck size={16} color="#ffffff" />}
+        submitTone="success"
+        submitting={submitting}
+        submitDisabled={submitting || isSubmitted}
+      />
 
       {/* Live GeoCamera Modal for Barcode Evidence */}
       <GeoCameraModal
@@ -1189,7 +1212,7 @@ const ReceivingFormScreen = ({ route, navigation }) => {
           onChange={handleWebFileSelect}
         />
       )}
-    </SafeAreaView>
+    </FormScreenShell>
   );
 };
 
@@ -1248,18 +1271,18 @@ const styles = StyleSheet.create({
     marginTop: 4,
   },
   subLabel: {
-    fontSize: 10,
+    fontSize: 12,
     fontWeight: '700',
-    color: '#475569',
-    marginTop: 6,
+    color: '#334155',
+    marginTop: 4,
   },
   textArea: {
     backgroundColor: '#f8fafc',
     borderWidth: 1,
     borderColor: '#cbd5e1',
-    borderRadius: 8,
-    padding: 10,
-    fontSize: 12,
+    borderRadius: 10,
+    padding: 12,
+    fontSize: 13.5,
     color: '#0f172a',
     textAlignVertical: 'top',
   },
@@ -1267,10 +1290,10 @@ const styles = StyleSheet.create({
     backgroundColor: '#f8fafc',
     borderWidth: 1,
     borderColor: '#e2e8f0',
-    borderRadius: 10,
+    borderRadius: 11,
     padding: 12,
     gap: 8,
-    marginTop: 4,
+    marginBottom: 12,
   },
   itemHeader: {
     flexDirection: 'row',
@@ -1471,6 +1494,21 @@ const styles = StyleSheet.create({
     fontWeight: '800',
     color: '#ffffff',
     letterSpacing: 0.5,
+  },
+  approveBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: '#16a34a',
+    paddingVertical: 12,
+    paddingHorizontal: 20,
+    borderRadius: 10,
+    gap: 8,
+  },
+  btnText: {
+    fontSize: 14,
+    fontWeight: '700',
+    color: '#ffffff',
   },
 });
 

@@ -29,23 +29,9 @@ import MaterialHeader from '../components/MaterialHeader';
 import MaterialModuleFooter from '../components/MaterialModuleFooter';
 import StatusBadge from '../components/StatusBadge';
 import materialApi from '../api/materialApi';
+import { formatIndianDateTime } from '../utils/dateFormat';
 
-const safeDateTime = (dateStr) => {
-  if (!dateStr) return '';
-  try {
-    const d = new Date(dateStr);
-    if (isNaN(d.getTime())) return '';
-    return d.toLocaleDateString('en-GB', {
-      day: '2-digit',
-      month: 'short',
-      year: 'numeric',
-      hour: '2-digit',
-      minute: '2-digit',
-    });
-  } catch (_) {
-    return '';
-  }
-};
+const safeDateTime = (dateStr) => formatIndianDateTime(dateStr, '');
 
 const getConditionStyle = (cond) => {
   const c = String(cond || 'good').toLowerCase();
@@ -80,6 +66,31 @@ const FILTER_TABS = [
   { id: 'completed', label: 'Completed' },
 ];
 
+const cleanDisplayStr = (val) => {
+  if (!val) return '';
+  const s = typeof val === 'object' ? (val.name || val.fullName || '') : String(val);
+  const t = String(s || '').trim();
+  if (!t || /^[0-9a-fA-F]{24}$/.test(t)) return '';
+  return t;
+};
+
+const extractBarcodeList = (item) => {
+  if (!item) return [];
+  const raw = [];
+  if (typeof item.barcode === 'string' && item.barcode.trim()) {
+    raw.push(item.barcode.trim());
+  } else if (item.barcode && typeof item.barcode === 'object' && item.barcode.barcode) {
+    raw.push(String(item.barcode.barcode).trim());
+  }
+  if (Array.isArray(item.barcodes)) {
+    item.barcodes.forEach((b) => {
+      const code = typeof b === 'string' ? b.trim() : String(b?.barcode || b?.code || '').trim();
+      if (code) raw.push(code);
+    });
+  }
+  return [...new Set(raw.filter(Boolean))];
+};
+
 const TransferListScreen = ({ navigation }) => {
   const [transfers, setTransfers] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -93,11 +104,14 @@ const TransferListScreen = ({ navigation }) => {
     try {
       setLoading(true);
 
-      // Load logged-in user
+      // Load logged-in user (handle both flat and nested user payload)
       let userObj = null;
       try {
         const uStr = await AsyncStorage.getItem('user');
-        if (uStr) userObj = JSON.parse(uStr);
+        if (uStr) {
+          const parsed = JSON.parse(uStr);
+          userObj = parsed?.user || parsed?.data || parsed;
+        }
       } catch (_) {}
 
       const cachedUserId = await AsyncStorage.getItem('userId');
@@ -105,7 +119,7 @@ const TransferListScreen = ({ navigation }) => {
       setCurrentUser(userObj);
       setCurrentUserId(String(targetUserId));
 
-      // Fetch only transfers for the logged-in user
+      // Fetch only transfers for the logged-in employee
       const res = await materialApi.getTransfersList({
         userOnly: true,
         userId: targetUserId,
@@ -115,25 +129,22 @@ const TransferListScreen = ({ navigation }) => {
         ? res.data
         : (Array.isArray(res?.transfers) ? res.transfers : (Array.isArray(res) ? res : []));
 
-      // Client-side guard: strictly ensure every transfer involves the logged-in user
-      const myId = String(targetUserId);
-      const myEmpId = String(userObj?.employeeId || '').trim().toLowerCase();
-      const myName = String(userObj?.fullName || userObj?.name || '').trim().toLowerCase();
+      // Client-side guard: strictly match by logged-in employee ID (fallback to employeeId only if userId missing)
+      const myId = String(targetUserId).trim();
+      const myEmpId = String(userObj?.employeeId || userObj?.employeeIdCode || '').trim().toLowerCase();
 
       const userTransfers = list.filter((t) => {
-        if (!myId && !myEmpId && !myName) return true;
-        const fromId = String(t.fromUser?._id || t.fromUser?.id || t.fromUser || '');
-        const toId = String(t.toUser?._id || t.toUser?.id || t.toUser || '');
-        const fromEmp = String(t.fromUser?.employeeId || '').trim().toLowerCase();
-        const toEmp = String(t.toUser?.employeeId || '').trim().toLowerCase();
-        const fromName = String(t.fromUser?.fullName || t.fromUser?.name || '').trim().toLowerCase();
-        const toName = String(t.toUser?.fullName || t.toUser?.name || '').trim().toLowerCase();
-
-        return (
-          (Boolean(myId) && (fromId === myId || toId === myId)) ||
-          (Boolean(myEmpId) && (fromEmp === myEmpId || toEmp === myEmpId)) ||
-          (Boolean(myName) && (fromName === myName || toName === myName))
-        );
+        const fromId = String(t.fromUser?._id || t.fromUser?.id || (typeof t.fromUser === 'string' ? t.fromUser : '')).trim();
+        const toId = String(t.toUser?._id || t.toUser?.id || (typeof t.toUser === 'string' ? t.toUser : '')).trim();
+        if (myId) {
+          return fromId === myId || toId === myId;
+        }
+        if (myEmpId) {
+          const fromEmp = String(t.fromUser?.employeeId || t.fromUser?.employeeIdCode || '').trim().toLowerCase();
+          const toEmp = String(t.toUser?.employeeId || t.toUser?.employeeIdCode || '').trim().toLowerCase();
+          return fromEmp === myEmpId || toEmp === myEmpId;
+        }
+        return false;
       });
 
       setTransfers(userTransfers);
@@ -148,30 +159,29 @@ const TransferListScreen = ({ navigation }) => {
 
   useEffect(() => {
     fetchTransfers();
-  }, []);
+    const unsub = navigation?.addListener ? navigation.addListener('focus', fetchTransfers) : null;
+    return () => {
+      if (unsub) unsub();
+    };
+  }, [navigation]);
 
   // Summary Metrics for user's transfers
   const metrics = useMemo(() => {
     const total = transfers.length;
-    const myId = String(currentUserId || '');
-    const myEmpId = String(currentUser?.employeeId || '').trim().toLowerCase();
-    const myName = String(currentUser?.fullName || currentUser?.name || '').trim().toLowerCase();
+    const myId = String(currentUserId || '').trim();
+    const myEmpId = String(currentUser?.employeeId || currentUser?.employeeIdCode || '').trim().toLowerCase();
 
     const isOutgoing = (t) => {
-      const fromId = String(t.fromUser?._id || t.fromUser?.id || t.fromUser || '');
-      const fromEmp = String(t.fromUser?.employeeId || '').trim().toLowerCase();
-      const fromName = String(t.fromUser?.fullName || t.fromUser?.name || '').trim().toLowerCase();
-      return (
-        (Boolean(myId) && fromId === myId) ||
-        (Boolean(myEmpId) && fromEmp === myEmpId) ||
-        (Boolean(myName) && fromName === myName)
-      );
+      const fromId = String(t.fromUser?._id || t.fromUser?.id || (typeof t.fromUser === 'string' ? t.fromUser : '')).trim();
+      if (myId) return fromId === myId;
+      const fromEmp = String(t.fromUser?.employeeId || t.fromUser?.employeeIdCode || '').trim().toLowerCase();
+      return Boolean(myEmpId) && fromEmp === myEmpId;
     };
 
     const sentByMe = transfers.filter(isOutgoing).length;
     const receivedByMe = total - sentByMe;
     const pending = transfers.filter((t) =>
-      ['pending', 'pending_acceptance'].includes(String(t.status || '').toLowerCase())
+      ['pending', 'approved', 'pending_acceptance'].includes(String(t.status || '').toLowerCase())
     ).length;
     const completed = transfers.filter((t) =>
       ['completed'].includes(String(t.status || '').toLowerCase())
@@ -184,19 +194,14 @@ const TransferListScreen = ({ navigation }) => {
   const filteredTransfers = useMemo(() => {
     let list = transfers;
 
-    const myId = String(currentUserId || '');
-    const myEmpId = String(currentUser?.employeeId || '').trim().toLowerCase();
-    const myName = String(currentUser?.fullName || currentUser?.name || '').trim().toLowerCase();
+    const myId = String(currentUserId || '').trim();
+    const myEmpId = String(currentUser?.employeeId || currentUser?.employeeIdCode || '').trim().toLowerCase();
 
     const isOutgoing = (t) => {
-      const fromId = String(t.fromUser?._id || t.fromUser?.id || t.fromUser || '');
-      const fromEmp = String(t.fromUser?.employeeId || '').trim().toLowerCase();
-      const fromName = String(t.fromUser?.fullName || t.fromUser?.name || '').trim().toLowerCase();
-      return (
-        (Boolean(myId) && fromId === myId) ||
-        (Boolean(myEmpId) && fromEmp === myEmpId) ||
-        (Boolean(myName) && fromName === myName)
-      );
+      const fromId = String(t.fromUser?._id || t.fromUser?.id || (typeof t.fromUser === 'string' ? t.fromUser : '')).trim();
+      if (myId) return fromId === myId;
+      const fromEmp = String(t.fromUser?.employeeId || t.fromUser?.employeeIdCode || '').trim().toLowerCase();
+      return Boolean(myEmpId) && fromEmp === myEmpId;
     };
 
     // Filter by tab
@@ -210,7 +215,7 @@ const TransferListScreen = ({ navigation }) => {
           return !isOutgoing(t);
         }
         if (selectedFilter === 'pending') {
-          return ['pending', 'pending_acceptance'].includes(s);
+          return ['pending', 'approved', 'pending_acceptance'].includes(s);
         }
         if (selectedFilter === 'completed') {
           return s === 'completed';
@@ -223,7 +228,7 @@ const TransferListScreen = ({ navigation }) => {
     const q = (searchQuery || '').trim().toLowerCase();
     if (q) {
       list = list.filter((t) => {
-        const barcodeMatch = (t.barcode || '').toLowerCase().includes(q);
+        const barcodeMatch = extractBarcodeList(t).join(' ').toLowerCase().includes(q);
         const matMatch = (t.materialName || '').toLowerCase().includes(q);
         const txnMatch = (t.transactionId || '').toLowerCase().includes(q);
         const senderMatch = (
@@ -250,32 +255,35 @@ const TransferListScreen = ({ navigation }) => {
 
   const renderTransferCard = ({ item }) => {
     const fromUserName =
-      item.fromUser?.fullName || item.fromUser?.name || 'Sender';
+      cleanDisplayStr(item.fromUser?.fullName || item.fromUser?.name) || 'Sender';
     const fromUserDept =
-      item.fromDepartment?.name ||
-      item.fromUser?.department?.name ||
-      (typeof item.fromDepartment === 'string' ? item.fromDepartment : '') ||
-      (typeof item.fromUser?.department === 'string' ? item.fromUser?.department : '');
+      cleanDisplayStr(item.fromDepartment) ||
+      cleanDisplayStr(item.fromUser?.department);
 
     const toUserName =
-      item.toUser?.fullName || item.toUser?.name || 'Recipient';
+      cleanDisplayStr(item.toUser?.fullName || item.toUser?.name) || 'Recipient';
     const toUserDept =
-      item.toDepartment?.name ||
-      item.toUser?.department?.name ||
-      (typeof item.toDepartment === 'string' ? item.toDepartment : '') ||
-      (typeof item.toUser?.department === 'string' ? item.toUser?.department : '');
+      cleanDisplayStr(item.toDepartment) ||
+      cleanDisplayStr(item.toUser?.department);
 
     const approverName =
-      item.managementApprover?.fullName || item.managementApprover?.name || item.approvedBy?.fullName;
+      cleanDisplayStr(item.managementApprover?.fullName || item.managementApprover?.name || item.approvedBy?.fullName);
     const typeBadge = getTransferTypeBadge(item.type);
     const condStyle = getConditionStyle(item.materialCondition);
     const dateFormatted = safeDateTime(item.createdAt);
+    const barcodeNumbers = extractBarcodeList(item);
+    const primaryBarcode = barcodeNumbers[0] || '';
+    const displayBarcodeText = barcodeNumbers.length > 0 ? barcodeNumbers.join(', ') : 'N/A';
 
     return (
       <TouchableOpacity
         style={styles.card}
         activeOpacity={0.7}
-        onPress={() => navigation.navigate('BarcodeDetailScreen', { barcode: item.barcode })}
+        onPress={() => {
+          if (primaryBarcode) {
+            navigation.navigate('BarcodeDetailScreen', { barcode: primaryBarcode });
+          }
+        }}
       >
         {/* Top Row: Material Name & Status */}
         <View style={styles.topRow}>
@@ -295,7 +303,7 @@ const TransferListScreen = ({ navigation }) => {
         <View style={styles.identifierRow}>
           <View style={styles.barcodeBox}>
             <QrCode size={15} color="#ea580c" />
-            <Text style={styles.barcodeText}>{item.barcode}</Text>
+            <Text style={styles.barcodeText}>{displayBarcodeText}</Text>
           </View>
 
           <View style={styles.badgeGroup}>
@@ -428,14 +436,6 @@ const TransferListScreen = ({ navigation }) => {
         title="My Custody Transfers"
         subtitle="Your incoming and outgoing material transfers"
         navigation={navigation}
-        rightElement={
-          <TouchableOpacity
-            onPress={() => navigation.navigate('TransferMaterialScreen')}
-            style={styles.newBtn}
-          >
-            <ArrowRightLeft size={18} color="#ffffff" />
-          </TouchableOpacity>
-        }
       />
 
       {/* Metrics Summary Strip */}

@@ -1,4 +1,5 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import * as Location from 'expo-location';
 import {
   AlertTriangle,
   ArrowRightLeft,
@@ -51,6 +52,7 @@ import MaterialHeader from '../components/MaterialHeader';
 import MaterialImageZoomModal, { isImageAttachment } from '../components/MaterialImageZoomModal';
 import MaterialModuleFooter from '../components/MaterialModuleFooter';
 import StatusBadge from '../components/StatusBadge';
+import { formatIndianDateTime } from '../utils/dateFormat';
 
 const extractAttachmentUrl = (entry) => {
   if (!entry) return '';
@@ -424,13 +426,14 @@ const PendingTransactionsScreen = ({ navigation }) => {
       }
     }
 
-    // 1. Department resolution
+    // 1. Department resolution (never return raw 24-char ObjectId strings)
+    const isHexId = (s) => typeof s === 'string' && /^[0-9a-fA-F]{24}$/.test(s.trim());
     let deptName = '';
     const userDept = (fullUser && fullUser.department) || (emp && typeof emp === 'object' && emp.department);
     if (userDept) {
       if (typeof userDept === 'object') {
         deptName = userDept.name || userDept.departmentName || '';
-      } else if (typeof userDept === 'string') {
+      } else if (typeof userDept === 'string' && !isHexId(userDept)) {
         deptName = userDept;
       }
     }
@@ -439,7 +442,7 @@ const PendingTransactionsScreen = ({ navigation }) => {
       if (itemDept) {
         if (typeof itemDept === 'object') {
           deptName = itemDept.name || itemDept.departmentName || '';
-        } else if (typeof itemDept === 'string') {
+        } else if (typeof itemDept === 'string' && !isHexId(itemDept)) {
           deptName = itemDept;
         }
       }
@@ -527,20 +530,7 @@ const PendingTransactionsScreen = ({ navigation }) => {
 
   const formatDateTime = (timestamp) => {
     if (!timestamp) return 'N/A';
-    try {
-      const d = new Date(timestamp);
-      if (isNaN(d.getTime())) return String(timestamp);
-      return d.toLocaleString('en-IN', {
-        day: '2-digit',
-        month: 'short',
-        year: 'numeric',
-        hour: '2-digit',
-        minute: '2-digit',
-        hour12: true,
-      });
-    } catch (_) {
-      return String(timestamp);
-    }
+    return formatIndianDateTime(timestamp, String(timestamp));
   };
 
   const isHistoryFinalStatus = (status) => {
@@ -648,7 +638,7 @@ const PendingTransactionsScreen = ({ navigation }) => {
     return false;
   };
 
-  const getFilteredItems = () => {
+  const getFilteredItems = (tabOverride = statusTab, typeOverride = requestType) => {
     const list = [];
     const role = String(currentUser?.role || currentUser?.user?.role || '').toLowerCase();
     const userId = String(currentUser?._id || currentUser?.id || currentUser?.user?._id || currentUser?.user?.id || '');
@@ -664,7 +654,7 @@ const PendingTransactionsScreen = ({ navigation }) => {
     const isPureMgt = (role === 'management' || adminType === 'management' || isMgt) && !isStore && !isSuperOrCompanyAdmin;
 
     // 1. Material Requests
-    if (['all', 'material'].includes(requestType)) {
+    if (['all', 'material'].includes(typeOverride)) {
       const filteredTxns = txns.filter((t) => {
         const status = t.status;
         const senderId = String(typeof t.requester === 'object' ? (t.requester?._id || t.requester?.id || '') : (t.requester || ''));
@@ -689,7 +679,7 @@ const PendingTransactionsScreen = ({ navigation }) => {
         const isStoreTeamLead = storeTeamLead && (typeof storeTeamLead === 'object' ? String(storeTeamLead._id || storeTeamLead.id || '') : String(storeTeamLead)) === userId;
         const isExplicitlyAssignedToSomeoneElse = hasExplicitAssignments && !assignedStoreIds.includes(userId) && !isStoreTeamLead;
 
-        if (statusTab === 'pending') {
+        if (tabOverride === 'pending') {
           // 1. If status is 'submitted', ONLY the assigned Team Lead (or TL in same department) can see it for approval action!
           // Subordinates and other departments MUST NOT see it!
           if (status === 'submitted') {
@@ -768,10 +758,10 @@ const PendingTransactionsScreen = ({ navigation }) => {
     }
 
     // 2. Barcode Transfers
-    if (['all', 'transfer'].includes(requestType)) {
+    if (['all', 'transfer'].includes(typeOverride)) {
       const filteredTransfers = transfers.filter((tr) => {
         const isPending = ['pending', 'approved'].includes(tr.status);
-        if (statusTab === 'pending' ? !isPending : isPending) return false;
+        if (tabOverride === 'pending' ? !isPending : isPending) return false;
 
         const fromId = String(typeof tr.fromUser === 'object' ? (tr.fromUser?._id || tr.fromUser?.id || '') : (tr.fromUser || ''));
         const toId = String(typeof tr.toUser === 'object' ? (tr.toUser?._id || tr.toUser?.id || '') : (tr.toUser || ''));
@@ -780,7 +770,7 @@ const PendingTransactionsScreen = ({ navigation }) => {
         const isRecipient = userId && toId && (userId === toId);
         const isMgmtApprover = userId && mgmtId && (userId === mgmtId);
 
-        if (statusTab === 'pending') {
+        if (tabOverride === 'pending') {
           // If cross-department / requires management approval and currently pending management approval (status === 'pending')
           if (tr.requiresApproval && tr.status === 'pending') {
             // ONLY the designated Management Approver sees it in Pending
@@ -811,18 +801,18 @@ const PendingTransactionsScreen = ({ navigation }) => {
     }
 
     // 3. Split Requests
-    if (['all', 'split'].includes(requestType)) {
+    if (['all', 'split'].includes(typeOverride)) {
       const filteredSplits = splits.filter((s) => {
         const sStatus = String(s.status || '').toLowerCase().trim();
         const isPending = ['pending', 'submitted', 'initiated', 'store_accepted'].includes(sStatus);
-        if (statusTab === 'pending' ? !isPending : isPending) return false;
+        if (tabOverride === 'pending' ? !isPending : isPending) return false;
 
         const isStoreApprover = isAssignedStoreUser(currentUser, s);
         const reqId = String(typeof (s.requester || s.requestedBy) === 'object' ? ((s.requester || s.requestedBy)?._id || (s.requester || s.requestedBy)?.id || '') : (s.requester || s.requestedBy || s.user?._id || s.user?.id || s.user || ''));
         const reqEmpId = String(typeof (s.requester || s.requestedBy) === 'object' ? ((s.requester || s.requestedBy)?.employeeId || '') : '');
         const isRequester = (userId && reqId && userId === reqId) || (userEmpId && reqId && userEmpId === reqId) || (userEmpId && reqEmpId && userEmpId === reqEmpId);
 
-        if (statusTab === 'pending') {
+        if (tabOverride === 'pending') {
           // Store approvers, universal admins, and the requester can see pending split requests
           if (isPureMgt && !isRequester) return false;
           if (isStoreApprover || isSuperOrCompanyAdmin || isRequester) {
@@ -843,10 +833,10 @@ const PendingTransactionsScreen = ({ navigation }) => {
     }
 
     // 4. Returns
-    if (['all', 'return'].includes(requestType)) {
+    if (['all', 'return'].includes(typeOverride)) {
       const filteredReturns = returns.filter((r) => {
         const isPending = ['pending', 'initiated', 'handler_assigned', 'collected', 'store_received', 'ready_for_return_checklist'].includes(r.status);
-        if (statusTab === 'pending' ? !isPending : isPending) return false;
+        if (tabOverride === 'pending' ? !isPending : isPending) return false;
 
         const reqId = String(typeof (r.fromUser || r.requester) === 'object' ? ((r.fromUser || r.requester)?._id || (r.fromUser || r.requester)?.id || '') : (r.fromUser || r.requester || r.user?._id || r.user?.id || r.user || ''));
         const reqEmpId = String(typeof (r.fromUser || r.requester) === 'object' ? ((r.fromUser || r.requester)?.employeeId || '') : '');
@@ -863,7 +853,7 @@ const PendingTransactionsScreen = ({ navigation }) => {
         const isPendingReturnFromHandler = r.pendingHandlerTransfer?.status === 'pending' && ((userId && fromHandlerId && userId === fromHandlerId) || (userEmpId && fromHandlerId && userEmpId === fromHandlerId) || (userEmpId && fromHandlerEmpId && userEmpId === fromHandlerEmpId));
         const isStoreApprover = isAssignedStoreUser(currentUser, r);
 
-        if (statusTab === 'pending') {
+        if (tabOverride === 'pending') {
           if (isPureMgt && !isRequester) return false;
           // If return has a handler assigned, Store MUST NOT see it until handler has sent it to store (status === 'store_received')!
           if (isStoreApprover || isSuperOrCompanyAdmin) {
@@ -958,10 +948,10 @@ const PendingTransactionsScreen = ({ navigation }) => {
     }
 
     // 5. Conversions / Close Requests (DC Internal, DC FOC, Invoice)
-    if (['all', 'conversion'].includes(requestType)) {
+    if (['all', 'conversion'].includes(typeOverride)) {
       const filteredCloses = closeRequests.filter((c) => {
         const isPending = ['pending', 'pending_accounts_approval', 'pending_store_acceptance'].includes(c.status);
-        if (statusTab === 'pending' ? !isPending : isPending) return false;
+        if (tabOverride === 'pending' ? !isPending : isPending) return false;
 
         const reqId = String(typeof (c.requester || c.requestedBy) === 'object' ? ((c.requester || c.requestedBy)?._id || (c.requester || c.requestedBy)?.id || '') : (c.requester || c.requestedBy || c.user?._id || c.user?.id || c.user || ''));
         const isRequester = userId && reqId && (userId === reqId);
@@ -981,7 +971,7 @@ const PendingTransactionsScreen = ({ navigation }) => {
         );
         const isStoreApprover = isAssignedStoreUser(currentUser, c);
 
-        if (statusTab === 'pending') {
+        if (tabOverride === 'pending') {
           // STAGE 1: 'pending' -> Only Team Lead (for DC Internal) or Assigned Management Approver (for DC FOC / Invoice)
           if (c.status === 'pending') {
             if (c.documentType === 'DC Internal') {
@@ -1022,18 +1012,18 @@ const PendingTransactionsScreen = ({ navigation }) => {
     }
 
     // 6. Exchange Requests
-    if (['all', 'exchange'].includes(requestType)) {
+    if (['all', 'exchange'].includes(typeOverride)) {
       const filteredExchanges = exchanges.filter((e) => {
         const eStatus = String(e.status || '').toLowerCase().trim();
         const isPending = ['pending', 'store_accepted'].includes(eStatus);
-        if (statusTab === 'pending' ? !isPending : isPending) return false;
+        if (tabOverride === 'pending' ? !isPending : isPending) return false;
 
         const isStoreApprover = isAssignedStoreUser(currentUser, e);
         const reqId = String(typeof (e.requester || e.requestedBy) === 'object' ? ((e.requester || e.requestedBy)?._id || (e.requester || e.requestedBy)?.id || '') : (e.requester || e.requestedBy || e.user?._id || e.user?.id || e.user || ''));
         const reqEmpId = String(typeof (e.requester || e.requestedBy) === 'object' ? ((e.requester || e.requestedBy)?.employeeId || '') : '');
         const isRequester = (userId && reqId && userId === reqId) || (userEmpId && reqId && userEmpId === reqId) || (userEmpId && reqEmpId && userEmpId === reqEmpId);
 
-        if (statusTab === 'pending') {
+        if (tabOverride === 'pending') {
           if (isPureMgt && !isRequester) return false;
           // Store approver, super admin, and the requester can see pending exchanges
           if (isStoreApprover || isSuperOrCompanyAdmin || isRequester) {
@@ -1054,18 +1044,18 @@ const PendingTransactionsScreen = ({ navigation }) => {
     }
 
     // 7. Merge Requests
-    if (['all', 'merge'].includes(requestType)) {
+    if (['all', 'merge'].includes(typeOverride)) {
       const filteredMerges = merges.filter((m) => {
         const mStatus = String(m.status || '').toLowerCase().trim();
         const isPending = ['pending', 'store_accepted'].includes(mStatus);
-        if (statusTab === 'pending' ? !isPending : isPending) return false;
+        if (tabOverride === 'pending' ? !isPending : isPending) return false;
 
         const isStoreApprover = isAssignedStoreUser(currentUser, m);
         const reqId = String(typeof (m.requester || m.requestedBy) === 'object' ? ((m.requester || m.requestedBy)?._id || (m.requester || m.requestedBy)?.id || '') : (m.requester || m.requestedBy || m.user?._id || m.user?.id || m.user || ''));
         const reqEmpId = String(typeof (m.requester || m.requestedBy) === 'object' ? ((m.requester || m.requestedBy)?.employeeId || '') : '');
         const isRequester = (userId && reqId && userId === reqId) || (userEmpId && reqId && userEmpId === reqId) || (userEmpId && reqEmpId && userEmpId === reqEmpId);
 
-        if (statusTab === 'pending') {
+        if (tabOverride === 'pending') {
           if (isPureMgt && !isRequester) return false;
           // Store approver, super admin, and the requester can see pending merges
           if (isStoreApprover || isSuperOrCompanyAdmin || isRequester) {
@@ -1088,7 +1078,24 @@ const PendingTransactionsScreen = ({ navigation }) => {
     return list;
   };
 
-  const displayedItems = getFilteredItems();
+  const allPendingItems = getFilteredItems('pending', 'all');
+  const allHistoryItems = getFilteredItems('history', 'all');
+  const activeTabAllItems = statusTab === 'pending' ? allPendingItems : allHistoryItems;
+  const displayedItems =
+    requestType === 'all'
+      ? activeTabAllItems
+      : activeTabAllItems.filter((it) => it._cardType === requestType);
+
+  const categoryCounts = activeTabAllItems.reduce(
+    (acc, it) => {
+      acc.all += 1;
+      if (it._cardType && acc[it._cardType] !== undefined) {
+        acc[it._cardType] += 1;
+      }
+      return acc;
+    },
+    { all: 0, material: 0, transfer: 0, split: 0, return: 0, exchange: 0, merge: 0, conversion: 0 }
+  );
 
   // Action Handlers
   const handleOpenActionModal = (item, actionType, title, forcePhase = null) => {
@@ -1220,7 +1227,7 @@ const PendingTransactionsScreen = ({ navigation }) => {
           Alert.alert('Rejected', 'Handler assignment request rejected.');
         } else if (modalActionType === 'handler-transfer') {
           if (!actionSelectedHandlerId) {
-            Alert.alert('Validation Error', 'Please select target handler.');
+            Alert.alert('Validation Error', 'Please select a handler.');
             return;
           }
           assertOk(await materialApi.assignHandler(itemId, { handlerId: actionSelectedHandlerId, remarks: actionRemarks }), 'Handler transfer request failed.');
@@ -1244,11 +1251,32 @@ const PendingTransactionsScreen = ({ navigation }) => {
         }
       } else if (cardType === 'transfer') {
         const isAccept = ['approve', 'accept_transfer'].includes(modalActionType);
+        let liveGps = { lat: 0, lng: 0, address: 'GPS unavailable' };
+        try {
+          const { status } = await Location.requestForegroundPermissionsAsync();
+          if (status === 'granted') {
+            const loc = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced });
+            if (loc?.coords) {
+              let addrStr = `${loc.coords.latitude.toFixed(5)}, ${loc.coords.longitude.toFixed(5)}`;
+              try {
+                const rev = await Location.reverseGeocodeAsync({
+                  latitude: loc.coords.latitude,
+                  longitude: loc.coords.longitude,
+                });
+                if (rev && rev[0]) {
+                  const parts = [rev[0].name, rev[0].street, rev[0].city, rev[0].region].filter(Boolean);
+                  if (parts.length > 0) addrStr = parts.join(', ');
+                }
+              } catch (_) {}
+              liveGps = { lat: loc.coords.latitude, lng: loc.coords.longitude, address: addrStr };
+            }
+          }
+        } catch (_) {}
         assertOk(await materialApi.handleTransfer({
           transferId: itemId,
           action: isAccept ? 'accept' : 'reject',
           reason: actionRemarks,
-          gps: { lat: 18.5204, lng: 73.8567, address: 'MIDC Kolhapur, India' },
+          gps: liveGps,
         }), `Transfer ${isAccept ? 'acceptance' : 'rejection'} failed.`);
         Alert.alert('Success', `Transfer ${isAccept ? 'accepted' : 'rejected'} successfully!`);
       } else if (cardType === 'split') {
@@ -1397,7 +1425,7 @@ const PendingTransactionsScreen = ({ navigation }) => {
         const returnIdsToProcess = (modalItem.returnIds && modalItem.returnIds.length > 0) ? modalItem.returnIds : [itemId];
         if (modalActionType === 'assign-return-handler') {
           if (!actionSelectedHandlerId) {
-            Alert.alert('Validation Error', 'Please select return handler.');
+            Alert.alert('Validation Error', 'Please select a handler.');
             return;
           }
           for (const rId of returnIdsToProcess) {
@@ -1448,10 +1476,15 @@ const PendingTransactionsScreen = ({ navigation }) => {
           }
           Alert.alert('Success', `Return material(s) (${returnIdsToProcess.length} items) delivered and sent to Store!`);
         } else {
-          for (const rId of returnIdsToProcess) {
-            assertOk(await materialApi.acceptReturn(rId, { remarks: actionRemarks }), 'Return acceptance failed.');
+          if (returnIdsToProcess.length > 1) {
+            assertOk(await materialApi.bulkAcceptReturns({
+              returnIds: returnIdsToProcess,
+              remarks: actionRemarks,
+            }), 'Bulk return acceptance failed.');
+          } else {
+            assertOk(await materialApi.acceptReturn(returnIdsToProcess[0], { remarks: actionRemarks }), 'Return acceptance failed.');
           }
-          Alert.alert('Success', `Return voucher receipt confirmed for ${returnIdsToProcess.length} barcode(s)!`);
+          Alert.alert('Success', `${returnIdsToProcess.length} return item(s) submitted for Store Team Lead final checklist verification.`);
         }
       } else if (cardType === 'conversion') {
         assertOk(await materialApi.respondCloseRequest(itemId, {
@@ -1496,7 +1529,7 @@ const PendingTransactionsScreen = ({ navigation }) => {
               return;
             }
           } else {
-            const finalBarcode = (modalItem?.newBarcode || actionNewBarcode || '').trim();
+            const finalBarcode = (actionNewBarcode || modalItem?.newBarcode || '').trim();
             if (!finalBarcode) {
               Alert.alert('Validation Error', 'Replacement barcode serial is required. Please scan the replacement barcode.');
               setActionSubmitting(false);
@@ -1823,20 +1856,20 @@ const PendingTransactionsScreen = ({ navigation }) => {
   };
 
   // Render role-scoped approval action buttons matching web client RBAC
-  // Pure UI helper: Structured 2-Phase Stepper Banner on Cards (no workflow logic changes)
-  const renderPhaseStepperStrip = ({ isPhase1Done, voucherNumber, hint }) => (
+  // Pure UI helper: Compact 1-Line 2-Phase Stepper on Cards (zero redundant text)
+  const renderPhaseStepperStrip = ({ isPhase1Done, voucherNumber }) => (
     <View style={[styles.phaseTrackerBox, isPhase1Done && styles.phaseTrackerBoxPhase2]}>
       <View style={styles.phaseStepperTopRow}>
         <View style={styles.phaseStepItem}>
           <View style={[styles.phaseStepCircle, isPhase1Done ? styles.phaseStepCircleDone : styles.phaseStepCircleActiveGreen]}>
             {isPhase1Done ? (
-              <Check size={11} color="#ffffff" />
+              <Check size={10} color="#ffffff" />
             ) : (
               <Text style={styles.phaseStepNum}>1</Text>
             )}
           </View>
           <Text style={[styles.phaseStepLabel, isPhase1Done ? styles.phaseStepLabelDone : styles.phaseStepLabelActiveGreen]}>
-            Store & Tally
+            {isPhase1Done ? 'Tally Posted' : 'Accept & Tally'}
           </Text>
         </View>
 
@@ -1847,29 +1880,25 @@ const PendingTransactionsScreen = ({ navigation }) => {
             <Text style={[styles.phaseStepNum, !isPhase1Done && styles.phaseStepNumLocked]}>2</Text>
           </View>
           <Text style={[styles.phaseStepLabel, isPhase1Done ? styles.phaseStepLabelActiveViolet : styles.phaseStepLabelLocked]}>
-            Barcode Scan
+            Scan Barcode
           </Text>
         </View>
 
         <View style={[styles.phaseStatusPill, isPhase1Done ? styles.phaseStatusPillViolet : styles.phaseStatusPillGreen]}>
           <Text style={[styles.phaseStatusPillText, isPhase1Done ? styles.phaseStatusPillTextViolet : styles.phaseStatusPillTextGreen]}>
-            {isPhase1Done ? 'PHASE 2 READY' : 'PHASE 1'}
+            {isPhase1Done ? 'PHASE 2' : 'PHASE 1'}
           </Text>
         </View>
       </View>
 
       {isPhase1Done && voucherNumber ? (
         <View style={styles.phaseVoucherRow}>
-          <FileText size={12} color="#5b21b6" />
-          <Text style={styles.phaseVoucherText}>
+          <FileText size={12} color="#4338ca" />
+          <Text style={styles.phaseVoucherText} numberOfLines={1}>
             Tally Voucher: <Text style={styles.phaseVoucherCode}>{voucherNumber}</Text>
           </Text>
         </View>
       ) : null}
-
-      <Text style={[styles.phaseHintText, isPhase1Done && styles.phaseHintTextPhase2]}>
-        {hint}
-      </Text>
     </View>
   );
 
@@ -2898,8 +2927,8 @@ const PendingTransactionsScreen = ({ navigation }) => {
   return (
     <SafeAreaView style={styles.container}>
       <MaterialHeader
-        title="Pending Approvals & Actions"
-        subtitle="Operational workflow queue & dispatch hub"
+        title="Pending Approvals & Store Hub"
+        subtitle="Operational workflow queue & dispatch"
         navigation={navigation}
       />
 
@@ -2921,37 +2950,51 @@ const PendingTransactionsScreen = ({ navigation }) => {
           ) : null}
         </View>
 
-        {/* Pending vs History Tabs */}
+        {/* Pending vs History Tabs with Live Counts */}
         <View style={styles.tabRow}>
           <TouchableOpacity
             style={[styles.tabBtn, statusTab === 'pending' && styles.tabBtnActive]}
             onPress={() => setStatusTab('pending')}
           >
-            <Text style={[styles.tabBtnText, statusTab === 'pending' && styles.tabBtnTextActive]}>
-              Pending Actions
-            </Text>
+            <View style={styles.tabBtnInner}>
+              <Text style={[styles.tabBtnText, statusTab === 'pending' && styles.tabBtnTextActive]}>
+                Pending Actions
+              </Text>
+              <View style={[styles.tabCountBadge, statusTab === 'pending' && styles.tabCountBadgeActive]}>
+                <Text style={[styles.tabCountText, statusTab === 'pending' && styles.tabCountTextActive]}>
+                  {allPendingItems.length}
+                </Text>
+              </View>
+            </View>
           </TouchableOpacity>
           <TouchableOpacity
             style={[styles.tabBtn, statusTab === 'history' && styles.tabBtnActive]}
             onPress={() => setStatusTab('history')}
           >
-            <Text style={[styles.tabBtnText, statusTab === 'history' && styles.tabBtnTextActive]}>
-              Completed / History
-            </Text>
+            <View style={styles.tabBtnInner}>
+              <Text style={[styles.tabBtnText, statusTab === 'history' && styles.tabBtnTextActive]}>
+                History
+              </Text>
+              <View style={[styles.tabCountBadge, statusTab === 'history' && styles.tabCountBadgeActive]}>
+                <Text style={[styles.tabCountText, statusTab === 'history' && styles.tabCountTextActive]}>
+                  {allHistoryItems.length}
+                </Text>
+              </View>
+            </View>
           </TouchableOpacity>
         </View>
 
-        {/* Category Pills */}
+        {/* Category Pills with Live Counts */}
         <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.chipsScroll}>
           {[
-            { id: 'all', label: 'All Requests' },
-            { id: 'material', label: 'Material Requests' },
+            { id: 'all', label: 'All' },
+            { id: 'material', label: 'Requests' },
             { id: 'transfer', label: 'Transfers' },
             { id: 'split', label: 'Splits' },
             { id: 'return', label: 'Returns' },
             { id: 'exchange', label: 'Exchanges' },
             { id: 'merge', label: 'Merges' },
-            { id: 'conversion', label: 'DC / Closures' },
+            { id: 'conversion', label: 'DC / Close' },
           ].filter((type) => {
             const uRole = String(currentUser?.role || currentUser?.user?.role || '').toLowerCase();
             const uAdmin = String(currentUser?.adminType || currentUser?.departmentAdminType || currentUser?.user?.adminType || currentUser?.user?.departmentAdminType || '').toLowerCase();
@@ -2962,17 +3005,26 @@ const PendingTransactionsScreen = ({ navigation }) => {
               return false;
             }
             return true;
-          }).map((type) => (
-            <TouchableOpacity
-              key={type.id}
-              style={[styles.typeChip, requestType === type.id && styles.typeChipActive]}
-              onPress={() => setRequestType(type.id)}
-            >
-              <Text style={[styles.typeChipText, requestType === type.id && styles.typeChipTextActive]}>
-                {type.label}
-              </Text>
-            </TouchableOpacity>
-          ))}
+          }).map((type) => {
+            const count = categoryCounts[type.id] || 0;
+            const isActive = requestType === type.id;
+            return (
+              <TouchableOpacity
+                key={type.id}
+                style={[styles.typeChip, isActive && styles.typeChipActive]}
+                onPress={() => setRequestType(type.id)}
+              >
+                <Text style={[styles.typeChipText, isActive && styles.typeChipTextActive]}>
+                  {type.label}
+                </Text>
+                <View style={[styles.chipCountPill, isActive && styles.chipCountPillActive]}>
+                  <Text style={[styles.chipCountText, isActive && styles.chipCountTextActive]}>
+                    {count}
+                  </Text>
+                </View>
+              </TouchableOpacity>
+            );
+          })}
         </ScrollView>
       </View>
 
@@ -3570,7 +3622,7 @@ const PendingTransactionsScreen = ({ navigation }) => {
             {/* Handler Assignment Inputs (Transfer Job, Assign Return Handler, Store Assign Handler) */}
             {['assign-return-handler', 'handler-transfer', 'store-assign-handler'].includes(modalActionType) && (
               <View style={{ gap: 6 }}>
-                <Text style={styles.fieldLabel}>SELECT TARGET HANDLER *</Text>
+                <Text style={styles.fieldLabel}>Select Handler *</Text>
                 <TouchableOpacity
                   style={styles.modalPickerBtn}
                   onPress={() => setHandlerPickerDropdownOpen(!handlerPickerDropdownOpen)}
@@ -3689,7 +3741,7 @@ const PendingTransactionsScreen = ({ navigation }) => {
                       styles.confirmModalBtn,
                       modalActionType.includes('reject')
                         ? { backgroundColor: '#dc2626' }
-                        : (isTwoPhaseConfirm && splitPhase === 2 ? { backgroundColor: '#7c3aed' } : { backgroundColor: '#16a34a' }),
+                        : (isTwoPhaseConfirm ? { backgroundColor: '#4f46e5' } : { backgroundColor: '#16a34a' }),
                       isConfirmDisabled && { opacity: 0.5 },
                     ]}
                     activeOpacity={0.82}
@@ -3787,13 +3839,6 @@ const PendingTransactionsScreen = ({ navigation }) => {
                       <Text style={styles.detailLabel}>Initiated By:</Text>
                       <Text style={styles.detailValueBold}>{empInfo.name}</Text>
                     </View>
-
-                    {empInfo.employeeId ? (
-                      <View style={styles.detailRow}>
-                        <Text style={styles.detailLabel}>Employee ID:</Text>
-                        <Text style={styles.detailValueBold}>{empInfo.employeeId}</Text>
-                      </View>
-                    ) : null}
 
                     {empInfo.department ? (
                       <View style={styles.detailRow}>
@@ -4068,26 +4113,8 @@ const PendingTransactionsScreen = ({ navigation }) => {
                       ) : null}
                       <View style={styles.detailRow}>
                         <Text style={styles.detailLabel}>Child Barcode:</Text>
-                        <Text style={[styles.detailValueBold, { color: '#d97706' }]}>Phase 2: Awaiting Physical Barcode Scan</Text>
+                        <Text style={[styles.detailValueBold, { color: '#4f46e5' }]}>Phase 2: Awaiting Physical Barcode Scan</Text>
                       </View>
-                      <TouchableOpacity
-                        style={styles.detailPhaseBtnViolet}
-                        activeOpacity={0.85}
-                        onPress={() => {
-                          const targetItem = selectedReturnItem;
-                          setReturnDetailModalVisible(false);
-                          handleOpenActionModal(targetItem, 'approve', 'Phase 2: Complete Split & Scan Barcode', 2);
-                        }}
-                      >
-                        <View style={styles.detailPhaseBtnIconWrap}>
-                          <QrCode size={18} color="#ffffff" />
-                        </View>
-                        <View style={{ flex: 1 }}>
-                          <Text style={styles.detailPhaseBtnTitle}>Phase 2: Scan Child Barcodes</Text>
-                          <Text style={styles.detailPhaseBtnSub}>Tap here to complete barcode assignment</Text>
-                        </View>
-                        <Text style={styles.detailPhaseBtnArrow}>➔</Text>
-                      </TouchableOpacity>
                     </>
                   ) : (
                     <View style={styles.detailRow}>
@@ -4156,7 +4183,7 @@ const PendingTransactionsScreen = ({ navigation }) => {
                     <Text style={[styles.detailValueBold, { color: '#059669' }]}>{selectedReturnItem.barcode}</Text>
                   </View>
                   <View style={styles.detailRow}>
-                    <Text style={styles.detailLabel}>Target Document Type:</Text>
+                    <Text style={styles.detailLabel}>Document Type:</Text>
                     <Text style={styles.detailValueBold}>{selectedReturnItem.documentType || 'Conversion'}</Text>
                   </View>
                 </View>
@@ -4754,31 +4781,59 @@ const PendingTransactionsScreen = ({ navigation }) => {
       />
 
       {/* Store Task Escalate Modal */}
-      <Modal visible={escalateVisible} transparent animationType="slide">
-        <View style={{ flex: 1, backgroundColor: 'rgba(0,0,0,0.5)', justifyContent: 'center', padding: 20 }}>
-          <View style={{ backgroundColor: '#fff', borderRadius: 12, padding: 20 }}>
-            <Text style={{ fontSize: 18, fontWeight: '700', color: '#0f172a', marginBottom: 10, textAlign: 'center' }}>
-              Store {escalateTaskType === 'DISPATCH' ? 'Dispatch' : 'Return'} Task
-            </Text>
-            <Text style={{ fontSize: 14, color: '#64748b', marginBottom: 20, textAlign: 'center' }}>
-              How would you like to handle this task?
-            </Text>
+      <Modal
+        visible={escalateVisible}
+        transparent
+        animationType="slide"
+        onRequestClose={() => {
+          setEscalateVisible(false);
+          setSelectedEscalateEmployee(null);
+        }}
+      >
+        <View style={styles.escalateOverlay}>
+          <View style={styles.escalateSheet}>
+            <View style={styles.escalateHeader}>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.escalateTitle}>
+                  Store {escalateTaskType === 'DISPATCH' ? 'Dispatch' : 'Return'} Task
+                </Text>
+                <Text style={styles.escalateSub}>
+                  Process yourself or escalate to a Store Employee
+                </Text>
+              </View>
+              <TouchableOpacity
+                style={styles.modalCloseIconBtn}
+                onPress={() => {
+                  setEscalateVisible(false);
+                  setSelectedEscalateEmployee(null);
+                  setEscalateProcessingMyself(false);
+                  setEscalateSubmittingAssign(false);
+                }}
+              >
+                <X size={18} color="#64748b" />
+              </TouchableOpacity>
+            </View>
 
+            {/* Quick Process Myself Card */}
             <TouchableOpacity
-              style={{ backgroundColor: '#10b981', paddingVertical: 12, borderRadius: 8, marginBottom: 15, alignItems: 'center' }}
+              style={[
+                styles.escalateSelfBtn,
+                (escalateProcessingMyself || escalateSubmittingAssign) && { opacity: 0.6 },
+              ]}
+              activeOpacity={0.82}
               disabled={escalateProcessingMyself || escalateSubmittingAssign}
               onPress={async () => {
                 if (!selectedTxnForEscalate) return;
                 try {
                   setEscalateProcessingMyself(true);
                   const currentUserIdStr = String(currentUser?._id || currentUser?.id || currentUser?.user?._id || currentUser?.user?.id || '');
-                  const targetReturnId = selectedTxnForEscalate.returnIds ? selectedTxnForEscalate.returnIds[0] : (selectedTxnForEscalate._id || null);
-                  const targetReturnIds = selectedTxnForEscalate.returnIds || (targetReturnId ? [targetReturnId] : []);
+                  const isReturnEsc = escalateTaskType === 'RETURN';
+                  const targetReturnId = isReturnEsc ? (selectedTxnForEscalate.returnIds ? selectedTxnForEscalate.returnIds[0] : (selectedTxnForEscalate._id || null)) : null;
+                  const targetReturnIds = isReturnEsc ? (selectedTxnForEscalate.returnIds || (targetReturnId ? [targetReturnId] : [])) : [];
                   const escRes = await materialApi.escalateStoreTask({
                     transactionId: selectedTxnForEscalate.transactionId || selectedTxnForEscalate._id,
                     taskType: escalateTaskType,
-                    returnId: targetReturnId,
-                    returnIds: targetReturnIds,
+                    ...(isReturnEsc ? { returnId: targetReturnId, returnIds: targetReturnIds } : {}),
                     assignedTo: currentUserIdStr
                   });
                   setEscalateVisible(false);
@@ -4786,7 +4841,7 @@ const PendingTransactionsScreen = ({ navigation }) => {
                   // Navigate based on type
                   if (escalateTaskType === 'DISPATCH') {
                     const targetId = selectedTxnForEscalate._id || selectedTxnForEscalate.transactionId;
-                    navigation.navigate('StoreDispatchScreen', { 
+                    navigation.navigate('StoreDispatchScreen', {
                       id: targetId,
                       fromProcessMyself: true,
                       isStoreTeamLead: true,
@@ -4815,74 +4870,104 @@ const PendingTransactionsScreen = ({ navigation }) => {
                 }
               }}
             >
-              {escalateProcessingMyself ? <ActivityIndicator color="#fff" /> : <Text style={{ fontSize: 16, color: 'white', fontWeight: 'bold' }}>Process Myself</Text>}
+              {escalateProcessingMyself ? (
+                <ActivityIndicator color="#15803d" />
+              ) : (
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.escalateSelfTitle}>Process Myself (Store TL)</Text>
+                  <Text style={styles.escalateSelfSub}>
+                    Opens {escalateTaskType === 'DISPATCH' ? 'Store Dispatch' : 'Store Return'} form directly
+                  </Text>
+                </View>
+              )}
+              {!escalateProcessingMyself ? (
+                <Text style={styles.escalateSelfArrow}>➔</Text>
+              ) : null}
             </TouchableOpacity>
 
-            <Text style={{ fontSize: 16, fontWeight: '700', marginBottom: 10 }}>Select Employee to Escalate</Text>
-            <ScrollView style={{ maxHeight: 200, borderWidth: 1, borderColor: '#e2e8f0', borderRadius: 8, padding: 5 }}>
+            <View style={styles.escalateDividerRow}>
+              <View style={styles.escalateDividerLine} />
+              <Text style={styles.escalateDividerText}>OR ESCALATE TO STORE STAFF</Text>
+              <View style={styles.escalateDividerLine} />
+            </View>
+
+            <ScrollView style={styles.escalateList} showsVerticalScrollIndicator>
               {usersList.filter(e => !String(e.fullName || e.name || '').toLowerCase().includes('gokul')).map(e => {
-                const isSelected = selectedEscalateEmployee === (e._id || e.id);
+                const empId = e._id || e.id;
+                const isSelected = selectedEscalateEmployee === empId;
                 return (
                   <TouchableOpacity
-                    key={e._id || e.id}
-                    style={{
-                      paddingVertical: 10,
-                      paddingHorizontal: 5,
-                      borderBottomWidth: 1,
-                      borderBottomColor: '#f1f5f9',
-                      backgroundColor: isSelected ? '#e0f2fe' : 'transparent',
-                      borderRadius: 4
-                    }}
-                    onPress={() => setSelectedEscalateEmployee(e._id || e.id)}
+                    key={empId}
+                    style={[styles.escalateEmpRow, isSelected && styles.escalateEmpRowActive]}
+                    activeOpacity={0.8}
+                    onPress={() => setSelectedEscalateEmployee(empId)}
                   >
-                    <Text style={{ fontSize: 14, color: isSelected ? '#0284c7' : '#0f172a', fontWeight: isSelected ? '700' : '400' }}>{e.fullName || e.name}</Text>
-                    <Text style={{ fontSize: 12, color: '#64748b' }}>{e.role || 'Employee'}</Text>
+                    <View style={{ flex: 1 }}>
+                      <Text style={[styles.escalateEmpName, isSelected && styles.escalateEmpNameActive]}>
+                        {e.fullName || e.name}
+                      </Text>
+                      <Text style={styles.escalateEmpRole}>
+                        {e.designation || e.role || 'Store Employee'}
+                      </Text>
+                    </View>
+                    <View style={[styles.escalateRadio, isSelected && styles.escalateRadioActive]}>
+                      {isSelected ? <View style={styles.escalateRadioDot} /> : null}
+                    </View>
                   </TouchableOpacity>
                 );
               })}
             </ScrollView>
 
-            <TouchableOpacity
-              style={{ backgroundColor: '#3b82f6', paddingVertical: 12, borderRadius: 8, marginTop: 15, alignItems: 'center', opacity: selectedEscalateEmployee ? 1 : 0.5 }}
-              disabled={!selectedEscalateEmployee || escalateProcessingMyself || escalateSubmittingAssign}
-              onPress={async () => {
-                if (!selectedTxnForEscalate || !selectedEscalateEmployee) return;
-                const emp = usersList.find(u => (u._id || u.id) === selectedEscalateEmployee);
-                try {
-                  setEscalateSubmittingAssign(true);
-                  const targetReturnId = selectedTxnForEscalate.returnIds ? selectedTxnForEscalate.returnIds[0] : (selectedTxnForEscalate._id || null);
-                  const targetReturnIds = selectedTxnForEscalate.returnIds || (targetReturnId ? [targetReturnId] : []);
-                  await materialApi.escalateStoreTask({
-                    transactionId: selectedTxnForEscalate.transactionId || selectedTxnForEscalate._id,
-                    taskType: escalateTaskType,
-                    returnId: targetReturnId,
-                    returnIds: targetReturnIds,
-                    assignedTo: selectedEscalateEmployee
-                  });
+            <View style={styles.escalateFooterRow}>
+              <TouchableOpacity
+                style={styles.cancelModalBtn}
+                onPress={() => {
                   setEscalateVisible(false);
-                  Alert.alert('Success', `Task escalated to ${emp?.fullName || emp?.name || 'Selected Employee'}.`);
-                  fetchApprovals();
-                } catch (err) {
-                  Alert.alert('Error', err.message);
-                } finally {
+                  setSelectedEscalateEmployee(null);
+                  setEscalateProcessingMyself(false);
                   setEscalateSubmittingAssign(false);
-                }
-              }}
-            >
-              {escalateSubmittingAssign ? <ActivityIndicator color="#fff" /> : <Text style={{ fontSize: 16, color: 'white', fontWeight: 'bold' }}>Submit Assignment</Text>}
-            </TouchableOpacity>
+                }}
+              >
+                <Text style={styles.cancelModalBtnText}>Cancel</Text>
+              </TouchableOpacity>
 
-            <TouchableOpacity
-              style={{ marginTop: 10, alignItems: 'center', paddingVertical: 10 }}
-              onPress={() => {
-                setEscalateVisible(false);
-                setSelectedEscalateEmployee(null);
-                setEscalateProcessingMyself(false);
-                setEscalateSubmittingAssign(false);
-              }}
-            >
-              <Text style={{ color: '#ef4444', fontWeight: '600' }}>Cancel</Text>
-            </TouchableOpacity>
+              <TouchableOpacity
+                style={[
+                  styles.escalateAssignBtn,
+                  (!selectedEscalateEmployee || escalateProcessingMyself || escalateSubmittingAssign) && { opacity: 0.5 },
+                ]}
+                disabled={!selectedEscalateEmployee || escalateProcessingMyself || escalateSubmittingAssign}
+                onPress={async () => {
+                  if (!selectedTxnForEscalate || !selectedEscalateEmployee) return;
+                  const emp = usersList.find(u => (u._id || u.id) === selectedEscalateEmployee);
+                  try {
+                    setEscalateSubmittingAssign(true);
+                    const isReturnEsc = escalateTaskType === 'RETURN';
+                    const targetReturnId = isReturnEsc ? (selectedTxnForEscalate.returnIds ? selectedTxnForEscalate.returnIds[0] : (selectedTxnForEscalate._id || null)) : null;
+                    const targetReturnIds = isReturnEsc ? (selectedTxnForEscalate.returnIds || (targetReturnId ? [targetReturnId] : [])) : [];
+                    await materialApi.escalateStoreTask({
+                      transactionId: selectedTxnForEscalate.transactionId || selectedTxnForEscalate._id,
+                      taskType: escalateTaskType,
+                      ...(isReturnEsc ? { returnId: targetReturnId, returnIds: targetReturnIds } : {}),
+                      assignedTo: selectedEscalateEmployee
+                    });
+                    setEscalateVisible(false);
+                    Alert.alert('Success', `Task escalated to ${emp?.fullName || emp?.name || 'Selected Employee'}.`);
+                    fetchApprovals();
+                  } catch (err) {
+                    Alert.alert('Error', err.message);
+                  } finally {
+                    setEscalateSubmittingAssign(false);
+                  }
+                }}
+              >
+                {escalateSubmittingAssign ? (
+                  <ActivityIndicator color="#ffffff" size="small" />
+                ) : (
+                  <Text style={styles.confirmModalBtnText}>Assign Store Task</Text>
+                )}
+              </TouchableOpacity>
+            </View>
           </View>
         </View>
       </Modal>
@@ -4896,7 +4981,7 @@ const PendingTransactionsScreen = ({ navigation }) => {
 const styles = StyleSheet.create({
   container: {
     flex: 1,
-    backgroundColor: '#f8fafc',
+    backgroundColor: '#f1f5f9',
   },
   centerContainer: {
     flex: 1,
@@ -4931,56 +5016,241 @@ const styles = StyleSheet.create({
   tabRow: {
     flexDirection: 'row',
     backgroundColor: '#f1f5f9',
-    borderRadius: 8,
+    borderRadius: 10,
     padding: 3,
+    gap: 4,
   },
   tabBtn: {
     flex: 1,
     paddingVertical: 8,
     alignItems: 'center',
-    borderRadius: 6,
+    borderRadius: 8,
   },
   tabBtnActive: {
-    backgroundColor: '#ffffff',
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 1 },
-    shadowOpacity: 0.05,
-    shadowRadius: 2,
-    elevation: 1,
+    backgroundColor: '#4f46e5',
+  },
+  tabBtnInner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
   },
   tabBtnText: {
-    fontSize: 12,
-    fontWeight: '600',
-    color: '#64748b',
+    fontSize: 12.5,
+    fontWeight: '700',
+    color: '#475569',
   },
   tabBtnTextActive: {
-    color: '#2563eb',
-    fontWeight: '700',
+    color: '#ffffff',
+    fontWeight: '800',
+  },
+  tabCountBadge: {
+    backgroundColor: '#e2e8f0',
+    borderRadius: 999,
+    paddingHorizontal: 7,
+    paddingVertical: 1,
+    minWidth: 22,
+    alignItems: 'center',
+  },
+  tabCountBadgeActive: {
+    backgroundColor: 'rgba(255,255,255,0.24)',
+  },
+  tabCountText: {
+    fontSize: 11,
+    fontWeight: '800',
+    color: '#334155',
+  },
+  tabCountTextActive: {
+    color: '#ffffff',
   },
   chipsScroll: {
     flexDirection: 'row',
     marginVertical: 4,
   },
   typeChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
     backgroundColor: '#f8fafc',
-    borderRadius: 16,
-    paddingHorizontal: 12,
+    borderRadius: 999,
+    paddingHorizontal: 11,
     paddingVertical: 6,
     marginRight: 6,
     borderWidth: 1,
     borderColor: '#e2e8f0',
   },
   typeChipActive: {
-    backgroundColor: '#2563eb',
-    borderColor: '#2563eb',
+    backgroundColor: '#eef2ff',
+    borderColor: '#4f46e5',
   },
   typeChipText: {
-    fontSize: 11,
+    fontSize: 11.5,
     fontWeight: '600',
     color: '#475569',
   },
   typeChipTextActive: {
+    color: '#312e81',
+    fontWeight: '700',
+  },
+  chipCountPill: {
+    backgroundColor: '#e2e8f0',
+    borderRadius: 999,
+    paddingHorizontal: 6,
+    paddingVertical: 1,
+    minWidth: 19,
+    alignItems: 'center',
+  },
+  chipCountPillActive: {
+    backgroundColor: '#4f46e5',
+  },
+  chipCountText: {
+    fontSize: 10.5,
+    fontWeight: '800',
+    color: '#475569',
+  },
+  chipCountTextActive: {
     color: '#ffffff',
+  },
+  escalateOverlay: {
+    flex: 1,
+    backgroundColor: 'rgba(15, 23, 42, 0.55)',
+    justifyContent: 'flex-end',
+  },
+  escalateSheet: {
+    backgroundColor: '#ffffff',
+    borderTopLeftRadius: 22,
+    borderTopRightRadius: 22,
+    paddingHorizontal: 18,
+    paddingTop: 18,
+    paddingBottom: 22,
+    maxHeight: '82%',
+  },
+  escalateHeader: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    justifyContent: 'space-between',
+    gap: 10,
+    marginBottom: 14,
+  },
+  escalateTitle: {
+    fontSize: 17,
+    fontWeight: '800',
+    color: '#0f172a',
+  },
+  escalateSub: {
+    fontSize: 12.5,
+    color: '#64748b',
+    marginTop: 2,
+  },
+  escalateSelfBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    backgroundColor: '#f0fdf4',
+    borderWidth: 1.5,
+    borderColor: '#86efac',
+    borderRadius: 12,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+    gap: 10,
+  },
+  escalateSelfTitle: {
+    fontSize: 14,
+    fontWeight: '800',
+    color: '#166534',
+  },
+  escalateSelfSub: {
+    fontSize: 11.5,
+    color: '#15803d',
+    marginTop: 2,
+  },
+  escalateSelfArrow: {
+    fontSize: 16,
+    fontWeight: '800',
+    color: '#16a34a',
+  },
+  escalateDividerRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    marginVertical: 14,
+  },
+  escalateDividerLine: {
+    flex: 1,
+    height: 1,
+    backgroundColor: '#e2e8f0',
+  },
+  escalateDividerText: {
+    fontSize: 10.5,
+    fontWeight: '800',
+    color: '#64748b',
+    letterSpacing: 0.5,
+  },
+  escalateList: {
+    maxHeight: 240,
+    marginBottom: 14,
+  },
+  escalateEmpRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    backgroundColor: '#f8fafc',
+    borderWidth: 1,
+    borderColor: '#e2e8f0',
+    borderRadius: 11,
+    paddingHorizontal: 13,
+    paddingVertical: 11,
+    marginBottom: 8,
+    gap: 10,
+  },
+  escalateEmpRowActive: {
+    backgroundColor: '#eef2ff',
+    borderColor: '#4f46e5',
+  },
+  escalateEmpName: {
+    fontSize: 13.5,
+    fontWeight: '700',
+    color: '#0f172a',
+  },
+  escalateEmpNameActive: {
+    color: '#312e81',
+  },
+  escalateEmpRole: {
+    fontSize: 11.5,
+    color: '#64748b',
+    marginTop: 1,
+  },
+  escalateRadio: {
+    width: 20,
+    height: 20,
+    borderRadius: 10,
+    borderWidth: 2,
+    borderColor: '#cbd5e1',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  escalateRadioActive: {
+    borderColor: '#4f46e5',
+  },
+  escalateRadioDot: {
+    width: 10,
+    height: 10,
+    borderRadius: 5,
+    backgroundColor: '#4f46e5',
+  },
+  escalateFooterRow: {
+    flexDirection: 'row',
+    gap: 10,
+    marginTop: 4,
+  },
+  escalateAssignBtn: {
+    flex: 1.6,
+    height: 46,
+    borderRadius: 11,
+    backgroundColor: '#4f46e5',
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 14,
   },
   listContent: {
     padding: 14,
@@ -5080,8 +5350,8 @@ const styles = StyleSheet.create({
     elevation: 2,
   },
   miniBtnBlue: {
-    backgroundColor: '#2563eb',
-    shadowColor: '#2563eb',
+    backgroundColor: '#4f46e5',
+    shadowColor: '#4f46e5',
     shadowOffset: { width: 0, height: 2 },
     shadowOpacity: 0.16,
     shadowRadius: 4,

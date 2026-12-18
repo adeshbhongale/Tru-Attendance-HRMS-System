@@ -144,6 +144,23 @@ const TransactionDetailPage = () => {
     }
   };
 
+  const handleConfirmReject = async (e) => {
+    e.preventDefault();
+    if (!rejectReason.trim()) {
+      alert('Rejection reason is required.');
+      return;
+    }
+    try {
+      await api.put(`/transactions/${id}/reject`, { reason: rejectReason.trim(), permanent: true });
+      alert('Transaction rejected successfully.');
+      setRejectModal(false);
+      setRejectReason('');
+      fetchData();
+    } catch (err) {
+      alert(err.response?.data?.message || 'Rejection failed.');
+    }
+  };
+
   const handleDeleteRequest = async () => {
     if (window.confirm('Are you sure you want to delete this material request? This action is permanent.')) {
       try {
@@ -620,6 +637,32 @@ const TransactionDetailPage = () => {
             )}
           </div>
         </Card>
+      )}
+
+      {/* Reject Request Modal */}
+      {rejectModal && (
+        <div className="fixed inset-0 bg-slate-900/40 backdrop-blur-xs z-50 flex items-center justify-center p-4">
+          <div className="bg-white border border-slate-200 p-6 rounded-2xl w-full max-w-md shadow-xl">
+            <h3 className="text-lg font-bold text-slate-900 mb-3">Reject Material Request</h3>
+            <form onSubmit={handleConfirmReject} className="flex flex-col gap-4 text-xs">
+              <div>
+                <label className="block text-slate-700 font-bold mb-1">Rejection Reason *</label>
+                <textarea
+                  value={rejectReason}
+                  onChange={(e) => setRejectReason(e.target.value)}
+                  rows="3"
+                  required
+                  placeholder="Enter clear reason for rejection..."
+                  className="w-full bg-slate-50 border border-slate-200 rounded-xl p-2.5 text-slate-900 font-semibold"
+                />
+              </div>
+              <div className="flex justify-end gap-2 pt-2">
+                <Button variant="ghost" type="button" onClick={() => setRejectModal(false)}>Cancel</Button>
+                <Button variant="danger" type="submit">Confirm Reject</Button>
+              </div>
+            </form>
+          </div>
+        </div>
       )}
 
       {/* Store Handler Assign Modal */}

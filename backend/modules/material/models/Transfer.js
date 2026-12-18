@@ -16,7 +16,7 @@ const transferSchema = new mongoose.Schema(
     toDepartment: { type: mongoose.Schema.Types.Mixed, ref: 'Department' },
     status: {
       type: String,
-      enum: ['pending', 'approved', 'rejected', 'completed'],
+      enum: ['pending', 'approved', 'rejected', 'completed', 'cancelled'],
       default: 'pending',
     },
     type: {

@@ -15,6 +15,15 @@ import {
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import {
+  FormScreenShell,
+  FormSectionCard,
+  FormField,
+  FormStickyFooter,
+  FormHeaderBadge,
+  formStyles,
+  FORM_UI,
+} from '../components/MaterialFormUI';
+import {
   Plus,
   Trash2,
   Calendar,
@@ -31,10 +40,13 @@ import {
   Check,
   Search,
   X,
+  QrCode,
 } from 'lucide-react-native';
 import MaterialHeader from '../components/MaterialHeader';
 import MaterialModuleFooter from '../components/MaterialModuleFooter';
 import ProductMasterSelectModal from '../components/ProductMasterSelectModal';
+import BarcodeScannerModal from '../components/BarcodeScannerModal';
+import { formatIndianDate } from '../utils/dateFormat';
 import MaterialProofUploader, {
   materialUploadsBusy,
   materialUploadsFailed,
@@ -75,10 +87,12 @@ const parseISODateLocal = (str) => {
   return isNaN(dt.getTime()) ? null : dt;
 };
 
+const MAX_RETURN_FUTURE_DAYS = 15;
+
 const formatDisplayDate = (isoStr) => {
   const dt = parseISODateLocal(isoStr);
   if (!dt) return isoStr || '';
-  return dt.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' });
+  return formatIndianDate(dt, isoStr || '');
 };
 
 const MaterialRequestScreen = ({ route, navigation }) => {
@@ -89,6 +103,10 @@ const MaterialRequestScreen = ({ route, navigation }) => {
   const [expectedReturnDate, setExpectedReturnDate] = useState('');
   const [customerName, setCustomerName] = useState('');
   const [purpose, setPurpose] = useState(''); // 'Testing' | 'Repair' | 'Demo' | 'Warranty Replacement'
+  const [printerType, setPrinterType] = useState('');
+  const [printerSerialNumber, setPrinterSerialNumber] = useState('');
+  const [printerBarcode, setPrinterBarcode] = useState('');
+  const [printerScannerVisible, setPrinterScannerVisible] = useState(false);
   const [jobCardFiles, setJobCardFiles] = useState([]);
   const [previousJobCardFiles, setPreviousJobCardFiles] = useState([]);
   const [warrantyFormFiles, setWarrantyFormFiles] = useState([]);
@@ -129,6 +147,11 @@ const MaterialRequestScreen = ({ route, navigation }) => {
       }
       if (editTransaction.purpose) {
         setPurpose(editTransaction.purpose);
+      }
+      if (editTransaction.printerInfo) {
+        setPrinterType(editTransaction.printerInfo.printerType || '');
+        setPrinterSerialNumber(editTransaction.printerInfo.serialNumber || '');
+        setPrinterBarcode(editTransaction.printerInfo.barcode || '');
       }
       const extractPhotos = (arr, single) => {
         if (Array.isArray(arr) && arr.length > 0) return arr.map(p => (typeof p === 'string' ? p : (p?.url || ''))).filter(Boolean);
@@ -312,10 +335,10 @@ const MaterialRequestScreen = ({ route, navigation }) => {
               const empId = emp?._id || emp?.id || (typeof emp === 'string' ? emp : null);
               if (!empId) return null;
               const displayName = emp?.fullName || emp?.name || 'Management Approver';
-              const tag = emp?.employeeIdCode || emp?.roleCode || emp?.role || 'Management';
+              const tag = emp?.designation || emp?.role || 'Management';
               return {
                 id: String(empId),
-                label: `${displayName} (${tag})`,
+                label: displayName,
                 name: displayName,
                 code: tag,
               };
@@ -367,9 +390,9 @@ const MaterialRequestScreen = ({ route, navigation }) => {
           const list = res.data?.data || res.data?.employees || res.data || [];
           const formatted = Array.isArray(list) ? list.map(emp => ({
             id: String(emp._id || emp.id),
-            label: `${emp.fullName || emp.name} (${emp.employeeIdCode || emp.roleCode || emp.role || 'Management'})`,
-            name: emp.fullName || emp.name,
-            code: emp.employeeIdCode || emp.roleCode || emp.role || 'Management',
+            label: emp.fullName || emp.name || 'Management Approver',
+            name: emp.fullName || emp.name || 'Management Approver',
+            code: emp.designation || emp.role || 'Management',
           })) : [];
 
           if (formatted.length > 0) {
@@ -436,7 +459,26 @@ const MaterialRequestScreen = ({ route, navigation }) => {
   const handleSubmit = async () => {
     if (submitting || isSubmitted) return;
     if (!expectedReturnDate.trim()) {
-      Alert.alert('Validation Error', 'Expected return date is required (YYYY-MM-DD).');
+      Alert.alert('Validation Error', 'Expected return date is required.');
+      return;
+    }
+    const parsedReturnDate = parseISODateLocal(expectedReturnDate);
+    if (!parsedReturnDate) {
+      Alert.alert('Validation Error', 'Please select a valid expected return date.');
+      return;
+    }
+    const nowCheck = new Date();
+    const todayCheck = new Date(nowCheck.getFullYear(), nowCheck.getMonth(), nowCheck.getDate());
+    const maxAllowedReturnDate = new Date(
+      todayCheck.getFullYear(),
+      todayCheck.getMonth(),
+      todayCheck.getDate() + MAX_RETURN_FUTURE_DAYS
+    );
+    if (parsedReturnDate < todayCheck || parsedReturnDate > maxAllowedReturnDate) {
+      Alert.alert(
+        'Validation Error',
+        `Expected return date must be within the next ${MAX_RETURN_FUTURE_DAYS} days (up to ${formatIndianDate(maxAllowedReturnDate)}).`
+      );
       return;
     }
     if (!selectedMgt) {
@@ -445,6 +487,14 @@ const MaterialRequestScreen = ({ route, navigation }) => {
     }
     if (!purpose) {
       Alert.alert('Validation Error', 'Please select a Purpose for this material request.');
+      return;
+    }
+    if (!printerType.trim()) {
+      Alert.alert('Validation Error', 'Type of Printer is required in Printer Info.');
+      return;
+    }
+    if (!printerSerialNumber.trim()) {
+      Alert.alert('Validation Error', 'Printer Serial Number is required in Printer Info.');
       return;
     }
 
@@ -517,6 +567,11 @@ const MaterialRequestScreen = ({ route, navigation }) => {
         isSimplified: true,
         customerName: customerName.trim(),
         purpose: purpose,
+        printerInfo: {
+          printerType: printerType.trim(),
+          serialNumber: printerSerialNumber.trim(),
+          barcode: printerBarcode.trim(),
+        },
         jobCardPhoto: ['Testing', 'Repair', 'Demo'].includes(purpose) ? (jobCardUrls[0] || '') : '',
         jobCardPhotos: ['Testing', 'Repair', 'Demo'].includes(purpose) ? jobCardUrls : [],
         previousJobCardPhoto: purpose === 'Warranty Replacement' ? (previousJobCardUrls[0] || '') : '',
@@ -555,6 +610,9 @@ const MaterialRequestScreen = ({ route, navigation }) => {
           // Reset form state so back button never reveals stale form
           setCustomerName('');
           setPurpose('');
+          setPrinterType('');
+          setPrinterSerialNumber('');
+          setPrinterBarcode('');
           setJobCardFiles([]);
           setPreviousJobCardFiles([]);
           setWarrantyFormFiles([]);
@@ -591,6 +649,9 @@ const MaterialRequestScreen = ({ route, navigation }) => {
           // Reset form state so back button never reveals stale form
           setCustomerName('');
           setPurpose('');
+          setPrinterType('');
+          setPrinterSerialNumber('');
+          setPrinterBarcode('');
           setJobCardFiles([]);
           setPreviousJobCardFiles([]);
           setWarrantyFormFiles([]);
@@ -641,227 +702,204 @@ const MaterialRequestScreen = ({ route, navigation }) => {
     const parsed = parseISODateLocal(expectedReturnDate);
     const now = new Date();
     const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-    const initialView = parsed && parsed >= todayStart ? parsed : todayStart;
+    const maxReturnDate = new Date(
+      todayStart.getFullYear(),
+      todayStart.getMonth(),
+      todayStart.getDate() + MAX_RETURN_FUTURE_DAYS
+    );
+    const initialView =
+      parsed && parsed >= todayStart && parsed <= maxReturnDate ? parsed : todayStart;
     setCalendarViewDate(new Date(initialView.getFullYear(), initialView.getMonth(), 1));
     setDatePickerVisible(true);
   };
 
   return (
-    <SafeAreaView style={styles.container}>
+    <FormScreenShell>
       <MaterialHeader
         title={isEditMode ? 'Edit Material Request' : 'Create Material Request'}
         subtitle={
           isEditMode
             ? `Edit #${editTransaction.transactionId || ''} before manager approval`
-            : 'Sourcing and logistics transfer request with barcode loops'
+            : 'New outward material requisition (RDC)'
         }
         navigation={navigation}
+        rightElement={<FormHeaderBadge label={isEditMode ? 'EDIT' : 'RDC'} tone="indigo" />}
       />
 
-      <ScrollView contentContainerStyle={styles.scrollContent}>
-        {/* Expected Return Date Picker Trigger (Custom App Calendar UI) */}
-        <Text style={styles.label}>EXPECTED RETURN DATE *</Text>
-        <TouchableOpacity
-          activeOpacity={0.8}
-          onPress={openReturnDateCalendar}
-          style={styles.dropdownTrigger}
-        >
-          <Calendar size={18} color="#4f46e5" />
-          <Text
-            style={[
-              styles.dropdownTriggerText,
-              !expectedReturnDate && { color: '#94a3b8', fontWeight: '500' },
-            ]}
-            numberOfLines={1}
+      <ScrollView
+        contentContainerStyle={formStyles.scrollContent}
+        keyboardShouldPersistTaps="handled"
+        showsVerticalScrollIndicator={false}
+      >
+        {/* Section 01: Schedule & Approval Routing */}
+        <FormSectionCard step="01" title="Schedule & Approval Routing">
+          <FormField label="Expected Return Date" required>
+            <TouchableOpacity
+              activeOpacity={0.8}
+              onPress={openReturnDateCalendar}
+              style={formStyles.selectBtn}
+            >
+              <Calendar size={17} color={FORM_UI.primary} />
+              <Text
+                style={expectedReturnDate ? formStyles.selectText : formStyles.selectPlaceholder}
+                numberOfLines={1}
+              >
+                {expectedReturnDate ? formatDisplayDate(expectedReturnDate) : 'Tap to select return date...'}
+              </Text>
+              <ChevronDown size={17} color="#64748b" />
+            </TouchableOpacity>
+          </FormField>
+
+          <FormField
+            label={isManagerStep1 ? 'Step 1: Immediate Manager' : 'Step 1: Department Team Lead'}
+            hint="Auto-assigned"
           >
-            {expectedReturnDate ? formatDisplayDate(expectedReturnDate) : 'Tap to select return date...'}
-          </Text>
-          <ChevronDown size={18} color="#64748b" />
-        </TouchableOpacity>
-
-        {/* Step 1: Immediate Manager vs Department Team Lead (Auto Assigned) */}
-        <View style={{ marginBottom: 12 }}>
-          <Text style={styles.label}>
-            {isManagerStep1 ? 'STEP 1: IMMEDIATE MANAGER APPROVAL *' : 'STEP 1: DEPARTMENT TEAM LEAD APPROVAL *'}
-          </Text>
-          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10, padding: 12, backgroundColor: '#eef2ff', borderColor: '#c7d2fe', borderWidth: 1, borderRadius: 12 }}>
-            <UserCheck size={20} color="#4f46e5" />
-            <View style={{ flex: 1 }}>
-              <Text style={{ fontSize: 13, fontWeight: 'bold', color: '#312e81' }}>
-                {isManagerStep1
-                  ? (hasTeamLead ? `Immediate Manager: ${teamLeadName}` : 'No Immediate Manager Assigned')
-                  : (hasTeamLead
-                      ? `Team Leader: ${teamLeadName}${userDepartment ? ` (${userDepartment})` : ''}`
-                      : (userDepartment ? `No Team Lead in ${userDepartment}` : 'Auto-Assigned Department Team Lead'))}
-              </Text>
-              <Text style={{ fontSize: 11, color: '#4338ca', marginTop: 2 }}>
-                {hasTeamLead
-                  ? (isSameApprover
-                      ? 'Approver matches Management: Step 1 auto-merges into single Management Approval.'
-                      : (isManagerStep1
-                          ? 'Auto-routed to your reporting manager upon request creation.'
-                          : 'Auto-routed to your department Team Leader upon request creation.'))
-                  : (isManagerStep1
-                      ? 'No reporting manager assigned. Request will auto-route to Management Approval.'
-                      : `No Team Leader assigned to ${userDepartment || 'your department'}. Request will auto-route to Management Approval.`)}
-              </Text>
+            <View style={styles.autoRouteCard}>
+              <UserCheck size={18} color={FORM_UI.primary} />
+              <View style={{ flex: 1 }}>
+                <Text style={styles.autoRouteTitle}>
+                  {isManagerStep1
+                    ? (hasTeamLead ? `Immediate Manager: ${teamLeadName}` : 'No Immediate Manager Assigned')
+                    : (hasTeamLead
+                        ? `Team Leader: ${teamLeadName}${userDepartment ? ` (${userDepartment})` : ''}`
+                        : (userDepartment ? `No Team Lead in ${userDepartment}` : 'Auto-Assigned Department Team Lead'))}
+                </Text>
+                <Text style={styles.autoRouteSub}>
+                  {hasTeamLead
+                    ? (isSameApprover
+                        ? 'Approver matches Management: Step 1 auto-merges into single Management Approval.'
+                        : (isManagerStep1
+                            ? 'Auto-routed to your reporting manager upon request creation.'
+                            : 'Auto-routed to your department Team Leader upon request creation.'))
+                    : (isManagerStep1
+                        ? 'No reporting manager assigned. Request will auto-route to Management Approval.'
+                        : `No Team Leader assigned to ${userDepartment || 'your department'}. Request will auto-route to Management Approval.`)}
+                </Text>
+              </View>
             </View>
-          </View>
-        </View>
+          </FormField>
 
-        {/* Step 2: Management Approver Dropdown Selection */}
-        <View style={{ marginBottom: 12 }}>
-          <Text style={styles.label}>STEP 2: CHOOSE MANAGEMENT APPROVER *</Text>
-          {(() => {
-            const selectedApprover = mgtApprovers.find((emp) => String(emp.id) === String(selectedMgt));
-            return (
+          <FormField label="Step 2: Management Approver" required>
+            {(() => {
+              const selectedApprover = mgtApprovers.find((emp) => String(emp.id) === String(selectedMgt));
+              return (
+                <TouchableOpacity
+                  activeOpacity={0.8}
+                  style={formStyles.selectBtn}
+                  onPress={() => {
+                    setMgtSearchQuery('');
+                    setMgtDropdownVisible(true);
+                  }}
+                >
+                  <UserCheck size={17} color={FORM_UI.primary} />
+                  <Text
+                    style={selectedApprover ? formStyles.selectText : formStyles.selectPlaceholder}
+                    numberOfLines={1}
+                  >
+                    {loading
+                      ? 'Loading management approvers...'
+                      : selectedApprover
+                        ? selectedApprover.label
+                        : 'Select Management Approver...'}
+                  </Text>
+                  <ChevronDown size={17} color="#64748b" />
+                </TouchableOpacity>
+              );
+            })()}
+          </FormField>
+
+          <FormField label="Customer Name (Customer Master)" hint="Optional" last>
+            <View style={formStyles.selectBtn}>
               <TouchableOpacity
                 activeOpacity={0.8}
-                style={styles.dropdownTrigger}
+                style={{ flex: 1, flexDirection: 'row', alignItems: 'center', gap: 8 }}
                 onPress={() => {
-                  setMgtSearchQuery('');
-                  setMgtDropdownVisible(true);
+                  setCustomerSearchQuery('');
+                  setCustomerDropdownVisible(true);
+                  if (masterCustomers.length === 0 && !customersLoading) {
+                    loadMasterCustomers();
+                  }
                 }}
               >
-                <UserCheck size={18} color="#4f46e5" />
+                <Building2 size={17} color={FORM_UI.primary} />
                 <Text
-                  style={[
-                    styles.dropdownTriggerText,
-                    !selectedApprover && { color: '#94a3b8', fontWeight: '500' },
-                  ]}
+                  style={customerName ? formStyles.selectText : formStyles.selectPlaceholder}
                   numberOfLines={1}
                 >
-                  {loading
-                    ? 'Loading management approvers...'
-                    : selectedApprover
-                      ? selectedApprover.label
-                      : 'Select Management Approver...'}
-                </Text>
-                <ChevronDown size={18} color="#64748b" />
-              </TouchableOpacity>
-            );
-          })()}
-        </View>
-
-        {/* Customer Name (from Customer Master) */}
-        <Text style={styles.label}>CUSTOMER NAME (CUSTOMER MASTER)</Text>
-        <View style={styles.dropdownTrigger}>
-          <TouchableOpacity
-            activeOpacity={0.8}
-            style={{ flex: 1, flexDirection: 'row', alignItems: 'center', gap: 10 }}
-            onPress={() => {
-              setCustomerSearchQuery('');
-              setCustomerDropdownVisible(true);
-              if (masterCustomers.length === 0 && !customersLoading) {
-                loadMasterCustomers();
-              }
-            }}
-          >
-            <Building2 size={18} color="#4f46e5" />
-            <Text
-              style={[
-                styles.dropdownTriggerText,
-                !customerName && { color: '#94a3b8', fontWeight: '500' },
-              ]}
-              numberOfLines={1}
-            >
-              {customerName || 'Select customer from Customer Master...'}
-            </Text>
-          </TouchableOpacity>
-          {customerName ? (
-            <TouchableOpacity
-              hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-              onPress={() => setCustomerName('')}
-            >
-              <X size={16} color="#94a3b8" />
-            </TouchableOpacity>
-          ) : (
-            <TouchableOpacity
-              hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-              onPress={() => {
-                setCustomerSearchQuery('');
-                setCustomerDropdownVisible(true);
-                if (masterCustomers.length === 0 && !customersLoading) {
-                  loadMasterCustomers();
-                }
-              }}
-            >
-              <ChevronDown size={18} color="#64748b" />
-            </TouchableOpacity>
-          )}
-        </View>
-
-        {/* Purpose Radio Group */}
-        <Text style={styles.label}>PURPOSE OF REQUEST *</Text>
-        <View style={styles.purposeGrid}>
-          {[
-            { id: 'Testing', label: '1. Testing' },
-            { id: 'Repair', label: '2. Repair' },
-            { id: 'Demo', label: '3. Demo' },
-            { id: 'Warranty Replacement', label: '4. Warranty Replacement' },
-          ].map((item) => {
-            const isSelected = purpose === item.id;
-            return (
-              <TouchableOpacity
-                key={item.id}
-                style={[styles.purposeCard, isSelected && styles.purposeCardActive]}
-                onPress={() => setPurpose(item.id)}
-                activeOpacity={0.8}
-              >
-                <View style={[styles.radioCircle, isSelected && styles.radioCircleActive]}>
-                  {isSelected && <View style={styles.radioInnerCircle} />}
-                </View>
-                <Text style={[styles.purposeCardText, isSelected && styles.purposeCardTextActive]}>
-                  {item.label}
+                  {customerName || 'Select customer from Customer Master...'}
                 </Text>
               </TouchableOpacity>
-            );
-          })}
-        </View>
+              {customerName ? (
+                <TouchableOpacity
+                  hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                  onPress={() => setCustomerName('')}
+                >
+                  <X size={16} color="#94a3b8" />
+                </TouchableOpacity>
+              ) : (
+                <TouchableOpacity
+                  hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                  onPress={() => {
+                    setCustomerSearchQuery('');
+                    setCustomerDropdownVisible(true);
+                    if (masterCustomers.length === 0 && !customersLoading) {
+                      loadMasterCustomers();
+                    }
+                  }}
+                >
+                  <ChevronDown size={17} color="#64748b" />
+                </TouchableOpacity>
+              )}
+            </View>
+          </FormField>
+        </FormSectionCard>
 
-        {/* Dynamic Attachments based on Purpose — exact Expense proof uploader UI */}
-        {purpose ? (
-          <View style={styles.attachmentContainer}>
-            {['Testing', 'Repair', 'Demo'].includes(purpose) ? (
-              <View style={styles.docUploadCard}>
-                <View style={styles.docHeaderRow}>
-                  <FileText size={18} color="#4f46e5" />
-                  <Text style={styles.docHeaderTitle}>Job Card *</Text>
-                  {materialFilesToUrls(jobCardFiles).length > 0 ? (
-                    <View style={styles.attachedBadge}>
-                      <CheckCircle2 size={12} color="#059669" />
-                      <Text style={styles.attachedBadgeText}>
-                        {materialFilesToUrls(jobCardFiles).length} Attached
-                      </Text>
+        {/* Section 02: Purpose & Required Proofs */}
+        <FormSectionCard step="02" title="Purpose & Required Proofs">
+          <FormField label="Purpose of Request" required>
+            <View style={styles.purposeGrid}>
+              {[
+                { id: 'Testing', label: 'Testing' },
+                { id: 'Repair', label: 'Repair' },
+                { id: 'Demo', label: 'Demo' },
+                { id: 'Warranty Replacement', label: 'Warranty Repl.' },
+              ].map((item) => {
+                const isSelected = purpose === item.id;
+                return (
+                  <TouchableOpacity
+                    key={item.id}
+                    style={[styles.purposeCard, isSelected && styles.purposeCardActive]}
+                    onPress={() => setPurpose(item.id)}
+                    activeOpacity={0.8}
+                  >
+                    <View style={[styles.radioCircle, isSelected && styles.radioCircleActive]}>
+                      {isSelected && <View style={styles.radioInnerCircle} />}
                     </View>
-                  ) : (
-                    <Text style={styles.requiredTag}>Required</Text>
-                  )}
-                </View>
+                    <Text
+                      style={[styles.purposeCardText, isSelected && styles.purposeCardTextActive]}
+                      numberOfLines={1}
+                    >
+                      {item.label}
+                    </Text>
+                  </TouchableOpacity>
+                );
+              })}
+            </View>
+          </FormField>
 
-                <MaterialProofUploader
-                  files={jobCardFiles}
-                  setFiles={setJobCardFiles}
-                  prefix="JobCard"
-                  title="Add Job Card Photos or PDF"
-                  subtitle="Tap to upload or take photo"
-                  cameraSub="Use the camera to capture Job Card"
-                  pdfSub="Select a PDF Job Card document"
-                  onPreview={setPreviewModalUrl}
-                />
-              </View>
-            ) : (
-              <View style={{ gap: 12 }}>
-                {/* 1. Job Card */}
+          {/* Dynamic Attachments based on Purpose — exact Expense proof uploader UI */}
+          {purpose ? (
+            <View style={styles.attachmentContainer}>
+              {['Testing', 'Repair', 'Demo'].includes(purpose) ? (
                 <View style={styles.docUploadCard}>
                   <View style={styles.docHeaderRow}>
-                    <FileText size={18} color="#d97706" />
-                    <Text style={styles.docHeaderTitle}>1. Job Card *</Text>
-                    {materialFilesToUrls(previousJobCardFiles).length > 0 ? (
+                    <FileText size={16} color={FORM_UI.primary} />
+                    <Text style={styles.docHeaderTitle}>Job Card *</Text>
+                    {materialFilesToUrls(jobCardFiles).length > 0 ? (
                       <View style={styles.attachedBadge}>
                         <CheckCircle2 size={12} color="#059669" />
                         <Text style={styles.attachedBadgeText}>
-                          {materialFilesToUrls(previousJobCardFiles).length} Attached
+                          {materialFilesToUrls(jobCardFiles).length} Attached
                         </Text>
                       </View>
                     ) : (
@@ -870,8 +908,8 @@ const MaterialRequestScreen = ({ route, navigation }) => {
                   </View>
 
                   <MaterialProofUploader
-                    files={previousJobCardFiles}
-                    setFiles={setPreviousJobCardFiles}
+                    files={jobCardFiles}
+                    setFiles={setJobCardFiles}
                     prefix="JobCard"
                     title="Add Job Card Photos or PDF"
                     subtitle="Tap to upload or take photo"
@@ -880,162 +918,244 @@ const MaterialRequestScreen = ({ route, navigation }) => {
                     onPreview={setPreviewModalUrl}
                   />
                 </View>
+              ) : (
+                <View style={{ gap: 10 }}>
+                  {/* 1. Job Card */}
+                  <View style={styles.docUploadCard}>
+                    <View style={styles.docHeaderRow}>
+                      <FileText size={16} color="#d97706" />
+                      <Text style={styles.docHeaderTitle}>1. Job Card *</Text>
+                      {materialFilesToUrls(previousJobCardFiles).length > 0 ? (
+                        <View style={styles.attachedBadge}>
+                          <CheckCircle2 size={12} color="#059669" />
+                          <Text style={styles.attachedBadgeText}>
+                            {materialFilesToUrls(previousJobCardFiles).length} Attached
+                          </Text>
+                        </View>
+                      ) : (
+                        <Text style={styles.requiredTag}>Required</Text>
+                      )}
+                    </View>
 
-                {/* 2. Warranty Form */}
-                <View style={styles.docUploadCard}>
-                  <View style={styles.docHeaderRow}>
-                    <FileText size={18} color="#059669" />
-                    <Text style={styles.docHeaderTitle}>2. Warranty Form *</Text>
-                    {materialFilesToUrls(warrantyFormFiles).length > 0 ? (
-                      <View style={styles.attachedBadge}>
-                        <CheckCircle2 size={12} color="#059669" />
-                        <Text style={styles.attachedBadgeText}>
-                          {materialFilesToUrls(warrantyFormFiles).length} Attached
-                        </Text>
-                      </View>
-                    ) : (
-                      <Text style={styles.requiredTag}>Required</Text>
-                    )}
+                    <MaterialProofUploader
+                      files={previousJobCardFiles}
+                      setFiles={setPreviousJobCardFiles}
+                      prefix="JobCard"
+                      title="Add Job Card Photos or PDF"
+                      subtitle="Tap to upload or take photo"
+                      cameraSub="Use the camera to capture Job Card"
+                      pdfSub="Select a PDF Job Card document"
+                      onPreview={setPreviewModalUrl}
+                    />
                   </View>
 
-                  <MaterialProofUploader
-                    files={warrantyFormFiles}
-                    setFiles={setWarrantyFormFiles}
-                    prefix="WarrantyForm"
-                    title="Add Warranty Form Photos or PDF"
-                    subtitle="Tap to upload or take photo"
-                    cameraSub="Use the camera to capture Warranty Form"
-                    pdfSub="Select a PDF Warranty Form document"
-                    onPreview={setPreviewModalUrl}
-                  />
+                  {/* 2. Warranty Form */}
+                  <View style={styles.docUploadCard}>
+                    <View style={styles.docHeaderRow}>
+                      <FileText size={16} color="#059669" />
+                      <Text style={styles.docHeaderTitle}>2. Warranty Form *</Text>
+                      {materialFilesToUrls(warrantyFormFiles).length > 0 ? (
+                        <View style={styles.attachedBadge}>
+                          <CheckCircle2 size={12} color="#059669" />
+                          <Text style={styles.attachedBadgeText}>
+                            {materialFilesToUrls(warrantyFormFiles).length} Attached
+                          </Text>
+                        </View>
+                      ) : (
+                        <Text style={styles.requiredTag}>Required</Text>
+                      )}
+                    </View>
+
+                    <MaterialProofUploader
+                      files={warrantyFormFiles}
+                      setFiles={setWarrantyFormFiles}
+                      prefix="WarrantyForm"
+                      title="Add Warranty Form Photos or PDF"
+                      subtitle="Tap to upload or take photo"
+                      cameraSub="Use the camera to capture Warranty Form"
+                      pdfSub="Select a PDF Warranty Form document"
+                      onPreview={setPreviewModalUrl}
+                    />
+                  </View>
                 </View>
-              </View>
-            )}
-          </View>
-        ) : null}
-
-        {/* Remark */}
-        <Text style={styles.label}>REMARK *</Text>
-        <View style={styles.textAreaBox}>
-          <TextInput
-            style={styles.textAreaInput}
-            placeholder="Enter remarks..."
-            placeholderTextColor="#94a3b8"
-            multiline
-            numberOfLines={3}
-            value={description}
-            onChangeText={setDescription}
-          />
-        </View>
-
-        {/* Materials List */}
-        <View style={styles.materialsHeader}>
-          <Text style={styles.label}>MATERIALS NEEDED *</Text>
-          <TouchableOpacity onPress={handleAddMaterial} style={styles.addBtn}>
-            <Plus size={16} color="#4f46e5" />
-            <Text style={styles.addBtnText}>Add Row</Text>
-          </TouchableOpacity>
-        </View>
-
-        {materials.map((mat, idx) => (
-          <View key={idx} style={styles.itemCard}>
-            <View style={styles.itemRowHeader}>
-              <Text style={styles.itemIndexText}>{idx + 1}. Material Name</Text>
-              {materials.length > 1 && (
-                <TouchableOpacity onPress={() => handleRemoveMaterial(idx)} style={styles.trashBtn}>
-                  <Trash2 size={16} color="#ef4444" />
-                </TouchableOpacity>
               )}
             </View>
+          ) : null}
 
-            {/* Product Master Selector Trigger */}
-            <View style={styles.tallyPickerBtn}>
-              {mat.imageUrl ? (
-                <TouchableOpacity
-                  activeOpacity={0.85}
-                  onPress={() => setPreviewModalUrl(mat.imageUrl)}
-                >
-                  <Image
-                    source={{ uri: mat.imageUrl }}
-                    style={styles.selectedProductThumb}
-                    resizeMode="cover"
-                  />
-                </TouchableOpacity>
-              ) : null}
+          <FormField label="Remark" required last>
+            <TextInput
+              style={formStyles.textArea}
+              placeholder="Describe site requirement or fault details..."
+              placeholderTextColor="#94a3b8"
+              multiline
+              numberOfLines={3}
+              value={description}
+              onChangeText={setDescription}
+            />
+          </FormField>
+        </FormSectionCard>
+
+        {/* Section 03: Printer Info */}
+        <FormSectionCard step="03" title="Printer Info">
+          <FormField label="Type of Printer" required>
+            <TextInput
+              style={formStyles.input}
+              placeholder="e.g., CIJ, TIJ, Laser, TTO Printer..."
+              placeholderTextColor="#94a3b8"
+              value={printerType}
+              onChangeText={setPrinterType}
+            />
+          </FormField>
+
+          <FormField label="Serial Number" required>
+            <TextInput
+              style={formStyles.input}
+              placeholder="Enter printer serial number..."
+              placeholderTextColor="#94a3b8"
+              value={printerSerialNumber}
+              onChangeText={setPrinterSerialNumber}
+              autoCapitalize="characters"
+            />
+          </FormField>
+
+          <FormField label="Barcode" hint="Optional" last>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+              <TextInput
+                style={[formStyles.input, { flex: 1 }]}
+                placeholder="Enter or scan printer barcode..."
+                placeholderTextColor="#94a3b8"
+                value={printerBarcode}
+                onChangeText={setPrinterBarcode}
+                autoCapitalize="characters"
+              />
               <TouchableOpacity
+                style={styles.scanMiniBtn}
+                onPress={() => setPrinterScannerVisible(true)}
                 activeOpacity={0.8}
-                onPress={() => handleOpenTallyPicker(idx)}
-                style={{ flex: 1, flexDirection: 'row', alignItems: 'center', gap: 10 }}
               >
-                {!mat.imageUrl ? <Package size={18} color="#4f46e5" /> : null}
-                <Text
-                  style={[styles.tallyPickerText, !mat.name && { color: '#64748b', fontWeight: '500' }]}
-                  numberOfLines={2}
-                >
-                  {mat.name ? mat.name : 'Select material from Product Master...'}
-                </Text>
-                <ChevronDown size={16} color="#64748b" />
+                <QrCode size={18} color={FORM_UI.primary} />
               </TouchableOpacity>
             </View>
+          </FormField>
+        </FormSectionCard>
 
-            {/* Selected Product Master Metadata (Part No, HSN No, Unit) */}
-            {mat.name ? (
-              <View style={styles.productMetaStrip}>
-                <View style={styles.productMetaPill}>
-                  <Text style={styles.productMetaLabel}>Part No: </Text>
-                  <Text style={styles.productMetaValue}>{mat.partNo || '—'}</Text>
-                </View>
-                <View style={styles.productMetaPill}>
-                  <Text style={styles.productMetaLabel}>HSN: </Text>
-                  <Text style={styles.productMetaValue}>{mat.hsnCode || '—'}</Text>
-                </View>
-                <View style={styles.productMetaPill}>
-                  <Text style={styles.productMetaLabel}>Unit: </Text>
-                  <Text style={styles.productMetaValue}>{mat.unit || 'Nos'}</Text>
-                </View>
+        {/* Section 04: Materials Needed */}
+        <FormSectionCard
+          step="04"
+          title="Materials Needed"
+          required
+          rightAction={
+            <TouchableOpacity onPress={handleAddMaterial} style={formStyles.pillActionBtn}>
+              <Plus size={14} color={FORM_UI.primary} />
+              <Text style={formStyles.pillActionText}>Add Row</Text>
+            </TouchableOpacity>
+          }
+        >
+          {materials.map((mat, idx) => (
+            <View key={idx} style={[styles.itemCard, idx === materials.length - 1 && { marginBottom: 0 }]}>
+              <View style={styles.itemRowHeader}>
+                <Text style={styles.itemIndexText}>Item #{idx + 1}</Text>
+                {materials.length > 1 && (
+                  <TouchableOpacity onPress={() => handleRemoveMaterial(idx)} style={styles.trashBtn}>
+                    <Trash2 size={15} color="#dc2626" />
+                  </TouchableOpacity>
+                )}
               </View>
-            ) : null}
 
-            <View style={styles.qtyRow}>
-              <View style={styles.inputCol}>
-                <Text style={styles.fieldLabel}>Qty *</Text>
-                <TextInput
-                  style={styles.itemInput}
-                  placeholder="1"
-                  placeholderTextColor="#94a3b8"
-                  keyboardType="numeric"
-                  value={String(mat.qty)}
-                  onChangeText={(val) => handleMaterialChange(idx, 'qty', val)}
-                />
+              {/* Product Master Selector Trigger */}
+              <View style={styles.tallyPickerBtn}>
+                {mat.imageUrl ? (
+                  <TouchableOpacity
+                    activeOpacity={0.85}
+                    onPress={() => setPreviewModalUrl(mat.imageUrl)}
+                  >
+                    <Image
+                      source={{ uri: mat.imageUrl }}
+                      style={styles.selectedProductThumb}
+                      resizeMode="cover"
+                    />
+                  </TouchableOpacity>
+                ) : null}
+                <TouchableOpacity
+                  activeOpacity={0.8}
+                  onPress={() => handleOpenTallyPicker(idx)}
+                  style={{ flex: 1, flexDirection: 'row', alignItems: 'center', gap: 8 }}
+                >
+                  {!mat.imageUrl ? <Package size={17} color={FORM_UI.primary} /> : null}
+                  <Text
+                    style={[styles.tallyPickerText, !mat.name && { color: '#94a3b8', fontWeight: '500' }]}
+                    numberOfLines={2}
+                  >
+                    {mat.name ? mat.name : 'Select material from Product Master...'}
+                  </Text>
+                  <ChevronDown size={16} color="#64748b" />
+                </TouchableOpacity>
+              </View>
+
+              {/* Selected Product Master Metadata (Part No, HSN No, Unit) */}
+              {mat.name ? (
+                <View style={styles.productMetaStrip}>
+                  <View style={styles.productMetaPill}>
+                    <Text style={styles.productMetaLabel}>Part: </Text>
+                    <Text style={styles.productMetaValue}>{mat.partNo || '—'}</Text>
+                  </View>
+                  <View style={styles.productMetaPill}>
+                    <Text style={styles.productMetaLabel}>HSN: </Text>
+                    <Text style={styles.productMetaValue}>{mat.hsnCode || '—'}</Text>
+                  </View>
+                  <View style={styles.productMetaPill}>
+                    <Text style={styles.productMetaLabel}>Unit: </Text>
+                    <Text style={styles.productMetaValue}>{mat.unit || 'Nos'}</Text>
+                  </View>
+                </View>
+              ) : null}
+
+              <View style={styles.qtyRow}>
+                <View style={styles.inputCol}>
+                  <Text style={styles.fieldLabel}>Quantity *</Text>
+                  <TextInput
+                    style={styles.itemInput}
+                    placeholder="1"
+                    placeholderTextColor="#94a3b8"
+                    keyboardType="numeric"
+                    value={String(mat.qty)}
+                    onChangeText={(val) => handleMaterialChange(idx, 'qty', val)}
+                  />
+                </View>
               </View>
             </View>
-          </View>
-        ))}
-
-        {/* Submit */}
-        <TouchableOpacity
-          onPress={handleSubmit}
-          disabled={submitting || isSubmitted}
-          style={[styles.submitBtn, (submitting || isSubmitted) && { opacity: 0.6 }]}
-        >
-          {submitting ? (
-            <ActivityIndicator color="#ffffff" />
-          ) : (
-            <>
-              <Send size={18} color="#ffffff" />
-              <Text style={styles.submitBtnText}>
-                {isEditMode ? 'Update & Resubmit Request' : 'Create Material Request'}
-              </Text>
-            </>
-          )}
-        </TouchableOpacity>
+          ))}
+        </FormSectionCard>
       </ScrollView>
+
+      {/* Sticky Action Bar */}
+      <FormStickyFooter
+        onCancel={() => navigation.goBack()}
+        cancelLabel="Cancel"
+        onSubmit={handleSubmit}
+        submitLabel={isEditMode ? 'Update & Resubmit' : 'Create Material Request'}
+        submitIcon={<Send size={16} color="#ffffff" />}
+        submitTone="primary"
+        submitting={submitting}
+        submitDisabled={submitting || isSubmitted}
+      />
 
       {/* Product Master Modal */}
       <ProductMasterSelectModal
         visible={tallyModalVisible}
         onClose={() => setTallyModalVisible(false)}
         onSelect={handleTallySelected}
+      />
+
+      {/* Optional Printer Barcode Scanner Modal */}
+      <BarcodeScannerModal
+        visible={printerScannerVisible}
+        onClose={() => setPrinterScannerVisible(false)}
+        onScanSuccess={(code) => {
+          setPrinterBarcode(String(code || '').trim());
+          setPrinterScannerVisible(false);
+        }}
+        title="Scan Printer Barcode"
       />
 
       {/* Custom Calendar Modal (App Calendar UI — Current Date & Future Dates Selectable) */}
@@ -1073,18 +1193,21 @@ const MaterialRequestScreen = ({ route, navigation }) => {
 
           const now = new Date();
           const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+          const maxReturnDate = new Date(
+            todayStart.getFullYear(),
+            todayStart.getMonth(),
+            todayStart.getDate() + MAX_RETURN_FUTURE_DAYS
+          );
           const isPrevMonthDisabled =
             viewYear < todayStart.getFullYear() ||
             (viewYear === todayStart.getFullYear() && viewMonth <= todayStart.getMonth());
+          const nextMonthFirst = new Date(viewYear, viewMonth + 1, 1);
+          const isNextMonthDisabled = nextMonthFirst > maxReturnDate;
 
           const selectedDateObj = parseISODateLocal(expectedReturnDate);
           const activeDayName =
             selectedDateObj instanceof Date && !isNaN(selectedDateObj.getTime())
               ? RETURN_CAL_DAYS[selectedDateObj.getDay()].slice(0, 3).toUpperCase()
-              : '';
-          const activeMonthShort =
-            selectedDateObj instanceof Date && !isNaN(selectedDateObj.getTime())
-              ? RETURN_CAL_MONTHS[selectedDateObj.getMonth()].slice(0, 3).toUpperCase()
               : '';
 
           return (
@@ -1123,14 +1246,14 @@ const MaterialRequestScreen = ({ route, navigation }) => {
                     </TouchableOpacity>
                   </View>
                   <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginTop: 8, flexWrap: 'wrap', gap: 6 }}>
-                    <Text style={{ fontSize: 20, fontWeight: '800', color: '#ffffff' }}>
+                    <Text style={{ fontSize: 19, fontWeight: '800', color: '#ffffff' }}>
                       {selectedDateObj instanceof Date && !isNaN(selectedDateObj.getTime())
-                        ? `${activeDayName}, ${activeMonthShort} ${selectedDateObj.getDate()}, ${selectedDateObj.getFullYear()}`
+                        ? `${activeDayName}, ${formatIndianDate(selectedDateObj)}`
                         : 'Choose a date'}
                     </Text>
                     <View style={{ backgroundColor: 'rgba(255,255,255,0.2)', paddingHorizontal: 10, paddingVertical: 4, borderRadius: 999 }}>
                       <Text style={{ fontSize: 10, fontWeight: 'bold', color: '#ffffff' }}>
-                        Today & Future
+                        Next {MAX_RETURN_FUTURE_DAYS} Days
                       </Text>
                     </View>
                   </View>
@@ -1172,6 +1295,7 @@ const MaterialRequestScreen = ({ route, navigation }) => {
                       {RETURN_CAL_MONTHS[viewMonth]} {viewYear}
                     </Text>
                     <TouchableOpacity
+                      disabled={isNextMonthDisabled}
                       onPress={() => setCalendarViewDate(new Date(viewYear, viewMonth + 1, 1))}
                       style={{
                         width: 34,
@@ -1182,6 +1306,7 @@ const MaterialRequestScreen = ({ route, navigation }) => {
                         alignItems: 'center',
                         borderWidth: 1,
                         borderColor: '#e2e8f0',
+                        opacity: isNextMonthDisabled ? 0.4 : 1,
                       }}
                     >
                       <ChevronRight size={16} color="#334155" />
@@ -1214,7 +1339,7 @@ const MaterialRequestScreen = ({ route, navigation }) => {
                     ))}
                   </View>
 
-                  {/* Calendar Grid — Past dates light & disabled; Today & Future dates enabled */}
+                  {/* Calendar Grid — Only Today through Today + 15 days enabled */}
                   {weeks.map((week, wIdx) => (
                     <View key={wIdx} style={{ flexDirection: 'row', justifyContent: 'space-between', marginBottom: 6 }}>
                       {week.map((cellObj, cIdx) => {
@@ -1239,7 +1364,7 @@ const MaterialRequestScreen = ({ route, navigation }) => {
                         }
 
                         const cellDate = new Date(viewYear, viewMonth, dayNum);
-                        const isDisabled = cellDate < todayStart;
+                        const isDisabled = cellDate < todayStart || cellDate > maxReturnDate;
                         const isToday =
                           todayStart.getFullYear() === viewYear &&
                           todayStart.getMonth() === viewMonth &&
@@ -1334,7 +1459,7 @@ const MaterialRequestScreen = ({ route, navigation }) => {
                       </View>
                       <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5 }}>
                         <View style={{ width: 10, height: 10, borderRadius: 3, backgroundColor: '#f8fafc', borderWidth: 1, borderColor: '#e2e8f0' }} />
-                        <Text style={{ fontSize: 10, fontWeight: '700', color: '#94a3b8' }}>Past</Text>
+                        <Text style={{ fontSize: 10, fontWeight: '700', color: '#94a3b8' }}>Locked</Text>
                       </View>
                     </View>
                     <TouchableOpacity
@@ -1562,7 +1687,7 @@ const MaterialRequestScreen = ({ route, navigation }) => {
 
       {/* Material Module Footer */}
       <MaterialModuleFooter navigation={navigation} currentScreen="create" />
-    </SafeAreaView>
+    </FormScreenShell>
   );
 };
 
@@ -1747,14 +1872,45 @@ const styles = StyleSheet.create({
     fontWeight: 'bold',
     color: '#4f46e5',
   },
-  itemCard: {
-    backgroundColor: '#ffffff',
+  scanMiniBtn: {
+    width: 44,
+    height: 44,
     borderRadius: 10,
+    backgroundColor: '#eef2ff',
+    borderWidth: 1,
+    borderColor: '#c7d2fe',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  autoRouteCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    padding: 11,
+    backgroundColor: '#eef2ff',
+    borderColor: '#c7d2fe',
+    borderWidth: 1,
+    borderRadius: 10,
+  },
+  autoRouteTitle: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: '#312e81',
+  },
+  autoRouteSub: {
+    fontSize: 11.5,
+    color: '#4338ca',
+    marginTop: 2,
+    lineHeight: 16,
+  },
+  itemCard: {
+    backgroundColor: '#f8fafc',
+    borderRadius: 11,
     padding: 12,
     marginBottom: 10,
     borderWidth: 1,
     borderColor: '#e2e8f0',
-    gap: 10,
+    gap: 9,
   },
   itemRowHeader: {
     flexDirection: 'row',
@@ -1832,59 +1988,61 @@ const styles = StyleSheet.create({
   },
   // Purpose & Attachment Styles
   purposeGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
     gap: 8,
-    marginBottom: 6,
   },
   purposeCard: {
+    width: '48.5%',
     flexDirection: 'row',
     alignItems: 'center',
-    backgroundColor: '#ffffff',
-    paddingVertical: 12,
-    paddingHorizontal: 14,
-    borderRadius: 12,
+    backgroundColor: '#f8fafc',
+    paddingVertical: 11,
+    paddingHorizontal: 11,
+    borderRadius: 10,
     borderWidth: 1.5,
     borderColor: '#e2e8f0',
-    gap: 12,
+    gap: 8,
   },
   purposeCardActive: {
-    borderColor: '#2563eb',
-    backgroundColor: '#eff6ff',
+    borderColor: '#4f46e5',
+    backgroundColor: '#eef2ff',
   },
   radioCircle: {
-    width: 20,
-    height: 20,
-    borderRadius: 10,
+    width: 18,
+    height: 18,
+    borderRadius: 9,
     borderWidth: 2,
     borderColor: '#94a3b8',
     alignItems: 'center',
     justifyContent: 'center',
   },
   radioCircleActive: {
-    borderColor: '#2563eb',
+    borderColor: '#4f46e5',
   },
   radioInnerCircle: {
-    width: 10,
-    height: 10,
+    width: 9,
+    height: 9,
     borderRadius: 5,
-    backgroundColor: '#2563eb',
+    backgroundColor: '#4f46e5',
   },
   purposeCardText: {
-    fontSize: 14,
+    flex: 1,
+    fontSize: 13,
     fontWeight: '600',
     color: '#334155',
   },
   purposeCardTextActive: {
-    color: '#1d4ed8',
+    color: '#312e81',
     fontWeight: '700',
   },
   attachmentContainer: {
-    marginTop: 6,
-    marginBottom: 6,
+    marginBottom: 12,
   },
   docUploadCard: {
-    backgroundColor: '#ffffff',
-    borderRadius: 12,
-    padding: 14,
+    backgroundColor: '#f8fafc',
+    borderRadius: 11,
+    padding: 12,
     borderWidth: 1,
     borderColor: '#cbd5e1',
   },

@@ -198,6 +198,21 @@ app.use('/api/expenses', require('./modules/hr/expense/routes'));
 // Payroll Module (HR module - web admin panel only)
 app.use('/api/payroll', require('./modules/hr/payroll/routes'));
 
+// Centralized JSON Error Handler (ensures next(new ErrorResponse(...)) always returns structured JSON instead of raw HTML)
+app.use((err, req, res, next) => {
+  if (res.headersSent) {
+    return next(err);
+  }
+  const statusCode = err?.statusCode || err?.status || (err?.name === 'CastError' ? 400 : 500);
+  const message = err?.name === 'CastError'
+    ? `Invalid ${err.path || 'identifier'} provided.`
+    : (err?.message || 'Server error');
+  res.status(statusCode).json({
+    success: false,
+    message,
+  });
+});
+
 const PORT = process.env.PORT || 5000;
 
 const server = http.createServer(app);
@@ -308,6 +323,12 @@ io.on('connection', (socket) => {
   if (socket.user) {
     setupSocketRooms(socket);
   }
+
+  // Local Windows Tally Bridge Agent WebSocket registration & XML relay
+  try {
+    const { attachTallyBridgeSocketHandlers } = require('./modules/material/services/tallyBridge.service');
+    attachTallyBridgeSocketHandlers(socket);
+  } catch (_) { }
 
   socket.on('join', async () => {
     await setupSocketRooms(socket);
@@ -484,33 +505,57 @@ const runEnhancedPenaltySafe = async () => {
 setTimeout(runEnhancedPenaltySafe, 15000);
 setInterval(runEnhancedPenaltySafe, 30 * 60 * 1000);
 
+server.on('error', (err) => {
+  if (err && err.code === 'EADDRINUSE') {
+    console.error(`[Server] Port ${PORT} is already in use (EADDRINUSE). Stop the existing process on port ${PORT} or change PORT.`);
+    process.exit(1);
+  }
+  console.error('[Server] HTTP server error:', err);
+  process.exit(1);
+});
+
 server.listen(PORT, '0.0.0.0', () => {
   console.log(`Server running on port ${PORT}`);
 });
 
 // Handle unhandled promise rejections
 process.on('unhandledRejection', (err, promise) => {
-  // Close server & exit process
+  console.error('[Server] Unhandled Rejection:', err?.message || err);
+  try { io.close(); } catch (_) { }
+  if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
   server.close(() => process.exit(1));
 });
 
-// Graceful shutdown: flush all cache buffers before exit
+// Graceful shutdown: flush all cache buffers and release port immediately (prevents nodemon EADDRINUSE)
+let isShuttingDown = false;
 const gracefulShutdown = async (signal) => {
+  if (isShuttingDown) return;
+  isShuttingDown = true;
   console.log(`[Server] ${signal} received. Starting graceful shutdown...`);
   try {
     await trackingCache.stopFlushIntervals();
   } catch (err) {
     console.error('[Server] Cache flush error during shutdown:', err.message);
   }
+  try {
+    io.close();
+  } catch (_) { }
+  if (typeof server.closeIdleConnections === 'function') server.closeIdleConnections();
+  if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
   server.close(() => {
     console.log('[Server] HTTP server closed.');
-    process.exit(0);
+    if (signal === 'SIGUSR2') {
+      process.kill(process.pid, 'SIGUSR2');
+    } else {
+      process.exit(0);
+    }
   });
-  // Force exit after 10s if graceful shutdown hangs
+  // Force exit after 3s if graceful shutdown hangs
   setTimeout(() => {
-    console.error('[Server] Forced shutdown after 10s timeout.');
+    console.error('[Server] Forced shutdown after timeout.');
     process.exit(1);
-  }, 10000);
+  }, 3000).unref();
 };
 process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
 process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+process.once('SIGUSR2', () => gracefulShutdown('SIGUSR2'));

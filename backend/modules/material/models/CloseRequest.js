@@ -28,12 +28,19 @@ const closeRequestSchema = new mongoose.Schema(
     requester: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
     status: {
       type: String,
-      enum: ['pending', 'pending_accounts_approval', 'pending_store_acceptance', 'approved', 'rejected'],
+      enum: ['pending', 'pending_accounts_approval', 'pending_store_acceptance', 'approved', 'rejected', 'cancelled'],
       default: 'pending',
     },
     managementApprover: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
     teamLead: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
     invoiceUrl: { type: String },
+    invoiceFiles: [{
+      name: { type: String, default: '' },
+      url: { type: String, required: true },
+      type: { type: String, default: '' },
+      size: { type: Number, default: 0 },
+      uploadedAt: { type: Date, default: Date.now }
+    }],
     invoiceNumber: { type: String },
     customerName: { type: String },
     approvedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },

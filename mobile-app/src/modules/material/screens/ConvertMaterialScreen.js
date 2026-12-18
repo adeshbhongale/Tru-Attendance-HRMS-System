@@ -39,6 +39,16 @@ import MaterialHeader from '../components/MaterialHeader';
 import MaterialModuleFooter from '../components/MaterialModuleFooter';
 import GeoCameraModal from '../components/GeoCameraModal';
 import MaterialImageZoomModal, { isImageAttachment } from '../components/MaterialImageZoomModal';
+import {
+  FormScreenShell,
+  FormContextCard,
+  FormSectionCard,
+  FormField,
+  FormStickyFooter,
+  FormHeaderBadge,
+  formStyles,
+  FORM_UI,
+} from '../components/MaterialFormUI';
 import materialApi from '../api/materialApi';
 
 const ConvertMaterialScreen = ({ route, navigation }) => {
@@ -578,126 +588,77 @@ const ConvertMaterialScreen = ({ route, navigation }) => {
   });
 
   return (
-    <SafeAreaView style={styles.container}>
+    <FormScreenShell>
       <MaterialHeader
         title={docType === 'Invoice' ? 'Convert to Invoice' : 'Convert to Delivery Challan'}
-        subtitle={`Conversion Lifecycle • Serial: ${barcode || 'Selected'}`}
+        subtitle={`Serial: ${barcode || 'Selected'}`}
         navigation={navigation}
+        rightElement={
+          <FormHeaderBadge label={(bc?.status || 'ACTIVE').toUpperCase()} tone="green" />
+        }
       />
 
-      <ScrollView contentContainerStyle={styles.scrollContent}>
+      <ScrollView
+        contentContainerStyle={formStyles.scrollContent}
+        keyboardShouldPersistTaps="handled"
+        showsVerticalScrollIndicator={false}
+      >
         {hasPendingAction && (
-          <View style={styles.pendingBannerBox}>
-            <AlertTriangle size={18} color="#d97706" />
-            <Text style={styles.pendingBannerText}>
+          <View style={[formStyles.noticeAmber, { marginBottom: 14 }]}>
+            <AlertTriangle size={17} color="#b45309" style={{ marginTop: 1 }} />
+            <Text style={formStyles.noticeAmberText}>
               Note: This barcode currently has an active {isSplitPending ? 'Split' : isExchangePending ? 'Exchange' : isTransferPending ? 'Transfer' : isReturnPending ? 'Return' : 'Conversion'} request in progress.
             </Text>
           </View>
         )}
 
-        {/* Material Specs Summary Card */}
-        <View style={styles.card}>
-          <View style={styles.cardHeaderRow}>
-            <FileText size={18} color="#2563eb" />
-            <Text style={styles.cardHeaderTitle}>Material & Asset Details</Text>
-          </View>
-
-          <View style={styles.detailBox}>
-            <Text style={styles.detailLabel}>MATERIAL NAME</Text>
-            <Text style={styles.detailValBold}>{matName}</Text>
-          </View>
-
+        {/* Compact Material & Asset Context Card */}
+        <FormContextCard
+          title={matName}
+          badge={`Total: ₹${totalValuation.toLocaleString('en-IN')}`}
+          badgeTone="blue"
+          accentColor={FORM_UI.primary}
+        >
+          <Text style={formStyles.contextMetaText}>
+            Qty: <Text style={formStyles.contextMetaBold}>{matQty} {matUnit}</Text>
+            {'  •  '}
+            Unit: <Text style={formStyles.contextMetaBold}>₹{matPrice}</Text>
+            {'  •  '}
+            Owner: <Text style={formStyles.contextMetaBold}>{bc?.owner?.fullName || 'Store Warehouse'}</Text>
+          </Text>
           {matDesc ? (
-            <View style={styles.detailBox}>
-              <Text style={styles.detailLabel}>DESCRIPTION</Text>
-              <Text style={styles.detailValSub}>{matDesc}</Text>
-            </View>
-          ) : null}
-
-          <View style={styles.grid2Row}>
-            <View style={[styles.detailBox, { flex: 1 }]}>
-              <Text style={styles.detailLabel}>QUANTITY</Text>
-              <Text style={styles.detailValBold}>
-                {matQty} {matUnit}
-              </Text>
-            </View>
-            <View style={[styles.detailBox, { flex: 1 }]}>
-              <Text style={styles.detailLabel}>UNIT PRICE</Text>
-              <Text style={styles.detailValBold}>₹{matPrice}</Text>
-            </View>
-          </View>
-
-          <View style={[styles.detailBox, { backgroundColor: '#eff6ff', borderColor: '#bfdbfe' }]}>
-            <Text style={[styles.detailLabel, { color: '#1d4ed8' }]}>TOTAL VALUATION</Text>
-            <Text style={[styles.detailValBold, { color: '#1e40af', fontSize: 16 }]}>
-              ₹{totalValuation.toLocaleString('en-IN')}
+            <Text style={[formStyles.contextMetaText, { marginTop: 4 }]} numberOfLines={2}>
+              {matDesc}
             </Text>
-          </View>
+          ) : null}
+        </FormContextCard>
 
-          <View style={styles.grid2Row}>
-            <View style={{ flex: 1 }}>
-              <Text style={styles.detailLabel}>CURRENT OWNER</Text>
-              <Text style={styles.detailValSub}>{bc?.owner?.fullName || 'Store Warehouse'}</Text>
-            </View>
-            <View style={{ flex: 1 }}>
-              <Text style={styles.detailLabel}>STATUS</Text>
-              <Text style={[styles.detailValSub, { color: '#16a34a', fontWeight: 'bold' }]}>
-                {bc?.status || 'Active'}
-              </Text>
-            </View>
-          </View>
-        </View>
-
-        {/* Conversion Form Card */}
-        <View style={styles.card}>
-          <Text style={styles.sectionTitle}>Conversion Form</Text>
-
-          {/* 1. Document Type Toggle */}
-          <Text style={styles.fieldLabel}>CHOOSE TARGET DOCUMENT TYPE *</Text>
-          <View style={styles.docTypeRow}>
+        {/* Section 01: Select Document Type & Routing */}
+        <FormSectionCard step="01" title="Select Document Type" required>
+          <View style={[formStyles.segmentedTrack, { marginBottom: 12 }]}>
             {[
-              {
-                key: 'DC Internal',
-                label: 'DC Internal',
-                sub: 'Internal delivery',
-                color: '#0284c7',
-              },
-              {
-                key: 'DC FOC',
-                label: 'DC FOC',
-                sub: 'Free-of-cost note',
-                color: '#4f46e5',
-              },
-              {
-                key: 'Invoice',
-                label: 'Tax Invoice',
-                sub: 'Commercial sale',
-                color: '#16a34a',
-              },
+              { key: 'DC Internal', label: 'DC Internal' },
+              { key: 'DC FOC', label: 'DC FOC' },
+              { key: 'Invoice', label: 'Tax Invoice' },
             ].map((item) => {
               const isSelected = docType === item.key;
               return (
                 <TouchableOpacity
                   key={item.key}
-                  style={[
-                    styles.docChip,
-                    isSelected && { backgroundColor: item.color, borderColor: item.color },
-                  ]}
+                  style={[formStyles.segmentedBtn, isSelected && formStyles.segmentedBtnActive]}
                   onPress={() => {
                     setDocType(item.key);
                     setSelectedCustomerName('');
                   }}
                 >
-                  <Text style={[styles.docChipText, isSelected && { color: '#ffffff' }]}>
-                    {item.label}
-                  </Text>
                   <Text
                     style={[
-                      styles.docChipSub,
-                      isSelected ? { color: 'rgba(255,255,255,0.85)' } : { color: '#64748b' },
+                      formStyles.segmentedText,
+                      isSelected && formStyles.segmentedTextActive,
                     ]}
+                    numberOfLines={1}
                   >
-                    {item.sub}
+                    {item.label}
                   </Text>
                 </TouchableOpacity>
               );
@@ -705,35 +666,29 @@ const ConvertMaterialScreen = ({ route, navigation }) => {
           </View>
 
           {/* Workflow Route Preview Badge */}
-          <View style={styles.workflowCard}>
-            <ShieldCheck size={16} color={docType === 'DC Internal' ? '#0284c7' : docType === 'DC FOC' ? '#4f46e5' : '#16a34a'} />
-            <Text style={styles.workflowText}>
+          <View style={[formStyles.noticeBlue, { marginBottom: 12 }]}>
+            <ShieldCheck size={16} color={FORM_UI.primary} style={{ marginTop: 1 }} />
+            <Text style={[formStyles.noticeBlueText, { color: '#312e81' }]}>
               {docType === 'DC Internal'
-                ? `Routing: Requester ➔ Team Leader (${teamLeadName || 'Immediate Manager'}) ➔ Store Admin ➔ Closed (Godown Transfer)`
+                ? `Route: Requester → Team Leader (${teamLeadName || 'Immediate Manager'}) → Store → Closed (Godown Transfer)`
                 : docType === 'DC FOC'
-                ? `Routing: Requester ➔ Management (${selectedMgmtObj ? (selectedMgmtObj.fullName || selectedMgmtObj.name) : 'Selected Approver'}) ➔ Accounts Admin ➔ Store Admin ➔ Closed (Delivery Note)`
-                : `Routing: Requester ➔ Management (${selectedMgmtObj ? (selectedMgmtObj.fullName || selectedMgmtObj.name) : 'Selected Approver'}) ➔ Accounts Admin ➔ Store Admin ➔ Closed (Tax Invoice)`}
+                ? `Route: Requester → Management (${selectedMgmtObj ? (selectedMgmtObj.fullName || selectedMgmtObj.name) : 'Selected Approver'}) → Accounts → Store → Closed (Delivery Note)`
+                : `Route: Requester → Management (${selectedMgmtObj ? (selectedMgmtObj.fullName || selectedMgmtObj.name) : 'Selected Approver'}) → Accounts → Store → Closed (Tax Invoice)`}
             </Text>
           </View>
 
           {/* DC Internal: Assigned Team Lead Display */}
           {docType === 'DC Internal' && (
-            <View style={{ backgroundColor: '#f0f9ff', borderColor: '#bae6fd', borderWidth: 1, borderRadius: 10, padding: 14, marginBottom: 12 }}>
-              <Text style={{ fontSize: 11, fontWeight: '800', color: '#0369a1', letterSpacing: 0.5, marginBottom: 4 }}>
-                ASSIGNED TEAM LEADER / IMMEDIATE REPORTS TO
-              </Text>
-              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
-                <View style={{ width: 36, height: 36, borderRadius: 18, backgroundColor: '#e0f2fe', alignItems: 'center', justifyContent: 'center' }}>
-                  <UserCheck size={20} color="#0284c7" />
-                </View>
-                <View style={{ flex: 1 }}>
-                  <Text style={{ fontSize: 14, fontWeight: '800', color: '#0c4a6e' }}>
-                    {teamLeadName || 'Department Team Leader'}
-                  </Text>
-                  <Text style={{ fontSize: 11, color: '#0284c7', marginTop: 1 }}>
-                    Direct supervisor & initial approval reviewer for internal delivery
-                  </Text>
-                </View>
+            <View style={styles.tlCard}>
+              <View style={styles.tlIconCircle}>
+                <UserCheck size={18} color="#0284c7" />
+              </View>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.tlCardLabel}>ASSIGNED TEAM LEADER</Text>
+                <Text style={styles.tlCardName}>{teamLeadName || 'Department Team Leader'}</Text>
+                <Text style={styles.tlCardSub}>
+                  Direct supervisor & initial approval reviewer for internal delivery
+                </Text>
               </View>
             </View>
           )}
@@ -741,225 +696,204 @@ const ConvertMaterialScreen = ({ route, navigation }) => {
           {/* Customer & Management Fields (for DC FOC and Invoice) */}
           {['DC FOC', 'Invoice'].includes(docType) && (
             <>
-              {/* Choose Customer from Customer Master */}
-              <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
-                <Text style={styles.fieldLabel}>CHOOSE CUSTOMER (CUSTOMER MASTER) *</Text>
-                <TouchableOpacity
-                  onPress={loadTallyCustomers}
-                  disabled={isRefreshingTally}
-                  style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}
-                >
-                  {isRefreshingTally ? (
-                    <ActivityIndicator size="small" color="#2563eb" />
-                  ) : (
-                    <>
-                      <RefreshCw size={12} color="#2563eb" />
-                      <Text style={{ fontSize: 11, color: '#2563eb', fontWeight: 'bold' }}>Refresh</Text>
-                    </>
-                  )}
-                </TouchableOpacity>
-              </View>
-              <TouchableOpacity
-                style={styles.pickerButton}
-                onPress={() => {
-                  setCustomerSearchQuery('');
-                  setCustomerPickerVisible(true);
-                }}
+              <FormField
+                label="Customer (Customer Master)"
+                required
+                hint={
+                  <TouchableOpacity
+                    onPress={loadTallyCustomers}
+                    disabled={isRefreshingTally}
+                    style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}
+                  >
+                    {isRefreshingTally ? (
+                      <ActivityIndicator size="small" color={FORM_UI.primary} />
+                    ) : (
+                      <>
+                        <RefreshCw size={12} color={FORM_UI.primary} />
+                        <Text style={{ fontSize: 11.5, color: FORM_UI.primary, fontWeight: '700' }}>Refresh</Text>
+                      </>
+                    )}
+                  </TouchableOpacity>
+                }
               >
-                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flex: 1 }}>
-                  <Building2 size={16} color="#64748b" />
+                <TouchableOpacity
+                  style={formStyles.selectBtn}
+                  onPress={() => {
+                    setCustomerSearchQuery('');
+                    setCustomerPickerVisible(true);
+                  }}
+                >
+                  <Building2 size={16} color={FORM_UI.primary} />
                   <Text
-                    style={[styles.pickerButtonText, !selectedCustomerName && { color: '#94a3b8' }]}
+                    style={selectedCustomerName ? formStyles.selectText : formStyles.selectPlaceholder}
                     numberOfLines={1}
                   >
                     {selectedCustomerName || 'Select Customer from Customer Master...'}
                   </Text>
-                </View>
-                <ChevronDown size={18} color="#64748b" />
-              </TouchableOpacity>
+                  <ChevronDown size={17} color="#64748b" />
+                </TouchableOpacity>
+              </FormField>
 
-              {/* Choose Management Approver for DC FOC & Invoice */}
-              <Text style={[styles.fieldLabel, { marginTop: 12 }]}>CHOOSE MANAGEMENT APPROVER *</Text>
-              <TouchableOpacity
-                style={styles.pickerButton}
-                onPress={() => {
-                  setManagementSearchQuery('');
-                  setManagementPickerVisible(true);
-                }}
-              >
-                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flex: 1 }}>
-                  <UserCheck size={16} color={selectedMgmtObj ? '#4f46e5' : '#64748b'} />
+              <FormField label="Management Approver" required hint="DC FOC / Invoice" last>
+                <TouchableOpacity
+                  style={formStyles.selectBtn}
+                  onPress={() => {
+                    setManagementSearchQuery('');
+                    setManagementPickerVisible(true);
+                  }}
+                >
+                  <UserCheck size={16} color={selectedMgmtObj ? FORM_UI.primary : '#64748b'} />
                   <Text
-                    style={[styles.pickerButtonText, !selectedMgmtObj && { color: '#94a3b8' }]}
+                    style={selectedMgmtObj ? formStyles.selectText : formStyles.selectPlaceholder}
                     numberOfLines={1}
                   >
                     {selectedMgmtObj
                       ? `${selectedMgmtObj.fullName || selectedMgmtObj.name}${selectedMgmtObj.department ? ` (${typeof selectedMgmtObj.department === 'object' ? selectedMgmtObj.department.name : selectedMgmtObj.department})` : ''}`
                       : 'Select Management Approver...'}
                   </Text>
-                </View>
-                <ChevronDown size={18} color="#64748b" />
-              </TouchableOpacity>
+                  <ChevronDown size={17} color="#64748b" />
+                </TouchableOpacity>
+              </FormField>
             </>
           )}
+        </FormSectionCard>
 
-          {/* Remarks / Business Justification */}
-          <Text style={styles.fieldLabel}>REMARKS / BUSINESS JUSTIFICATION *</Text>
-          <TextInput
-            style={styles.textArea}
-            multiline
-            numberOfLines={3}
-            placeholder={
-              docType === 'DC Internal'
-                ? 'Provide reason for internal delivery or site consumption...'
-                : docType === 'DC FOC'
-                ? 'Provide business justification for Free-of-Cost customer handover...'
-                : 'Provide tax billing, order reference, or commercial project context...'
-            }
-            placeholderTextColor="#94a3b8"
-            value={remarks}
-            onChangeText={setRemarks}
-          />
+        {/* Section 02: Justification, Geo-Photos & Docs */}
+        <FormSectionCard step="02" title="Justification, Geo-Photos & Docs">
+          <FormField label="Business Justification / Remarks" required>
+            <TextInput
+              style={formStyles.textArea}
+              multiline
+              numberOfLines={3}
+              placeholder={
+                docType === 'DC Internal'
+                  ? 'Provide reason for internal delivery or site consumption...'
+                  : docType === 'DC FOC'
+                  ? 'Provide business justification for Free-of-Cost customer handover...'
+                  : 'Provide tax billing, order reference, or commercial project context...'
+              }
+              placeholderTextColor="#94a3b8"
+              value={remarks}
+              onChangeText={setRemarks}
+            />
+          </FormField>
 
-          {/* Verification Photos with GeoCamera */}
-          <View style={styles.subSection}>
-            <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
-              <Text style={styles.fieldLabel}>LIVE GEOTAGGED VERIFICATION PHOTOS *</Text>
-              <Text style={styles.counterText}>({closePhotos.length} photo(s))</Text>
-            </View>
-
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10, marginTop: 4 }}>
-              <TouchableOpacity
-                style={styles.actionOutlineBtn}
-                onPress={() => setCameraModalVisible(true)}
-              >
-                <Camera size={16} color="#2563eb" />
-                <Text style={styles.actionOutlineBtnText}>Open GeoCamera</Text>
-              </TouchableOpacity>
-            </View>
-
-            {closePhotos.length > 0 && (
-              <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ marginTop: 10 }}>
-                {closePhotos.map((p, idx) => (
-                  <View key={idx} style={styles.photoThumbCard}>
-                    <TouchableOpacity
-                      activeOpacity={0.85}
-                      style={{ width: '100%', height: '100%' }}
-                      onPress={() => setZoomPhoto({ uri: p.url, title: `Verification Photo #${idx + 1}` })}
-                    >
-                      <Image source={{ uri: p.url }} style={styles.photoThumbImg} />
-                    </TouchableOpacity>
-                    <View style={styles.photoGpsOverlay} pointerEvents="none">
-                      <MapPin size={10} color="#60a5fa" />
-                      <Text style={styles.photoGpsText} numberOfLines={1}>
-                        {p.gps?.lat ? `${p.gps.lat.toFixed(2)}, ${p.gps.lng.toFixed(2)}` : 'GPS Tagged'}
-                      </Text>
-                    </View>
-                    <TouchableOpacity
-                      style={styles.photoDeleteBtn}
-                      onPress={() => handleRemovePhoto(idx)}
-                    >
-                      <Trash2 size={12} color="#ffffff" />
-                    </TouchableOpacity>
+          <FormField
+            label="Live Geo-Tagged Verification Photos"
+            required
+            hint={`${closePhotos.length} photo(s)`}
+          >
+            <View style={formStyles.photoStrip}>
+              {closePhotos.map((p, idx) => (
+                <View key={idx} style={formStyles.photoThumbWrap}>
+                  <TouchableOpacity
+                    activeOpacity={0.85}
+                    style={{ width: '100%', height: '100%' }}
+                    onPress={() => setZoomPhoto({ uri: p.url, title: `Verification Photo #${idx + 1}` })}
+                  >
+                    <Image source={{ uri: p.url }} style={formStyles.photoThumb} />
+                  </TouchableOpacity>
+                  <View style={formStyles.gpsBadge} pointerEvents="none">
+                    <Text style={formStyles.gpsBadgeText} numberOfLines={1}>
+                      {p.gps?.lat ? `${Number(p.gps.lat).toFixed(2)}, ${Number(p.gps.lng).toFixed(2)}` : 'GPS OK'}
+                    </Text>
                   </View>
-                ))}
-              </ScrollView>
-            )}
-          </View>
+                  <TouchableOpacity
+                    style={formStyles.photoRemoveBtn}
+                    onPress={() => handleRemovePhoto(idx)}
+                  >
+                    <X size={12} color="#ffffff" />
+                  </TouchableOpacity>
+                </View>
+              ))}
 
-          {/* Document Attachments */}
-          <View style={styles.subSection}>
-            <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
-              <Text style={styles.fieldLabel}>SUPPORTING DOCUMENT ATTACHMENTS</Text>
-              <Text style={styles.counterText}>({closeAttachments.length} file(s))</Text>
+              <TouchableOpacity
+                style={formStyles.addPhotoTile}
+                onPress={() => setCameraModalVisible(true)}
+                activeOpacity={0.8}
+              >
+                <Camera size={20} color={FORM_UI.primary} />
+                <Text style={formStyles.addPhotoText}>+ Photo</Text>
+              </TouchableOpacity>
             </View>
+          </FormField>
 
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10, marginTop: 4 }}>
-              <TouchableOpacity style={[styles.actionOutlineBtn, { flex: 1 }, uploadingDoc && { opacity: 0.6 }]} onPress={pickDocumentFromDevice} disabled={uploadingDoc}>
+          <FormField
+            label="Supporting Documents"
+            hint={`Optional · ${closeAttachments.length} file(s)`}
+            last
+          >
+            <View style={formStyles.docBtnRow}>
+              <TouchableOpacity
+                style={[formStyles.docBtn, uploadingDoc && { opacity: 0.6 }]}
+                onPress={pickDocumentFromDevice}
+                disabled={uploadingDoc}
+              >
                 {uploadingDoc ? (
-                  <ActivityIndicator size="small" color="#2563eb" />
+                  <ActivityIndicator size="small" color={FORM_UI.primary} />
                 ) : (
-                  <Paperclip size={16} color="#2563eb" />
+                  <Paperclip size={15} color={FORM_UI.primary} />
                 )}
-                <Text style={styles.actionOutlineBtnText}>{uploadingDoc ? 'Uploading...' : 'Pick Document'}</Text>
+                <Text style={formStyles.docBtnText}>{uploadingDoc ? 'Uploading...' : 'Pick Doc'}</Text>
               </TouchableOpacity>
-              <TouchableOpacity style={[styles.actionOutlineBtn, { flex: 1 }, uploadingDoc && { opacity: 0.6 }]} onPress={handleCaptureAttachmentPhoto} disabled={uploadingDoc}>
-                <Camera size={16} color="#2563eb" />
-                <Text style={styles.actionOutlineBtnText}>Capture Photo</Text>
+              <TouchableOpacity
+                style={[formStyles.docBtn, uploadingDoc && { opacity: 0.6 }]}
+                onPress={handleCaptureAttachmentPhoto}
+                disabled={uploadingDoc}
+              >
+                <Camera size={15} color={FORM_UI.primary} />
+                <Text style={formStyles.docBtnText}>Photo</Text>
               </TouchableOpacity>
             </View>
 
-            {closeAttachments.length > 0 && (
-              <View style={{ gap: 6, marginTop: 10 }}>
-                {closeAttachments.map((f, idx) => {
-                  const canZoom = Boolean(f.url && isImageAttachment(f));
-                  return (
-                    <View key={idx} style={styles.attachmentItem}>
-                      <TouchableOpacity
-                        style={{ flex: 1, flexDirection: 'row', alignItems: 'center', gap: 8 }}
-                        activeOpacity={canZoom ? 0.75 : 1}
-                        onPress={() => {
-                          if (canZoom) setZoomPhoto({ uri: f.url, title: f.name || `Attachment #${idx + 1}` });
-                        }}
-                      >
-                        {canZoom ? (
-                          <Image source={{ uri: f.url }} style={{ width: 32, height: 32, borderRadius: 6 }} />
-                        ) : (
-                          <Paperclip size={14} color="#2563eb" />
-                        )}
-                        <Text style={styles.attachmentName} numberOfLines={1}>
-                          {f.name}
-                        </Text>
-                      </TouchableOpacity>
-                      <TouchableOpacity onPress={() => handleRemoveAttachment(idx)}>
-                        <Text style={styles.removeText}>Remove</Text>
-                      </TouchableOpacity>
-                    </View>
-                  );
-                })}
-              </View>
-            )}
-          </View>
+            {closeAttachments.map((f, idx) => {
+              const canZoom = Boolean(f.url && isImageAttachment(f));
+              return (
+                <View key={idx} style={formStyles.docItemRow}>
+                  <TouchableOpacity
+                    style={{ flex: 1, flexDirection: 'row', alignItems: 'center', gap: 8 }}
+                    activeOpacity={canZoom ? 0.75 : 1}
+                    onPress={() => {
+                      if (canZoom) setZoomPhoto({ uri: f.url, title: f.name || `Attachment #${idx + 1}` });
+                    }}
+                  >
+                    {canZoom ? (
+                      <Image source={{ uri: f.url }} style={{ width: 32, height: 32, borderRadius: 6 }} />
+                    ) : (
+                      <Paperclip size={15} color={FORM_UI.primary} />
+                    )}
+                    <Text style={formStyles.docItemName} numberOfLines={1}>
+                      {f.name}
+                    </Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity onPress={() => handleRemoveAttachment(idx)} style={{ padding: 4 }}>
+                    <Trash2 size={15} color="#dc2626" />
+                  </TouchableOpacity>
+                </View>
+              );
+            })}
+          </FormField>
+        </FormSectionCard>
 
-          {/* Super Admin & Accounts Admin Governance Notice */}
-          <View style={styles.superAdminNotice}>
-            <Info size={14} color="#64748b" />
-            <Text style={styles.superAdminNoticeText}>
-              Accounts Admin and Super Admin govern approvals at every stage of the material movement lifecycle.
-            </Text>
-          </View>
-
-          {/* Form Action Buttons */}
-          <View style={styles.buttonRow}>
-            <TouchableOpacity
-              style={styles.cancelBtn}
-              onPress={() => navigation.goBack()}
-              disabled={submitting}
-            >
-              <Text style={styles.cancelBtnText}>Cancel</Text>
-            </TouchableOpacity>
-
-            <TouchableOpacity
-              style={[
-                styles.submitBtn,
-                {
-                  backgroundColor:
-                    docType === 'DC Internal' ? '#0284c7' : docType === 'DC FOC' ? '#4f46e5' : '#16a34a',
-                },
-                (submitting || isSubmitted) && { opacity: 0.7 },
-              ]}
-              onPress={handleSubmit}
-              disabled={submitting || isSubmitted}
-            >
-              {submitting ? (
-                <ActivityIndicator size="small" color="#ffffff" />
-              ) : (
-                <Text style={styles.submitBtnText}>Submit {docType} Request</Text>
-              )}
-            </TouchableOpacity>
-          </View>
+        {/* Governance Notice */}
+        <View style={[styles.superAdminNotice, { marginBottom: 8 }]}>
+          <Info size={14} color="#64748b" />
+          <Text style={styles.superAdminNoticeText}>
+            Accounts Admin and Super Admin govern approvals at every stage of the material movement lifecycle.
+          </Text>
         </View>
       </ScrollView>
+
+      {/* Sticky Footer */}
+      <FormStickyFooter
+        onCancel={() => navigation.goBack()}
+        cancelLabel="Cancel"
+        onSubmit={handleSubmit}
+        submitLabel={`Submit ${docType} Request`}
+        submitTone="primary"
+        submitting={submitting}
+        submitDisabled={submitting || isSubmitted}
+      />
 
 
       {/* Customer Picker Modal */}
@@ -1082,7 +1016,8 @@ const ConvertMaterialScreen = ({ route, navigation }) => {
               keyExtractor={(item, index) => String(item._id || item.id || `mgmt-${index}`)}
               renderItem={({ item }) => {
                 const isSelected = String(managementApproverId) === String(item._id || item.id);
-                const deptName = typeof item.department === 'object' ? item.department?.name : item.department || '';
+                const rawDept = typeof item.department === 'object' ? item.department?.name : item.department || '';
+                const deptName = rawDept && !/^[0-9a-fA-F]{24}$/.test(String(rawDept).trim()) ? String(rawDept).trim() : '';
                 return (
                   <TouchableOpacity
                     style={[styles.listItem, isSelected && styles.listItemActive]}
@@ -1097,7 +1032,7 @@ const ConvertMaterialScreen = ({ route, navigation }) => {
                         {item.fullName || item.name}
                       </Text>
                       <Text style={styles.listItemSub}>
-                        {item.role || 'Management'}{deptName ? ` • ${deptName}` : ''}{item.employeeId ? ` • ID: ${item.employeeId}` : ''}
+                        {item.role || 'Management'}{deptName ? ` • ${deptName}` : ''}
                       </Text>
                     </View>
                     {isSelected && <Check size={16} color="#4f46e5" />}
@@ -1123,11 +1058,46 @@ const ConvertMaterialScreen = ({ route, navigation }) => {
       />
 
       <MaterialModuleFooter navigation={navigation} currentScreen="barcodes" />
-    </SafeAreaView>
+    </FormScreenShell>
   );
 };
 
 const styles = StyleSheet.create({
+  tlCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    backgroundColor: '#f0f9ff',
+    borderColor: '#bae6fd',
+    borderWidth: 1,
+    borderRadius: 10,
+    padding: 12,
+  },
+  tlIconCircle: {
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    backgroundColor: '#e0f2fe',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  tlCardLabel: {
+    fontSize: 10.5,
+    fontWeight: '800',
+    color: '#0369a1',
+    letterSpacing: 0.4,
+  },
+  tlCardName: {
+    fontSize: 13.5,
+    fontWeight: '800',
+    color: '#0c4a6e',
+    marginTop: 1,
+  },
+  tlCardSub: {
+    fontSize: 11,
+    color: '#0284c7',
+    marginTop: 1,
+  },
   container: {
     flex: 1,
     backgroundColor: '#f8fafc',

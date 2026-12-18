@@ -18,6 +18,16 @@ import materialApi from '../api/materialApi';
 import GeoCameraModal from '../components/GeoCameraModal';
 import MaterialHeader from '../components/MaterialHeader';
 import MaterialImageZoomModal, { isImageAttachment } from '../components/MaterialImageZoomModal';
+import {
+  FormScreenShell,
+  FormContextCard,
+  FormSectionCard,
+  FormField,
+  FormStickyFooter,
+  FormHeaderBadge,
+  formStyles,
+  FORM_UI,
+} from '../components/MaterialFormUI';
 import * as DocumentPicker from 'expo-document-picker';
 import * as ImagePicker from 'expo-image-picker';
 
@@ -338,229 +348,224 @@ const ReturnMaterialScreen = ({ route, navigation }) => {
   const displayQty = qty || (barcodeDetail ? (barcodeDetail.quantity || 1) : 1);
 
   return (
-    <SafeAreaView style={styles.container}>
+    <FormScreenShell>
       <MaterialHeader
         title="Return to Store"
         subtitle={`Barcode: ${barcode || 'N/A'}`}
         navigation={navigation}
+        rightElement={<FormHeaderBadge label="SINGLE" tone="indigo" />}
       />
 
-      <ScrollView contentContainerStyle={styles.scrollContent}>
-        {/* Item Info & Price / Quantity Badges Card */}
-        <View style={styles.infoCard}>
-          <View style={{ flex: 1 }}>
-            <Text style={styles.infoTitle}>
-              {(barcodeDetail && (barcodeDetail.materialName || barcodeDetail.name)) || 'Serialized Inventory Unit'}
-            </Text>
-            <Text style={styles.infoSubtitle}>BARCODE: {barcode || 'UNSPECIFIED'}</Text>
-          </View>
-
-          <View style={styles.badgesCol}>
-            <View style={styles.priceBadge}>
-              <Tag size={12} color="#2563eb" />
-              <Text style={styles.priceLabel}>PRICE:</Text>
-              <Text style={styles.priceValue}>{formattedPrice}</Text>
-            </View>
-
-            <View style={styles.qtyBadge}>
-              <Package size={12} color="#059669" />
-              <Text style={styles.qtyLabel}>QTY:</Text>
-              <Text style={styles.qtyValue}>{displayQty} Unit(s)</Text>
-            </View>
-          </View>
-        </View>
-
-        {/* 1. WHY RETURN (REASON CATEGORY) - DROPDOWN */}
-        <Text style={styles.label}>1. WHY RETURN (REASON CATEGORY) *</Text>
-        <TouchableOpacity
-          style={styles.dropdownBtn}
-          onPress={() => setReasonPickerVisible(true)}
+      <ScrollView
+        contentContainerStyle={formStyles.scrollContent}
+        keyboardShouldPersistTaps="handled"
+        showsVerticalScrollIndicator={false}
+      >
+        {/* Compact Item Info & Price / Quantity Context Card */}
+        <FormContextCard
+          title={(barcodeDetail && (barcodeDetail.materialName || barcodeDetail.name)) || 'Serialized Inventory Unit'}
+          badge={`${formattedPrice} · ${displayQty} Unit`}
+          badgeTone="green"
+          accentColor={FORM_UI.primary}
         >
-          <Text style={styles.dropdownBtnText}>{returnReasonCategory}</Text>
-          <ChevronDown size={18} color="#64748b" />
-        </TouchableOpacity>
-
-        {/* 2. MATERIAL CONDITION - DROPDOWN */}
-        <Text style={styles.label}>2. CONDITION OF MATERIAL *</Text>
-        <TouchableOpacity
-          style={styles.dropdownBtn}
-          onPress={() => setConditionPickerVisible(true)}
-        >
-          <Text style={styles.dropdownBtnText}>
-            {(CONDITION_OPTIONS.find((o) => o.value === materialCondition) || CONDITION_OPTIONS[0]).label}
+          <Text style={formStyles.contextMetaText}>
+            Barcode: <Text style={formStyles.contextMetaBold}>{barcode || 'UNSPECIFIED'}</Text>
+            {barcodeDetail?.transactionId ? (
+              <>
+                {'  •  '}Txn: <Text style={formStyles.contextMetaBold}>{barcodeDetail.transactionId}</Text>
+              </>
+            ) : null}
           </Text>
-          <ChevronDown size={18} color="#64748b" />
-        </TouchableOpacity>
+        </FormContextCard>
 
-        {/* 3. RETURN LOGISTICS METHOD */}
-        <Text style={styles.label}>3. RETURN LOGISTICS METHOD *</Text>
-        <View style={styles.methodRow}>
-          <TouchableOpacity
-            style={[styles.methodBtn, returnMethod === 'direct' && styles.methodBtnActive]}
-            onPress={() => setReturnMethod('direct')}
-          >
-            <Package size={16} color={returnMethod === 'direct' ? '#ffffff' : '#475569'} />
-            <Text style={[styles.methodBtnText, returnMethod === 'direct' && { color: '#ffffff' }]}>
-              Direct to Store
-            </Text>
-          </TouchableOpacity>
-          <TouchableOpacity
-            style={[styles.methodBtn, returnMethod === 'handler' && styles.methodBtnActive]}
-            onPress={() => setReturnMethod('handler')}
-          >
-            <User size={16} color={returnMethod === 'handler' ? '#ffffff' : '#475569'} />
-            <Text style={[styles.methodBtnText, returnMethod === 'handler' && { color: '#ffffff' }]}>
-              Via Sourcing Handler
-            </Text>
-          </TouchableOpacity>
-        </View>
+        {/* Section 01: Return Reason & Condition */}
+        <FormSectionCard step="01" title="Return Reason & Condition">
+          <View style={styles.twoColRow}>
+            <View style={{ flex: 1 }}>
+              <FormField label="Why Return" required last>
+                <TouchableOpacity
+                  style={formStyles.selectBtn}
+                  onPress={() => setReasonPickerVisible(true)}
+                  activeOpacity={0.8}
+                >
+                  <Text style={formStyles.selectText} numberOfLines={1}>
+                    {returnReasonCategory}
+                  </Text>
+                  <ChevronDown size={16} color="#64748b" />
+                </TouchableOpacity>
+              </FormField>
+            </View>
+            <View style={{ flex: 0.85 }}>
+              <FormField label="Condition" required last>
+                <TouchableOpacity
+                  style={formStyles.selectBtn}
+                  onPress={() => setConditionPickerVisible(true)}
+                  activeOpacity={0.8}
+                >
+                  <Text style={formStyles.selectText} numberOfLines={1}>
+                    {(CONDITION_OPTIONS.find((o) => o.value === materialCondition) || CONDITION_OPTIONS[0]).label}
+                  </Text>
+                  <ChevronDown size={16} color="#64748b" />
+                </TouchableOpacity>
+              </FormField>
+            </View>
+          </View>
+        </FormSectionCard>
 
-        {returnMethod === 'handler' && (
-          <View style={{ gap: 8 }}>
-            <Text style={styles.label}>SELECT RETURN HANDLER *</Text>
-            
-            {/* Dropdown Selector Box matching HandlerAssignmentScreen.js */}
-            <TouchableOpacity
-              style={styles.handlerSelectBox}
-              onPress={() => setHandlerPickerVisible(true)}
-            >
-              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10, flex: 1 }}>
-                <User size={18} color="#2563eb" />
+        {/* Section 02: Return Logistics & Remarks */}
+        <FormSectionCard step="02" title="Return Logistics & Remarks">
+          <FormField label="Logistics Method" required>
+            <View style={formStyles.segmentedTrack}>
+              <TouchableOpacity
+                style={[formStyles.segmentedBtn, returnMethod === 'direct' && formStyles.segmentedBtnActive]}
+                onPress={() => setReturnMethod('direct')}
+              >
+                <Text
+                  style={[
+                    formStyles.segmentedText,
+                    returnMethod === 'direct' && formStyles.segmentedTextActive,
+                  ]}
+                >
+                  Direct to Store
+                </Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[formStyles.segmentedBtn, returnMethod === 'handler' && formStyles.segmentedBtnActive]}
+                onPress={() => setReturnMethod('handler')}
+              >
+                <Text
+                  style={[
+                    formStyles.segmentedText,
+                    returnMethod === 'handler' && formStyles.segmentedTextActive,
+                  ]}
+                >
+                  Via Handler
+                </Text>
+              </TouchableOpacity>
+            </View>
+          </FormField>
+
+          {returnMethod === 'handler' && (
+            <FormField label="Select Handler" required hint="Searchable list">
+              <TouchableOpacity
+                style={formStyles.selectBtn}
+                onPress={() => setHandlerPickerVisible(true)}
+                activeOpacity={0.8}
+              >
+                <User size={17} color={FORM_UI.primary} />
                 <View style={{ flex: 1 }}>
-                  <Text style={{ fontSize: 13, color: '#0f172a', fontWeight: '700' }} numberOfLines={1}>
+                  <Text
+                    style={
+                      handlers.find((x) => (x._id || x.id) === selectedHandlerId)
+                        ? formStyles.selectText
+                        : formStyles.selectPlaceholder
+                    }
+                    numberOfLines={1}
+                  >
                     {(() => {
                       const h = handlers.find((x) => (x._id || x.id) === selectedHandlerId);
-                      return h ? (h.fullName || h.name) : 'Select Return Handler...';
+                      return h ? (h.fullName || h.name) : 'Select Handler...';
                     })()}
                   </Text>
                   {(() => {
                     const h = handlers.find((x) => (x._id || x.id) === selectedHandlerId);
                     return h ? (
-                      <Text style={{ fontSize: 11, color: '#64748b' }}>
-                        {h.department?.name || h.designation || `ID: ${h.employeeId || 'EMP'}`}
+                      <Text style={{ fontSize: 11, color: '#64748b' }} numberOfLines={1}>
+                        {h.department?.name || h.designation || 'Staff Member'}
                       </Text>
                     ) : null;
                   })()}
                 </View>
-              </View>
-              <ChevronDown size={18} color="#64748b" />
-            </TouchableOpacity>
+                <ChevronDown size={17} color="#64748b" />
+              </TouchableOpacity>
+            </FormField>
+          )}
 
-            {/* Horizontal Handler Quick Select Chips */}
-            <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ marginVertical: 4 }}>
-              {handlers.map((h) => {
-                const hid = h._id || h.id;
-                const isSel = selectedHandlerId === hid;
-                const hName = h.fullName || h.name || 'Staff Member';
-                const deptName = h.department?.name || h.designation || 'Logistics';
-                return (
+          <FormField label="Remarks / Details" hint="Optional" last>
+            <TextInput
+              style={formStyles.textArea}
+              placeholder="Type specific remarks or details for this return..."
+              placeholderTextColor="#94a3b8"
+              multiline
+              numberOfLines={2}
+              value={remarks}
+              onChangeText={setRemarks}
+            />
+          </FormField>
+        </FormSectionCard>
+
+        {/* Section 03: Live Material Photos & Docs */}
+        <FormSectionCard
+          step="03"
+          title="Live Material Photos & Docs"
+          rightAction={
+            photosList.length > 0 ? (
+              <FormHeaderBadge label={`${photosList.length} Photo${photosList.length > 1 ? 's' : ''}`} tone="blue" />
+            ) : null
+          }
+        >
+          <FormField label="Live Geo-Tagged Material Photos" required>
+            <View style={formStyles.photoStrip}>
+              {photosList.map((pObj, idx) => (
+                <View key={idx} style={formStyles.photoThumbWrap}>
                   <TouchableOpacity
-                    key={hid}
-                    style={[styles.handlerChip, isSel && styles.handlerChipActive]}
-                    onPress={() => setSelectedHandlerId(hid)}
+                    activeOpacity={0.85}
+                    style={{ width: '100%', height: '100%' }}
+                    onPress={() => setZoomPhoto({ uri: pObj.url, title: `Return Photo #${idx + 1}` })}
                   >
-                    <User size={16} color={isSel ? '#ffffff' : '#64748b'} />
-                    <View>
-                      <Text style={[styles.chipTitle, isSel && styles.chipTitleActive]}>
-                        {hName}
-                      </Text>
-                      <Text style={[styles.chipSub, isSel && styles.chipSubActive]}>
-                        {deptName}
-                      </Text>
-                    </View>
+                    <Image source={{ uri: pObj.url }} style={formStyles.photoThumb} />
                   </TouchableOpacity>
-                );
-              })}
-            </ScrollView>
-          </View>
-        )}
-
-        {/* Additional Remarks Input Box */}
-        <Text style={styles.label}>REMARKS / DETAILS</Text>
-        <TextInput
-          style={[styles.input, styles.textArea]}
-          placeholder="Type specific remarks or details for this return..."
-          placeholderTextColor="#94a3b8"
-          multiline
-          numberOfLines={2}
-          value={remarks}
-          onChangeText={setRemarks}
-        />
-
-        {/* Geo-tagged physical material photos */}
-        <View style={styles.docHeaderRow}>
-          <Text style={styles.label}>CAPTURE LIVE MATERIAL PHOTOS *</Text>
-          <TouchableOpacity
-            onPress={() => setCameraModalVisible(true)}
-            style={styles.attachBtn}
-          >
-            <Camera size={14} color="#2563eb" />
-            <Text style={styles.attachBtnText}>+ Add Photo</Text>
-          </TouchableOpacity>
-        </View>
-
-        {photosList.length > 0 ? (
-          <View style={styles.photoGrid}>
-            {photosList.map((pObj, idx) => (
-              <View key={idx} style={styles.photoPreviewCard}>
-                <TouchableOpacity
-                  activeOpacity={0.85}
-                  onPress={() => setZoomPhoto({ uri: pObj.url, title: `Return Photo #${idx + 1}` })}
-                >
-                  <Image source={{ uri: pObj.url }} style={styles.previewImage} />
-                </TouchableOpacity>
-                <View style={styles.photoInfoOverlay} pointerEvents="none">
-                  <Text style={styles.photoGpsText}>
-                    GPS: {pObj.gps?.latitude ?? pObj.coordinates?.[1] ?? '18.5204'}, {pObj.gps?.longitude ?? pObj.coordinates?.[0] ?? '73.8567'}
-                  </Text>
-                  <Text style={styles.photoAddressText} numberOfLines={1}>
-                    {pObj.gps?.address || 'Address unavailable'}
-                  </Text>
+                  <View style={formStyles.gpsBadge} pointerEvents="none">
+                    <Text style={formStyles.gpsBadgeText}>GPS OK</Text>
+                  </View>
+                  <TouchableOpacity
+                    style={formStyles.photoRemoveBtn}
+                    onPress={() => handleRemovePhoto(idx)}
+                  >
+                    <X size={12} color="#ffffff" />
+                  </TouchableOpacity>
                 </View>
-                <TouchableOpacity
-                  style={styles.deletePhotoBadgeBtn}
-                  onPress={() => handleRemovePhoto(idx)}
-                >
-                  <Trash2 size={14} color="#ffffff" />
-                </TouchableOpacity>
-              </View>
-            ))}
-          </View>
-        ) : (
-          <TouchableOpacity
-            onPress={() => setCameraModalVisible(true)}
-            style={styles.geoBtn}
-          >
-            <Camera size={22} color="#64748b" />
-            <Text style={styles.geoBtnText}>Upload/Capture Geo-Tagged Photo</Text>
-          </TouchableOpacity>
-        )}
+              ))}
 
-        {/* Attach / Upload Documents */}
-        <View style={styles.docHeaderRow}>
-          <Text style={styles.label}>ATTACH / UPLOAD DOCUMENTS</Text>
-          <View style={{ flexDirection: 'row', gap: 6 }}>
-            <TouchableOpacity onPress={pickDocumentFromDevice} style={[styles.attachBtn, uploadingDoc && { opacity: 0.6 }]} disabled={uploadingDoc}>
-              {uploadingDoc ? (
-                <ActivityIndicator size="small" color="#2563eb" />
-              ) : (
-                <Paperclip size={14} color="#2563eb" />
-              )}
-              <Text style={styles.attachBtnText}>{uploadingDoc ? 'Uploading...' : 'Doc'}</Text>
-            </TouchableOpacity>
-            <TouchableOpacity onPress={capturePhotoWithCamera} style={[styles.attachBtn, uploadingDoc && { opacity: 0.6 }]} disabled={uploadingDoc}>
-              <Camera size={14} color="#2563eb" />
-              <Text style={styles.attachBtnText}>Photo</Text>
-            </TouchableOpacity>
-          </View>
-        </View>
+              <TouchableOpacity
+                onPress={() => setCameraModalVisible(true)}
+                style={formStyles.addPhotoTile}
+                activeOpacity={0.8}
+              >
+                <Camera size={20} color={FORM_UI.primary} />
+                <Text style={formStyles.addPhotoText}>+ Photo</Text>
+              </TouchableOpacity>
+            </View>
+          </FormField>
 
-        {documents.length > 0 ? (
-          <View style={styles.docList}>
+          <FormField label="Supporting Documents" hint="Optional" last>
+            <View style={formStyles.docBtnRow}>
+              <TouchableOpacity
+                onPress={pickDocumentFromDevice}
+                style={[formStyles.docBtn, uploadingDoc && { opacity: 0.6 }]}
+                disabled={uploadingDoc}
+              >
+                {uploadingDoc ? (
+                  <ActivityIndicator size="small" color={FORM_UI.primary} />
+                ) : (
+                  <Paperclip size={15} color={FORM_UI.primary} />
+                )}
+                <Text style={formStyles.docBtnText}>{uploadingDoc ? 'Uploading...' : 'Attach Doc'}</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                onPress={capturePhotoWithCamera}
+                style={[formStyles.docBtn, uploadingDoc && { opacity: 0.6 }]}
+                disabled={uploadingDoc}
+              >
+                <Camera size={15} color={FORM_UI.primary} />
+                <Text style={formStyles.docBtnText}>Doc Photo</Text>
+              </TouchableOpacity>
+            </View>
+
             {documents.map((doc, idx) => {
               const canZoom = Boolean(doc.url && isImageAttachment(doc));
               return (
-                <View key={idx} style={styles.docItem}>
+                <View key={idx} style={formStyles.docItemRow}>
                   <TouchableOpacity
                     style={{ flex: 1, flexDirection: 'row', alignItems: 'center', gap: 8 }}
                     activeOpacity={canZoom ? 0.75 : 1}
@@ -571,44 +576,30 @@ const ReturnMaterialScreen = ({ route, navigation }) => {
                     {canZoom ? (
                       <Image source={{ uri: doc.url }} style={{ width: 32, height: 32, borderRadius: 6 }} />
                     ) : (
-                      <FileText size={16} color="#2563eb" />
+                      <FileText size={16} color={FORM_UI.primary} />
                     )}
-                    <Text style={styles.docName} numberOfLines={1}>{doc.name}</Text>
+                    <Text style={formStyles.docItemName} numberOfLines={1}>{doc.name}</Text>
                   </TouchableOpacity>
-                  <TouchableOpacity onPress={() => handleRemoveDocument(idx)}>
-                    <Trash2 size={16} color="#dc2626" />
+                  <TouchableOpacity onPress={() => handleRemoveDocument(idx)} style={{ padding: 4 }}>
+                    <Trash2 size={15} color="#dc2626" />
                   </TouchableOpacity>
                 </View>
               );
             })}
-          </View>
-        ) : (
-          <Text style={styles.docEmptyText}>No extra documents attached (Optional)</Text>
-        )}
-
-        {/* Action Buttons */}
-        <View style={styles.actionBtnRow}>
-          <TouchableOpacity
-            style={styles.cancelBtn}
-            onPress={() => navigation.goBack()}
-            disabled={submitting}
-          >
-            <Text style={styles.cancelBtnText}>Cancel</Text>
-          </TouchableOpacity>
-
-          <TouchableOpacity
-            onPress={handleReturnSubmit}
-            disabled={submitting || isSubmitted}
-            style={styles.submitBtn}
-          >
-            {submitting ? (
-              <ActivityIndicator color="#ffffff" />
-            ) : (
-              <Text style={styles.submitBtnText}>Submit Return request</Text>
-            )}
-          </TouchableOpacity>
-        </View>
+          </FormField>
+        </FormSectionCard>
       </ScrollView>
+
+      {/* Sticky Footer */}
+      <FormStickyFooter
+        onCancel={() => navigation.goBack()}
+        cancelLabel="Cancel"
+        onSubmit={handleReturnSubmit}
+        submitLabel="Submit Return Request"
+        submitTone="primary"
+        submitting={submitting}
+        submitDisabled={submitting || isSubmitted}
+      />
 
       {/* Geo Camera Checkpoint Modal */}
       <GeoCameraModal
@@ -721,7 +712,7 @@ const ReturnMaterialScreen = ({ route, navigation }) => {
         >
           <View style={[styles.modalCard, { maxHeight: 520, maxWidth: 360 }]}>
             <View style={styles.modalHeader}>
-              <Text style={styles.modalTitle}>Select Return Handler</Text>
+              <Text style={styles.modalTitle}>Select Handler</Text>
               <TouchableOpacity onPress={() => setHandlerPickerVisible(false)}>
                 <X size={18} color="#64748b" />
               </TouchableOpacity>
@@ -762,7 +753,7 @@ const ReturnMaterialScreen = ({ route, navigation }) => {
                           {h.fullName || h.name || 'Staff Member'}
                         </Text>
                         <Text style={{ fontSize: 11, color: '#64748b' }}>
-                          {h.department?.name || h.designation || 'Logistics'} • ID: {h.employeeId || 'EMP'}
+                          {h.department?.name || h.designation || 'Logistics'}
                         </Text>
                       </View>
                       {isSelected && <Check size={16} color="#2563eb" />}
@@ -776,11 +767,15 @@ const ReturnMaterialScreen = ({ route, navigation }) => {
           </View>
         </TouchableOpacity>
       </Modal>
-    </SafeAreaView>
+    </FormScreenShell>
   );
 };
 
 const styles = StyleSheet.create({
+  twoColRow: {
+    flexDirection: 'row',
+    gap: 10,
+  },
   container: {
     flex: 1,
     backgroundColor: '#f8fafc',

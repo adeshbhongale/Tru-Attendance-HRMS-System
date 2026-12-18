@@ -679,9 +679,14 @@ test('G11: Return without handler -> Store; Return with handler -> handler flow;
   const unauthAccept = await request(app).put(`/api/barcodes/return/${directReturnId}/accept`).set(auth('emp2')).send({});
   assert.equal(unauthAccept.status, 403, `Unauthorized employee accepted return! status=${unauthAccept.status}`);
 
-  // Tally rejection error blocks return acceptance
+  // Store Staff submits return for Final Checklist (0 Tally vouchers posted prematurely)
   mockTallyState.mode = 'lineError';
-  const failRet = await request(app).put(`/api/barcodes/return/${directReturnId}/accept`).set(auth('storeTL')).send({});
+  const submitRet = await request(app).put(`/api/barcodes/return/${directReturnId}/accept`).set(auth('storeTL')).send({});
+  assert.equal(submitRet.status, 200);
+  const directRetTaskId = submitRet.body.storeTaskId;
+  assert.ok(directRetTaskId, 'Return submit must create StoreTask for Final Checklist');
+  // Tally rejection error blocks Store TL Final Checklist Approval
+  const failRet = await request(app).post(`/api/material/store-tasks/${directRetTaskId}/approve`).set(auth('storeTL')).send({});
   assert.equal(failRet.status, 400);
   const bcStillLocked = await Barcode.findOne({ barcode: bcDirect });
   assert.notEqual(bcStillLocked.status, 'Returned');
@@ -1427,4 +1432,407 @@ test('G25: Upload security rejects executable/HTML/SVG files', async () => {
     .set(auth('emp1'))
     .attach('file', Buffer.from('<svg onload="alert(1)"></svg>'), { filename: 'evil.svg', contentType: 'image/svg+xml' });
   assert.equal(svgRes.status, 400);
+});
+
+test('G26: Regression — updateTransaction TL bypass blocked, assignHandler status/user guards, access controls & company_admin visibility', async () => {
+  mockTallyState.reset();
+  const createRes = await request(app).post('/api/transactions').set(auth('emp1')).send({
+    isSimplified: true,
+    dueDate: '2026-12-22',
+    teamLeadId: users.tl1._id.toString(),
+    managementApproverId: users.mgt1._id.toString(),
+    materials: [{ name: 'Laser Sensor', quantity: 1, unit: 'Nos' }],
+  });
+  assert.equal(createRes.status, 201);
+  const txnId = createRes.body.transaction._id;
+
+  // 1. Non-admin requester cannot clear teamLeadId or submit empty materials
+  const emptyMatRes = await request(app).put(`/api/transactions/${txnId}`).set(auth('emp1')).send({
+    materials: [],
+  });
+  assert.equal(emptyMatRes.status, 400);
+
+  const tlBypassAttempt = await request(app).put(`/api/transactions/${txnId}`).set(auth('emp1')).send({
+    teamLeadId: null,
+    remarks: 'attempt tl bypass',
+  });
+  assert.equal(tlBypassAttempt.status, 200);
+  const afterEdit = await Transaction.findById(txnId);
+  assert.equal(String(afterEdit.teamLead), users.tl1._id.toString(), 'Non-admin updateTransaction must not clear teamLead');
+
+  // 2. Unrelated employee blocked from assignManagementApprover and getTransaction
+  const mgtAssignUnauth = await request(app)
+    .put(`/api/transactions/${txnId}/assign-management`)
+    .set(auth('emp2'))
+    .send({ managementId: users.mgt1._id.toString() });
+  assert.equal(mgtAssignUnauth.status, 403);
+
+  const otherEmpView = await request(app).get(`/api/transactions/${txnId}`).set(auth('empOtherDept'));
+  assert.equal(otherEmpView.status, 403);
+
+  // 3. company_admin sees the transaction in getTransactions
+  const adminList = await request(app).get('/api/transactions').set(auth('admin'));
+  assert.equal(adminList.status, 200);
+  assert.ok(
+    adminList.body.data.some((t) => String(t._id) === String(txnId)),
+    'company_admin must see company transactions in getTransactions'
+  );
+
+  // 4. assignHandler blocked in submitted status
+  const earlyAssign = await request(app)
+    .put(`/api/transactions/${txnId}/assign-handler`)
+    .set(auth('storeTL'))
+    .send({ handlerId: users.handler1._id.toString() });
+  assert.equal(earlyAssign.status, 400);
+
+  // Advance to mgt_approved
+  await request(app).put(`/api/transactions/${txnId}/approve`).set(auth('tl1')).send({ remarks: 'OK' });
+  await request(app).put(`/api/transactions/${txnId}/approve`).set(auth('mgt1')).send({ remarks: 'OK' });
+
+  // Non-existent handlerId rejected with 404
+  const fakeHandlerId = new mongoose.Types.ObjectId().toString();
+  const badHandler = await request(app)
+    .put(`/api/transactions/${txnId}/assign-handler`)
+    .set(auth('storeTL'))
+    .send({ handlerId: fakeHandlerId });
+  assert.equal(badHandler.status, 404);
+
+  // StoreConfiguration employee can assign handler when status is mgt_approved
+  const storeEmpAssign = await request(app)
+    .put(`/api/transactions/${txnId}/assign-handler`)
+    .set(auth('storeEmp'))
+    .send({ handlerId: users.handler1._id.toString() });
+  assert.equal(storeEmpAssign.status, 200);
+  assert.equal(storeEmpAssign.body.transaction.dispatchMethod, 'handler');
+});
+
+test('G27: Regression — case-insensitive HANDLER dispatch, rejectReceipt direct-only guard & TL-bypassed pending approvals', async () => {
+  mockTallyState.reset();
+
+  // 1. TL creates a request (TL bypassed -> submitted with teamLead: null); Management sees it in pending-approvals
+  const tlReq = await request(app).post('/api/transactions').set(auth('tl1')).send({
+    isSimplified: true,
+    dueDate: '2026-12-22',
+    managementApproverId: users.mgt1._id.toString(),
+    materials: [{ name: 'Laser Sensor', quantity: 1, unit: 'Nos' }],
+  });
+  assert.equal(tlReq.status, 201);
+  const tlTxnId = tlReq.body.transaction._id;
+
+  const pendingMgt = await request(app).get('/api/transactions/pending-approvals').set(auth('mgt1'));
+  assert.equal(pendingMgt.status, 200);
+  assert.ok(
+    pendingMgt.body.data.some((t) => String(t._id) === String(tlTxnId)),
+    'Management pending-approvals must include TL-bypassed submitted requests'
+  );
+
+  // Approve by management
+  const mgtApp = await request(app).put(`/api/transactions/${tlTxnId}/approve`).set(auth('mgt1')).send({ remarks: 'OK' });
+  assert.equal(mgtApp.status, 200);
+
+  // 2. Store dispatches with uppercase dispatchMethod: "HANDLER" and documentNumber/dcType
+  const dispRes = await request(app)
+    .post(`/api/transactions/${tlTxnId}/store-dispatch`)
+    .set(auth('storeTL'))
+    .send({
+      dispatchMethod: 'HANDLER',
+      handlerId: users.handler1._id.toString(),
+      documentNumber: 'DOC-9001',
+      dcType: 'DC-Internal',
+      materials: [{ name: 'Laser Sensor', quantity: 1, unit: 'Nos', barcodes: ['77110001'] }],
+    });
+  assert.equal(dispRes.status, 200);
+  assert.equal(dispRes.body.transaction.status, 'handler_assigned');
+  assert.equal(dispRes.body.transaction.dispatchMethod, 'handler');
+  assert.equal(dispRes.body.transaction.documentNumber, 'DOC-9001');
+  assert.equal(dispRes.body.transaction.dcType, 'DC-Internal');
+
+  // Handler dispatches -> requester tries direct-only rejectReceipt -> must be blocked (400)
+  const hDisp = await request(app)
+    .patch(`/api/transactions/${tlTxnId}/handler-action`)
+    .set(auth('handler1'))
+    .send({ actionType: 'dispatch', remarks: 'On the way' });
+  assert.equal(hDisp.status, 200);
+
+  const rejectHandlerDelivery = await request(app)
+    .patch(`/api/transactions/${tlTxnId}/reject-receipt`)
+    .set(auth('tl1'))
+    .send({ reason: 'Should not allow direct reject on handler delivery' });
+  assert.equal(rejectHandlerDelivery.status, 400);
+
+  // 3. Direct dispatch -> rejectReceipt sets rejectedDeliveryStatus & blocks updateTransaction resubmission
+  const directReq = await request(app).post('/api/transactions').set(auth('emp1')).send({
+    isSimplified: true,
+    dueDate: '2026-12-22',
+    teamLeadId: users.tl1._id.toString(),
+    managementApproverId: users.mgt1._id.toString(),
+    materials: [{ name: 'Cable Reel', quantity: 1, unit: 'Nos' }],
+  });
+  const directTxnId = directReq.body.transaction._id;
+  await request(app).put(`/api/transactions/${directTxnId}/approve`).set(auth('tl1')).send({ remarks: 'OK' });
+  await request(app).put(`/api/transactions/${directTxnId}/approve`).set(auth('mgt1')).send({ remarks: 'OK' });
+  const directDisp = await request(app)
+    .post(`/api/transactions/${directTxnId}/store-dispatch`)
+    .set(auth('storeTL'))
+    .send({
+      dispatchMethod: 'DIRECT',
+      materials: [{ name: 'Cable Reel', quantity: 1, unit: 'Nos', barcodes: ['77110002'] }],
+    });
+  assert.equal(directDisp.status, 200);
+
+  const rejDirect = await request(app)
+    .patch(`/api/transactions/${directTxnId}/reject-receipt`)
+    .set(auth('emp1'))
+    .send({ reason: 'Damaged on arrival' });
+  assert.equal(rejDirect.status, 200);
+  assert.equal(rejDirect.body.data.rejectedDeliveryStatus, 'rejected_by_requester');
+
+  const resubmitDeliveryRejected = await request(app)
+    .put(`/api/transactions/${directTxnId}`)
+    .set(auth('emp1'))
+    .send({ remarks: 'Trying to resurrect delivery-rejected txn' });
+  assert.equal(resubmitDeliveryRejected.status, 400);
+});
+
+test('G28: Returned barcode re-dispatched to a new employee opens cleanly as Active without old Return/Close leak while preserving Admin audit history', async () => {
+  mockTallyState.reset();
+  const reusedCode = '029123';
+
+  // 1. Employee 1 requests, receives, and returns barcode 029123 to Store
+  const req1 = await request(app).post('/api/transactions').set(auth('emp1')).send({
+    isSimplified: true,
+    dueDate: '2026-12-22',
+    customerName: 'Old Customer Pvt Ltd',
+    purpose: 'Demo',
+    teamLeadId: users.tl1._id.toString(),
+    managementApproverId: users.mgt1._id.toString(),
+    materials: [{ name: 'Laser Sensor', quantity: 1, unit: 'Nos' }],
+  });
+  assert.equal(req1.status, 201);
+  const txn1Id = req1.body.transaction._id;
+  await request(app).put(`/api/transactions/${txn1Id}/approve`).set(auth('tl1')).send({ remarks: 'OK' });
+  await request(app).put(`/api/transactions/${txn1Id}/approve`).set(auth('mgt1')).send({ remarks: 'OK' });
+  const disp1 = await request(app)
+    .post(`/api/transactions/${txn1Id}/store-dispatch`)
+    .set(auth('storeTL'))
+    .send({
+      dispatchMethod: 'direct',
+      materials: [{ name: 'Laser Sensor', quantity: 1, unit: 'Nos', barcodes: [reusedCode] }],
+    });
+  assert.equal(disp1.status, 200);
+  const rec1 = await request(app)
+    .patch(`/api/transactions/${txn1Id}/receive`)
+    .set(auth('emp1'))
+    .send({
+      receiverGeo: { lat: 16.7, lng: 74.2, address: 'Site A' },
+      materialCondition: 'good',
+      remarks: 'Received by emp1',
+      photo: 'https://cdn.test/emp1-rec.jpg',
+    });
+  assert.equal(rec1.status, 200);
+
+  // Employee 1 returns barcode 029123 directly to Store
+  const ret1 = await request(app).post('/api/barcodes/return').set(auth('emp1')).send({
+    barcode: reusedCode,
+    reason: 'Job done',
+    condition: 'good',
+    gps: { lat: 16.7, lng: 74.2 },
+    photos: [{ url: 'https://cdn.test/emp1-ret.jpg' }],
+  });
+  assert.equal(ret1.status, 200);
+  const returnId = ret1.body.return._id;
+
+  const accRet = await request(app).put(`/api/barcodes/return/${returnId}/accept`).set(auth('storeTL')).send({
+    remarks: 'Received at store',
+    condition: 'good',
+  });
+  assert.equal(accRet.status, 200);
+  const retTaskId = accRet.body.storeTaskId;
+  assert.ok(retTaskId, 'Return acceptance must create/return a StoreTask');
+
+  const appRetTask = await request(app).post(`/api/material/store-tasks/${retTaskId}/approve`).set(auth('storeTL')).send({});
+  assert.equal(appRetTask.status, 200);
+
+  const bcAfterReturn = await Barcode.findOne({ barcode: reusedCode });
+  assert.equal(bcAfterReturn.status, 'Returned');
+
+  // 2. Employee 2 requests & gets the EXACT SAME barcode 029123 from Store
+  const req2 = await request(app).post('/api/transactions').set(auth('emp2')).send({
+    isSimplified: true,
+    dueDate: '2026-12-25',
+    customerName: 'New Customer Corp',
+    purpose: 'Testing',
+    teamLeadId: users.tl1._id.toString(),
+    managementApproverId: users.mgt1._id.toString(),
+    materials: [{ name: 'Laser Sensor', quantity: 1, unit: 'Nos' }],
+  });
+  assert.equal(req2.status, 201);
+  const txn2 = req2.body.transaction;
+  await request(app).put(`/api/transactions/${txn2._id}/approve`).set(auth('tl1')).send({ remarks: 'OK' });
+  await request(app).put(`/api/transactions/${txn2._id}/approve`).set(auth('mgt1')).send({ remarks: 'OK' });
+
+  const disp2 = await request(app)
+    .post(`/api/transactions/${txn2._id}/store-dispatch`)
+    .set(auth('storeTL'))
+    .send({
+      dispatchMethod: 'direct',
+      materials: [{ name: 'Laser Sensor', quantity: 1, unit: 'Nos', barcodes: [reusedCode] }],
+    });
+  assert.equal(disp2.status, 200);
+
+  const rec2 = await request(app)
+    .patch(`/api/transactions/${txn2._id}/receive`)
+    .set(auth('emp2'))
+    .send({
+      receiverGeo: { lat: 18.5, lng: 73.8, address: 'Site B' },
+      materialCondition: 'good',
+      remarks: 'Received by emp2',
+      photo: 'https://cdn.test/emp2-rec.jpg',
+    });
+  assert.equal(rec2.status, 200);
+
+  // 3. Employee 2 views barcode 029123 -> must be freshly Active, NO old returns/closeRequests/old customerName
+  const emp2View = await request(app).get(`/api/barcodes/${reusedCode}`).set(auth('emp2'));
+  assert.equal(emp2View.status, 200);
+  assert.equal(emp2View.body.barcode.status, 'Active');
+  assert.equal(emp2View.body.barcode.transactionId, txn2.transactionId);
+  assert.equal(emp2View.body.barcode.customerName, 'New Customer Corp');
+  assert.equal(emp2View.body.barcode.purpose, 'Testing');
+  assert.equal(emp2View.body.barcode.returnCondition, '');
+  assert.equal(emp2View.body.returns.length, 0, 'New employee must not see previous employee completed return');
+  assert.equal(emp2View.body.closeRequests.length, 0);
+  assert.ok(
+    !emp2View.body.barcode.history.some((h) => String(h.action || '').toLowerCase().includes('returned to store')),
+    'New employee history must start fresh from current Store dispatch'
+  );
+
+  // 4. Company/Super Admin still sees full multi-transaction audit history including previous return
+  const adminView = await request(app).get(`/api/barcodes/${reusedCode}`).set(auth('admin'));
+  assert.equal(adminView.status, 200);
+  assert.equal(adminView.body.barcode.status, 'Active');
+  assert.equal(adminView.body.returns.length, 1, 'Admin audit view must preserve historical return record');
+  assert.ok(
+    adminView.body.barcode.history.some((h) => String(h.action || '').toLowerCase().includes('returned to store')),
+    'Admin audit view must preserve full cross-transaction barcode history'
+  );
+});
+
+test('G29: Strict stage-based backend visibility — Management/Store blocked before their stage, cross-dept transfer hidden from recipient until Mgt approves, close-requests isolated', async () => {
+  mockTallyState.reset();
+
+  // 1. Employee submits a Material Request (status: submitted, teamLead: tl1, managementApprover: mgt1)
+  const reqRes = await request(app).post('/api/transactions').set(auth('emp1')).send({
+    isSimplified: true,
+    dueDate: '2026-12-26',
+    teamLeadId: users.tl1._id.toString(),
+    managementApproverId: users.mgt1._id.toString(),
+    materials: [{ name: 'Laser Sensor', quantity: 1, unit: 'Nos' }],
+  });
+  assert.equal(reqRes.status, 201);
+  const txnId = reqRes.body.transaction._id;
+
+  // Before TL approves: Management & Store TL MUST NOT see it in list OR direct detail
+  const mgtListSub = await request(app).get('/api/transactions').set(auth('mgt1'));
+  assert.equal(mgtListSub.status, 200);
+  assert.ok(!mgtListSub.body.data.some((t) => String(t._id) === String(txnId)), 'Management must not see submitted txn in list before TL approves');
+
+  const mgtDetailSub = await request(app).get(`/api/transactions/${txnId}`).set(auth('mgt1'));
+  assert.equal(mgtDetailSub.status, 403, 'Management must not access submitted txn detail before TL approves');
+
+  const storeListSub = await request(app).get('/api/transactions').set(auth('storeTL'));
+  assert.equal(storeListSub.status, 200);
+  assert.ok(!storeListSub.body.data.some((t) => String(t._id) === String(txnId)), 'Store TL must not see submitted txn in list before Mgt approves');
+
+  const storeDetailSub = await request(app).get(`/api/transactions/${txnId}`).set(auth('storeTL'));
+  assert.equal(storeDetailSub.status, 403, 'Store TL must not access submitted txn detail before Mgt approves');
+
+  // Assigned TL CAN see and approve it
+  const tlListSub = await request(app).get('/api/transactions').set(auth('tl1'));
+  assert.ok(tlListSub.body.data.some((t) => String(t._id) === String(txnId)), 'Assigned TL must see submitted txn');
+  const tlApp = await request(app).put(`/api/transactions/${txnId}/approve`).set(auth('tl1')).send({ remarks: 'TL OK' });
+  assert.equal(tlApp.status, 200);
+
+  // After TL approves (tl_approved): Management CAN see it, Store TL STILL MUST NOT see it
+  const mgtDetailTl = await request(app).get(`/api/transactions/${txnId}`).set(auth('mgt1'));
+  assert.equal(mgtDetailTl.status, 200, 'Assigned Management must access tl_approved txn detail');
+
+  const storeListTl = await request(app).get('/api/transactions').set(auth('storeTL'));
+  assert.ok(!storeListTl.body.data.some((t) => String(t._id) === String(txnId)), 'Store TL must not see tl_approved txn before Mgt approves');
+
+  const storeDetailTl = await request(app).get(`/api/transactions/${txnId}`).set(auth('storeTL'));
+  assert.equal(storeDetailTl.status, 403, 'Store TL must not access tl_approved txn detail before Mgt approves');
+
+  // After Management approves (mgt_approved): Store TL CAN see it
+  const mgtApp = await request(app).put(`/api/transactions/${txnId}/approve`).set(auth('mgt1')).send({ remarks: 'Mgt OK' });
+  assert.equal(mgtApp.status, 200);
+
+  const storeListMgt = await request(app).get('/api/transactions').set(auth('storeTL'));
+  assert.ok(storeListMgt.body.data.some((t) => String(t._id) === String(txnId)), 'Store TL must see mgt_approved txn');
+
+  const storeDetailMgt = await request(app).get(`/api/transactions/${txnId}`).set(auth('storeTL'));
+  assert.equal(storeDetailMgt.status, 200, 'Store TL must access mgt_approved txn detail');
+
+  // 2. Dispatch & receive so emp1 holds an Active barcode for transfer & close visibility checks
+  const visBc = '029988';
+  const disp = await request(app).post(`/api/transactions/${txnId}/store-dispatch`).set(auth('storeTL')).send({
+    dispatchMethod: 'direct',
+    materials: [{ name: 'Laser Sensor', quantity: 1, unit: 'Nos', barcodes: [visBc] }],
+  });
+  assert.equal(disp.status, 200);
+  const rec = await request(app).patch(`/api/transactions/${txnId}/receive`).set(auth('emp1')).send({
+    receiverGeo: { lat: 16.7, lng: 74.2, address: 'Site' },
+    materialCondition: 'good',
+    remarks: 'Received',
+    photo: 'https://cdn.test/vis.jpg',
+  });
+  assert.equal(rec.status, 200);
+
+  // Cross-department transfer (pending Mgt approval) -> hidden from recipient & unrelated employees
+  const xfer = await request(app).post('/api/barcodes/transfer').set(auth('emp1')).send({
+    barcode: visBc,
+    toUserId: users.empOtherDept._id.toString(),
+    requiresApproval: true,
+    managementApprover: users.mgt1._id.toString(),
+    remarks: 'Cross-dept test',
+    gps: { lat: 16.7, lng: 74.2 },
+    photos: [{ url: 'https://cdn.test/x.jpg' }],
+  });
+  assert.equal(xfer.status, 200);
+  const xferId = xfer.body.transfer._id;
+
+  const recipPending = await request(app).get('/api/barcodes/pending/transfers').set(auth('empOtherDept'));
+  assert.equal(recipPending.status, 200);
+  assert.ok(!recipPending.body.data.some((t) => String(t._id) === String(xferId)), 'Recipient must not see pending cross-dept transfer before Mgt approves');
+
+  const mgtPendingXfer = await request(app).get('/api/barcodes/pending/transfers').set(auth('mgt1'));
+  assert.ok(mgtPendingXfer.body.data.some((t) => String(t._id) === String(xferId)), 'Assigned Management must see pending cross-dept transfer');
+
+  const emp2AllXfer = await request(app).get('/api/barcodes/list/transfers').set(auth('emp2'));
+  assert.ok(!emp2AllXfer.body.data.some((t) => String(t._id) === String(xferId)), 'Unrelated employee must not see another employee transfer');
+
+  // Reject transfer so barcode unlocks for DC FOC close visibility test
+  const rejXfer = await request(app).post('/api/barcodes/handle-transfer').set(auth('mgt1')).send({
+    transferId: xferId,
+    action: 'reject',
+    reason: 'Reset',
+  });
+  assert.equal(rejXfer.status, 200);
+
+  const focReq = await request(app).post('/api/barcodes/close-request').set(auth('emp1')).send({
+    barcode: visBc,
+    documentType: 'DC FOC',
+    customerName: 'Valid Customer Ltd',
+    managementApprover: users.mgt1._id.toString(),
+    remarks: 'FOC visibility test',
+    gps: { lat: 16.7, lng: 74.2 },
+    photos: [{ url: 'https://cdn.test/foc.jpg' }],
+  });
+  assert.equal(focReq.status, 200);
+  const focId = (focReq.body.data || focReq.body.closeRequest)._id;
+
+  const tlCloseList = await request(app).get('/api/barcodes/list/close-requests').set(auth('tl1'));
+  assert.ok(!tlCloseList.body.data.some((c) => String(c._id) === String(focId)), 'TL must not see pending DC FOC close request');
+
+  const storeCloseList = await request(app).get('/api/barcodes/list/close-requests').set(auth('storeTL'));
+  assert.ok(!storeCloseList.body.data.some((c) => String(c._id) === String(focId)), 'Store TL must not see DC FOC close request before Mgt+Accounts approve');
 });

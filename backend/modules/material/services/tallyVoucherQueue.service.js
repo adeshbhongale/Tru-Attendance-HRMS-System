@@ -1,8 +1,13 @@
 const mongoose = require('mongoose');
+const xml2js = require('xml2js');
 const TallyVoucherQueue = require('../models/TallyVoucherQueue');
 const {
   resolveTallyContext,
   fetchTallyOpenCompanies,
+  cleanTallyXml,
+  postTallyXml,
+  getTallyDateWindow,
+  fetchTallyDayBookVoucher,
 } = require('./tallyConfig.service');
 
 const PENDING_SYNC_VOUCHER_MARKER = 'PENDING-SYNC';
@@ -43,10 +48,10 @@ const isTallyOfflineError = (errOrMessage) => {
     'ERR_NETWORK',
   ]);
   if (networkCodes.has(code)) return true;
-  if (status === 502 || status === 503 || status === 504) return true;
+  if (status === 502 || status === 503 || status === 504 || (status >= 520 && status <= 526) || status === 530) return true;
 
   if (
-    /ECONNREFUSED|ECONNABORTED|ETIMEDOUT|ENOTFOUND|EHOSTUNREACH|ECONNRESET|socket hang up|network error|status code 50[234]|timed out|timeout of \d+ms|offline|unreachable|Unable to reach Tally|Cannot connect to Tally|SVCurrentCompany|Could not find Company|is not open in Tally Prime|No Tally company is configured/i.test(
+    /ECONNREFUSED|ECONNABORTED|ETIMEDOUT|ENOTFOUND|EHOSTUNREACH|ECONNRESET|socket hang up|network error|status code 5(0[234]|2[0-6]|30)|timed out|timeout of \d+ms|offline|unreachable|Unable to reach Tally|Cannot connect to Tally|SVCurrentCompany|Could not find Company|is not open in Tally Prime|No Tally company is configured/i.test(
       msg
     )
   ) {
@@ -54,6 +59,68 @@ const isTallyOfflineError = (errOrMessage) => {
   }
 
   return false;
+};
+
+/**
+ * Determine whether an error represents an unknown transaction outcome
+ * (timeout or mid-flight network drop) where Tally MAY have already created the voucher.
+ * Never blindly repeat voucher creation after these errors without reconciling Tally first.
+ */
+const isTallyTimeoutError = (errOrMessage) => {
+  if (!errOrMessage) return false;
+  const code = String(errOrMessage?.code || errOrMessage?.cause?.code || '').toUpperCase();
+  const msg = String(
+    typeof errOrMessage === 'string'
+      ? errOrMessage
+      : errOrMessage?.message || errOrMessage?.error || ''
+  );
+  if (['ETIMEDOUT', 'ECONNABORTED', 'ECONNRESET', 'EPIPE'].includes(code)) return true;
+  return /ETIMEDOUT|ECONNABORTED|ECONNRESET|socket hang up|timed out|timeout of \d+ms/i.test(msg);
+};
+
+/**
+ * Safe reconciliation lookup before replaying a timeout-queued voucher:
+ * uses Tally's fast single-day Day Book report (~1s; never scans all company vouchers!).
+ */
+const reconcileExistingVoucherInTally = async (queueDoc) => {
+  try {
+    const p = queueDoc.payload || {};
+    const compId = queueDoc.companyId || p.companyId || null;
+    const searchToken = String(
+      p.narrationId || p.barcodeStr || p.parentBarcode || p.oldBarcode || p.documentNumber || ''
+    ).trim();
+    if (!searchToken) return { found: false };
+
+    const ctx = await resolveTallyContext(compId, { requireCompany: false });
+    if (!ctx.tallyUrl || !ctx.companyName) return { found: false };
+
+    const vDate = p.voucherDate ? new Date(p.voucherDate) : new Date();
+    const dateStr = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Kolkata',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(isNaN(vDate.getTime()) ? new Date() : vDate).replace(/-/g, '');
+
+    const matched = await fetchTallyDayBookVoucher({
+      tallyUrl: ctx.tallyUrl,
+      companyName: ctx.companyName,
+      companyId: compId,
+      dateStr,
+      narrationMatch: searchToken,
+      timeoutMs: 8000,
+    });
+    if (matched && matched.voucherNumber) {
+      return {
+        found: true,
+        voucherNumber: String(matched.voucherNumber).trim(),
+        voucherDate: new Date(),
+      };
+    }
+    return { found: false };
+  } catch (_) {
+    return { found: false };
+  }
 };
 
 /**
@@ -109,6 +176,7 @@ const enqueuePendingVoucher = async ({
   relatedTransactionId = null,
   queuedBy = null,
   reason = '',
+  needsReconciliation = false,
 }) => {
   const key = String(idempotencyKey || `${voucherType}:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`);
 
@@ -123,6 +191,9 @@ const enqueuePendingVoucher = async ({
     // Refresh payload/error while keeping Pending Sync state
     existing.payload = payload;
     existing.lastError = String(reason || existing.lastError || '');
+    if (needsReconciliation) {
+      existing.needsReconciliation = true;
+    }
     if (existing.status === 'Failed') {
       existing.status = 'Pending Sync';
       existing.nextRetryAt = new Date();
@@ -145,6 +216,7 @@ const enqueuePendingVoucher = async ({
     attempts: 0,
     lastError: String(reason || 'Tally Prime is closed or offline. Queued as Pending Sync.'),
     nextRetryAt: new Date(),
+    needsReconciliation: Boolean(needsReconciliation),
     queuedBy: queuedBy || null,
   });
 
@@ -200,6 +272,7 @@ const executeOrQueueVoucher = async ({
         relatedTransactionId,
         queuedBy,
         reason: norm.error,
+        needsReconciliation: isTallyTimeoutError(norm.error),
       });
 
       if (alreadySynced) {
@@ -248,6 +321,7 @@ const executeOrQueueVoucher = async ({
         relatedTransactionId,
         queuedBy,
         reason: errMsg,
+        needsReconciliation: isTallyTimeoutError(err),
       });
 
       if (alreadySynced) {
@@ -570,7 +644,25 @@ const syncPendingVouchers = async ({ companyId = null, force = false, retryFaile
         summary.checked += 1;
 
         try {
-          const replayRes = await replayQueuedVoucher(claimed);
+          // Safe Timeout Reconciliation: NEVER blindly repeat voucher creation after timeout!
+          let replayRes = null;
+          if (claimed.needsReconciliation) {
+            const rec = await reconcileExistingVoucherInTally(claimed);
+            if (rec.found && rec.voucherNumber) {
+              replayRes = {
+                ok: true,
+                voucherNumber: rec.voucherNumber,
+                voucherDate: rec.voucherDate || new Date(),
+                tallyNewBarcode: null,
+              };
+              claimed.needsReconciliation = false;
+              claimed.reconciledAt = new Date();
+              claimed.reconciledNote = `Reconciled existing Tally voucher ${rec.voucherNumber} without duplicate creation.`;
+            }
+          }
+          if (!replayRes) {
+            replayRes = await replayQueuedVoucher(claimed);
+          }
           if (replayRes.ok && replayRes.voucherNumber) {
             claimed.status = 'Synced';
             claimed.tallyVoucherNumber = replayRes.voucherNumber;

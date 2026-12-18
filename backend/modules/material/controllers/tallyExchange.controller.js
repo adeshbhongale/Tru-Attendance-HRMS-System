@@ -1,12 +1,16 @@
-const axios = require('axios');
 const xml2js = require('xml2js');
 const Barcode = require('../models/Barcode');
 const tallyController = require('./tally.controller');
 const {
   cleanTallyXml,
   escapeXml: esc,
+  fetchTallyGodowns,
+  matchGodownFromList,
   resolveTallyContext,
   parseTallyImportResponse,
+  postTallyXml,
+  getTallyDateWindow,
+  fetchTallyDayBookVoucher,
 } = require('../services/tallyConfig.service');
 
 /**
@@ -58,9 +62,9 @@ const resolveNextExchangeBarcode = async (liveTallyUrl, companyName, materialNam
       </BODY>
     </ENVELOPE>`;
 
-    const res = await axios.post(liveTallyUrl, qXml, {
-      headers: { 'Content-Type': 'text/xml' },
-      timeout: 4000,
+    const res = await postTallyXml(liveTallyUrl, qXml, {
+      contentType: 'text/xml',
+      timeout: 10000,
     });
 
     const parser = new xml2js.Parser({ explicitArray: false, strict: false });
@@ -83,8 +87,22 @@ const resolveNextExchangeBarcode = async (liveTallyUrl, companyName, materialNam
     });
 
     if (numericBatches.length > 0) {
-      numericBatches.sort((a, b) => (BigInt(a) < BigInt(b) ? -1 : 1));
-      const highest = numericBatches[numericBatches.length - 1];
+      // Prefer batches matching the oldBarcode's exact length & 4-digit item prefix (e.g. 0103xxxx -> 01030355)
+      // so an unrelated 9-digit historical batch (e.g. 080510084) does not hijack the item's numbering series.
+      const cleanOld = String(oldBarcode || '').trim();
+      let candidateBatches = numericBatches;
+      if (/^\d{6,14}$/.test(cleanOld)) {
+        const prefix4 = cleanOld.slice(0, 4);
+        const sameSeries = numericBatches.filter((b) => b.length === cleanOld.length && b.startsWith(prefix4));
+        if (sameSeries.length > 0) {
+          candidateBatches = sameSeries;
+        } else {
+          const sameLen = numericBatches.filter((b) => b.length === cleanOld.length);
+          if (sameLen.length > 0) candidateBatches = sameLen;
+        }
+      }
+      candidateBatches.sort((a, b) => (BigInt(a) < BigInt(b) ? -1 : 1));
+      const highest = candidateBatches[candidateBatches.length - 1];
       const nextNum = (BigInt(highest) + 1n).toString().padStart(highest.length, '0');
       return nextNum;
     }
@@ -244,22 +262,25 @@ exports.postTallyBarcodeExchange = async (
       targetGodown = 'General Employee';
     }
 
-    // Ensure requester godown exists & resolve exact Stock Item Name in parallel
-    await Promise.all([
-      tallyController.ensureTallyGodownExists
-        ? tallyController.ensureTallyGodownExists(companyName, targetGodown, liveTallyUrl).catch(() => {})
-        : Promise.resolve(),
-      tallyController.resolveTallyItemName
-        ? tallyController.resolveTallyItemName(itemName, { tallyUrl: liveTallyUrl, companyName, companyId: targetCompId })
-            .then((resolvedP) => {
-              if (resolvedP && resolvedP.name) {
-                itemName = resolvedP.name;
-                if (resolvedP.unit) unit = resolvedP.unit;
-              }
-            })
-            .catch(() => {})
-        : Promise.resolve(),
-    ]);
+    // Sequentially check cached godown & resolve stock item (no concurrent Master write + Read!)
+    const godownsList = await fetchTallyGodowns(liveTallyUrl, companyName, 15000).catch(() => []);
+    const gMatch = matchGodownFromList(targetGodown, godownsList, tallyCtx.defaultGodown);
+    if (gMatch.matched) {
+      targetGodown = gMatch.matched;
+    } else if (tallyController.ensureTallyGodownExists) {
+      await tallyController.ensureTallyGodownExists(companyName, targetGodown, liveTallyUrl, targetCompId).catch(() => {});
+    }
+    if (tallyController.resolveTallyItemName) {
+      const resolvedP = await tallyController.resolveTallyItemName(itemName, {
+        tallyUrl: liveTallyUrl,
+        companyName,
+        companyId: targetCompId,
+      }).catch(() => null);
+      if (resolvedP && resolvedP.name) {
+        itemName = resolvedP.name;
+        if (resolvedP.unit) unit = resolvedP.unit;
+      }
+    }
 
     // 6. Resolve Barcode logic:
     // If requester supplied a pure numeric newBarcode, use it.
@@ -391,9 +412,10 @@ exports.postTallyBarcodeExchange = async (
 
     try {
       console.log(`Posting Tally "${voucherTypeName}" for Exchange: Old=${oldBarcode}, New=${newBarcode}, Item="${itemName}", Godown="${targetGodown}", Company="${companyName}", URL=${liveTallyUrl}`);
-      const voucherRes = await axios.post(liveTallyUrl, xmlPayload, {
-        headers: { 'Content-Type': 'text/xml' },
-        timeout: 6000,
+      const voucherRes = await postTallyXml(liveTallyUrl, xmlPayload, {
+        contentType: 'text/xml',
+        timeout: 15000,
+        companyId: targetCompId,
       });
 
       const confirmation = await parseTallyImportResponse(voucherRes.data, {
@@ -407,89 +429,44 @@ exports.postTallyBarcodeExchange = async (
         console.log(`Tally Exchange Voucher confirmed immediately in "${companyName}" with VCHNUMBER: ${confirmedVoucherNum}`);
       }
 
-      // Query Tally ONLY if we still need TDL auto-generated barcode OR voucher number wasn't returned directly
+      // Fast single-day Day Book lookup (~250ms; matches exact MASTERID = LASTVCHID).
+      // Run whenever Tally returns a numeric MASTERID so Tally's real Automatic Voucher Number (e.g. #519)
+      // overrides the echoed fallback SJ-EXCH-... number.
       let generatedNewBarcode = newBarcode;
-      const needsVoucherQuery = !generatedNewBarcode || !confirmation.directVoucherNumber;
+      const hasNumericMasterId = /^\d+$/.test(String(confirmation.lastCreatedVchId || '').trim());
+      const needsVoucherQuery = hasNumericMasterId || !generatedNewBarcode || !confirmation.directVoucherNumber;
       if (needsVoucherQuery) {
-        const parser = new xml2js.Parser({ explicitArray: false, ignoreAttrs: false, strict: false });
-        try {
-          const queryXml = `
-          <ENVELOPE>
-            <HEADER>
-              <VERSION>1</VERSION>
-              <TALLYREQUEST>Export</TALLYREQUEST>
-              <TYPE>Collection</TYPE>
-              <ID>MatchedVouchers</ID>
-            </HEADER>
-            <BODY>
-              <DESC>
-                <STATICVARIABLES>
-                  <SVCURRENTCOMPANY>${esc(companyName)}</SVCURRENTCOMPANY>
-                  <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
-                </STATICVARIABLES>
-                <TDL>
-                  <TDLMESSAGE>
-                    <COLLECTION NAME="MatchedVouchers" ISINITIALIZE="Yes">
-                      <TYPE>Voucher</TYPE>
-                      <FETCH>VoucherNumber,AllInventoryEntries.List,InventoryEntriesIn.List,BatchAllocations.List</FETCH>
-                      <FILTER>NarrationFilter</FILTER>
-                    </COLLECTION>
-                    <SYSTEM NAME="NarrationFilter" TYPE="Formula">$Narration contains $$String:"${esc(oldBarcode)}"</SYSTEM>
-                  </TDLMESSAGE>
-                </TDL>
-              </DESC>
-            </BODY>
-          </ENVELOPE>`;
-
-          const queryRes = await axios.post(liveTallyUrl, queryXml, {
-            headers: { 'Content-Type': 'application/xml' },
-            timeout: 2500,
-          });
-
-          const parsedQuery = await parser.parseStringPromise(cleanTallyXml(queryRes.data));
-          const rawVoucher = parsedQuery?.ENVELOPE?.BODY?.DATA?.COLLECTION?.VOUCHER;
-          const vouchers = Array.isArray(rawVoucher) ? rawVoucher : (rawVoucher ? [rawVoucher] : []);
-          if (vouchers.length > 0) {
-            const vObj = vouchers[vouchers.length - 1];
-            const vNumObj = vObj.VOUCHERNUMBER;
-            const vNum = typeof vNumObj === 'string' ? vNumObj : (vNumObj?._ || '');
-            if (vNum) {
-              confirmedVoucherNum = vNum;
-              console.log(`Queried confirmed Tally Exchange Voucher Number: ${confirmedVoucherNum}`);
-            }
-
-            // Extract batch allocations for inward entries
-            const inEntries = vObj['INVENTORYENTRIESIN.LIST'] || vObj['ALLINVENTORYENTRIES.LIST'];
-            const entriesList = Array.isArray(inEntries) ? inEntries : (inEntries ? [inEntries] : []);
-            entriesList.forEach((entry) => {
-              const bAlloc = entry['BATCHALLOCATIONS.LIST'];
-              const bList = Array.isArray(bAlloc) ? bAlloc : (bAlloc ? [bAlloc] : []);
-              bList.forEach((b) => {
-                const bName = typeof b.BATCHNAME === 'string' ? b.BATCHNAME : (b.BATCHNAME?._ || '');
-                const cleanBName = String(bName || '').trim();
-                if (cleanBName && cleanBName !== oldBarcode && cleanBName.toLowerCase() !== 'primary batch' && /^\d+$/.test(cleanBName)) {
-                  if (!generatedNewBarcode) {
-                    generatedNewBarcode = cleanBName;
-                  }
+        const dayBookMatch = await fetchTallyDayBookVoucher({
+          tallyUrl: liveTallyUrl,
+          companyName,
+          companyId: targetCompId,
+          dateStr,
+          voucherTypeName,
+          narrationMatch: oldBarcode,
+          lastVchId: confirmation.lastCreatedVchId,
+          timeoutMs: 6000,
+        });
+        if (dayBookMatch) {
+          if (dayBookMatch.voucherNumber) {
+            confirmedVoucherNum = dayBookMatch.voucherNumber;
+            console.log(`Extracted Tally Exchange Voucher Number from Day Book: ${confirmedVoucherNum}`);
+          }
+          const matchedNewBc = (dayBookMatch.inBatches || []).find(
+            (cleanBName) => cleanBName && cleanBName !== oldBarcode && cleanBName.toLowerCase() !== 'primary batch' && /^\d+$/.test(cleanBName)
+          );
+          if (matchedNewBc) {
+            generatedNewBarcode = matchedNewBc;
+            console.log(`Tally TDL auto-generated exchange barcode from Day Book voucher: ${generatedNewBarcode}`);
+            if (exReq && isDbConnected) {
+              try {
+                if (!exReq.newBarcode) {
+                  exReq.newBarcode = generatedNewBarcode;
                 }
-              });
-            });
-
-            if (generatedNewBarcode) {
-              console.log(`Tally TDL auto-generated exchange barcode from voucher: ${generatedNewBarcode}`);
-              if (exReq && isDbConnected) {
-                try {
-                  if (!exReq.newBarcode) {
-                    exReq.newBarcode = generatedNewBarcode;
-                  }
-                  exReq.tallyGeneratedBarcode = generatedNewBarcode;
-                  await exReq.save().catch(() => { });
-                } catch (_) { }
-              }
+                exReq.tallyGeneratedBarcode = generatedNewBarcode;
+                await exReq.save().catch(() => { });
+              } catch (_) { }
             }
           }
-        } catch (qErr) {
-          console.warn('Could not query TDL-generated batch allocations from Tally for exchange (non-critical):', qErr.message);
         }
       }
 

@@ -35,6 +35,17 @@ import BarcodeScannerModal from '../components/BarcodeScannerModal';
 import GeoCameraModal from '../components/GeoCameraModal';
 import MaterialHeader from '../components/MaterialHeader';
 import MaterialImageZoomModal from '../components/MaterialImageZoomModal';
+import { formatIndianDate, formatIndianDateTime } from '../utils/dateFormat';
+import {
+  FormScreenShell,
+  FormContextCard,
+  FormSectionCard,
+  FormField,
+  FormStickyFooter,
+  FormHeaderBadge,
+  formStyles,
+  FORM_UI,
+} from '../components/MaterialFormUI';
 
 const StoreDispatchScreen = ({ route, navigation }) => {
   const { id } = route.params || {};
@@ -219,22 +230,10 @@ const StoreDispatchScreen = ({ route, navigation }) => {
     }
   };
 
-  // Helper to format date string without timezone shift
+  // Helper to format date string without timezone shift (Indian DD-MMM-YYYY)
   const formatDisplayDate = (dateStr) => {
     if (!dateStr) return 'N/A';
-    try {
-      const parts = String(dateStr).split('T')[0].split('-');
-      if (parts.length === 3) {
-        const year = parseInt(parts[0], 10);
-        const month = parseInt(parts[1], 10) - 1;
-        const day = parseInt(parts[2], 10);
-        const d = new Date(year, month, day);
-        return d.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' });
-      }
-      return new Date(dateStr).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' });
-    } catch (e) {
-      return dateStr;
-    }
+    return formatIndianDate(dateStr, String(dateStr));
   };
 
   // Fetch available store barcodes for each material in rows matching StoreDispatchPage.jsx
@@ -586,7 +585,7 @@ const StoreDispatchScreen = ({ route, navigation }) => {
           const uRoleCode = String(currentUser?.roleCode || currentUser?.user?.roleCode || '').toUpperCase().trim();
           const isStoreTLUser = (currentUserIdStr && txnStoreIdStr && currentUserIdStr === txnStoreIdStr) ||
             (storeTeamLead && String(storeTeamLead._id || storeTeamLead.id || '') === currentUserIdStr) ||
-            ['store_team_lead', 'tcsa1', 'super_admin', 'superadmin', 'company_admin', 'admin', 'store', 'store_admin', 'team_lead'].includes(uRole) ||
+            ['store_team_lead', 'tcsa1', 'super_admin', 'superadmin', 'company_admin', 'admin', 'store_admin', 'team_lead'].includes(uRole) ||
             ['storeteamlead', 'superadmin', 'companyadmin', 'admin', 'storeadmin', 'teamlead'].includes(uRoleNorm) ||
             ['TCSA1', 'TCCA1', 'SUPER_ADMIN', 'COMPANY_ADMIN', 'ADMIN', 'STORE_ADMIN', 'TCSTR1'].includes(uRoleCode) ||
             uRole.includes('team_lead') ||
@@ -667,177 +666,166 @@ const StoreDispatchScreen = ({ route, navigation }) => {
   }
 
   // Otherwise show the form (for Employee processing it or TL processing it)
+  const displayReceiverName = selectedReceiverObj
+    ? (selectedReceiverObj.name || selectedReceiverObj.fullName)
+    : (txn.requester && (txn.requester.name || txn.requester.fullName)) || 'Requester Staff';
+
   return (
-    <SafeAreaView style={styles.container}>
+    <FormScreenShell>
       <MaterialHeader
         title="Store Sourcing & Dispatch"
         subtitle={`Voucher #${txn.transactionId || 'RDC-DISPATCH'}`}
         navigation={navigation}
+        rightElement={<FormHeaderBadge label="STORE" tone="amber" />}
       />
 
-      <ScrollView contentContainerStyle={styles.scrollContent}>
+      <ScrollView
+        contentContainerStyle={formStyles.scrollContent}
+        keyboardShouldPersistTaps="handled"
+        showsVerticalScrollIndicator={false}
+      >
         {(storeTask?.sendBackReason || (storeTask?.status === 'ESCALATED' && txn?.storeRemark)) ? (
-          <View style={{ backgroundColor: '#fef2f2', borderColor: '#fca5a5', borderWidth: 1, borderRadius: 12, padding: 14, marginBottom: 16 }}>
-            <Text style={{ fontSize: 14, fontWeight: '700', color: '#991b1b', marginBottom: 4 }}>
-              Sent Back for Corrections by Team Lead
-            </Text>
-            <Text style={{ fontSize: 13, color: '#b91c1c', lineHeight: 18 }}>
-              {storeTask?.sendBackReason || txn?.storeRemark}
-            </Text>
+          <View style={[formStyles.noticeRed, { marginBottom: 14 }]}>
+            <View style={{ flex: 1 }}>
+              <Text style={{ fontSize: 13, fontWeight: '800', color: '#991b1b', marginBottom: 3 }}>
+                Sent Back for Corrections by Team Lead
+              </Text>
+              <Text style={{ fontSize: 12.5, color: '#b91c1c', lineHeight: 18 }}>
+                {storeTask?.sendBackReason || txn?.storeRemark}
+              </Text>
+            </View>
           </View>
         ) : null}
 
-        {/* Step 1: Dispatch Metadata Header Card */}
-        <View style={styles.card}>
-          <Text style={styles.sectionTitle}>1. DISPATCH RECIPIENT & METHOD</Text>
-
-          {/* Top Summary Banner: Created Date-Time & Purpose */}
-          <View style={styles.metaBannerBox}>
-            <View style={styles.metaBannerRow}>
-              <Clock size={13} color="#2563eb" />
-              <Text style={styles.metaBannerLabel}>Request Created:</Text>
-              <Text style={styles.metaBannerVal}>
-                {txn.createdAt
-                  ? new Date(txn.createdAt).toLocaleString('en-IN', {
-                    day: '2-digit',
-                    month: 'short',
-                    year: 'numeric',
-                    hour: '2-digit',
-                    minute: '2-digit',
-                    hour12: true,
-                  })
-                  : 'N/A'}
-              </Text>
-            </View>
-
-            <View style={[styles.metaBannerRow, { marginTop: 4 }]}>
-              <FileText size={13} color="#64748b" />
-              <Text style={styles.metaBannerLabel}>Purpose:</Text>
-              <Text style={styles.metaBannerValSmall}>
-                {txn.description || txn.remarks || 'Material Movement & Dispatch'}
-              </Text>
-            </View>
-          </View>
-
-          {/* Receiver Selection (Read-only from transaction) */}
-          <Text style={styles.fieldLabel}>RECEIVER EMPLOYEE</Text>
-          <View style={[styles.selectBox, { backgroundColor: '#f8fafc', borderColor: '#cbd5e1' }]}>
-            <User size={16} color="#64748b" />
-            <Text style={[styles.selectBoxText, { color: '#0f172a', fontWeight: '700' }]}>
-              {selectedReceiverObj
-                ? (selectedReceiverObj.name || selectedReceiverObj.fullName)
-                : (txn.requester && (txn.requester.name || txn.requester.fullName)) || 'Requester Staff'}
+        {/* Compact Receiver & Return Date Context Card */}
+        <FormContextCard
+          title={`Receiver: ${displayReceiverName}`}
+          badge={expectedReturnDate ? `Due: ${formatDisplayDate(expectedReturnDate)}` : 'RDC'}
+          badgeTone="blue"
+          accentColor={FORM_UI.primary}
+        >
+          <Text style={formStyles.contextMetaText}>
+            Created:{' '}
+            <Text style={formStyles.contextMetaBold}>
+              {txn.createdAt ? formatIndianDateTime(txn.createdAt, 'N/A') : 'N/A'}
             </Text>
-          </View>
+          </Text>
+          <Text style={[formStyles.contextMetaText, { marginTop: 3 }]} numberOfLines={2}>
+            Purpose: <Text style={formStyles.contextMetaBold}>{txn.description || txn.remarks || 'Material Movement & Dispatch'}</Text>
+          </Text>
+        </FormContextCard>
 
-          {/* Expected Return Date (Read-only from transaction) */}
-          <Text style={styles.fieldLabel}>EXPECTED RETURN DATE</Text>
-          <View style={[styles.inputIconRow, { backgroundColor: '#f8fafc', borderColor: '#cbd5e1' }]}>
-            <Calendar size={16} color="#64748b" />
-            <TextInput
-              style={[styles.iconInput, { color: '#0f172a', fontWeight: '700' }]}
-              value={formatDisplayDate(expectedReturnDate)}
-              editable={false}
-            />
-          </View>
-
-          {/* Dispatch Method Segment */}
-          <Text style={styles.fieldLabel}>DISPATCH METHOD *</Text>
-          <View style={styles.segmentedRow}>
-            {(wfContext?.uiPermissions?.showAssignHandler !== false && wfContext?.dispatchMethod !== 'DIRECT') && (
+        {/* Section 01: Dispatch Method */}
+        <FormSectionCard step="01" title="Dispatch Method" required>
+          <FormField label="Handover Mode" required last={dispatchMethod !== 'handler'}>
+            <View style={formStyles.segmentedTrack}>
+              {(wfContext?.uiPermissions?.showAssignHandler !== false && wfContext?.dispatchMethod !== 'DIRECT') && (
+                <TouchableOpacity
+                  style={[formStyles.segmentedBtn, dispatchMethod === 'handler' && formStyles.segmentedBtnActive]}
+                  onPress={() => setDispatchMethod('handler')}
+                >
+                  <Text
+                    style={[
+                      formStyles.segmentedText,
+                      dispatchMethod === 'handler' && formStyles.segmentedTextActive,
+                    ]}
+                    numberOfLines={1}
+                  >
+                    Assign Handler
+                  </Text>
+                </TouchableOpacity>
+              )}
               <TouchableOpacity
-                style={[styles.segmentBtn, dispatchMethod === 'handler' && styles.segmentBtnActive]}
-                onPress={() => setDispatchMethod('handler')}
+                style={[
+                  formStyles.segmentedBtn,
+                  dispatchMethod === 'direct' && formStyles.segmentedBtnActive,
+                ]}
+                onPress={() => setDispatchMethod('direct')}
               >
-                <Truck size={16} color={dispatchMethod === 'handler' ? '#ffffff' : '#64748b'} />
-                <Text style={[styles.segmentText, dispatchMethod === 'handler' && styles.segmentTextActive]}>
-                  Assign Handler
+                <Text
+                  style={[
+                    formStyles.segmentedText,
+                    dispatchMethod === 'direct' && formStyles.segmentedTextActive,
+                  ]}
+                  numberOfLines={1}
+                >
+                  Direct to Requester
                 </Text>
               </TouchableOpacity>
-            )}
-            <TouchableOpacity
-              style={[
-                styles.segmentBtn,
-                dispatchMethod === 'direct' && styles.segmentBtnActive,
-                (wfContext?.uiPermissions?.showAssignHandler === false || wfContext?.dispatchMethod === 'DIRECT') && { flex: 1 }
-              ]}
-              onPress={() => setDispatchMethod('direct')}
-            >
-              <User size={16} color={dispatchMethod === 'direct' ? '#ffffff' : '#64748b'} />
-              <Text style={[styles.segmentText, dispatchMethod === 'direct' && styles.segmentTextActive]}>
-                Direct to Requester
-              </Text>
-            </TouchableOpacity>
-          </View>
+            </View>
+          </FormField>
 
-          {/* Sourcing Handler Picker */}
           {dispatchMethod === 'handler' && (
-            <View style={{ gap: 8 }}>
-              <Text style={styles.fieldLabel}>SOURCING TRANSPORTER / HANDLER *</Text>
-
-              {/* Dropdown Selector Box matching HandlerAssignmentScreen.js */}
+            <FormField label="Select Handler" required last>
               <TouchableOpacity
-                style={styles.handlerSelectBox}
+                style={formStyles.selectBtn}
                 onPress={() => setHandlerModalVisible(true)}
+                activeOpacity={0.8}
               >
-                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10, flex: 1 }}>
-                  <User size={18} color="#2563eb" />
-                  <View style={{ flex: 1 }}>
-                    <Text style={{ fontSize: 13, color: '#0f172a', fontWeight: '700' }} numberOfLines={1}>
-                      {(() => {
-                        const h = handlers.find((u) => (u._id || u.id) === handlerId);
-                        return h ? (h.fullName || h.name) : 'Select Sourcing Handler...';
-                      })()}
-                    </Text>
+                <User size={17} color={FORM_UI.primary} />
+                <View style={{ flex: 1 }}>
+                  <Text
+                    style={
+                      handlers.find((u) => (u._id || u.id) === handlerId)
+                        ? formStyles.selectText
+                        : formStyles.selectPlaceholder
+                    }
+                    numberOfLines={1}
+                  >
                     {(() => {
                       const h = handlers.find((u) => (u._id || u.id) === handlerId);
-                      return h ? (
-                        <Text style={{ fontSize: 11, color: '#64748b' }}>
-                          {h.department?.name || h.designation || `ID: ${h.employeeId || 'EMP'}`}
-                        </Text>
-                      ) : null;
+                      return h ? (h.fullName || h.name) : 'Select Handler...';
                     })()}
-                  </View>
+                  </Text>
+                  {(() => {
+                    const h = handlers.find((u) => (u._id || u.id) === handlerId);
+                    return h ? (
+                      <Text style={{ fontSize: 11, color: '#64748b' }} numberOfLines={1}>
+                        {h.department?.name || h.designation || 'Staff Member'}
+                      </Text>
+                    ) : null;
+                  })()}
                 </View>
-                <ChevronDown size={18} color="#64748b" />
+                <ChevronDown size={17} color="#64748b" />
               </TouchableOpacity>
-            </View>
+            </FormField>
           )}
-        </View>
+        </FormSectionCard>
 
-        {/* Step 2: Material Items & Barcode Stock Assignment */}
-        <View style={styles.card}>
-          <View style={styles.cardHeaderRow}>
-            <Text style={styles.sectionTitle}>2. MATERIALS & BARCODE ASSIGNMENT</Text>
-          </View>
-
+        {/* Section 02: Materials & Barcode Scan */}
+        <FormSectionCard
+          step="02"
+          title="Materials & Barcode Scan"
+          required
+          rightAction={
+            <FormHeaderBadge
+              label={`₹${getGrandTotal().toLocaleString('en-IN')}`}
+              tone="green"
+            />
+          }
+        >
           {materialRows.map((row, matIdx) => (
-            <View key={matIdx} style={styles.materialBox}>
+            <View
+              key={matIdx}
+              style={[styles.materialBox, matIdx === materialRows.length - 1 && { marginBottom: 0 }]}
+            >
               <View style={styles.materialBoxHeader}>
                 <View style={styles.matTitleRow}>
-                  <Package size={16} color="#2563eb" />
-                  <Text style={styles.matNameText}>{row.name || `Material Item #${matIdx + 1}`}</Text>
+                  <Package size={15} color={FORM_UI.primary} />
+                  <Text style={styles.matNameText} numberOfLines={2}>
+                    {row.name || `Material Item #${matIdx + 1}`}
+                  </Text>
                 </View>
-              </View>
-
-              {/* Qty & Price Row (Read-only for existing transaction items) */}
-              <View style={styles.rowGrid}>
-                <View style={styles.gridCol}>
-                  <Text style={styles.subLabel}>QUANTITY</Text>
-                  <View style={[styles.textInput, { backgroundColor: '#f8fafc', justifyContent: 'center' }]}>
-                    <Text style={{ fontWeight: '700', color: '#0f172a' }}>{row.quantity} {row.unit}</Text>
-                  </View>
-                </View>
-                <View style={styles.gridCol}>
-                  <Text style={styles.subLabel}>UNIT PRICE (₹)</Text>
-                  <View style={[styles.textInput, { backgroundColor: '#f8fafc', justifyContent: 'center' }]}>
-                    <Text style={{ fontWeight: '700', color: '#0f172a' }}>₹{row.price}</Text>
-                  </View>
-                </View>
+                <FormHeaderBadge
+                  label={`${row.quantity} ${row.unit || 'Nos'} · ₹${row.price}`}
+                  tone="slate"
+                />
               </View>
 
               {/* Barcode Inputs matching Quantity (Live Scan Only) */}
-              <Text style={styles.subLabel}>BARCODE NUMBERS ({row.barcodes.length}) - SCAN REQUIRED:</Text>
+              <Text style={styles.subLabel}>
+                Barcode Numbers ({row.barcodes.length}) — Scan Required *
+              </Text>
               {row.barcodes.map((bcVal, bcIdx) => {
                 const errorKey = `${matIdx}-${bcIdx}`;
                 const errText = barcodeErrors[errorKey];
@@ -845,128 +833,86 @@ const StoreDispatchScreen = ({ route, navigation }) => {
                 return (
                   <View key={bcIdx} style={styles.barcodeInputWrapper}>
                     <TouchableOpacity
-                      activeOpacity={0.7}
+                      activeOpacity={0.75}
                       style={[
                         styles.barcodeInputRow,
                         errText && styles.borderError,
-                        bcVal ? { backgroundColor: '#f0fdf4', borderColor: '#86efac' } : { backgroundColor: '#f8fafc' }
+                        bcVal ? { backgroundColor: '#f0fdf4', borderColor: '#86efac' } : { backgroundColor: '#ffffff' }
                       ]}
                       onPress={() => {
                         setActiveScanner({ matIndex: matIdx, bcIndex: bcIdx });
                         setScannerVisible(true);
                       }}
                     >
-                      <QrCode size={18} color={bcVal ? '#16a34a' : '#64748b'} />
+                      <QrCode size={17} color={bcVal ? '#16a34a' : '#64748b'} />
                       <View style={{ flex: 1, paddingHorizontal: 10, justifyContent: 'center' }}>
                         {bcVal ? (
-                          <Text style={{ fontSize: 13, fontWeight: '700', color: '#15803d' }}>
+                          <Text style={{ fontSize: 13.5, fontWeight: '700', color: '#15803d' }}>
                             {bcVal}
                           </Text>
                         ) : (
-                          <Text style={{ fontSize: 12, color: '#94a3b8', fontStyle: 'italic' }}>
+                          <Text style={{ fontSize: 12.5, color: '#94a3b8' }}>
                             Tap to scan barcode #{bcIdx + 1}...
                           </Text>
                         )}
                       </View>
                       <View style={[styles.scanIconButton, bcVal && { backgroundColor: '#dcfce7' }]}>
-                        <Camera size={16} color={bcVal ? '#16a34a' : '#2563eb'} />
+                        <Camera size={15} color={bcVal ? '#16a34a' : FORM_UI.primary} />
                       </View>
                     </TouchableOpacity>
-                    {errText && <Text style={styles.errorText}>{errText}</Text>}
+                    {errText ? <Text style={styles.errorText}>{errText}</Text> : null}
                   </View>
                 );
               })}
 
-              {/* GeoPhoto Verification for Material (Supports Multiple Photos) */}
+              {/* GeoPhoto Verification for Material */}
               <View style={styles.photoContainer}>
-                <Text style={styles.subLabel}>MATERIAL PHOTO VERIFICATION (MULTIPLE PHOTOS ALLOWED):</Text>
-                <View style={styles.photoRow}>
+                <Text style={styles.subLabel}>Material Photos (Optional)</Text>
+                <View style={formStyles.photoStrip}>
                   {(row.photos || []).map((p, pIdx) => (
-                    <View key={pIdx} style={{ position: 'relative' }}>
+                    <View key={pIdx} style={formStyles.photoThumbWrap}>
                       <TouchableOpacity
                         activeOpacity={0.85}
-                        onPress={() => setZoomPhoto({ uri: p.url, title: `${row.materialName || 'Material'} Photo #${pIdx + 1}` })}
+                        style={{ width: '100%', height: '100%' }}
+                        onPress={() => setZoomPhoto({ uri: p.url, title: `${row.materialName || row.name || 'Material'} Photo #${pIdx + 1}` })}
                       >
-                        <Image source={{ uri: p.url }} style={styles.photoThumb} />
+                        <Image source={{ uri: p.url }} style={formStyles.photoThumb} />
                       </TouchableOpacity>
+                      <View style={formStyles.gpsBadge} pointerEvents="none">
+                        <Text style={formStyles.gpsBadgeText}>GPS OK</Text>
+                      </View>
                       <TouchableOpacity
-                        style={styles.removePhotoBadge}
+                        style={formStyles.photoRemoveBtn}
                         onPress={() => {
                           const updated = [...materialRows];
                           updated[matIdx].photos = updated[matIdx].photos.filter((_, idx) => idx !== pIdx);
                           setMaterialRows(updated);
                         }}
                       >
-                        <X size={10} color="#ffffff" />
+                        <X size={12} color="#ffffff" />
                       </TouchableOpacity>
                     </View>
                   ))}
                   <TouchableOpacity
-                    style={styles.addPhotoBtn}
+                    style={formStyles.addPhotoTile}
                     onPress={() => setOpenMaterialGeoIndex(matIdx)}
+                    activeOpacity={0.8}
                   >
-                    <Camera size={18} color="#2563eb" />
-                    <Text style={styles.addPhotoBtnText}>+ Add Photo</Text>
+                    <Camera size={20} color={FORM_UI.primary} />
+                    <Text style={formStyles.addPhotoText}>+ Photo</Text>
                   </TouchableOpacity>
                 </View>
               </View>
             </View>
           ))}
-        </View>
+        </FormSectionCard>
 
-        {/* Step 3: Document Attachments (PDF, Word, Images) */}
-        <View style={styles.card}>
-          <Text style={styles.sectionTitle}>3. ATTACHED DISPATCH DOCUMENTS *</Text>
-          <Text style={{ fontSize: 11, color: '#64748b', marginBottom: 6 }}>
-            Attach PDF challans, Word documents, or image files for this dispatch (Multiple files supported)
-          </Text>
-
-          {/* List of attached documents */}
-          {docPhotos.map((dp, dIdx) => {
-            const isPdf = dp.type === 'pdf' || (dp.name && dp.name.endsWith('.pdf'));
-            const isWord = dp.type === 'word' || (dp.name && (dp.name.endsWith('.doc') || dp.name.endsWith('.docx')));
-            const isImg = dp.type === 'image' || (dp.url && (dp.url.startsWith('data:image') || dp.url.startsWith('http') || dp.url.startsWith('file')));
-
-            return (
-              <View key={dIdx} style={styles.docItemCard}>
-                {isImg && dp.url ? (
-                  <TouchableOpacity
-                    activeOpacity={0.85}
-                    onPress={() => setZoomPhoto({ uri: dp.url, title: dp.name || `Document #${dIdx + 1}` })}
-                  >
-                    <Image source={{ uri: dp.url }} style={{ width: 40, height: 40, borderRadius: 6 }} />
-                  </TouchableOpacity>
-                ) : (
-                  <View style={[styles.docTypeBadge, isPdf ? { backgroundColor: '#fee2e2' } : { backgroundColor: '#e0e7ff' }]}>
-                    <FileText size={18} color={isPdf ? '#dc2626' : '#4338ca'} />
-                  </View>
-                )}
-                <TouchableOpacity
-                  style={{ flex: 1, marginLeft: 10 }}
-                  activeOpacity={isImg && dp.url ? 0.75 : 1}
-                  onPress={() => {
-                    if (isImg && dp.url) setZoomPhoto({ uri: dp.url, title: dp.name || `Document #${dIdx + 1}` });
-                  }}
-                >
-                  <Text style={{ fontSize: 12, fontWeight: '700', color: '#1e293b' }} numberOfLines={1}>
-                    {dp.name || `Document #${dIdx + 1}`}
-                  </Text>
-                  <Text style={{ fontSize: 10, color: '#64748b' }}>
-                    {dp.mime || (isPdf ? 'PDF Document' : isWord ? 'Word Document' : 'Document Image')}
-                  </Text>
-                </TouchableOpacity>
-                <TouchableOpacity onPress={() => handleRemoveDocPhoto(dIdx)} style={{ padding: 6 }}>
-                  <Trash2 size={16} color="#dc2626" />
-                </TouchableOpacity>
-              </View>
-            );
-          })}
-
-          {/* Attachment buttons */}
-          <View style={{ marginTop: 6, gap: 8 }}>
-            <TouchableOpacity style={styles.attachBtn} onPress={handlePickDocument}>
-              <Upload size={16} color="#2563eb" />
-              <Text style={styles.attachBtnText}>+ Upload Document File (PDF / Word / Image)</Text>
+        {/* Section 03: Gate Pass Docs & Remarks */}
+        <FormSectionCard step="03" title="Gate Pass Docs & Remarks">
+          <FormField label="Attached Dispatch Documents" required hint="PDF / Word / Image">
+            <TouchableOpacity style={styles.attachBtn} onPress={handlePickDocument} activeOpacity={0.8}>
+              <Upload size={16} color={FORM_UI.primary} />
+              <Text style={styles.attachBtnText}>Upload Gate Pass / Dispatch Doc *</Text>
             </TouchableOpacity>
 
             {Platform.OS === 'web' && (
@@ -978,43 +924,78 @@ const StoreDispatchScreen = ({ route, navigation }) => {
                 onChange={handleDocFileSelect}
               />
             )}
-          </View>
-        </View>
 
-        {/* Remarks & Submit Card */}
-        <View style={styles.card}>
-          <Text style={styles.sectionTitle}>4. REMARKS & CONFIRMATION</Text>
-          <TextInput
-            style={styles.textArea}
-            multiline
-            numberOfLines={3}
-            value={remarks}
-            onChangeText={setRemarks}
-            placeholder="Enter store dispatch notes or gate pass remarks..."
-            placeholderTextColor="#94a3b8"
-          />
+            {docPhotos.map((dp, dIdx) => {
+              const isPdf = dp.type === 'pdf' || (dp.name && dp.name.endsWith('.pdf'));
+              const isWord = dp.type === 'word' || (dp.name && (dp.name.endsWith('.doc') || dp.name.endsWith('.docx')));
+              const isImg = dp.type === 'image' || (dp.url && (dp.url.startsWith('data:image') || dp.url.startsWith('http') || dp.url.startsWith('file')));
+
+              return (
+                <View key={dIdx} style={formStyles.docItemRow}>
+                  {isImg && dp.url ? (
+                    <TouchableOpacity
+                      activeOpacity={0.85}
+                      onPress={() => setZoomPhoto({ uri: dp.url, title: dp.name || `Document #${dIdx + 1}` })}
+                    >
+                      <Image source={{ uri: dp.url }} style={{ width: 34, height: 34, borderRadius: 6 }} />
+                    </TouchableOpacity>
+                  ) : (
+                    <View style={[styles.docTypeBadge, isPdf ? { backgroundColor: '#fee2e2' } : { backgroundColor: '#e0e7ff' }]}>
+                      <FileText size={16} color={isPdf ? '#dc2626' : '#4338ca'} />
+                    </View>
+                  )}
+                  <TouchableOpacity
+                    style={{ flex: 1 }}
+                    activeOpacity={isImg && dp.url ? 0.75 : 1}
+                    onPress={() => {
+                      if (isImg && dp.url) setZoomPhoto({ uri: dp.url, title: dp.name || `Document #${dIdx + 1}` });
+                    }}
+                  >
+                    <Text style={formStyles.docItemName} numberOfLines={1}>
+                      {dp.name || `Document #${dIdx + 1}`}
+                    </Text>
+                    <Text style={{ fontSize: 10.5, color: '#64748b' }}>
+                      {dp.mime || (isPdf ? 'PDF Document' : isWord ? 'Word Document' : 'Document Image')}
+                    </Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity onPress={() => handleRemoveDocPhoto(dIdx)} style={{ padding: 6 }}>
+                    <Trash2 size={15} color="#dc2626" />
+                  </TouchableOpacity>
+                </View>
+              );
+            })}
+          </FormField>
+
+          <FormField label="Store Dispatch Remarks" hint="Optional">
+            <TextInput
+              style={formStyles.textArea}
+              multiline
+              numberOfLines={3}
+              value={remarks}
+              onChangeText={setRemarks}
+              placeholder="Enter store dispatch notes or gate pass remarks..."
+              placeholderTextColor="#94a3b8"
+            />
+          </FormField>
 
           <View style={styles.totalRow}>
-            <Text style={styles.totalLabel}>TOTAL VOUCHER ESTIMATE:</Text>
+            <Text style={styles.totalLabel}>Total Voucher Estimate</Text>
             <Text style={styles.totalVal}>₹{getGrandTotal().toLocaleString('en-IN')}</Text>
           </View>
-
-          <TouchableOpacity
-            style={[styles.submitButton, (submitting || isSubmitted) && { opacity: 0.6 }]}
-            onPress={handleSubmitDispatch}
-            disabled={submitting || isSubmitted}
-          >
-            {submitting ? (
-              <ActivityIndicator color="#ffffff" />
-            ) : (
-              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-                <ShieldCheck size={20} color="#ffffff" />
-                <Text style={styles.submitButtonText}>CONFIRM STORE DISPATCH</Text>
-              </View>
-            )}
-          </TouchableOpacity>
-        </View>
+        </FormSectionCard>
       </ScrollView>
+
+      {/* Sticky Footer */}
+      <FormStickyFooter
+        onCancel={() => navigation.goBack()}
+        cancelLabel="Cancel"
+        onSubmit={handleSubmitDispatch}
+        submitLabel="Confirm Store Dispatch"
+        submitIcon={<ShieldCheck size={16} color="#ffffff" />}
+        submitTone="primary"
+        submitting={submitting}
+        submitDisabled={submitting || isSubmitted}
+      />
 
       {/* Barcode Scanner Modal */}
       <BarcodeScannerModal
@@ -1043,7 +1024,7 @@ const StoreDispatchScreen = ({ route, navigation }) => {
       <Modal visible={empModalVisible} animationType="slide" transparent={false}>
         <SafeAreaView style={{ flex: 1, backgroundColor: '#ffffff' }}>
           <View style={styles.modalHeader}>
-            <Text style={styles.modalTitle}>Select Receiver Employee</Text>
+            <Text style={styles.modalTitle}>Select Receiver</Text>
             <TouchableOpacity onPress={() => setEmpModalVisible(false)}>
               <X size={20} color="#0f172a" />
             </TouchableOpacity>
@@ -1079,7 +1060,9 @@ const StoreDispatchScreen = ({ route, navigation }) => {
                     <User size={18} color="#2563eb" />
                     <View style={{ flex: 1, marginLeft: 10 }}>
                       <Text style={styles.empName}>{emp.fullName || emp.name}</Text>
-                      <Text style={styles.empSub}>ID: {emp.employeeId || 'EMP'}</Text>
+                      {Boolean(emp.department?.name || emp.designation) && (
+                        <Text style={styles.empSub}>{emp.department?.name || emp.designation}</Text>
+                      )}
                     </View>
                     {receiverId === eid && <ShieldCheck size={18} color="#16a34a" />}
                   </TouchableOpacity>
@@ -1093,7 +1076,7 @@ const StoreDispatchScreen = ({ route, navigation }) => {
       <Modal visible={handlerModalVisible} animationType="slide" transparent={false}>
         <SafeAreaView style={{ flex: 1, backgroundColor: '#ffffff' }}>
           <View style={styles.modalHeader}>
-            <Text style={styles.modalTitle}>Select Sourcing Handler</Text>
+            <Text style={styles.modalTitle}>Select Handler</Text>
             <TouchableOpacity onPress={() => setHandlerModalVisible(false)}>
               <X size={20} color="#0f172a" />
             </TouchableOpacity>
@@ -1132,7 +1115,7 @@ const StoreDispatchScreen = ({ route, navigation }) => {
                     <View style={{ flex: 1, marginLeft: 10 }}>
                       <Text style={styles.empName}>{h.fullName || h.name}</Text>
                       <Text style={styles.empSub}>
-                        {h.department?.name || h.designation || 'Logistics'} • ID: {h.employeeId || 'EMP'}
+                        {h.department?.name || h.designation || 'Logistics'}
                       </Text>
                     </View>
                     {isSelected && <ShieldCheck size={18} color="#16a34a" />}
@@ -1142,11 +1125,24 @@ const StoreDispatchScreen = ({ route, navigation }) => {
           </ScrollView>
         </SafeAreaView>
       </Modal>
-    </SafeAreaView>
+    </FormScreenShell>
   );
 };
 
 const styles = StyleSheet.create({
+  approveBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: '#16a34a',
+    borderRadius: 12,
+    gap: 8,
+  },
+  btnText: {
+    fontSize: 15,
+    fontWeight: '700',
+    color: '#ffffff',
+  },
   container: {
     flex: 1,
     backgroundColor: '#f8fafc',
@@ -1186,10 +1182,11 @@ const styles = StyleSheet.create({
     marginTop: 4,
   },
   subLabel: {
-    fontSize: 10,
+    fontSize: 12,
     fontWeight: '700',
-    color: '#475569',
+    color: '#334155',
     marginTop: 6,
+    marginBottom: 4,
   },
   selectBox: {
     flexDirection: 'row',

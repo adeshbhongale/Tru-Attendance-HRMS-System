@@ -27,6 +27,16 @@ import MaterialHeader from '../components/MaterialHeader';
 import BarcodeScannerModal from '../components/BarcodeScannerModal';
 import GeoCameraModal from '../components/GeoCameraModal';
 import MaterialImageZoomModal, { isImageAttachment } from '../components/MaterialImageZoomModal';
+import {
+  FormScreenShell,
+  FormContextCard,
+  FormSectionCard,
+  FormField,
+  FormStickyFooter,
+  FormHeaderBadge,
+  formStyles,
+  FORM_UI,
+} from '../components/MaterialFormUI';
 import * as DocumentPicker from 'expo-document-picker';
 import * as ImagePicker from 'expo-image-picker';
 import materialApi from '../api/materialApi';
@@ -281,240 +291,251 @@ const ExchangeBarcodeScreen = ({ route, navigation }) => {
   };
 
   return (
-    <SafeAreaView style={styles.container}>
+    <FormScreenShell>
       <MaterialHeader
         title="Exchange Defective Barcode"
         subtitle="Warranty replacement request to Store"
         navigation={navigation}
+        rightElement={
+          <FormHeaderBadge label={(bc.status || 'Active').toUpperCase()} tone="green" />
+        }
       />
 
-      <ScrollView contentContainerStyle={styles.scrollContent} keyboardShouldPersistTaps="handled">
-        {/* Step 1: Material Summary Card */}
-        <Text style={styles.sectionLabel}>1. DEFECTIVE MATERIAL SUMMARY</Text>
-        <View style={[styles.card, loadingDetail && { opacity: 0.6 }]}>
-          <View style={styles.summaryHeader}>
-            <View style={{ flex: 1 }}>
-              <Text style={styles.infoLabelText}>DEFECTIVE BARCODE</Text>
-              <Text style={styles.infoValueMain}>{initialBarcode || 'N/A'}</Text>
+      <ScrollView
+        contentContainerStyle={formStyles.scrollContent}
+        keyboardShouldPersistTaps="handled"
+        showsVerticalScrollIndicator={false}
+      >
+        {/* Compact Defective Material Context Card */}
+        <FormContextCard
+          title={bc.materialName || 'Serialized Inventory Unit'}
+          badge={initialBarcode || 'N/A'}
+          badgeTone="indigo"
+          accentColor={FORM_UI.primary}
+          style={loadingDetail ? { opacity: 0.65 } : null}
+        >
+          <Text style={formStyles.contextMetaText}>
+            Txn: <Text style={formStyles.contextMetaBold}>{bc.transactionId || 'N/A'}</Text>
+            {'  •  '}
+            Custodian: <Text style={formStyles.contextMetaBold}>{ownerName}</Text>
+          </Text>
+        </FormContextCard>
+
+        {/* Section 01: Defect Details & Replacement */}
+        <FormSectionCard step="01" title="Defect Details & Replacement">
+          <FormField label="Remarks / Defect Reason" required>
+            <TextInput
+              style={formStyles.textArea}
+              multiline
+              numberOfLines={3}
+              placeholder="Describe warranty defect, physical breakdown, or replacement reason..."
+              placeholderTextColor="#94a3b8"
+              value={warrantyReason}
+              onChangeText={setWarrantyReason}
+            />
+          </FormField>
+
+          <FormField label="Do you have the new replacement barcode?" required last>
+            <View style={[formStyles.segmentedTrack, { marginBottom: 10 }]}>
+              <TouchableOpacity
+                style={[formStyles.segmentedBtn, hasNewBarcode && formStyles.segmentedBtnActive]}
+                onPress={() => setHasNewBarcode(true)}
+              >
+                <Text
+                  style={[
+                    formStyles.segmentedText,
+                    hasNewBarcode && formStyles.segmentedTextActive,
+                  ]}
+                >
+                  YES — Scan Now
+                </Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[formStyles.segmentedBtn, !hasNewBarcode && formStyles.segmentedBtnActive]}
+                onPress={() => {
+                  setHasNewBarcode(false);
+                  setNewBarcode('');
+                }}
+              >
+                <Text
+                  style={[
+                    formStyles.segmentedText,
+                    !hasNewBarcode && formStyles.segmentedTextActive,
+                  ]}
+                >
+                  NO — Store Scans
+                </Text>
+              </TouchableOpacity>
             </View>
-            <View style={styles.statusBadge}>
-              <Text style={styles.statusBadgeText}>{(bc.status || 'Active').toUpperCase()}</Text>
-            </View>
-          </View>
 
-          <View style={styles.divider} />
-
-          <View style={styles.summaryGrid}>
-            <View style={{ flex: 1 }}>
-              <Text style={styles.infoLabelText}>MATERIAL NAME</Text>
-              <Text style={styles.infoValue}>{bc.materialName || 'Serialized Inventory Unit'}</Text>
-            </View>
-            <View style={{ flex: 1 }}>
-              <Text style={styles.infoLabelText}>TRANSACTION ID</Text>
-              <Text style={styles.infoValue}>{bc.transactionId || 'N/A'}</Text>
-            </View>
-          </View>
-
-          <View style={styles.summaryGrid}>
-            <View style={{ flex: 1 }}>
-              <Text style={styles.infoLabelText}>CURRENT CUSTODIAN</Text>
-              <Text style={styles.infoValue}>{ownerName}</Text>
-            </View>
-          </View>
-        </View>
-
-        {/* Step 2: Failure Reason */}
-        <Text style={styles.sectionLabel}>2. REMARKS / DEFECT REASON *</Text>
-        <TextInput
-          style={styles.textArea}
-          multiline
-          numberOfLines={3}
-          placeholder="Describe warranty defect, physical breakdown, or replacement reason..."
-          placeholderTextColor="#94a3b8"
-          value={warrantyReason}
-          onChangeText={setWarrantyReason}
-        />
-
-        {/* Step 3: New Barcode Availability Toggle */}
-        <Text style={styles.sectionLabel}>3. DO YOU HAVE THE NEW REPLACEMENT BARCODE?</Text>
-        <View style={styles.toggleRow}>
-          <TouchableOpacity
-            style={[styles.toggleBtn, hasNewBarcode && styles.toggleBtnActiveYes]}
-            onPress={() => setHasNewBarcode(true)}
-          >
-            <Text style={[styles.toggleBtnText, hasNewBarcode && styles.toggleBtnTextActive]}>YES</Text>
-          </TouchableOpacity>
-          <TouchableOpacity
-            style={[styles.toggleBtn, !hasNewBarcode && styles.toggleBtnActiveNo]}
-            onPress={() => {
-              setHasNewBarcode(false);
-              setNewBarcode('');
-            }}
-          >
-            <Text style={[styles.toggleBtnText, !hasNewBarcode && styles.toggleBtnTextActive]}>NO</Text>
-          </TouchableOpacity>
-        </View>
-
-        {hasNewBarcode ? (
-          <View style={styles.barcodeSectionBox}>
-            <Text style={styles.fieldLabel}>SCAN REPLACEMENT BARCODE (SCAN ONLY) *</Text>
-            {newBarcode ? (
-              <View style={styles.scannedBarcodeCard}>
-                <View style={styles.scannedLeft}>
-                  <CheckCircle2 size={18} color="#16a34a" />
-                  <View style={{ flex: 1 }}>
-                    <Text style={styles.scannedBarcodeLabel}>Scanned Barcode Number:</Text>
-                    <Text style={styles.scannedBarcodeValue}>{newBarcode}</Text>
+            {hasNewBarcode ? (
+              <View style={styles.barcodeSectionBox}>
+                <Text style={styles.fieldLabel}>Scan Replacement Barcode (Scan Only) *</Text>
+                {newBarcode ? (
+                  <View style={styles.scannedBarcodeCard}>
+                    <View style={styles.scannedLeft}>
+                      <CheckCircle2 size={18} color="#16a34a" />
+                      <View style={{ flex: 1 }}>
+                        <Text style={styles.scannedBarcodeLabel}>SCANNED BARCODE</Text>
+                        <Text style={styles.scannedBarcodeValue}>{newBarcode}</Text>
+                      </View>
+                    </View>
+                    <TouchableOpacity
+                      onPress={() => setScannerVisible(true)}
+                      style={styles.rescanBtn}
+                    >
+                      <RotateCcw size={13} color={FORM_UI.primary} />
+                      <Text style={styles.rescanBtnText}>Re-scan</Text>
+                    </TouchableOpacity>
                   </View>
+                ) : (
+                  <TouchableOpacity
+                    onPress={() => setScannerVisible(true)}
+                    style={styles.scanBtnMain}
+                    activeOpacity={0.8}
+                  >
+                    <QrCode size={18} color="#ffffff" />
+                    <Text style={styles.scanBtnMainText}>Scan Replacement Barcode</Text>
+                  </TouchableOpacity>
+                )}
+                <Text style={styles.hintText}>
+                  Scan the physical replacement barcode using camera. Manual typing is disabled for accuracy.
+                </Text>
+              </View>
+            ) : (
+              <View style={formStyles.noticeBlue}>
+                <Info size={16} color="#1e40af" style={{ marginTop: 1 }} />
+                <Text style={formStyles.noticeBlueText}>
+                  Store Approver will inspect the defective unit and scan a new replacement barcode during approval.
+                </Text>
+              </View>
+            )}
+          </FormField>
+        </FormSectionCard>
+
+        {/* Section 02: Live Evidence Photo & Warranty Docs */}
+        <FormSectionCard
+          step="02"
+          title="Live Evidence Photo & Warranty Docs"
+          rightAction={
+            geoPayload ? (
+              <TouchableOpacity onPress={() => setGeoCameraVisible(true)} style={formStyles.pillActionBtn}>
+                <RotateCcw size={12} color={FORM_UI.primary} />
+                <Text style={formStyles.pillActionText}>Retake</Text>
+              </TouchableOpacity>
+            ) : null
+          }
+        >
+          <FormField label="Live Evidence Photo (GPS)" required>
+            {geoPayload ? (
+              <View style={styles.photoPreviewCard}>
+                <TouchableOpacity
+                  activeOpacity={0.85}
+                  onPress={() => setZoomPhoto({ uri: geoPayload.photoUrl, title: 'Exchange Evidence Photo' })}
+                >
+                  <Image source={{ uri: geoPayload.photoUrl }} style={styles.previewImage} />
+                </TouchableOpacity>
+                <View style={styles.photoInfoOverlay} pointerEvents="none">
+                  <Text style={styles.photoGpsText}>
+                    GPS: {geoPayload.gps?.latitude || geoPayload.coordinates?.[1] || 18.5204},{' '}
+                    {geoPayload.gps?.longitude || geoPayload.coordinates?.[0] || 73.8567}
+                  </Text>
+                  <Text style={styles.photoAddressText} numberOfLines={1}>
+                    {geoPayload.gps?.address || 'Defect location recorded'}
+                  </Text>
                 </View>
                 <TouchableOpacity
-                  onPress={() => setScannerVisible(true)}
-                  style={styles.rescanBtn}
+                  style={styles.deletePhotoBadgeBtn}
+                  onPress={() => setGeoPayload(null)}
                 >
-                  <RotateCcw size={14} color="#2563eb" />
-                  <Text style={styles.rescanBtnText}>Re-scan</Text>
+                  <Trash2 size={14} color="#ffffff" />
                 </TouchableOpacity>
               </View>
             ) : (
               <TouchableOpacity
-                onPress={() => setScannerVisible(true)}
-                style={styles.scanBtnMain}
+                style={styles.geoBtn}
+                onPress={() => setGeoCameraVisible(true)}
                 activeOpacity={0.8}
               >
-                <QrCode size={20} color="#ffffff" />
-                <Text style={styles.scanBtnMainText}>Scan Replacement Barcode</Text>
+                <Camera size={20} color={FORM_UI.primary} />
+                <Text style={styles.geoBtnText}>Capture Geo-Tagged Photo of Defective Unit *</Text>
               </TouchableOpacity>
             )}
-            <Text style={styles.hintText}>
-              Scan the physical replacement barcode using camera. Manual typing is disabled for accuracy.
-            </Text>
-          </View>
-        ) : (
-          <View style={styles.infoNoticeBox}>
-            <Info size={16} color="#0284c7" />
-            <Text style={styles.infoNoticeText}>
-              Store Approver will inspect the defective unit and scan a new replacement barcode during physical approval.
-            </Text>
-          </View>
-        )}
+          </FormField>
 
-        {/* Step 4: Live Proof Photo */}
-        <View style={styles.sectionHeaderRow}>
-          <Text style={styles.sectionLabel}>4. LIVE EVIDENCE PHOTO *</Text>
-          {geoPayload && (
-            <TouchableOpacity onPress={() => setGeoCameraVisible(true)} style={styles.retakeTopBtn}>
-              <RotateCcw size={12} color="#2563eb" />
-              <Text style={styles.retakeTopBtnText}>Retake Photo</Text>
-            </TouchableOpacity>
-          )}
-        </View>
-
-        {geoPayload ? (
-          <View style={styles.photoPreviewCard}>
-            <TouchableOpacity
-              activeOpacity={0.85}
-              onPress={() => setZoomPhoto({ uri: geoPayload.photoUrl, title: 'Exchange Evidence Photo' })}
-            >
-              <Image source={{ uri: geoPayload.photoUrl }} style={styles.previewImage} />
-            </TouchableOpacity>
-            <View style={styles.photoInfoOverlay} pointerEvents="none">
-              <Text style={styles.photoGpsText}>
-                GPS: {geoPayload.gps?.latitude || geoPayload.coordinates?.[1] || 18.5204},{' '}
-                {geoPayload.gps?.longitude || geoPayload.coordinates?.[0] || 73.8567}
-              </Text>
-              <Text style={styles.photoAddressText} numberOfLines={1}>
-                {geoPayload.gps?.address || 'Defect location recorded'}
-              </Text>
+          <FormField label="Warranty Slip / RMA Documents" hint="Optional" last>
+            <View style={formStyles.docBtnRow}>
+              <TouchableOpacity
+                onPress={pickDocumentFromDevice}
+                style={[formStyles.docBtn, uploadingDoc && { opacity: 0.6 }]}
+                disabled={uploadingDoc}
+              >
+                {uploadingDoc ? (
+                  <ActivityIndicator size="small" color={FORM_UI.primary} />
+                ) : (
+                  <Paperclip size={15} color={FORM_UI.primary} />
+                )}
+                <Text style={formStyles.docBtnText}>{uploadingDoc ? 'Uploading...' : 'Upload Doc'}</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                onPress={capturePhotoWithCamera}
+                style={[formStyles.docBtn, uploadingDoc && { opacity: 0.6 }]}
+                disabled={uploadingDoc}
+              >
+                {uploadingDoc ? (
+                  <ActivityIndicator size="small" color={FORM_UI.primary} />
+                ) : (
+                  <Camera size={15} color={FORM_UI.primary} />
+                )}
+                <Text style={formStyles.docBtnText}>Take Photo</Text>
+              </TouchableOpacity>
             </View>
-            <TouchableOpacity
-              style={styles.deletePhotoBadgeBtn}
-              onPress={() => setGeoPayload(null)}
-            >
-              <Trash2 size={14} color="#ffffff" />
-            </TouchableOpacity>
-          </View>
-        ) : (
-          <TouchableOpacity
-            style={styles.geoBtn}
-            onPress={() => setGeoCameraVisible(true)}
-            activeOpacity={0.8}
-          >
-            <Camera size={22} color="#2563eb" />
-            <Text style={styles.geoBtnText}>Capture Geo-Tagged Photo of Defective Unit</Text>
-          </TouchableOpacity>
-        )}
 
-        {/* Step 5: Optional Documents */}
-        <View style={styles.sectionHeaderRow}>
-          <Text style={styles.sectionLabel}>5. ATTACH DOCUMENTS / PHOTOS (OPTIONAL)</Text>
-          <View style={{ flexDirection: 'row', gap: 6 }}>
-            <TouchableOpacity onPress={pickDocumentFromDevice} style={[styles.attachBtn, uploadingDoc && { opacity: 0.6 }]} disabled={uploadingDoc}>
-              {uploadingDoc ? (
-                <ActivityIndicator size="small" color="#2563eb" />
-              ) : (
-                <Paperclip size={13} color="#2563eb" />
-              )}
-              <Text style={styles.attachBtnText}>{uploadingDoc ? 'Uploading...' : 'Doc'}</Text>
-            </TouchableOpacity>
-            <TouchableOpacity onPress={capturePhotoWithCamera} style={[styles.attachBtn, uploadingDoc && { opacity: 0.6 }]} disabled={uploadingDoc}>
-              <Camera size={13} color="#2563eb" />
-              <Text style={styles.attachBtnText}>Photo</Text>
-            </TouchableOpacity>
-          </View>
-        </View>
-
-        {documents.length === 0 ? (
-          <Text style={styles.hintText}>Optional: attach warranty slip or vendor RMA invoice.</Text>
-        ) : (
-          documents.map((doc, idx) => {
-            const canZoom = Boolean(doc.url && isImageAttachment(doc));
-            return (
-              <View key={idx} style={styles.docItem}>
-                <TouchableOpacity
-                  style={{ flex: 1, flexDirection: 'row', alignItems: 'center', gap: 8 }}
-                  activeOpacity={canZoom ? 0.75 : 1}
-                  onPress={() => {
-                    if (canZoom) setZoomPhoto({ uri: doc.url, title: doc.name || `Attachment #${idx + 1}` });
-                  }}
-                >
-                  {canZoom ? (
-                    <Image source={{ uri: doc.url }} style={{ width: 32, height: 32, borderRadius: 6 }} />
-                  ) : (
-                    <FileText size={16} color="#2563eb" />
-                  )}
-                  <Text style={styles.docName} numberOfLines={1}>
-                    {doc.name}
-                  </Text>
-                </TouchableOpacity>
-                <TouchableOpacity onPress={() => setDocuments(documents.filter((_, i) => i !== idx))}>
-                  <Trash2 size={15} color="#dc2626" />
-                </TouchableOpacity>
-              </View>
-            );
-          })
-        )}
-
-        {/* Submit */}
-        <TouchableOpacity
-          onPress={handleExchangeSubmit}
-          disabled={submitting || isSubmitted}
-          style={[styles.submitBtn, (submitting || isSubmitted) && { opacity: 0.7 }]}
-          activeOpacity={0.8}
-        >
-          {submitting ? (
-            <ActivityIndicator color="#ffffff" />
-          ) : (
-            <>
-              <Send size={18} color="#ffffff" />
-              <Text style={styles.submitBtnText}>Submit Exchange Request</Text>
-            </>
-          )}
-        </TouchableOpacity>
+            {documents.map((doc, idx) => {
+              const canZoom = Boolean(doc.url && isImageAttachment(doc));
+              return (
+                <View key={idx} style={formStyles.docItemRow}>
+                  <TouchableOpacity
+                    style={{ flex: 1, flexDirection: 'row', alignItems: 'center', gap: 8 }}
+                    activeOpacity={canZoom ? 0.75 : 1}
+                    onPress={() => {
+                      if (canZoom) setZoomPhoto({ uri: doc.url, title: doc.name || `Attachment #${idx + 1}` });
+                    }}
+                  >
+                    {canZoom ? (
+                      <Image source={{ uri: doc.url }} style={{ width: 32, height: 32, borderRadius: 6 }} />
+                    ) : (
+                      <FileText size={16} color={FORM_UI.primary} />
+                    )}
+                    <Text style={formStyles.docItemName} numberOfLines={1}>
+                      {doc.name}
+                    </Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity onPress={() => setDocuments(documents.filter((_, i) => i !== idx))} style={{ padding: 4 }}>
+                    <Trash2 size={15} color="#dc2626" />
+                  </TouchableOpacity>
+                </View>
+              );
+            })}
+          </FormField>
+        </FormSectionCard>
 
         <Text style={styles.footerNote}>
-          Upon store approval, the defective barcode is exchanged and the replacement serial is activated into inventory.
+          Upon Store approval, the defective barcode is exchanged and the replacement serial is activated.
         </Text>
       </ScrollView>
+
+      {/* Sticky Footer */}
+      <FormStickyFooter
+        onCancel={() => navigation.goBack()}
+        cancelLabel="Cancel"
+        onSubmit={handleExchangeSubmit}
+        submitLabel="Submit Exchange Request"
+        submitIcon={<Send size={16} color="#ffffff" />}
+        submitTone="primary"
+        submitting={submitting}
+        submitDisabled={submitting || isSubmitted}
+      />
 
       {/* Barcode Scanner Modal */}
       <BarcodeScannerModal
@@ -543,7 +564,7 @@ const ExchangeBarcodeScreen = ({ route, navigation }) => {
         title={zoomPhoto?.title || 'Photo Preview'}
         onClose={() => setZoomPhoto(null)}
       />
-    </SafeAreaView>
+    </FormScreenShell>
   );
 };
 
@@ -677,21 +698,19 @@ const styles = StyleSheet.create({
     color: '#ffffff',
   },
   barcodeSectionBox: {
-    backgroundColor: '#ffffff',
-    borderRadius: 12,
+    backgroundColor: '#f8fafc',
+    borderRadius: 11,
     padding: 12,
     borderWidth: 1,
     borderColor: '#e2e8f0',
-    marginTop: 4,
-    marginBottom: 8,
   },
   scanBtnMain: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
     gap: 8,
-    backgroundColor: '#2563eb',
-    paddingVertical: 13,
+    backgroundColor: '#4f46e5',
+    paddingVertical: 12,
     borderRadius: 10,
   },
   scanBtnMainText: {
@@ -768,20 +787,22 @@ const styles = StyleSheet.create({
     marginTop: 6,
   },
   geoBtn: {
-    borderWidth: 2,
-    borderColor: '#cbd5e1',
+    flexDirection: 'row',
+    borderWidth: 1.5,
+    borderColor: '#818cf8',
     borderStyle: 'dashed',
-    borderRadius: 12,
-    backgroundColor: '#ffffff',
-    paddingVertical: 18,
+    borderRadius: 10,
+    backgroundColor: '#f5f3ff',
+    paddingVertical: 14,
+    paddingHorizontal: 12,
     alignItems: 'center',
     justifyContent: 'center',
     gap: 8,
   },
   geoBtnText: {
-    fontSize: 12,
+    fontSize: 13,
     fontWeight: '700',
-    color: '#2563eb',
+    color: '#4f46e5',
   },
   photoPreviewCard: {
     height: 150,

@@ -27,6 +27,7 @@ import materialApi from '../api/materialApi';
 import MaterialHeader from '../components/MaterialHeader';
 import MaterialImageZoomModal, { isImageAttachment } from '../components/MaterialImageZoomModal';
 import MaterialModuleFooter from '../components/MaterialModuleFooter';
+import { formatIndianDate, formatIndianDateTime } from '../utils/dateFormat';
 
 const getCleanUserRemarks = (str) => {
   if (!str || typeof str !== 'string') return 'N/A';
@@ -43,7 +44,7 @@ const getParticipantName = (userObj, fallback = 'Authorized Staff') => {
     if (/^[0-9a-fA-F]{24}$/.test(userObj.trim())) return fallback;
     return userObj.trim();
   }
-  const name = userObj.fullName || userObj.name || userObj.employeeId || userObj.email;
+  const name = userObj.fullName || userObj.name || userObj.email;
   if (name && typeof name === 'string' && !/^[0-9a-fA-F]{24}$/.test(name.trim())) {
     return name.trim();
   }
@@ -1006,7 +1007,7 @@ const BarcodeViewAllScreen = ({ route, navigation }) => {
                         <View style={[styles.sourceBadge, { backgroundColor: item.typeColor }]}>
                           <Text style={styles.sourceBadgeText}>{item.source}</Text>
                         </View>
-                        <Text style={styles.photoDateText}>{new Date(item.date).toLocaleString()}</Text>
+                        <Text style={styles.photoDateText}>{formatIndianDateTime(item.date, '')}</Text>
                       </View>
 
                       {/* Reason / Purpose Container */}
@@ -1063,7 +1064,7 @@ const BarcodeViewAllScreen = ({ route, navigation }) => {
             ) : (
               <View style={styles.remarksList}>
                 {remarksList.map((log, index) => {
-                  const dateStr = log.timestamp ? new Date(log.timestamp).toLocaleString() : '';
+                  const dateStr = log.timestamp ? formatIndianDateTime(log.timestamp, '') : '';
                   return (
                     <View key={index} style={styles.remarkItemCard}>
                       <View style={styles.remarkHeader}>
@@ -1131,7 +1132,7 @@ const BarcodeViewAllScreen = ({ route, navigation }) => {
                     </View>
                     <View style={{ flex: 1 }}>
                       <Text style={styles.docNameText} numberOfLines={1}>{doc.name}</Text>
-                      <Text style={styles.docSourceText}>{doc.source} • {new Date(doc.date).toLocaleDateString()}</Text>
+                      <Text style={styles.docSourceText}>{doc.source} • {formatIndianDate(doc.date, 'N/A')}</Text>
                     </View>
                     <ExternalLink size={16} color="#94a3b8" />
                   </TouchableOpacity>

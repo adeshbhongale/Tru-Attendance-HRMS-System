@@ -277,9 +277,25 @@ exports.escalateTask = async (req, res, next) => {
       }
     }
 
-    const retIds = (Array.isArray(returnIds) && returnIds.length > 0)
-      ? returnIds
-      : (returnId ? [returnId] : []);
+    // Only bind returnId/returnIds for RETURN tasks — never pollute DISPATCH tasks with a transaction ID
+    const retIds = normalizedTaskType === 'RETURN'
+      ? ((Array.isArray(returnIds) && returnIds.length > 0) ? returnIds : (returnId ? [returnId] : []))
+          .filter((id) => mongoose.isValidObjectId(id))
+      : [];
+
+    if (normalizedTaskType === 'RETURN') {
+      if (retIds.length === 0) {
+        return next(new ErrorResponse('At least one valid return request ID is required to escalate a return task.', 400));
+      }
+      const activeReturnCount = await Return.countDocuments({
+        _id: { $in: retIds },
+        status: { $nin: ['completed', 'rejected', 'cancelled'] },
+        ...companyQuery,
+      });
+      if (activeReturnCount === 0) {
+        return next(new ErrorResponse('No active return requests found for this return task.', 400));
+      }
+    }
 
     if (!targetTxn && retIds.length > 0) {
       const rDoc = await Return.findOne({ _id: retIds[0], ...companyQuery });
@@ -437,6 +453,9 @@ exports.submitTaskForCheck = async (req, res, next) => {
       const existingBarcodes = await Barcode.find({ ...companyQuery, barcode: { $in: allBarcodes } }).lean();
       const REUSABLE_STATUSES = new Set(['Returned', 'Cancelled', 'Available', 'In Store', 'in_store']);
       for (const eb of existingBarcodes) {
+        if (eb.quarantined) {
+          return next(new ErrorResponse(`Barcode "${eb.barcode}" is quarantined (${eb.returnCondition || 'damaged/missing'}) and must be inspected and cleared by Store TL before re-dispatch.`, 400));
+        }
         const isSameTxn = (eb.transactionId && eb.transactionId === parentTxn.transactionId) ||
           (eb.transaction && String(eb.transaction) === String(parentTxn._id));
         if (!isSameTxn && !REUSABLE_STATUSES.has(eb.status)) {
@@ -465,8 +484,8 @@ exports.submitTaskForCheck = async (req, res, next) => {
         : (retIdList.length > 0 ? { _id: { $in: retIdList }, ...companyQuery } : null);
 
       if (retFilter) {
-        await ReturnModel.updateMany(
-          retFilter,
+        const updateRes = await ReturnModel.updateMany(
+          { ...retFilter, status: { $nin: ['completed', 'rejected', 'cancelled'] } },
           { 
             $set: { 
               status: 'ready_for_return_checklist',
@@ -474,18 +493,22 @@ exports.submitTaskForCheck = async (req, res, next) => {
             } 
           }
         );
-      }
 
-      if (storeTask.transactionId) {
-        await TransactionModel.updateOne(
-          { _id: storeTask.transactionId, ...companyQuery },
-          { 
-            $set: { 
-              status: 'ready_for_return_checklist',
-              ...(storeTask.assignedTo ? { assignedStoreUser: storeTask.assignedTo } : (req.user?._id ? { assignedStoreUser: req.user._id } : {}))
-            } 
-          }
-        );
+        if (storeTask.transactionId && (updateRes.matchedCount || 0) > 0) {
+          await TransactionModel.updateOne(
+            {
+              _id: storeTask.transactionId,
+              status: { $in: ['received', 'active', 'partially_returned', 'ready_for_return_checklist'] },
+              ...companyQuery,
+            },
+            { 
+              $set: { 
+                status: 'ready_for_return_checklist',
+                ...(storeTask.assignedTo ? { assignedStoreUser: storeTask.assignedTo } : (req.user?._id ? { assignedStoreUser: req.user._id } : {}))
+              } 
+            }
+          );
+        }
       }
     } else {
       // Dispatch task: update Transaction to 'ready_for_dispatch_checklist'
@@ -611,6 +634,10 @@ exports.approveTask = async (req, res, next) => {
       const existingBcs = await Barcode.find({ ...companyQuery, barcode: { $in: allBarcodes } });
       const REUSABLE_STATUSES = new Set(['Returned', 'Cancelled', 'Available', 'In Store', 'in_store']);
       for (const eb of existingBcs) {
+        if (eb.quarantined) {
+          await StoreTask.updateOne({ _id: storeTask._id }, { $set: { tallyOperationState: 'failed', tallyLastError: `Barcode ${eb.barcode} quarantined` } });
+          return next(new ErrorResponse(`Barcode "${eb.barcode}" is quarantined (${eb.returnCondition || 'damaged/missing'}) and must be cleared by Store TL before re-dispatch.`, 400));
+        }
         const isSameTxn = (eb.transactionId && eb.transactionId === txn.transactionId) ||
           (eb.transaction && String(eb.transaction) === String(txn._id));
         if (!isSameTxn && !REUSABLE_STATUSES.has(eb.status)) {
@@ -725,21 +752,47 @@ exports.approveTask = async (req, res, next) => {
             existingBc.materialName = mat.name;
             existingBc.unit = mat.unit || existingBc.unit || 'pcs';
             existingBc.price = Number(mat.price) || existingBc.price || 0;
+            existingBc.customerName = txn.customerName || '';
+            existingBc.purpose = txn.purpose || '';
+            existingBc.jobCardPhoto = txn.jobCardPhoto || (txn.jobCardPhotos?.[0] || '');
+            existingBc.jobCardPhotos = txn.jobCardPhotos || (txn.jobCardPhoto ? [txn.jobCardPhoto] : []);
+            existingBc.previousJobCardPhoto = txn.previousJobCardPhoto || (txn.previousJobCardPhotos?.[0] || '');
+            existingBc.previousJobCardPhotos = txn.previousJobCardPhotos || (txn.previousJobCardPhoto ? [txn.previousJobCardPhoto] : []);
+            existingBc.warrantyFormPhoto = txn.warrantyFormPhoto || (txn.warrantyFormPhotos?.[0] || '');
+            existingBc.warrantyFormPhotos = txn.warrantyFormPhotos || (txn.warrantyFormPhoto ? [txn.warrantyFormPhoto] : []);
             existingBc.status = 'pending_acceptance';
             existingBc.owner = txn.requester?._id || txn.requester;
             existingBc.ownerDepartment = txn.department;
+            // Clear stale previous-lifecycle state when re-issuing a returned/cancelled barcode
+            existingBc.closeRequest = undefined;
+            existingBc.returnCondition = '';
+            existingBc.quarantined = false;
+            existingBc.quarantineClearedBy = null;
+            existingBc.quarantineClearedAt = null;
+            existingBc.parentBarcode = null;
+            existingBc.childBarcodes = [];
+            existingBc.isSplit = false;
+            existingBc.isExchangeChild = false;
+            existingBc.exchangeFrom = null;
+            existingBc.isMerged = false;
+            existingBc.mergeChildren = [];
+            existingBc.transferCount = 0;
+            existingBc.photos = [];
+            existingBc.documents = [];
+            existingBc.gps = undefined;
             existingBc.ownershipHistory = existingBc.ownershipHistory || [];
             existingBc.ownershipHistory.push({
               user: txn.requester?._id || txn.requester,
               department: txn.department,
               action: 'dispatched',
-              remarks: 'Dispatched from store - Pending requester acceptance',
+              remarks: `Dispatched from store for ${txn.transactionId} - Pending requester acceptance`,
             });
             existingBc.history = existingBc.history || [];
             existingBc.history.push({
               action: 'Dispatched from Store',
               user: req.user._id,
               remarks: `Dispatched from store via TL Final Checklist approval - Voucher ${tallyVoucherNumber}`,
+              metadata: { transactionId: txn.transactionId, cycleReset: true },
             });
             await existingBc.save();
           } else {
@@ -869,117 +922,164 @@ exports.approveTask = async (req, res, next) => {
         ? storeTask.returnIds
         : (storeTask.returnId ? [storeTask.returnId] : []);
 
-      let allReturns = await Return.find({ _id: { $in: retIdList }, ...companyQuery }).populate('fromUser', 'fullName name');
+      let allReturns = await Return.find({ _id: { $in: retIdList }, status: { $nin: ['completed', 'rejected', 'cancelled'] }, ...companyQuery }).populate('fromUser', 'fullName name');
       if (allReturns.length > 0 && allReturns[0].bulkReturnId) {
-        allReturns = await Return.find({ bulkReturnId: allReturns[0].bulkReturnId, ...companyQuery }).populate('fromUser', 'fullName name');
+        const siblingPending = await Return.find({
+          bulkReturnId: allReturns[0].bulkReturnId,
+          status: { $nin: ['completed', 'rejected', 'cancelled'] },
+          ...companyQuery,
+        }).populate('fromUser', 'fullName name');
+        if (siblingPending.length > 0) allReturns = siblingPending;
       }
-      
+
+      if (allReturns.length === 0) {
+        await StoreTask.updateOne(
+          { _id: storeTask._id },
+          { $set: { tallyOperationState: 'failed', tallyLastError: 'No pending return records found for this task.' } }
+        );
+        return next(new ErrorResponse('No pending return records found for this return task. Cannot approve empty return.', 400));
+      }
+
       if (allReturns.length > 0) {
         const barcodesToReturn = allReturns.map(r => r.barcode).filter(Boolean);
+        const destGodown = defaultStoreGodown;
+        const voucherDate = new Date();
 
-        // Build materials list for Tally Godown Transfer voucher
-        const returnMaterials = [];
+        // Group returns by fromUser so each employee's Tally godown is debited accurately (supports single & multi-employee bulk returns)
+        const ownerGroups = {};
         for (const retItem of allReturns) {
+          const ownerIdStr = String(retItem.fromUser?._id || retItem.fromUser || 'unknown');
+          if (!ownerGroups[ownerIdStr]) {
+            ownerGroups[ownerIdStr] = {
+              sourceGodown: retItem.fromUser?.fullName || retItem.fromUser?.name || 'Main Location',
+              materials: [],
+              returns: [],
+            };
+          }
           const bcDoc = await Barcode.findOne({ barcode: retItem.barcode, ...companyQuery });
-          returnMaterials.push({
+          ownerGroups[ownerIdStr].materials.push({
             name: bcDoc?.materialName || 'Returned Material',
             quantity: 1,
             unit: bcDoc?.unit || 'pcs',
             price: bcDoc?.price || 0,
             barcodes: [retItem.barcode],
           });
+          ownerGroups[ownerIdStr].returns.push(retItem);
         }
 
-        const returnUserName = allReturns[0]?.fromUser?.fullName || allReturns[0]?.fromUser?.name || 'Main Location';
-        const sourceGodown = returnUserName;
-        const destGodown = defaultStoreGodown;
-        const voucherDate = new Date();
+        const ownerEntries = Object.entries(ownerGroups);
+        const voucherByOwner = {};
+        const allPostedVouchers = [];
 
-        let rawVoucher = storeTask.tallyVoucherNumber || allReturns[0]?.tallyVoucherNumber || null;
-        if (!rawVoucher) {
-          const returnNarrationId = allReturns[0]?.bulkReturnId || allReturns[0]?.transactionId || String(storeTask._id);
-          const returnPayload = {
-            narrationId: returnNarrationId,
-            flowType: 'return',
-            sourceGodown,
-            destinationGodown: destGodown,
-            materials: returnMaterials,
-            voucherDate,
-            companyId,
-          };
-          const queueRes = await executeOrQueueVoucher({
-            companyId,
-            idempotencyKey: `return_task:${storeTask._id}`,
-            voucherType: 'GODOWN_TRANSFER',
-            flowLabel: `Material Return (${returnNarrationId})`,
-            payload: returnPayload,
-            sourceModel: 'StoreTask',
-            sourceId: storeTask._id,
-            sourceIds: allReturns.map((r) => r._id),
-            relatedTransactionId: storeTask.transactionId?._id || storeTask.transactionId || null,
-            queuedBy: req.user?._id,
-            executeFn: () =>
-              createTallyGodownTransfer(
-                returnNarrationId,
-                'return',
-                sourceGodown,
-                destGodown,
-                returnMaterials,
-                voucherDate,
-                companyId
-              ),
-          });
+        for (const [ownerKey, group] of ownerEntries) {
+          let groupVoucher =
+            group.returns.find(r => r.tallyVoucherNumber)?.tallyVoucherNumber ||
+            (ownerEntries.length === 1 ? storeTask.tallyVoucherNumber : null) ||
+            null;
 
-          if (!queueRes.ok) {
-            console.error('Tally return voucher creation error:', queueRes.error);
+          if (!groupVoucher) {
+            const returnNarrationId = group.returns[0]?.bulkReturnId || group.returns[0]?.transactionId || String(storeTask._id);
+            const idempKey = ownerEntries.length === 1
+              ? `return_task:${storeTask._id}`
+              : `return_task:${storeTask._id}:${ownerKey}`;
+            const returnPayload = {
+              narrationId: returnNarrationId,
+              flowType: 'return',
+              sourceGodown: group.sourceGodown,
+              destinationGodown: destGodown,
+              materials: group.materials,
+              voucherDate,
+              companyId,
+            };
+            const queueRes = await executeOrQueueVoucher({
+              companyId,
+              idempotencyKey: idempKey,
+              voucherType: 'GODOWN_TRANSFER',
+              flowLabel: `Material Return (${returnNarrationId})`,
+              payload: returnPayload,
+              sourceModel: 'StoreTask',
+              sourceId: storeTask._id,
+              sourceIds: group.returns.map((r) => r._id),
+              relatedTransactionId: storeTask.transactionId?._id || storeTask.transactionId || null,
+              queuedBy: req.user?._id,
+              executeFn: () =>
+                createTallyGodownTransfer(
+                  returnNarrationId,
+                  'return',
+                  group.sourceGodown,
+                  destGodown,
+                  group.materials,
+                  voucherDate,
+                  companyId
+                ),
+            });
+
+            if (!queueRes.ok) {
+              console.error('Tally return voucher creation error:', queueRes.error);
+              await StoreTask.updateOne(
+                { _id: storeTask._id },
+                { $set: { tallyOperationState: 'failed', tallyLastError: queueRes.error } }
+              );
+              return next(new ErrorResponse(`Tally voucher creation failed: ${queueRes.error}. Cannot complete return.`, 400));
+            }
+
+            groupVoucher = queueRes.voucherNumber;
+            if (queueRes.pendingSync) tallySyncPending = true;
+
+            // Persist voucher immediately on the group's Return docs & StoreTask for crash recovery
+            postedVoucherForRecovery = groupVoucher;
+            const groupOpState = queueRes.pendingSync ? 'pending_sync' : 'posted';
+            await Return.updateMany(
+              { _id: { $in: group.returns.map((r) => r._id) }, ...companyQuery },
+              { $set: { tallyVoucherNumber: groupVoucher, tallyOperationState: groupOpState } }
+            );
             await StoreTask.updateOne(
               { _id: storeTask._id },
-              { $set: { tallyOperationState: 'failed', tallyLastError: queueRes.error } }
+              {
+                $set: {
+                  tallyVoucherNumber: allPostedVouchers[0] || groupVoucher,
+                  tallyOperationState: tallySyncPending ? 'pending_sync' : 'posted',
+                  tallyLastError: queueRes.pendingSync ? (queueRes.reason || 'Queued as Pending Sync (Tally offline)') : '',
+                },
+              }
             );
-            return next(new ErrorResponse(`Tally voucher creation failed: ${queueRes.error}. Cannot complete return.`, 400));
+          } else if (groupVoucher === PENDING_SYNC_VOUCHER_MARKER) {
+            tallySyncPending = true;
           }
 
-          rawVoucher = queueRes.voucherNumber;
-          tallySyncPending = Boolean(queueRes.pendingSync);
-
-          // Persist voucher immediately for crash recovery
-          postedVoucherForRecovery = rawVoucher;
-          await StoreTask.updateOne(
-            { _id: storeTask._id },
-            {
-              $set: {
-                tallyVoucherNumber: rawVoucher,
-                tallyOperationState: tallySyncPending ? 'pending_sync' : 'posted',
-                tallyLastError: queueRes.pendingSync ? (queueRes.reason || 'Queued as Pending Sync (Tally offline)') : '',
-              },
-            }
-          );
-        } else if (rawVoucher === PENDING_SYNC_VOUCHER_MARKER) {
-          tallySyncPending = true;
+          voucherByOwner[ownerKey] = groupVoucher;
+          allPostedVouchers.push(groupVoucher);
         }
 
-        tallyVoucherNumber = rawVoucher;
+        const sourceGodown = ownerEntries.map(([, g]) => g.sourceGodown).join(', ');
+        tallyVoucherNumber = allPostedVouchers[0] || null;
         storeTask.tallyVoucherNumber = tallyVoucherNumber;
 
         // Update each barcode with history and ownership
         const ExchangeRequest = require('../models/ExchangeRequest');
         for (const r of allReturns) {
+          const rOwnerKey = String(r.fromUser?._id || r.fromUser || 'unknown');
+          const retVoucher = voucherByOwner[rOwnerKey] || tallyVoucherNumber;
           const bc = await Barcode.findOne({ barcode: r.barcode, ...companyQuery });
           if (bc) {
+            const condLower = String(r.condition || 'good').trim().toLowerCase();
+            const isDamagedOrMissing = ['damaged', 'needs_repair', 'defective', 'missing', 'lost'].includes(condLower);
             bc.status = 'Returned';
             bc.owner = req.user._id;
+            bc.returnCondition = r.condition || 'good';
+            bc.quarantined = isDamagedOrMissing;
             bc.history = bc.history || [];
             bc.history.push({
-              action: 'Returned to Store (TL Approved)',
+              action: isDamagedOrMissing ? 'Returned to Store (Quarantined)' : 'Returned to Store (TL Approved)',
               user: req.user._id,
-              remarks: `Final checklist verified and approved by ${req.user.fullName || req.user.name || 'Store TL'}. Voucher: ${tallyVoucherNumber}`,
+              remarks: `Final checklist verified and approved by ${req.user.fullName || req.user.name || 'Store TL'}. Condition: ${r.condition || 'good'}.${isDamagedOrMissing ? ' Quarantined pending Store inspection.' : ''} Voucher: ${retVoucher}`,
               timestamp: new Date()
             });
             bc.ownershipHistory = bc.ownershipHistory || [];
             bc.ownershipHistory.push({
               user: req.user._id,
               action: 'returned',
-              remarks: `Returned to store. Voucher: ${tallyVoucherNumber}`,
+              remarks: `Returned to store. Voucher: ${retVoucher}`,
             });
             await bc.save();
 
@@ -988,67 +1088,112 @@ exports.approveTask = async (req, res, next) => {
               { returnStatus: 'accepted_by_store' }
             );
           }
+
+          await Return.updateOne(
+            { _id: r._id, ...companyQuery },
+            {
+              $set: {
+                status: 'completed',
+                tallyVoucherNumber: retVoucher,
+                tallyOperationState: retVoucher === PENDING_SYNC_VOUCHER_MARKER ? 'pending_sync' : 'posted',
+              },
+            }
+          );
         }
 
-        const allTargetRetIds = allReturns.map(r => r._id);
-        await Return.updateMany(
-          { _id: { $in: allTargetRetIds }, ...companyQuery },
-          { 
-            $set: { 
-              status: 'completed',
-              tallyVoucherNumber,
-              tallyOperationState: tallySyncPending ? 'pending_sync' : 'posted'
-            } 
+        // Group returned barcodes by their actual owning Transaction so cross-transaction bulk returns
+        // update each Transaction accurately without overcounting returnedItems or overwriting dispatch tallyVoucherNumber
+        const returnedBcDocs = await Barcode.find({ barcode: { $in: barcodesToReturn }, ...companyQuery })
+          .select('barcode transaction transactionId')
+          .lean();
+        const txnLookupIds = new Set();
+        const txnLookupCodes = new Set();
+        const barcodesByTxnKey = new Map();
+        for (const bDoc of returnedBcDocs) {
+          if (bDoc.transaction) {
+            const k = `id:${bDoc.transaction.toString()}`;
+            txnLookupIds.add(bDoc.transaction.toString());
+            if (!barcodesByTxnKey.has(k)) barcodesByTxnKey.set(k, new Set());
+            barcodesByTxnKey.get(k).add(bDoc.barcode);
           }
-        );
-
+          if (bDoc.transactionId) {
+            const k = `code:${bDoc.transactionId}`;
+            txnLookupCodes.add(bDoc.transactionId);
+            if (!barcodesByTxnKey.has(k)) barcodesByTxnKey.set(k, new Set());
+            barcodesByTxnKey.get(k).add(bDoc.barcode);
+          }
+        }
         if (storeTask.transactionId) {
-          const txnDoc = await Transaction.findOne({ _id: storeTask.transactionId, ...companyQuery });
-          if (txnDoc) {
-            txnDoc.materials = (txnDoc.materials || []).map(m => {
-              if (m.barcodes) {
-                m.barcodes = m.barcodes.map(b => {
-                  const bStr = typeof b === 'string' ? b : (b.barcode || b._id?.toString());
-                  if (barcodesToReturn.includes(bStr)) {
-                    b.status = 'Returned';
-                  }
-                  return b;
-                });
-              }
-              return m;
-            });
-            txnDoc.returnedItems = (txnDoc.returnedItems || 0) + barcodesToReturn.length;
+          txnLookupIds.add(String(storeTask.transactionId._id || storeTask.transactionId));
+        }
 
-            const remainingActiveCount = await Barcode.countDocuments({
-              transactionId: txnDoc.transactionId,
-              status: {
-                $in: [
-                  'Active', 'issued', 'pending_acceptance',
-                  'Transfer Pending', 'Return Pending', 'Exchange Pending',
-                  'Split Pending', 'Close Pending', 'Merge Pending'
-                ]
-              },
-              ...companyQuery,
-            });
+        const txnOrClauses = [];
+        if (txnLookupIds.size > 0) txnOrClauses.push({ _id: { $in: [...txnLookupIds] } });
+        if (txnLookupCodes.size > 0) txnOrClauses.push({ transactionId: { $in: [...txnLookupCodes] } });
 
-            if (remainingActiveCount === 0) {
-              txnDoc.status = 'closed';
-              txnDoc.activeItems = 0;
-              txnDoc.closedAt = new Date();
-              txnDoc.closedBy = req.user._id;
-              txnDoc.chatLocked = true;
-            } else {
-              txnDoc.status = 'partially_returned';
-              txnDoc.activeItems = remainingActiveCount;
+        const affectedTxns = txnOrClauses.length > 0
+          ? await Transaction.find({ $or: txnOrClauses, ...companyQuery })
+          : [];
+
+        for (const txnDoc of affectedTxns) {
+          const matchedSet = new Set([
+            ...(barcodesByTxnKey.get(`id:${txnDoc._id.toString()}`) || []),
+            ...(barcodesByTxnKey.get(`code:${txnDoc.transactionId}`) || []),
+          ]);
+          const fallbackMatch = matchedSet.size === 0 ? new Set(barcodesToReturn) : matchedSet;
+
+          txnDoc.materials = (txnDoc.materials || []).map(m => {
+            if (m.barcodes) {
+              m.barcodes = m.barcodes.map(b => {
+                const bStr = typeof b === 'string' ? b : (b.barcode || b._id?.toString());
+                if (fallbackMatch.has(bStr)) {
+                  b.status = 'Returned';
+                }
+                return b;
+              });
             }
-            if (tallyVoucherNumber) {
-              txnDoc.tallyVoucherNumber = tallyVoucherNumber;
-            }
-            await txnDoc.save();
+            return m;
+          });
+
+          // Exact returnedItems count from this transaction's own barcodes (never overcounts cross-transaction returns)
+          const actualReturnedCount = await Barcode.countDocuments({
+            $or: [{ transaction: txnDoc._id }, { transactionId: txnDoc.transactionId }],
+            status: 'Returned',
+            ...companyQuery,
+          });
+          txnDoc.returnedItems = actualReturnedCount;
+
+          const remainingActiveCount = await Barcode.countDocuments({
+            $or: [{ transaction: txnDoc._id }, { transactionId: txnDoc.transactionId }],
+            status: {
+              $in: [
+                'Active', 'issued', 'pending_acceptance',
+                'Transfer Pending', 'Return Pending', 'Exchange Pending',
+                'Split Pending', 'Close Pending', 'Merge Pending'
+              ]
+            },
+            ...companyQuery,
+          });
+
+          if (remainingActiveCount === 0) {
+            txnDoc.status = 'closed';
+            txnDoc.activeItems = 0;
+            txnDoc.closedAt = new Date();
+            txnDoc.closedBy = req.user._id;
+            txnDoc.chatLocked = true;
+          } else {
+            txnDoc.status = 'partially_returned';
+            txnDoc.activeItems = remainingActiveCount;
           }
+          // Preserve the original dispatch tallyVoucherNumber; only populate if previously empty
+          if (tallyVoucherNumber && !txnDoc.tallyVoucherNumber) {
+            txnDoc.tallyVoucherNumber = tallyVoucherNumber;
+          }
+          await txnDoc.save();
         }
 
         try {
+          const sourceGodownSummary = ownerEntries.map(([, g]) => g.sourceGodown).join(', ');
           await AuditLog.create({
             companyId,
             action: 'RETURN_COMPLETED',
@@ -1056,7 +1201,7 @@ exports.approveTask = async (req, res, next) => {
             entityId: allReturns.map(r => r.barcode).join(', '),
             user: req.user._id,
             userName: req.user.fullName || req.user.name || 'Store Team Lead',
-            description: `Store return verified and completed for barcode(s) ${allReturns.map(r => r.barcode).join(', ')} (${sourceGodown} -> ${destGodown}). Voucher: ${tallyVoucherNumber}.`,
+            description: `Store return verified and completed for barcode(s) ${allReturns.map(r => r.barcode).join(', ')} (${sourceGodownSummary} -> ${destGodown}). Voucher: ${tallyVoucherNumber}.`,
             after: {
               status: 'completed',
               tallyVoucherNumber,

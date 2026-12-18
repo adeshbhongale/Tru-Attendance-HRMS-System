@@ -11,11 +11,21 @@ import {
   Image,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { Layers, Camera, Send, CheckSquare, Square, QrCode, Database, Check, Trash2, RotateCcw } from 'lucide-react-native';
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import { Layers, Camera, CheckSquare, Square, QrCode, Database, Check, Trash2, RotateCcw, ChevronDown } from 'lucide-react-native';
 import MaterialHeader from '../components/MaterialHeader';
 import GeoCameraModal from '../components/GeoCameraModal';
-import TallyMaterialSelectModal from '../components/TallyMaterialSelectModal';
+import ProductMasterSelectModal from '../components/ProductMasterSelectModal';
 import MaterialImageZoomModal from '../components/MaterialImageZoomModal';
+import {
+  FormScreenShell,
+  FormSectionCard,
+  FormField,
+  FormStickyFooter,
+  FormHeaderBadge,
+  formStyles,
+  FORM_UI,
+} from '../components/MaterialFormUI';
 import materialApi from '../api/materialApi';
 
 const MergeMaterialScreen = ({ route, navigation }) => {
@@ -45,6 +55,24 @@ const MergeMaterialScreen = ({ route, navigation }) => {
   const fetchActiveBarcodes = async () => {
     try {
       setLoadingBarcodes(true);
+
+      // Resolve logged-in user ID to enforce strict custodian ownership (Store TL cannot merge another user's barcodes)
+      let currentUserId = '';
+      try {
+        const uStr = await AsyncStorage.getItem('user');
+        if (uStr) {
+          const uObj = JSON.parse(uStr);
+          currentUserId = String(uObj._id || uObj.id || uObj.user?._id || uObj.user?.id || '').trim();
+        }
+      } catch (_) {}
+      if (!currentUserId) {
+        try {
+          const meRes = await materialApi.getCurrentUser();
+          const meObj = meRes?.user || meRes?.data || meRes;
+          currentUserId = String(meObj?._id || meObj?.id || '').trim();
+        } catch (_) {}
+      }
+
       let list = [];
       if (Array.isArray(route.params?.availableBarcodes) && route.params.availableBarcodes.length > 0) {
         list = route.params.availableBarcodes;
@@ -57,7 +85,7 @@ const MergeMaterialScreen = ({ route, navigation }) => {
       }
       if (!Array.isArray(list)) list = [];
 
-      // Strictly filter to Active-only barcodes, excluding closed, merged, returned, and any pending barcodes
+      // Strictly filter to Active-only barcodes owned by the current logged-in user
       const filtered = list.filter((b) => {
         if (!b) return false;
         const bStatus = String(typeof b === 'object' ? (b.status || 'Active') : 'Active').toLowerCase().trim();
@@ -67,8 +95,25 @@ const MergeMaterialScreen = ({ route, navigation }) => {
         if (bStatus.includes('pending') || bStatus.includes('close') || bStatus.includes('return') || bStatus.includes('merge')) {
           return false;
         }
-        return bStatus === 'active' || bStatus === 'issued';
+        if (!(bStatus === 'active' || bStatus === 'issued')) return false;
+
+        if (typeof b === 'object' && b.owner && currentUserId) {
+          const ownerId = String(typeof b.owner === 'object' ? (b.owner._id || b.owner.id || '') : b.owner).trim();
+          if (ownerId && ownerId !== currentUserId) return false;
+        }
+        return true;
       });
+
+      if ((filterTxnId || (Array.isArray(route.params?.availableBarcodes) && route.params.availableBarcodes.length > 0)) && filtered.length < 2) {
+        setActiveBarcodes([]);
+        setSelectedBarcodes([]);
+        Alert.alert(
+          'Access Restricted',
+          'You can only open the Merge form for active barcodes currently in your own custody (at least 2 required).',
+          [{ text: 'OK', onPress: () => navigation.goBack() }]
+        );
+        return;
+      }
 
       setActiveBarcodes(filtered);
 
@@ -188,244 +233,278 @@ const MergeMaterialScreen = ({ route, navigation }) => {
   };
 
   return (
-    <SafeAreaView style={styles.container}>
+    <FormScreenShell>
       <MaterialHeader
         title="Merge Material Serials"
-        subtitle="Unify multiple active barcodes into a master lot"
+        subtitle="Unify 2+ active barcodes into 1 master lot"
         navigation={navigation}
+        rightElement={
+          <FormHeaderBadge
+            label={`${selectedBarcodes.length} SELECTED`}
+            tone={selectedBarcodes.length >= 2 ? 'indigo' : 'slate'}
+          />
+        }
       />
 
-      <ScrollView contentContainerStyle={styles.scrollContent}>
-        {/* Step 1: Select Active Barcodes */}
-        <View style={styles.sectionHeaderRow}>
-          <Text style={styles.sectionLabel}>1. SELECT ACTIVE BARCODES TO MERGE (MIN. 2) *</Text>
-          {activeBarcodes.length > 0 && (
-            <View style={{ flexDirection: 'row', gap: 12 }}>
+      <ScrollView
+        contentContainerStyle={formStyles.scrollContent}
+        keyboardShouldPersistTaps="handled"
+        showsVerticalScrollIndicator={false}
+      >
+        {/* Section 01: Select Active Barcodes */}
+        <FormSectionCard
+          step="01"
+          title="Select Active Barcodes (Min 2)"
+          required
+          rightAction={
+            activeBarcodes.length > 0 ? (
               <TouchableOpacity
+                style={formStyles.pillActionBtn}
                 onPress={() => {
-                  const allCodes = activeBarcodes.map((b) => b.barcode);
-                  setSelectedBarcodes(allCodes);
-                  if (!selectedParentBarcode && allCodes.length > 0) {
-                    setSelectedParentBarcode(allCodes[0]);
+                  if (selectedBarcodes.length === activeBarcodes.length) {
+                    setSelectedBarcodes([]);
+                    setSelectedParentBarcode('');
+                  } else {
+                    const allCodes = activeBarcodes.map((b) => b.barcode);
+                    setSelectedBarcodes(allCodes);
+                    if (!selectedParentBarcode && allCodes.length > 0) {
+                      setSelectedParentBarcode(allCodes[0]);
+                    }
                   }
                 }}
               >
-                <Text style={styles.selectAllText}>Select All</Text>
+                <Text style={formStyles.pillActionText}>
+                  {selectedBarcodes.length === activeBarcodes.length ? 'Clear All' : 'Select All'}
+                </Text>
               </TouchableOpacity>
-              <TouchableOpacity
-                onPress={() => {
-                  setSelectedBarcodes([]);
-                  setSelectedParentBarcode('');
-                }}
-              >
-                <Text style={[styles.selectAllText, { color: '#dc2626' }]}>Clear All</Text>
-              </TouchableOpacity>
+            ) : null
+          }
+        >
+          {loadingBarcodes ? (
+            <ActivityIndicator size="small" color={FORM_UI.primary} style={{ marginVertical: 14 }} />
+          ) : activeBarcodes.length === 0 ? (
+            <View style={styles.emptyBox}>
+              <Text style={styles.emptyText}>No active barcodes found in your custody.</Text>
             </View>
-          )}
-        </View>
-
-        {loadingBarcodes ? (
-          <ActivityIndicator size="small" color="#4f46e5" style={{ marginVertical: 15 }} />
-        ) : activeBarcodes.length === 0 ? (
-          <View style={styles.emptyBox}>
-            <Text style={styles.emptyText}>No active barcodes found in your custody.</Text>
-          </View>
-        ) : (
-          <View style={styles.barcodeListContainer}>
-            {activeBarcodes.map((item) => {
-              const isSelected = selectedBarcodes.includes(item.barcode);
-              return (
-                <TouchableOpacity
-                  key={item._id || item.barcode}
-                  style={[styles.barcodeChip, isSelected && styles.barcodeChipSelected]}
-                  onPress={() => toggleBarcodeSelection(item.barcode)}
-                >
-                  {isSelected ? (
-                    <CheckSquare size={18} color="#4f46e5" />
-                  ) : (
-                    <Square size={18} color="#94a3b8" />
-                  )}
-                  <View style={{ flex: 1 }}>
-                    <Text style={styles.chipTitle}>{item.barcode}</Text>
-                    <Text style={styles.chipSub}>{item.materialName}</Text>
-                  </View>
-                  {isSelected && (
-                    <View style={styles.selectedBadge}>
-                      <Text style={styles.selectedBadgeText}>Selected</Text>
-                    </View>
-                  )}
-                </TouchableOpacity>
-              );
-            })}
-          </View>
-        )}
-
-        {/* Step 2: Parent Barcode Mode */}
-        <Text style={styles.sectionLabel}>2. PARENT BARCODE SETTINGS *</Text>
-        <View style={styles.tabToggleRow}>
-          <TouchableOpacity
-            style={[styles.toggleBtn, parentBarcodeMode === 'existing' && styles.toggleBtnActive]}
-            onPress={() => setParentBarcodeMode('existing')}
-          >
-            <Text style={[styles.toggleBtnText, parentBarcodeMode === 'existing' && styles.toggleBtnTextActive]}>
-              Keep Existing as Parent
-            </Text>
-          </TouchableOpacity>
-          <TouchableOpacity
-            style={[styles.toggleBtn, parentBarcodeMode === 'new' && styles.toggleBtnActive]}
-            onPress={() => setParentBarcodeMode('new')}
-          >
-            <Text style={[styles.toggleBtnText, parentBarcodeMode === 'new' && styles.toggleBtnTextActive]}>
-              Create New Barcode
-            </Text>
-          </TouchableOpacity>
-        </View>
-
-        {parentBarcodeMode === 'existing' ? (
-          <View style={{ gap: 6, marginBottom: 8 }}>
-            <Text style={styles.hintText}>Select which of the chosen barcodes will become the master parent:</Text>
-            {selectedBarcodes.length === 0 ? (
-              <View style={styles.inputBox}>
-                <Text style={{ color: '#94a3b8', fontSize: 13 }}>Select barcodes above first...</Text>
-              </View>
-            ) : (
-              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
-                {selectedBarcodes.map((code) => {
-                  const isParent = selectedParentBarcode === code;
+          ) : (
+            <ScrollView style={{ maxHeight: 240 }} nestedScrollEnabled showsVerticalScrollIndicator>
+              <View style={styles.barcodeListContainer}>
+                {activeBarcodes.map((item) => {
+                  const isSelected = selectedBarcodes.includes(item.barcode);
                   return (
                     <TouchableOpacity
-                      key={code}
-                      style={[styles.parentChip, isParent && styles.parentChipActive]}
-                      onPress={() => setSelectedParentBarcode(code)}
+                      key={item._id || item.barcode}
+                      style={[styles.barcodeChip, isSelected && styles.barcodeChipSelected]}
+                      onPress={() => toggleBarcodeSelection(item.barcode)}
+                      activeOpacity={0.8}
                     >
-                      <QrCode size={14} color={isParent ? '#ffffff' : '#4f46e5'} />
-                      <Text style={[styles.parentChipText, isParent && { color: '#ffffff' }]}>{code}</Text>
-                      {isParent && <Check size={14} color="#ffffff" />}
+                      {isSelected ? (
+                        <CheckSquare size={18} color={FORM_UI.primary} />
+                      ) : (
+                        <Square size={18} color="#94a3b8" />
+                      )}
+                      <View style={{ flex: 1 }}>
+                        <Text style={styles.chipTitle}>{item.barcode}</Text>
+                        <Text style={styles.chipSub} numberOfLines={1}>{item.materialName}</Text>
+                      </View>
+                      {isSelected && (
+                        <View style={styles.selectedBadge}>
+                          <Text style={styles.selectedBadgeText}>Selected</Text>
+                        </View>
+                      )}
                     </TouchableOpacity>
                   );
                 })}
               </View>
-            )}
-          </View>
-        ) : (
-          <View style={{ gap: 6, marginBottom: 8 }}>
-            <Text style={styles.hintText}>Store Admin will issue the final replacement serial upon approval. Select target product name:</Text>
-            {!useOtherMaterial ? (
-              <>
-                <TouchableOpacity
-                  style={styles.tallyPickerBtn}
-                  onPress={() => setTallyModalVisible(true)}
-                >
-                  <Database size={16} color="#4f46e5" />
-                  <Text style={[styles.tallyPickerText, !requestedMaterialName && { color: '#94a3b8' }]}>
-                    {requestedMaterialName || 'Select Tally Inventory Item...'}
-                  </Text>
-                </TouchableOpacity>
-                <TouchableOpacity onPress={() => { setUseOtherMaterial(true); setRequestedMaterialName(''); }}>
-                  <Text style={styles.otherLinkText}>Material not in Tally? Choose Custom Material ➔</Text>
-                </TouchableOpacity>
-              </>
-            ) : (
-              <>
-                <TextInput
-                  style={styles.input}
-                  placeholder="Enter custom material name..."
-                  placeholderTextColor="#94a3b8"
-                  value={otherMaterialName}
-                  onChangeText={setOtherMaterialName}
-                />
-                <TouchableOpacity onPress={() => { setUseOtherMaterial(false); setOtherMaterialName(''); }}>
-                  <Text style={styles.otherLinkText}>⬅ Back to Tally Inventory Search</Text>
-                </TouchableOpacity>
-              </>
-            )}
-          </View>
-        )}
-
-        {/* Step 3: Reason / Remarks */}
-        <Text style={styles.sectionLabel}>3. REASON / REMARKS FOR MERGE *</Text>
-        <TextInput
-          style={styles.textArea}
-          placeholder="State technical or operational justification for merging lots..."
-          placeholderTextColor="#94a3b8"
-          multiline
-          numberOfLines={3}
-          value={reason}
-          onChangeText={setReason}
-        />
-
-        {/* Step 4: Geo Photo Checkpoint */}
-        <View style={styles.sectionHeaderRow}>
-          <Text style={styles.sectionLabel}>4. LIVE PROOF PHOTO *</Text>
-          {geoPayload && (
-            <TouchableOpacity onPress={() => setGeoCameraVisible(true)} style={styles.retakeTopBtn}>
-              <RotateCcw size={12} color="#4f46e5" />
-              <Text style={styles.retakeTopBtnText}>Retake Photo</Text>
-            </TouchableOpacity>
+            </ScrollView>
           )}
-        </View>
+        </FormSectionCard>
 
-        {geoPayload ? (
-          <View style={styles.photoPreviewCard}>
+        {/* Section 02: Parent Barcode Settings */}
+        <FormSectionCard step="02" title="Parent Barcode Settings" required>
+          <View style={[formStyles.segmentedTrack, { marginBottom: 12 }]}>
             <TouchableOpacity
-              activeOpacity={0.85}
-              onPress={() => setZoomPhoto({ uri: geoPayload.photoUrl, title: 'Merge Proof Photo' })}
+              style={[formStyles.segmentedBtn, parentBarcodeMode === 'existing' && formStyles.segmentedBtnActive]}
+              onPress={() => setParentBarcodeMode('existing')}
             >
-              <Image source={{ uri: geoPayload.photoUrl }} style={styles.previewImage} />
+              <Text
+                style={[
+                  formStyles.segmentedText,
+                  parentBarcodeMode === 'existing' && formStyles.segmentedTextActive,
+                ]}
+              >
+                Keep Existing
+              </Text>
             </TouchableOpacity>
-            <View style={styles.photoInfoOverlay} pointerEvents="none">
-              <Text style={styles.photoGpsText}>
-                GPS: {geoPayload.gps?.latitude || geoPayload.coordinates?.[1] || 18.5204},{' '}
-                {geoPayload.gps?.longitude || geoPayload.coordinates?.[0] || 73.8567}
-              </Text>
-              <Text style={styles.photoAddressText} numberOfLines={1}>
-                {geoPayload.gps?.address || 'Verification location recorded'}
-              </Text>
-            </View>
             <TouchableOpacity
-              style={styles.deletePhotoBadgeBtn}
-              onPress={() => setGeoPayload(null)}
+              style={[formStyles.segmentedBtn, parentBarcodeMode === 'new' && formStyles.segmentedBtnActive]}
+              onPress={() => setParentBarcodeMode('new')}
             >
-              <Trash2 size={14} color="#ffffff" />
+              <Text
+                style={[
+                  formStyles.segmentedText,
+                  parentBarcodeMode === 'new' && formStyles.segmentedTextActive,
+                ]}
+              >
+                Create New
+              </Text>
             </TouchableOpacity>
           </View>
-        ) : (
-          <TouchableOpacity
-            style={styles.geoBtn}
-            onPress={() => setGeoCameraVisible(true)}
-            activeOpacity={0.8}
-          >
-            <Camera size={22} color="#4f46e5" />
-            <Text style={styles.geoBtnText}>Take Geo-Tagged Photo of Materials Together</Text>
-          </TouchableOpacity>
-        )}
 
-        {/* Submit Button - Only displayed if active barcodes are present */}
-        {activeBarcodes.length > 0 && (
-          <TouchableOpacity
-            style={[styles.submitBtn, (submitting || isSubmitted) && { opacity: 0.7 }]}
-            onPress={handleMergeSubmit}
-            disabled={submitting || isSubmitted}
-          >
-            {submitting ? (
-              <ActivityIndicator color="#ffffff" />
+          {parentBarcodeMode === 'existing' ? (
+            <FormField label="Select Parent Barcode (Existing Mode)" last>
+              {selectedBarcodes.length === 0 ? (
+                <View style={styles.inputBox}>
+                  <Text style={{ color: '#94a3b8', fontSize: 13 }}>Select barcodes above first...</Text>
+                </View>
+              ) : (
+                <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
+                  {selectedBarcodes.map((code) => {
+                    const isParent = selectedParentBarcode === code;
+                    return (
+                      <TouchableOpacity
+                        key={code}
+                        style={[styles.parentChip, isParent && styles.parentChipActive]}
+                        onPress={() => setSelectedParentBarcode(code)}
+                      >
+                        <QrCode size={14} color={isParent ? '#ffffff' : FORM_UI.primary} />
+                        <Text style={[styles.parentChipText, isParent && { color: '#ffffff' }]}>{code}</Text>
+                        {isParent && <Check size={14} color="#ffffff" />}
+                      </TouchableOpacity>
+                    );
+                  })}
+                </View>
+              )}
+            </FormField>
+          ) : (
+            <FormField
+              label={useOtherMaterial ? 'Custom Material Name' : 'Select Product Name'}
+              required
+              hint="Store issues serial"
+              last
+            >
+              {!useOtherMaterial ? (
+                <>
+                  <TouchableOpacity
+                    style={formStyles.selectBtn}
+                    onPress={() => setTallyModalVisible(true)}
+                  >
+                    <Database size={16} color={FORM_UI.primary} />
+                    <Text
+                      style={requestedMaterialName ? formStyles.selectText : formStyles.selectPlaceholder}
+                      numberOfLines={1}
+                    >
+                      {requestedMaterialName || 'Select Product Master Item...'}
+                    </Text>
+                    <ChevronDown size={16} color="#64748b" />
+                  </TouchableOpacity>
+                  <TouchableOpacity onPress={() => { setUseOtherMaterial(true); setRequestedMaterialName(''); }}>
+                    <Text style={styles.otherLinkText}>Not in Product Master? Enter Custom Material ➔</Text>
+                  </TouchableOpacity>
+                </>
+              ) : (
+                <>
+                  <TextInput
+                    style={formStyles.input}
+                    placeholder="Enter custom material name..."
+                    placeholderTextColor="#94a3b8"
+                    value={otherMaterialName}
+                    onChangeText={setOtherMaterialName}
+                  />
+                  <TouchableOpacity onPress={() => { setUseOtherMaterial(false); setOtherMaterialName(''); }}>
+                    <Text style={styles.otherLinkText}>⬅ Back to Product Master Search</Text>
+                  </TouchableOpacity>
+                </>
+              )}
+            </FormField>
+          )}
+        </FormSectionCard>
+
+        {/* Section 03: Reason & Live Proof Photo */}
+        <FormSectionCard
+          step="03"
+          title="Reason & Live Proof Photo"
+          required
+          rightAction={
+            geoPayload ? (
+              <TouchableOpacity onPress={() => setGeoCameraVisible(true)} style={formStyles.pillActionBtn}>
+                <RotateCcw size={12} color={FORM_UI.primary} />
+                <Text style={formStyles.pillActionText}>Retake</Text>
+              </TouchableOpacity>
+            ) : null
+          }
+        >
+          <FormField label="Reason / Remarks for Merge" required>
+            <TextInput
+              style={formStyles.textArea}
+              placeholder="State technical or operational justification for merging lots..."
+              placeholderTextColor="#94a3b8"
+              multiline
+              numberOfLines={3}
+              value={reason}
+              onChangeText={setReason}
+            />
+          </FormField>
+
+          <FormField label="Geo-Tagged Photo Together" required last>
+            {geoPayload ? (
+              <View style={styles.photoPreviewCard}>
+                <TouchableOpacity
+                  activeOpacity={0.85}
+                  onPress={() => setZoomPhoto({ uri: geoPayload.photoUrl, title: 'Merge Proof Photo' })}
+                >
+                  <Image source={{ uri: geoPayload.photoUrl }} style={styles.previewImage} />
+                </TouchableOpacity>
+                <View style={styles.photoInfoOverlay} pointerEvents="none">
+                  <Text style={styles.photoGpsText}>
+                    GPS: {geoPayload.gps?.latitude || geoPayload.coordinates?.[1] || 18.5204},{' '}
+                    {geoPayload.gps?.longitude || geoPayload.coordinates?.[0] || 73.8567}
+                  </Text>
+                  <Text style={styles.photoAddressText} numberOfLines={1}>
+                    {geoPayload.gps?.address || 'Verification location recorded'}
+                  </Text>
+                </View>
+                <TouchableOpacity
+                  style={styles.deletePhotoBadgeBtn}
+                  onPress={() => setGeoPayload(null)}
+                >
+                  <Trash2 size={14} color="#ffffff" />
+                </TouchableOpacity>
+              </View>
             ) : (
-              <>
-                <Layers size={18} color="#ffffff" />
-                <Send size={16} color="#ffffff" />
-                <Text style={styles.submitBtnText}>Submit Barcode Merge Request</Text>
-              </>
+              <TouchableOpacity
+                style={styles.geoBtn}
+                onPress={() => setGeoCameraVisible(true)}
+                activeOpacity={0.8}
+              >
+                <Camera size={20} color={FORM_UI.primary} />
+                <Text style={styles.geoBtnText}>Capture Geo-Tagged Photo Together *</Text>
+              </TouchableOpacity>
             )}
-          </TouchableOpacity>
-        )}
+          </FormField>
+        </FormSectionCard>
 
         <Text style={styles.footerNote}>
           Upon Store approval child barcodes are marked Merged and the parent barcode holds the combined lot.
         </Text>
       </ScrollView>
 
+      {/* Sticky Footer */}
+      {activeBarcodes.length > 0 && (
+        <FormStickyFooter
+          onCancel={() => navigation.goBack()}
+          cancelLabel="Cancel"
+          onSubmit={handleMergeSubmit}
+          submitLabel="Submit Merge Request"
+          submitIcon={<Layers size={16} color="#ffffff" />}
+          submitTone="primary"
+          submitting={submitting}
+          submitDisabled={submitting || isSubmitted}
+        />
+      )}
+
       {/* Modals */}
-      <TallyMaterialSelectModal
+      <ProductMasterSelectModal
         visible={tallyModalVisible}
         onClose={() => setTallyModalVisible(false)}
         onSelect={(selected) => setRequestedMaterialName(selected.name || selected.materialName || '')}
@@ -447,7 +526,7 @@ const MergeMaterialScreen = ({ route, navigation }) => {
         title={zoomPhoto?.title || 'Photo Preview'}
         onClose={() => setZoomPhoto(null)}
       />
-    </SafeAreaView>
+    </FormScreenShell>
   );
 };
 
@@ -616,20 +695,15 @@ const styles = StyleSheet.create({
     marginTop: 6,
   },
   textArea: {
-    backgroundColor: '#ffffff',
+    backgroundColor: '#f8fafc',
     borderWidth: 1,
     borderColor: '#cbd5e1',
     borderRadius: 10,
     padding: 12,
-    fontSize: 13,
+    fontSize: 13.5,
     color: '#0f172a',
-    minHeight: 70,
+    minHeight: 76,
     textAlignVertical: 'top',
-  },
-  sectionHeaderRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
   },
   retakeTopBtn: {
     flexDirection: 'row',
@@ -644,18 +718,20 @@ const styles = StyleSheet.create({
     fontWeight: '700',
   },
   geoBtn: {
-    borderWidth: 2,
-    borderColor: '#cbd5e1',
+    flexDirection: 'row',
+    borderWidth: 1.5,
+    borderColor: '#818cf8',
     borderStyle: 'dashed',
-    borderRadius: 12,
-    backgroundColor: '#ffffff',
-    paddingVertical: 18,
+    borderRadius: 10,
+    backgroundColor: '#f5f3ff',
+    paddingVertical: 14,
+    paddingHorizontal: 12,
     alignItems: 'center',
     justifyContent: 'center',
     gap: 8,
   },
   geoBtnText: {
-    fontSize: 12,
+    fontSize: 13,
     fontWeight: '700',
     color: '#4f46e5',
   },

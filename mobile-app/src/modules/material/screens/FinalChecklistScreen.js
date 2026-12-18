@@ -42,6 +42,16 @@ import api from '../../../api/axios';
 import { useNavigation, useRoute } from '@react-navigation/native';
 import { getFullProfileImageUrl } from '../../../utils/imageUrl';
 import MaterialImageZoomModal from '../components/MaterialImageZoomModal';
+import MaterialHeader from '../components/MaterialHeader';
+import { formatIndianDate, formatIndianDateTime } from '../utils/dateFormat';
+import {
+  FormScreenShell,
+  FormSectionCard,
+  FormStickyFooter,
+  FormHeaderBadge,
+  formStyles,
+  FORM_UI,
+} from '../components/MaterialFormUI';
 
 const { width } = Dimensions.get('window');
 
@@ -241,39 +251,31 @@ const FinalChecklistScreen = () => {
   };
 
   const getEmployeeName = (userOrId) => {
+    const cleanDept = (d) => {
+      if (!d) return '';
+      const raw = typeof d === 'object' ? (d.name || d.departmentName || '') : String(d);
+      const t = String(raw || '').trim();
+      return t && !/^[0-9a-fA-F]{24}$/.test(t) ? ` - ${t}` : '';
+    };
     if (!userOrId) return 'N/A';
     if (typeof userOrId === 'object') {
       const name = userOrId.fullName || userOrId.name;
-      const empId = userOrId.employeeId ? ` (${userOrId.employeeId})` : '';
-      const dept = userOrId.department?.name || userOrId.department ? ` - ${userOrId.department?.name || userOrId.department}` : '';
-      return name ? `${name}${empId}${dept}` : 'N/A';
+      const dept = cleanDept(userOrId.department);
+      return name ? `${name}${dept}` : 'N/A';
     }
-    const idStr = String(userOrId);
+    const idStr = String(userOrId).trim();
     const found = employees.find((e) => String(e._id || e.id) === idStr);
     if (found) {
       const name = found.fullName || found.name;
-      const empId = found.employeeId ? ` (${found.employeeId})` : '';
-      const dept = found.department?.name || found.department ? ` - ${found.department?.name || found.department}` : '';
-      return `${name}${empId}${dept}`;
+      const dept = cleanDept(found.department);
+      return `${name}${dept}`;
     }
-    return idStr;
+    return /^[0-9a-fA-F]{24}$/.test(idStr) ? 'Staff Member' : idStr;
   };
 
   const formatDate = (dateVal) => {
     if (!dateVal) return 'N/A';
-    try {
-      const d = new Date(dateVal);
-      if (isNaN(d.getTime())) return String(dateVal);
-      return d.toLocaleDateString('en-IN', {
-        day: 'numeric',
-        month: 'short',
-        year: 'numeric',
-        hour: '2-digit',
-        minute: '2-digit',
-      });
-    } catch {
-      return String(dateVal);
-    }
+    return formatIndianDateTime(dateVal, String(dateVal));
   };
 
   const getConditionBadge = (condition) => {
@@ -412,7 +414,7 @@ const FinalChecklistScreen = () => {
     task?.assignedTo?.fullName ||
     task?.assignedTo?.name ||
     (typeof task?.assignedTo === 'string' ? getEmployeeName(task.assignedTo) : 'Store Staff');
-  const preparedByEmpId = task?.assignedTo?.employeeId ? ` (${task.assignedTo.employeeId})` : '';
+  const preparedByEmpId = '';
   const preparedAt = formatDate(task?.updatedAt || task?.createdAt);
 
   // Dispatch details extraction
@@ -469,19 +471,20 @@ const FinalChecklistScreen = () => {
   const allChecklistCompleted = checklist.length > 0 && checklist.every((item) => item.checked);
 
   return (
-    <SafeAreaView style={styles.container}>
-      {/* Header */}
-      <View style={styles.header}>
-        <TouchableOpacity style={styles.backBtn} onPress={() => navigation.goBack()}>
-          <ArrowLeft size={20} color="#1e293b" />
-        </TouchableOpacity>
-        <View style={{ flex: 1, marginLeft: 12 }}>
-          <Text style={styles.headerTitle}>Final Checklist Review</Text>
-          <Text style={styles.headerSub}>Store Team Lead Verification</Text>
-        </View>
-      </View>
+    <FormScreenShell>
+      {/* Shared MaterialHeader */}
+      <MaterialHeader
+        title="Final Checklist Review"
+        subtitle="Store Team Lead Verification"
+        navigation={navigation}
+        rightElement={<FormHeaderBadge label="TL CHECK" tone="amber" />}
+      />
 
-      <ScrollView contentContainerStyle={styles.scroll}>
+      <ScrollView
+        contentContainerStyle={formStyles.scrollContent}
+        keyboardShouldPersistTaps="handled"
+        showsVerticalScrollIndicator={false}
+      >
         {/* Top Hero Banner */}
         <View style={[styles.heroCard, isDispatch ? styles.heroDispatch : styles.heroReturn]}>
           <View style={styles.heroTopRow}>
@@ -492,7 +495,7 @@ const FinalChecklistScreen = () => {
               </Text>
             </View>
             <View style={styles.statusPill}>
-              <Text style={styles.statusPillText}>READY FOR TL CHECK</Text>
+              <Text style={styles.statusPillText}>READY FOR TL</Text>
             </View>
           </View>
 
@@ -506,28 +509,28 @@ const FinalChecklistScreen = () => {
           </View>
           <View style={[styles.heroInfoRow, { marginTop: 4 }]}>
             <Clock size={14} color="#64748b" />
-            <Text style={styles.heroInfoText}>Submitted At: {preparedAt}</Text>
+            <Text style={styles.heroInfoText}>Submitted: {preparedAt}</Text>
           </View>
 
           {/* Interactive Dropdown Button to Expand/Collapse Previous Form Details */}
           <TouchableOpacity
             style={styles.dropdownToggleBtn}
             onPress={() => setDetailsExpanded(!detailsExpanded)}
-            activeOpacity={0.7}
+            activeOpacity={0.75}
           >
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flex: 1 }}>
-              <FileText size={16} color="#2563eb" />
-              <Text style={styles.dropdownToggleText}>
+              <FileText size={16} color={FORM_UI.primary} />
+              <Text style={styles.dropdownToggleText} numberOfLines={1}>
                 {detailsExpanded
                   ? 'Hide Submitted Form Details'
-                  : `View ${isDispatch ? 'Dispatch' : 'Receiving & Return'} Form Details (All Items, Photos, Remarks)`}
+                  : 'View Submitted Form Details (Items & Photos)'}
               </Text>
             </View>
             <View style={styles.dropdownChevronCircle}>
               {detailsExpanded ? (
-                <ChevronUp size={16} color="#2563eb" />
+                <ChevronUp size={16} color={FORM_UI.primary} />
               ) : (
-                <ChevronDown size={16} color="#2563eb" />
+                <ChevronDown size={16} color={FORM_UI.primary} />
               )}
             </View>
           </TouchableOpacity>
@@ -580,7 +583,7 @@ const FinalChecklistScreen = () => {
                   <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
                     <Calendar size={13} color="#2563eb" />
                     <Text style={[styles.detailValue, { color: '#2563eb', fontWeight: '700' }]}>
-                      {formatDate(expectedReturnDate)}
+                      {formatIndianDate(expectedReturnDate)}
                     </Text>
                   </View>
                 </View>
@@ -885,75 +888,67 @@ const FinalChecklistScreen = () => {
         {/* ============================================================== */}
         {/* SECTION 2: TEAM LEAD VERIFICATION CHECKLIST                     */}
         {/* ============================================================== */}
-        <View style={[styles.sectionHeaderRow, { marginTop: 12 }]}>
-          <ShieldCheck size={18} color="#16a34a" />
-          <Text style={styles.sectionHeading}>Team Lead Verification Checklist</Text>
-        </View>
-
-        <View style={styles.card}>
-          <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
-            <Text style={styles.cardTitle}>Physical Verification Items</Text>
-            <TouchableOpacity style={styles.checkAllBtn} onPress={handleToggleCheckAll}>
-              <Text style={styles.checkAllBtnText}>
+        <FormSectionCard
+          step="01"
+          title="Physical Verification Checklist"
+          required
+          rightAction={
+            <TouchableOpacity style={formStyles.pillActionBtn} onPress={handleToggleCheckAll}>
+              <Text style={formStyles.pillActionText}>
                 {allChecklistCompleted ? 'Uncheck All' : 'Check All'}
               </Text>
             </TouchableOpacity>
-          </View>
-          <Text style={styles.cardSubTitle}>
-            Review the submitted form data above, then confirm each physical verification item:
+          }
+        >
+          <Text style={[styles.cardSubTitle, { marginBottom: 10 }]}>
+            Review the submitted form details above, then verify each physical item:
           </Text>
 
           {checklist.length === 0 ? (
             <Text style={styles.emptyText}>No checklist template items defined in Store Config.</Text>
           ) : (
-            checklist.map((item, idx) => (
-              <TouchableOpacity
-                key={idx}
-                style={styles.checkItem}
-                onPress={() => toggleCheck(idx)}
-                activeOpacity={0.7}
-              >
-                {item.checked ? (
-                  <CheckSquare size={22} color="#16a34a" />
-                ) : (
-                  <Square size={22} color="#94a3b8" />
-                )}
-                <Text style={[styles.checkLabel, item.checked && styles.checkedLabel]}>
-                  {item.label}
-                </Text>
-              </TouchableOpacity>
-            ))
+            <View style={{ gap: 8 }}>
+              {checklist.map((item, idx) => (
+                <TouchableOpacity
+                  key={idx}
+                  style={[styles.checkItem, item.checked && styles.checkItemChecked]}
+                  onPress={() => toggleCheck(idx)}
+                  activeOpacity={0.75}
+                >
+                  {item.checked ? (
+                    <CheckSquare size={20} color="#16a34a" />
+                  ) : (
+                    <Square size={20} color="#94a3b8" />
+                  )}
+                  <Text style={[styles.checkLabel, item.checked && styles.checkedLabel]}>
+                    {item.label}
+                  </Text>
+                </TouchableOpacity>
+              ))}
+            </View>
           )}
-        </View>
 
-        {/* Action Buttons Row */}
-        <View style={styles.btnRow}>
-          <TouchableOpacity
-            style={[styles.btn, styles.btnSendBack]}
-            onPress={handleSendBack}
-            disabled={approving || sendingBack || loading}
-          >
-            {sendingBack ? (
-              <ActivityIndicator size="small" color="#dc2626" />
-            ) : (
-              <Text style={styles.btnTextError}>Send Back</Text>
-            )}
-          </TouchableOpacity>
-          <TouchableOpacity
-            style={[styles.btn, styles.btnApprove]}
-            onPress={handleApprove}
-            disabled={approving || sendingBack || loading}
-          >
-            {approving ? (
-              <ActivityIndicator size="small" color="#ffffff" />
-            ) : (
-              <Text style={styles.btnText}>
-                {isDispatch ? 'Approve & Create Voucher' : 'Approve Return & Create Voucher'}
-              </Text>
-            )}
-          </TouchableOpacity>
-        </View>
+          <View style={[formStyles.noticeBlue, { marginTop: 12 }]}>
+            <Info size={15} color="#1e40af" style={{ marginTop: 1 }} />
+            <Text style={formStyles.noticeBlueText}>
+              Approving posts the TallyPrime voucher automatically (or queues offline if Tally is closed).
+            </Text>
+          </View>
+        </FormSectionCard>
       </ScrollView>
+
+      {/* Sticky Balanced Footer */}
+      <FormStickyFooter
+        onCancel={handleSendBack}
+        cancelLabel="Send Back"
+        cancelTone="danger"
+        cancelDisabled={approving || sendingBack || loading}
+        onSubmit={handleApprove}
+        submitLabel={isDispatch ? 'Approve & Create Voucher' : 'Approve Return'}
+        submitTone="success"
+        submitting={approving}
+        submitDisabled={approving || sendingBack || loading}
+      />
 
       {/* ============================================================== */}
       {/* ZOOMABLE PHOTO PREVIEW LIGHTBOX MODAL                          */}
@@ -1096,7 +1091,7 @@ const FinalChecklistScreen = () => {
           </View>
         </View>
       </Modal>
-    </SafeAreaView>
+    </FormScreenShell>
   );
 };
 
@@ -1513,20 +1508,27 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     paddingVertical: 11,
-    borderBottomWidth: 1,
-    borderBottomColor: '#f1f5f9',
+    paddingHorizontal: 12,
+    borderRadius: 10,
+    backgroundColor: '#f8fafc',
+    borderWidth: 1,
+    borderColor: '#e2e8f0',
+  },
+  checkItemChecked: {
+    backgroundColor: '#f0fdf4',
+    borderColor: '#bbf7d0',
   },
   checkLabel: {
-    fontSize: 14,
+    fontSize: 13.5,
     color: '#334155',
-    marginLeft: 12,
+    marginLeft: 10,
     flex: 1,
-    fontWeight: '500',
-    lineHeight: 20,
+    fontWeight: '600',
+    lineHeight: 19,
   },
   checkedLabel: {
-    color: '#16a34a',
-    textDecorationLine: 'line-through',
+    color: '#166534',
+    fontWeight: '700',
   },
 
   // Bottom Buttons

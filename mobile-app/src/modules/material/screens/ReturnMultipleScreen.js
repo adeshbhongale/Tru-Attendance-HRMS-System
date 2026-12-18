@@ -32,6 +32,15 @@ import materialApi from '../api/materialApi';
 import GeoCameraModal from '../components/GeoCameraModal';
 import MaterialHeader from '../components/MaterialHeader';
 import MaterialImageZoomModal, { isImageAttachment } from '../components/MaterialImageZoomModal';
+import {
+  FormScreenShell,
+  FormSectionCard,
+  FormField,
+  FormStickyFooter,
+  FormHeaderBadge,
+  formStyles,
+  FORM_UI,
+} from '../components/MaterialFormUI';
 
 const REASON_OPTIONS = [
   'Project Completed',
@@ -111,6 +120,7 @@ const ReturnMultipleScreen = ({ route, navigation }) => {
                       barcode: bStr,
                       status: 'Active',
                       materialName: m.materialName || m.name || 'Material',
+                      owner: (typeof b === 'object' && b?.owner) ? b.owner : txnObj.requester,
                     });
                   }
                 });
@@ -139,7 +149,24 @@ const ReturnMultipleScreen = ({ route, navigation }) => {
         if (t.barcode) pendingSet.add(String(t.barcode).trim().toUpperCase());
       });
 
-      // Strictly filter out non-active barcodes (Closed, Pending, Merged, Exchanged, Returned, etc.)
+      // Resolve current logged-in user ID BEFORE filtering so Store TL cannot open another user's Return All form
+      let curUserId = '';
+      try {
+        const uStr = await AsyncStorage.getItem('user');
+        if (uStr) {
+          const uObj = JSON.parse(uStr);
+          curUserId = String(uObj._id || uObj.id || uObj.user?._id || uObj.user?.id || '').trim();
+        }
+      } catch (e) {}
+      if (!curUserId) {
+        try {
+          const meRes = await materialApi.getCurrentUser();
+          const meObj = meRes?.user || meRes?.data || meRes;
+          curUserId = String(meObj?._id || meObj?.id || '').trim();
+        } catch (_) {}
+      }
+
+      // Strictly filter out non-active barcodes AND barcodes owned by another user
       const activeBarcodesOnly = bcList.filter((b) => {
         if (!b) return false;
         const bCode = String(typeof b === 'string' ? b : (b.barcode || b.code || b._id || '')).trim().toUpperCase();
@@ -154,23 +181,31 @@ const ReturnMultipleScreen = ({ route, navigation }) => {
         if (bStatus.includes('pending') || bStatus.includes('close') || bStatus.includes('return')) {
           return false;
         }
-        return bStatus === 'active' || bStatus === 'issued';
+        if (!(bStatus === 'active' || bStatus === 'issued')) return false;
+
+        if (typeof b === 'object' && b.owner && curUserId) {
+          const ownerId = String(typeof b.owner === 'object' ? (b.owner._id || b.owner.id || '') : b.owner).trim();
+          if (ownerId && ownerId !== curUserId) return false;
+        }
+        return true;
       });
+
+      if (transactionId && activeBarcodesOnly.length === 0) {
+        setBarcodes([]);
+        setSelectedBarcodes([]);
+        Alert.alert(
+          'Access Restricted',
+          'You can only open the Return All form for active barcodes currently in your own custody.',
+          [{ text: 'OK', onPress: () => navigation.goBack() }]
+        );
+        return;
+      }
 
       setBarcodes(activeBarcodesOnly);
       setSelectedBarcodes(activeBarcodesOnly.map((b) => (typeof b === 'string' ? b : (b.barcode || b))).filter(Boolean));
 
       let uList = uRes?.employees || uRes?.data?.employees || uRes?.data || (Array.isArray(uRes) ? uRes : []);
       if (!Array.isArray(uList)) uList = [];
-
-      let curUserId = '';
-      try {
-        const uStr = await AsyncStorage.getItem('user');
-        if (uStr) {
-          const uObj = JSON.parse(uStr);
-          curUserId = String(uObj._id || uObj.id || uObj.user?._id || uObj.user?.id || '');
-        }
-      } catch (e) {}
 
       const eligibleHandlers = uList.filter((e) => {
         if (!e) return false;
@@ -225,6 +260,8 @@ const ReturnMultipleScreen = ({ route, navigation }) => {
     setPhotosList((prev) => prev.filter((_, i) => i !== index));
   };
 
+  const [uploadingDoc, setUploadingDoc] = useState(false);
+
   const handlePickDocument = async () => {
     try {
       const result = await DocumentPicker.getDocumentAsync({
@@ -237,6 +274,7 @@ const ReturnMultipleScreen = ({ route, navigation }) => {
       const fileName = asset.name || `ReturnDoc_${Date.now()}`;
       const mimeType = asset.mimeType || 'application/octet-stream';
 
+      setUploadingDoc(true);
       const formData = new FormData();
       formData.append('file', {
         uri: asset.uri,
@@ -276,6 +314,8 @@ const ReturnMultipleScreen = ({ route, navigation }) => {
       ]);
     } catch (err) {
       Alert.alert('Upload Error', err?.message || 'Failed to pick or upload document.');
+    } finally {
+      setUploadingDoc(false);
     }
   };
 
@@ -340,231 +380,252 @@ const ReturnMultipleScreen = ({ route, navigation }) => {
   };
 
   return (
-    <SafeAreaView style={styles.container}>
+    <FormScreenShell>
       <MaterialHeader
         title="Return Multiple Barcodes"
-        subtitle={`Bulk warehouse return for TXN: ${transactionId || 'Active Inventory'}`}
+        subtitle={`TXN: ${transactionId || 'Active Inventory'}`}
         navigation={navigation}
+        rightElement={
+          <FormHeaderBadge
+            label={`${selectedBarcodes.length} / ${barcodes.length}`}
+            tone={selectedBarcodes.length > 0 ? 'indigo' : 'slate'}
+          />
+        }
       />
 
-      <ScrollView contentContainerStyle={styles.scrollContent}>
-        {/* Step 1: Barcodes Multi-Select Checklist with Select All */}
-        <View style={styles.sectionHeaderRow}>
-          <Text style={styles.sectionLabel}>1. SELECT BARCODES ({selectedBarcodes.length}/{barcodes.length}) *</Text>
-          {barcodes.length > 0 && (
-            <TouchableOpacity onPress={handleSelectAllBarcodes}>
-              <Text style={styles.selectAllText}>
-                {selectedBarcodes.length === barcodes.length ? 'Deselect All' : 'Select All'}
-              </Text>
-            </TouchableOpacity>
+      <ScrollView
+        contentContainerStyle={formStyles.scrollContent}
+        keyboardShouldPersistTaps="handled"
+        showsVerticalScrollIndicator={false}
+      >
+        {/* Section 01: Barcodes Multi-Select Checklist */}
+        <FormSectionCard
+          step="01"
+          title={`Select Barcodes (${selectedBarcodes.length}/${barcodes.length})`}
+          required
+          rightAction={
+            barcodes.length > 0 ? (
+              <TouchableOpacity onPress={handleSelectAllBarcodes} style={formStyles.pillActionBtn}>
+                <Text style={formStyles.pillActionText}>
+                  {selectedBarcodes.length === barcodes.length ? 'Deselect All' : 'Select All'}
+                </Text>
+              </TouchableOpacity>
+            ) : null
+          }
+        >
+          {loadingBarcodes ? (
+            <ActivityIndicator size="small" color={FORM_UI.primary} style={{ marginVertical: 14 }} />
+          ) : barcodes.length === 0 ? (
+            <View style={styles.emptyBox}>
+              <Text style={styles.emptyText}>No active barcodes available to return in this transaction.</Text>
+            </View>
+          ) : (
+            <ScrollView style={{ maxHeight: 240 }} nestedScrollEnabled showsVerticalScrollIndicator>
+              <View style={styles.barcodeListContainer}>
+                {barcodes.map((item) => {
+                  const bStr = typeof item === 'string' ? item : item.barcode;
+                  const isSelected = selectedBarcodes.includes(bStr);
+                  return (
+                    <TouchableOpacity
+                      key={item._id || bStr}
+                      style={[styles.barcodeChip, isSelected && styles.barcodeChipSelected]}
+                      onPress={() => toggleBarcodeSelection(bStr)}
+                      activeOpacity={0.8}
+                    >
+                      {isSelected ? (
+                        <CheckSquare size={18} color={FORM_UI.primary} />
+                      ) : (
+                        <Square size={18} color="#94a3b8" />
+                      )}
+                      <View style={{ flex: 1 }}>
+                        <Text style={styles.chipTitle}>{bStr}</Text>
+                        {item.materialName ? (
+                          <Text style={styles.chipSub} numberOfLines={1}>{item.materialName}</Text>
+                        ) : null}
+                      </View>
+                    </TouchableOpacity>
+                  );
+                })}
+              </View>
+            </ScrollView>
           )}
-        </View>
+        </FormSectionCard>
 
-        {loadingBarcodes ? (
-          <ActivityIndicator size="small" color="#4f46e5" style={{ marginVertical: 15 }} />
-        ) : barcodes.length === 0 ? (
-          <View style={styles.emptyBox}>
-            <Text style={styles.emptyText}>No active barcodes available to return in this transaction.</Text>
-          </View>
-        ) : (
-          <View style={styles.barcodeListContainer}>
-            {barcodes.map((item) => {
-              const bStr = typeof item === 'string' ? item : item.barcode;
-              const isSelected = selectedBarcodes.includes(bStr);
-              return (
+        {/* Section 02: Reason, Condition & Logistics */}
+        <FormSectionCard step="02" title="Reason, Condition & Logistics">
+          <View style={styles.twoColRow}>
+            <View style={{ flex: 1 }}>
+              <FormField label="Reason" required>
                 <TouchableOpacity
-                  key={item._id || bStr}
-                  style={[styles.barcodeChip, isSelected && styles.barcodeChipSelected]}
-                  onPress={() => toggleBarcodeSelection(bStr)}
+                  style={formStyles.selectBtn}
+                  onPress={() => setReasonPickerVisible(true)}
+                  activeOpacity={0.8}
                 >
-                  {isSelected ? (
-                    <CheckSquare size={18} color="#dc2626" />
-                  ) : (
-                    <Square size={18} color="#94a3b8" />
-                  )}
-                  <View style={{ flex: 1 }}>
-                    <Text style={styles.chipTitle}>{bStr}</Text>
-                    {item.materialName && <Text style={styles.chipSub}>{item.materialName}</Text>}
-                  </View>
+                  <Text style={formStyles.selectText} numberOfLines={1}>{returnReason}</Text>
+                  <ChevronDown size={16} color="#64748b" />
                 </TouchableOpacity>
-              );
-            })}
+              </FormField>
+            </View>
+            <View style={{ flex: 0.85 }}>
+              <FormField label="Condition" required>
+                <TouchableOpacity
+                  style={formStyles.selectBtn}
+                  onPress={() => setConditionPickerVisible(true)}
+                  activeOpacity={0.8}
+                >
+                  <Text style={formStyles.selectText} numberOfLines={1}>
+                    {(CONDITION_OPTIONS.find((o) => o.value === returnCondition) || CONDITION_OPTIONS[0]).label}
+                  </Text>
+                  <ChevronDown size={16} color="#64748b" />
+                </TouchableOpacity>
+              </FormField>
+            </View>
           </View>
-        )}
 
-        {/* Step 2: Reason for Return */}
-        <Text style={styles.sectionLabel}>2. REASON FOR RETURN *</Text>
-        <TouchableOpacity
-          style={styles.dropdownBtn}
-          onPress={() => setReasonPickerVisible(true)}
-        >
-          <Text style={styles.dropdownBtnText}>{returnReason}</Text>
-          <ChevronDown size={18} color="#64748b" />
-        </TouchableOpacity>
+          <FormField label="Logistics Method" required>
+            <View style={formStyles.segmentedTrack}>
+              <TouchableOpacity
+                style={[formStyles.segmentedBtn, returnMethod === 'direct' && formStyles.segmentedBtnActive]}
+                onPress={() => setReturnMethod('direct')}
+              >
+                <Text
+                  style={[
+                    formStyles.segmentedText,
+                    returnMethod === 'direct' && formStyles.segmentedTextActive,
+                  ]}
+                >
+                  Direct to Store
+                </Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[formStyles.segmentedBtn, returnMethod === 'handler' && formStyles.segmentedBtnActive]}
+                onPress={() => setReturnMethod('handler')}
+              >
+                <Text
+                  style={[
+                    formStyles.segmentedText,
+                    returnMethod === 'handler' && formStyles.segmentedTextActive,
+                  ]}
+                >
+                  Via Handler
+                </Text>
+              </TouchableOpacity>
+            </View>
+          </FormField>
 
-        {/* Step 3: Material Physical Condition */}
-        <Text style={styles.sectionLabel}>3. MATERIAL PHYSICAL CONDITION *</Text>
-        <TouchableOpacity
-          style={styles.dropdownBtn}
-          onPress={() => setConditionPickerVisible(true)}
-        >
-          <Text style={styles.dropdownBtnText}>
-            {(CONDITION_OPTIONS.find((o) => o.value === returnCondition) || CONDITION_OPTIONS[0]).label}
-          </Text>
-          <ChevronDown size={18} color="#64748b" />
-        </TouchableOpacity>
-
-        {/* Step 4: Return Logistics Method */}
-        <Text style={styles.sectionLabel}>4. RETURN LOGISTICS METHOD *</Text>
-        <View style={styles.methodRow}>
-          <TouchableOpacity
-            style={[styles.methodBtn, returnMethod === 'direct' && styles.methodBtnActive]}
-            onPress={() => setReturnMethod('direct')}
-          >
-            <Package size={16} color={returnMethod === 'direct' ? '#ffffff' : '#475569'} />
-            <Text style={[styles.methodBtnText, returnMethod === 'direct' && { color: '#ffffff' }]}>
-              Direct to Store
-            </Text>
-          </TouchableOpacity>
-          <TouchableOpacity
-            style={[styles.methodBtn, returnMethod === 'handler' && styles.methodBtnActive]}
-            onPress={() => setReturnMethod('handler')}
-          >
-            <User size={16} color={returnMethod === 'handler' ? '#ffffff' : '#475569'} />
-            <Text style={[styles.methodBtnText, returnMethod === 'handler' && { color: '#ffffff' }]}>
-              Via Sourcing Handler
-            </Text>
-          </TouchableOpacity>
-        </View>
-
-        {returnMethod === 'handler' && (
-          <View style={{ gap: 8 }}>
-            <Text style={styles.sectionLabel}>SELECT RETURN HANDLER *</Text>
-            
-            {/* Dropdown Selector Box matching HandlerAssignmentScreen.js */}
-            <TouchableOpacity
-              style={styles.handlerSelectBox}
-              onPress={() => setHandlerPickerVisible(true)}
-            >
-              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10, flex: 1 }}>
-                <User size={18} color="#2563eb" />
+          {returnMethod === 'handler' && (
+            <FormField label="Select Handler" required hint="Searchable list">
+              <TouchableOpacity
+                style={formStyles.selectBtn}
+                onPress={() => setHandlerPickerVisible(true)}
+                activeOpacity={0.8}
+              >
+                <User size={17} color={FORM_UI.primary} />
                 <View style={{ flex: 1 }}>
-                  <Text style={{ fontSize: 13, color: '#0f172a', fontWeight: '700' }} numberOfLines={1}>
+                  <Text
+                    style={
+                      handlers.find((x) => (x._id || x.id) === selectedHandlerId)
+                        ? formStyles.selectText
+                        : formStyles.selectPlaceholder
+                    }
+                    numberOfLines={1}
+                  >
                     {(() => {
                       const h = handlers.find((x) => (x._id || x.id) === selectedHandlerId);
-                      return h ? (h.fullName || h.name) : 'Select Return Handler...';
+                      return h ? (h.fullName || h.name) : 'Select Handler...';
                     })()}
                   </Text>
                   {(() => {
                     const h = handlers.find((x) => (x._id || x.id) === selectedHandlerId);
                     return h ? (
-                      <Text style={{ fontSize: 11, color: '#64748b' }}>
-                        {h.department?.name || h.designation || `ID: ${h.employeeId || 'EMP'}`}
+                      <Text style={{ fontSize: 11, color: '#64748b' }} numberOfLines={1}>
+                        {h.department?.name || h.designation || 'Staff Member'}
                       </Text>
                     ) : null;
                   })()}
                 </View>
-              </View>
-              <ChevronDown size={18} color="#64748b" />
+                <ChevronDown size={17} color="#64748b" />
+              </TouchableOpacity>
+            </FormField>
+          )}
+
+          <FormField label="Remarks / Return Details" hint="Optional" last>
+            <TextInput
+              style={formStyles.textArea}
+              placeholder="Type specific remarks or details for this return..."
+              placeholderTextColor="#94a3b8"
+              multiline
+              numberOfLines={3}
+              value={remarks}
+              onChangeText={setRemarks}
+            />
+          </FormField>
+        </FormSectionCard>
+
+        {/* Section 03: Live Geo-Photos & Docs */}
+        <FormSectionCard
+          step="03"
+          title="Live Geo-Photos & Docs"
+          rightAction={
+            photosList.length > 0 ? (
+              <FormHeaderBadge label={`${photosList.length} Photo${photosList.length > 1 ? 's' : ''}`} tone="blue" />
+            ) : null
+          }
+        >
+          <FormField label="Live Material Photos" required>
+            <View style={formStyles.photoStrip}>
+              {photosList.map((pObj, idx) => (
+                <View key={idx} style={formStyles.photoThumbWrap}>
+                  <TouchableOpacity
+                    activeOpacity={0.85}
+                    style={{ width: '100%', height: '100%' }}
+                    onPress={() => setZoomPhoto({ uri: pObj.url, title: `Return Photo #${idx + 1}` })}
+                  >
+                    <Image source={{ uri: pObj.url }} style={formStyles.photoThumb} />
+                  </TouchableOpacity>
+                  <View style={formStyles.gpsBadge} pointerEvents="none">
+                    <Text style={formStyles.gpsBadgeText}>GPS OK</Text>
+                  </View>
+                  <TouchableOpacity
+                    style={formStyles.photoRemoveBtn}
+                    onPress={() => handleRemovePhoto(idx)}
+                  >
+                    <X size={12} color="#ffffff" />
+                  </TouchableOpacity>
+                </View>
+              ))}
+
+              <TouchableOpacity
+                onPress={() => setGeoCameraVisible(true)}
+                style={formStyles.addPhotoTile}
+                activeOpacity={0.8}
+              >
+                <Camera size={20} color={FORM_UI.primary} />
+                <Text style={formStyles.addPhotoText}>+ Photo</Text>
+              </TouchableOpacity>
+            </View>
+          </FormField>
+
+          <FormField label="Supporting Documents" hint="Optional" last>
+            <TouchableOpacity
+              onPress={handlePickDocument}
+              style={[formStyles.docBtn, uploadingDoc && { opacity: 0.6 }]}
+              disabled={uploadingDoc}
+            >
+              {uploadingDoc ? (
+                <ActivityIndicator size="small" color={FORM_UI.primary} />
+              ) : (
+                <Paperclip size={15} color={FORM_UI.primary} />
+              )}
+              <Text style={formStyles.docBtnText}>
+                {uploadingDoc ? 'Uploading...' : '+ Attach Supporting Document'}
+              </Text>
             </TouchableOpacity>
 
-            {/* Horizontal Handler Quick Select Chips */}
-            <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ marginVertical: 4 }}>
-              {handlers.map((h) => {
-                const hid = h._id || h.id;
-                const isSel = selectedHandlerId === hid;
-                const hName = h.fullName || h.name || 'Staff Member';
-                const deptName = h.department?.name || h.designation || 'Logistics';
-                return (
-                  <TouchableOpacity
-                    key={hid}
-                    style={[styles.handlerChip, isSel && styles.handlerChipActive]}
-                    onPress={() => setSelectedHandlerId(hid)}
-                  >
-                    <User size={16} color={isSel ? '#ffffff' : '#64748b'} />
-                    <View>
-                      <Text style={[styles.chipTitle, isSel && styles.chipTitleActive]}>
-                        {hName}
-                      </Text>
-                      <Text style={[styles.chipSub, isSel && styles.chipSubActive]}>
-                        {deptName}
-                      </Text>
-                    </View>
-                  </TouchableOpacity>
-                );
-              })}
-            </ScrollView>
-          </View>
-        )}
-
-        {/* Step 5: Remarks / Reason Details */}
-        <Text style={styles.sectionLabel}>5. REMARKS / RETURN DETAILS</Text>
-        <TextInput
-          style={styles.textArea}
-          placeholder="Type specific remarks or details for this return..."
-          placeholderTextColor="#94a3b8"
-          multiline
-          numberOfLines={3}
-          value={remarks}
-          onChangeText={setRemarks}
-        />
-
-        {/* Step 6: Live Geo Photo Checkpoint */}
-        <View style={styles.docHeaderRow}>
-          <Text style={styles.sectionLabel}>6. CAPTURE LIVE MATERIAL PHOTOS *</Text>
-          <TouchableOpacity
-            onPress={() => setGeoCameraVisible(true)}
-            style={styles.attachBtn}
-          >
-            <Camera size={14} color="#2563eb" />
-            <Text style={styles.attachBtnText}>+ Add Photo</Text>
-          </TouchableOpacity>
-        </View>
-
-        {photosList.length > 0 ? (
-          <View style={styles.photoGrid}>
-            {photosList.map((pObj, idx) => (
-              <View key={idx} style={styles.photoPreviewCard}>
-                <TouchableOpacity
-                  activeOpacity={0.85}
-                  onPress={() => setZoomPhoto({ uri: pObj.url, title: `Return Photo #${idx + 1}` })}
-                >
-                  <Image source={{ uri: pObj.url }} style={styles.previewImage} />
-                </TouchableOpacity>
-                <TouchableOpacity
-                  style={styles.deletePhotoBadgeBtn}
-                  onPress={() => handleRemovePhoto(idx)}
-                >
-                  <Trash2 size={14} color="#ffffff" />
-                </TouchableOpacity>
-              </View>
-            ))}
-          </View>
-        ) : (
-          <TouchableOpacity
-            onPress={() => setGeoCameraVisible(true)}
-            style={styles.geoBtn}
-          >
-            <Camera size={22} color="#64748b" />
-            <Text style={styles.geoBtnText}>Upload/Capture Geo-Tagged Photo</Text>
-          </TouchableOpacity>
-        )}
-
-        {/* Step 7: Documents */}
-        <View style={styles.docHeaderRow}>
-          <Text style={styles.sectionLabel}>7. ATTACH / UPLOAD DOCUMENTS</Text>
-          <TouchableOpacity onPress={handlePickDocument} style={styles.attachBtn}>
-            <Paperclip size={14} color="#2563eb" />
-            <Text style={styles.attachBtnText}>Attach</Text>
-          </TouchableOpacity>
-        </View>
-
-        {documents.length > 0 ? (
-          <View style={{ gap: 6 }}>
             {documents.map((doc, idx) => {
               const canZoom = Boolean(doc.url && isImageAttachment(doc));
               return (
-                <View key={idx} style={styles.docItem}>
+                <View key={idx} style={formStyles.docItemRow}>
                   <TouchableOpacity
                     style={{ flex: 1, flexDirection: 'row', alignItems: 'center', gap: 8 }}
                     activeOpacity={canZoom ? 0.75 : 1}
@@ -575,37 +636,31 @@ const ReturnMultipleScreen = ({ route, navigation }) => {
                     {canZoom ? (
                       <Image source={{ uri: doc.url }} style={{ width: 32, height: 32, borderRadius: 6 }} />
                     ) : (
-                      <FileText size={16} color="#2563eb" />
+                      <FileText size={16} color={FORM_UI.primary} />
                     )}
-                    <Text style={styles.docName} numberOfLines={1}>{doc.name}</Text>
+                    <Text style={formStyles.docItemName} numberOfLines={1}>{doc.name}</Text>
                   </TouchableOpacity>
-                  <TouchableOpacity onPress={() => setDocuments(documents.filter((_, i) => i !== idx))}>
-                    <Trash2 size={16} color="#dc2626" />
+                  <TouchableOpacity onPress={() => setDocuments(documents.filter((_, i) => i !== idx))} style={{ padding: 4 }}>
+                    <Trash2 size={15} color="#dc2626" />
                   </TouchableOpacity>
                 </View>
               );
             })}
-          </View>
-        ) : (
-          <Text style={styles.docEmptyText}>No extra documents attached (Optional)</Text>
-        )}
-
-        {/* Action Button */}
-        <TouchableOpacity
-          onPress={handleReturnSubmit}
-          disabled={submitting || isSubmitted}
-          style={[styles.submitBtn, (submitting || isSubmitted) && { opacity: 0.7 }]}
-        >
-          {submitting ? (
-            <ActivityIndicator color="#ffffff" />
-          ) : (
-            <>
-              <RotateCcw size={18} color="#ffffff" />
-              <Text style={styles.submitBtnText}>Submit Bulk Return Request ({selectedBarcodes.length})</Text>
-            </>
-          )}
-        </TouchableOpacity>
+          </FormField>
+        </FormSectionCard>
       </ScrollView>
+
+      {/* Sticky Footer */}
+      <FormStickyFooter
+        onCancel={() => navigation.goBack()}
+        cancelLabel="Cancel"
+        onSubmit={handleReturnSubmit}
+        submitLabel={`Submit Bulk Return (${selectedBarcodes.length})`}
+        submitIcon={<RotateCcw size={16} color="#ffffff" />}
+        submitTone="primary"
+        submitting={submitting}
+        submitDisabled={submitting || isSubmitted}
+      />
 
       {/* GeoCamera Modal */}
       <GeoCameraModal
@@ -675,7 +730,7 @@ const ReturnMultipleScreen = ({ route, navigation }) => {
         <TouchableOpacity style={styles.modalOverlay} activeOpacity={1} onPress={() => setHandlerPickerVisible(false)}>
           <View style={[styles.modalCard, { maxHeight: 520, maxWidth: 360 }]}>
             <View style={styles.modalHeader}>
-              <Text style={styles.modalTitle}>Select Return Handler</Text>
+              <Text style={styles.modalTitle}>Select Handler</Text>
               <TouchableOpacity onPress={() => setHandlerPickerVisible(false)}>
                 <X size={18} color="#64748b" />
               </TouchableOpacity>
@@ -713,7 +768,7 @@ const ReturnMultipleScreen = ({ route, navigation }) => {
                           {h.fullName || h.name || 'Staff Member'}
                         </Text>
                         <Text style={{ fontSize: 11, color: '#64748b' }}>
-                          {h.department?.name || h.designation || 'Logistics'} • ID: {h.employeeId || 'EMP'}
+                          {h.department?.name || h.designation || 'Logistics'}
                         </Text>
                       </View>
                       {isSelected && <Check size={16} color="#2563eb" />}
@@ -727,11 +782,15 @@ const ReturnMultipleScreen = ({ route, navigation }) => {
           </View>
         </TouchableOpacity>
       </Modal>
-    </SafeAreaView>
+    </FormScreenShell>
   );
 };
 
 const styles = StyleSheet.create({
+  twoColRow: {
+    flexDirection: 'row',
+    gap: 10,
+  },
   container: {
     flex: 1,
     backgroundColor: '#f8fafc',
@@ -775,15 +834,15 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 10,
-    backgroundColor: '#ffffff',
-    padding: 12,
+    backgroundColor: '#f8fafc',
+    padding: 11,
     borderRadius: 10,
     borderWidth: 1,
-    borderColor: '#cbd5e1',
+    borderColor: '#e2e8f0',
   },
   barcodeChipSelected: {
-    borderColor: '#dc2626',
-    backgroundColor: '#fef2f2',
+    borderColor: '#4f46e5',
+    backgroundColor: '#eef2ff',
   },
   chipTitle: {
     fontSize: 14,
@@ -1027,23 +1086,8 @@ const styles = StyleSheet.create({
     borderColor: '#e2e8f0',
   },
   handlerChipActive: {
-    backgroundColor: '#2563eb',
-    borderColor: '#2563eb',
-  },
-  chipTitle: {
-    fontSize: 12,
-    fontWeight: '700',
-    color: '#0f172a',
-  },
-  chipTitleActive: {
-    color: '#ffffff',
-  },
-  chipSub: {
-    fontSize: 10,
-    color: '#64748b',
-  },
-  chipSubActive: {
-    color: '#bfdbfe',
+    backgroundColor: '#4f46e5',
+    borderColor: '#4f46e5',
   },
 });
 

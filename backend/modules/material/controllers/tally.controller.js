@@ -1,4 +1,3 @@
-const axios = require('axios');
 const xml2js = require('xml2js');
 const {
   ACTIVE_COMPANIES_XML: COMPANY_QUERY_XML,
@@ -10,6 +9,10 @@ const {
   matchGodownFromList,
   resolveTallyContext,
   parseTallyImportResponse,
+  postTallyXml,
+  recordCachedTallyGodown,
+  getTallyDateWindow,
+  fetchTallyDayBookVoucher,
 } = require('../services/tallyConfig.service');
 
 // Helper to parse Tally numeric strings (handles commas, currencies/units e.g., "1,200.00 Nos" or "1200.00/Nos")
@@ -21,30 +24,33 @@ function parseTallyNumber(str) {
   return isNaN(val) ? 0 : val;
 }
 
-// Helper to format any date into Tally Prime's standard YYYYMMDD string format (Gold License compatible)
+// Helper to format any date into Tally Prime's standard YYYYMMDD string format in IST (Asia/Kolkata)
+// Prevents UTC servers (e.g. Railway) from posting previous-day dates between 00:00 and 05:29 AM IST.
+const IST_DATE_FORMATTER = new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'Asia/Kolkata',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+});
+
 function formatTallyDate(inputDate) {
   if (!inputDate) {
-    const now = new Date();
-    const yyyy = now.getFullYear();
-    const mm = String(now.getMonth() + 1).padStart(2, '0');
-    const dd = String(now.getDate()).padStart(2, '0');
-    return `${yyyy}${mm}${dd}`;
+    return IST_DATE_FORMATTER.format(new Date()).replace(/-/g, '');
   }
-  if (typeof inputDate === 'string' && /^\d{8}$/.test(inputDate)) {
-    return inputDate;
+  if (typeof inputDate === 'string') {
+    const trimmed = inputDate.trim();
+    if (/^\d{8}$/.test(trimmed)) {
+      return trimmed;
+    }
+    if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+      return trimmed.replace(/-/g, '');
+    }
   }
   const d = new Date(inputDate);
   if (isNaN(d.getTime())) {
-    const now = new Date();
-    const yyyy = now.getFullYear();
-    const mm = String(now.getMonth() + 1).padStart(2, '0');
-    const dd = String(now.getDate()).padStart(2, '0');
-    return `${yyyy}${mm}${dd}`;
+    return IST_DATE_FORMATTER.format(new Date()).replace(/-/g, '');
   }
-  const yyyy = d.getFullYear();
-  const mm = String(d.getMonth() + 1).padStart(2, '0');
-  const dd = String(d.getDate()).padStart(2, '0');
-  return `${yyyy}${mm}${dd}`;
+  return IST_DATE_FORMATTER.format(d).replace(/-/g, '');
 }
 exports.formatTallyDate = formatTallyDate;
 
@@ -97,9 +103,10 @@ exports.fetchLiveInventoryData = async (companyId = null) => {
   let response;
   try {
     const xmlPayload = buildLiveStockXML(companyName.trim());
-    response = await axios.post(liveTallyUrl, xmlPayload, {
-      headers: { 'Content-Type': 'application/xml' },
-      timeout: 8000,
+    response = await postTallyXml(liveTallyUrl, xmlPayload, {
+      contentType: 'application/xml',
+      timeout: 15000,
+      companyId,
     });
   } catch (err) {
     return { success: false, offline: true, materials: [], message: `Tally Prime server (${liveTallyUrl}) is offline or unreachable.` };
@@ -217,9 +224,10 @@ exports.getLiveInventory = async (req, res) => {
       </BODY>
     </ENVELOPE>`;
 
-    const response = await axios.post(liveTallyUrl, xmlPayload, {
-      headers: { 'Content-Type': 'application/xml' },
-      timeout: 8000,
+    const response = await postTallyXml(liveTallyUrl, xmlPayload, {
+      contentType: 'application/xml',
+      timeout: 15000,
+      companyId,
     });
 
     // Parse Tally's XML response into JSON with XML entity sanitization
@@ -354,11 +362,9 @@ exports.createTallyStockJournal = async (transactionId, destinationGodown, mater
     const dateStr = formatTallyDate(voucherDate);
     const esc = escapeXml;
 
-    // Fetch godowns and stock items ONCE in parallel for fast resolution
-    const [godownsList, stockItemsList] = await Promise.all([
-      fetchTallyGodowns(liveTallyUrl, companyName, 2500).catch(() => []),
-      fetchTallyStockItems(liveTallyUrl, companyName, 2500).catch(() => []),
-    ]);
+    // Fetch godowns & stock items SEQUENTIALLY (backed by 5m cache; avoids Tally MAV crash on concurrent requests)
+    const godownsList = await fetchTallyGodowns(liveTallyUrl, companyName, 15000).catch(() => []);
+    const stockItemsList = await fetchTallyStockItems(liveTallyUrl, companyName, 15000).catch(() => []);
 
     const destMatch = matchGodownFromList(destinationGodown || ctx.defaultGodown, godownsList, ctx.defaultGodown);
     let resolvedDest = destMatch.matched;
@@ -503,67 +509,33 @@ exports.createTallyStockJournal = async (transactionId, destinationGodown, mater
     </ENVELOPE>`;
 
     console.log(`Posting Tally Gokul Shirgaon Godown Transfer for transaction ${transactionId} (Company: "${companyName}", URL: ${liveTallyUrl})...`);
-    const voucherRes = await axios.post(liveTallyUrl, xmlPayload, {
-      headers: { 'Content-Type': 'text/xml' },
-      timeout: 5000
+    const voucherRes = await postTallyXml(liveTallyUrl, xmlPayload, {
+      contentType: 'text/xml',
+      timeout: 15000,
+      companyId,
     });
     console.log('Tally Gokul Shirgaon Godown Transfer response:', voucherRes.data);
 
     const confirmation = await parseTallyImportResponse(voucherRes.data, { companyName, tallyUrl: liveTallyUrl });
-    if (confirmation.directVoucherNumber) {
-      return confirmation.directVoucherNumber;
-    }
-
-    try {
-      const queryXml = `
-      <ENVELOPE>
-        <HEADER>
-          <VERSION>1</VERSION>
-          <TALLYREQUEST>Export</TALLYREQUEST>
-          <TYPE>Collection</TYPE>
-          <ID>MatchedVouchers</ID>
-        </HEADER>
-        <BODY>
-          <DESC>
-            <STATICVARIABLES>
-              <SVCURRENTCOMPANY>${esc(companyName)}</SVCURRENTCOMPANY>
-              <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
-            </STATICVARIABLES>
-            <TDL>
-              <TDLMESSAGE>
-                <COLLECTION NAME="MatchedVouchers" ISINITIALIZE="Yes">
-                  <TYPE>Voucher</TYPE>
-                  <FETCH>VoucherNumber</FETCH>
-                  <FILTER>NarrationFilter</FILTER>
-                </COLLECTION>
-                <SYSTEM NAME="NarrationFilter" TYPE="Formula">$Narration contains "${esc(transactionId)}"</SYSTEM>
-              </TDLMESSAGE>
-            </TDL>
-          </DESC>
-        </BODY>
-      </ENVELOPE>`;
-
-      const queryRes = await axios.post(liveTallyUrl, queryXml, {
-        headers: { 'Content-Type': 'application/xml' },
-        timeout: 2500
+    const hasNumericMasterId = /^\d+$/.test(String(confirmation.lastCreatedVchId || '').trim());
+    if (hasNumericMasterId || !confirmation.directVoucherNumber) {
+      const dayBookMatch = await fetchTallyDayBookVoucher({
+        tallyUrl: liveTallyUrl,
+        companyName,
+        companyId,
+        dateStr,
+        voucherTypeName: ctx.transferVoucherType || 'Gokul Shirgaon Godown Transfer',
+        narrationMatch: transactionId,
+        lastVchId: confirmation.lastCreatedVchId,
+        timeoutMs: 6000,
       });
-
-      const parsedQuery = await parser.parseStringPromise(cleanTallyXml(queryRes.data));
-      const rawVoucher = parsedQuery?.ENVELOPE?.BODY?.DATA?.COLLECTION?.VOUCHER;
-      const vouchers = Array.isArray(rawVoucher) ? rawVoucher : (rawVoucher ? [rawVoucher] : []);
-      if (vouchers.length > 0) {
-        const vNumObj = vouchers[vouchers.length - 1].VOUCHERNUMBER;
-        const vNum = typeof vNumObj === 'string' ? vNumObj : (vNumObj?._ || '');
-        if (vNum) {
-          console.log(`Extracted Tally voucher number for transaction ${transactionId}: ${vNum}`);
-          return vNum;
-        }
+      if (dayBookMatch && dayBookMatch.voucherNumber) {
+        console.log(`Extracted Tally voucher number for transaction ${transactionId}: ${dayBookMatch.voucherNumber}`);
+        return dayBookMatch.voucherNumber;
       }
-    } catch (queryErr) {
-      console.error(`Failed to query voucher number from Tally for transaction ${transactionId}:`, queryErr.message);
     }
 
-    return confirmation.confirmedVoucherNumber || `VCH-${Date.now().toString().slice(-6)}`;
+    return confirmation.directVoucherNumber || confirmation.confirmedVoucherNumber || `VCH-${Date.now().toString().slice(-6)}`;
   } catch (err) {
     console.error('Failed to post Gokul Shirgaon Godown Transfer to Tally:', err.message);
     throw err;
@@ -596,17 +568,15 @@ exports.createTallyGodownTransfer = async (narrationId, flowType, sourceGodown, 
     // 3. Escape XML helper
     const esc = escapeXml;
 
-    // Fetch live godowns & stock items ONCE in parallel for fast, delay-free resolution
-    const [godownsList, stockItemsList] = await Promise.all([
-      fetchTallyGodowns(liveTallyUrl, companyName, 2500).catch(() => []),
-      fetchTallyStockItems(liveTallyUrl, companyName, 2500).catch(() => []),
-    ]);
+    // Fetch live godowns & stock items SEQUENTIALLY (backed by 5m cache; prevents concurrent Tally crashes & stays well under 25s limit)
+    const godownsList = await fetchTallyGodowns(liveTallyUrl, companyName, 6000).catch(() => []);
+    const stockItemsList = await fetchTallyStockItems(liveTallyUrl, companyName, 6000).catch(() => []);
 
     const resolveGodownFast = async (rawName) => {
       const m = matchGodownFromList(rawName || ctx.defaultGodown, godownsList, ctx.defaultGodown);
       if (m.matched) return m.matched;
       const cleanName = String(rawName || '').trim() || ctx.defaultGodown;
-      await ensureTallyGodownExists(companyName, cleanName, liveTallyUrl);
+      await ensureTallyGodownExists(companyName, cleanName, liveTallyUrl, companyId);
       godownsList.push(cleanName);
       return cleanName;
     };
@@ -616,10 +586,9 @@ exports.createTallyGodownTransfer = async (narrationId, flowType, sourceGodown, 
     const sourceGodownEsc = esc(resolvedSource);
     const destinationGodownEsc = esc(resolvedDest);
 
-    // 4. Build XML voucher lines
+    // 4. Build XML voucher lines (ONLY INVENTORYENTRIESOUT + INVENTORYENTRIESIN; never duplicate ALLINVENTORYENTRIES)
     let consumptionLines = '';
     let productionLines = '';
-    let allInventoryLines = '';
 
     for (const mat of materials) {
       let rawMatName = mat.name;
@@ -716,27 +685,6 @@ exports.createTallyGodownTransfer = async (narrationId, flowType, sourceGodown, 
         <BILLEDQTY>${qty} ${unit}</BILLEDQTY>
         ${batchInLines}
       </INVENTORYENTRIESIN.LIST>`;
-
-      // ALLINVENTORYENTRIES for Voucher Class Compatibility
-      allInventoryLines += `
-      <ALLINVENTORYENTRIES.LIST>
-        <STOCKITEMNAME>${name}</STOCKITEMNAME>
-        <ISDEEMEDPOSITIVE>No</ISDEEMEDPOSITIVE>
-        <RATE>${price}</RATE>
-        <AMOUNT>${amount}</AMOUNT>
-        <ACTUALQTY>${qty} ${unit}</ACTUALQTY>
-        <BILLEDQTY>${qty} ${unit}</BILLEDQTY>
-        ${batchOutLines}
-      </ALLINVENTORYENTRIES.LIST>
-      <ALLINVENTORYENTRIES.LIST>
-        <STOCKITEMNAME>${name}</STOCKITEMNAME>
-        <ISDEEMEDPOSITIVE>Yes</ISDEEMEDPOSITIVE>
-        <RATE>${price}</RATE>
-        <AMOUNT>-${amount}</AMOUNT>
-        <ACTUALQTY>${qty} ${unit}</ACTUALQTY>
-        <BILLEDQTY>${qty} ${unit}</BILLEDQTY>
-        ${batchInLines}
-      </ALLINVENTORYENTRIES.LIST>`;
     }
 
     const narrationText = flowType === 'transfer'
@@ -768,9 +716,8 @@ exports.createTallyGodownTransfer = async (narrationId, flowType, sourceGodown, 
               <DESTINATIONGODOWN>${destinationGodownEsc}</DESTINATIONGODOWN>
               <ISTRANSFER>Yes</ISTRANSFER>
               <NARRATION>${esc(narrationText)}</NARRATION>
-              ${allInventoryLines}
-              ${productionLines}
               ${consumptionLines}
+              ${productionLines}
             </VOUCHER>
           </TALLYMESSAGE>
         </DATA>
@@ -778,79 +725,39 @@ exports.createTallyGodownTransfer = async (narrationId, flowType, sourceGodown, 
     </ENVELOPE>`;
 
     console.log(`Posting Tally Godown Transfer for ${flowType} ${narrationId} (Company: "${companyName}", URL: ${liveTallyUrl}): ${resolvedSource} -> ${resolvedDest}`);
-    const voucherRes = await axios.post(liveTallyUrl, xmlPayload, {
-      headers: { 'Content-Type': 'text/xml' },
-      timeout: 5000
+    const voucherRes = await postTallyXml(liveTallyUrl, xmlPayload, {
+      contentType: 'text/xml',
+      timeout: 15000,
+      companyId,
     });
     console.log(`Tally Godown Transfer response for ${flowType} ${narrationId}:`, voucherRes.data);
 
     const confirmation = await parseTallyImportResponse(voucherRes.data, { companyName, tallyUrl: liveTallyUrl });
     const confirmedFallbackNum = confirmation.confirmedVoucherNumber;
 
-    // Immediate confirmation without delay: return directly when Tally returned VCHNUMBER or for return flow
-    if (flowType === 'return') {
-      const returnVoucherId = confirmedFallbackNum || `RET-${Date.now().toString().slice(-6)}`;
-      console.log(`Tally return Godown Transfer voucher confirmed in "${companyName}": ${returnVoucherId}`);
-      return returnVoucherId;
-    }
-
     if (confirmation.directVoucherNumber) {
       console.log(`Tally Godown Transfer voucher confirmed immediately in "${companyName}": ${confirmation.directVoucherNumber}`);
       return confirmation.directVoucherNumber;
     }
 
-    // Only query back when Tally confirmed CREATED >= 1 without returning VCHNUMBER directly
-    try {
-      const queryXml = `
-      <ENVELOPE>
-        <HEADER>
-          <VERSION>1</VERSION>
-          <TALLYREQUEST>Export</TALLYREQUEST>
-          <TYPE>Collection</TYPE>
-          <ID>MatchedVouchers</ID>
-        </HEADER>
-        <BODY>
-          <DESC>
-            <STATICVARIABLES>
-              <SVCURRENTCOMPANY>${esc(companyName)}</SVCURRENTCOMPANY>
-              <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
-            </STATICVARIABLES>
-            <TDL>
-              <TDLMESSAGE>
-                <COLLECTION NAME="MatchedVouchers" ISINITIALIZE="Yes">
-                  <TYPE>Voucher</TYPE>
-                  <FETCH>VoucherNumber</FETCH>
-                  <FILTER>NarrationFilter</FILTER>
-                </COLLECTION>
-                <SYSTEM NAME="NarrationFilter" TYPE="Formula">$Narration contains "${esc(narrationId)}"</SYSTEM>
-              </TDLMESSAGE>
-            </TDL>
-          </DESC>
-        </BODY>
-      </ENVELOPE>`;
-
-      const queryRes = await axios.post(liveTallyUrl, queryXml, {
-        headers: { 'Content-Type': 'application/xml' },
-        timeout: 2500
-      });
-
-      const parsedQuery = await parser.parseStringPromise(cleanTallyXml(queryRes.data));
-      const rawVoucher = parsedQuery?.ENVELOPE?.BODY?.DATA?.COLLECTION?.VOUCHER;
-      const vouchers = Array.isArray(rawVoucher) ? rawVoucher : (rawVoucher ? [rawVoucher] : []);
-      if (vouchers.length > 0) {
-        const vNumObj = vouchers[vouchers.length - 1].VOUCHERNUMBER;
-        const vNum = typeof vNumObj === 'string' ? vNumObj : (vNumObj?._ || '');
-        if (vNum) {
-          console.log(`Extracted Tally voucher number for ${flowType} ${narrationId}: ${vNum}`);
-          return vNum;
-        }
-      }
-    } catch (queryErr) {
-      console.error(`Failed to query voucher number from Tally for ${flowType} ${narrationId}:`, queryErr.message);
+    // Fast single-day Day Book lookup (matches exact MASTERID = LASTVCHID in ~250ms; never scans all company vouchers!)
+    const dayBookMatch = await fetchTallyDayBookVoucher({
+      tallyUrl: liveTallyUrl,
+      companyName,
+      companyId,
+      dateStr,
+      voucherTypeName: ctx.transferVoucherType || 'Gokul Shirgaon Godown Transfer',
+      narrationMatch: narrationId,
+      lastVchId: confirmation.lastCreatedVchId,
+      timeoutMs: 6000,
+    });
+    if (dayBookMatch && dayBookMatch.voucherNumber) {
+      console.log(`Extracted Tally voucher number for ${flowType} ${narrationId}: ${dayBookMatch.voucherNumber}`);
+      return dayBookMatch.voucherNumber;
     }
 
-    // If import was explicitly confirmed by Tally (CREATED >= 1) but follow-up query didn't return a number, return confirmed fallback
-    return confirmedFallbackNum || `VCH-${Date.now().toString().slice(-6)}`;
+    // If import was explicitly confirmed by Tally (CREATED >= 1) but Day Book lookup didn't return a number, return confirmed fallback
+    return confirmedFallbackNum || (flowType === 'return' ? `RET-${Date.now().toString().slice(-6)}` : `VCH-${Date.now().toString().slice(-6)}`);
   } catch (err) {
     console.error(`Failed to post Godown Transfer to Tally for ${flowType}:`, err.message);
     throw err;
@@ -942,10 +849,12 @@ const ensureTallyGodownExists = async (companyName, godownName, explicitTallyUrl
   </ENVELOPE>`;
 
   try {
-    await axios.post(liveTallyUrl, createGodownXml, {
-      headers: { 'Content-Type': 'text/xml' },
-      timeout: 3000
+    await postTallyXml(liveTallyUrl, createGodownXml, {
+      contentType: 'text/xml',
+      timeout: 15000,
+      companyId,
     });
+    recordCachedTallyGodown(liveTallyUrl, companyName, godownName);
     console.log(`Ensured godown '${godownName}' exists in Tally.`);
   } catch (err) {
     console.warn(`Could not ensure godown '${godownName}' in Tally:`, err.message);
@@ -1046,10 +955,8 @@ exports.createTallySplitStockJournal = async (splitId, parentBc, newBcDoc, paren
     const esc = escapeXml;
 
     // Fetch godowns & stock items once in parallel
-    const [godownsList, stockItemsList] = await Promise.all([
-      fetchTallyGodowns(liveTallyUrl, companyName, 2500).catch(() => []),
-      fetchTallyStockItems(liveTallyUrl, companyName, 2500).catch(() => []),
-    ]);
+    const godownsList = await fetchTallyGodowns(liveTallyUrl, companyName, 6000).catch(() => []);
+    const stockItemsList = await fetchTallyStockItems(liveTallyUrl, companyName, 6000).catch(() => []);
 
     let parentTallyName = parentBc.materialName;
     let parentTallyUnit = parentBc.unit || parentMaterial?.unit || 'Nos';
@@ -1188,55 +1095,20 @@ exports.createTallySplitStockJournal = async (splitId, parentBc, newBcDoc, paren
         : cmpInfoEx.IDINFO.LASTCREATEDVCHID;
     }
 
-    // Wait 500ms for Tally to persist, then query for the auto-generated Voucher Number
-    await new Promise(resolve => setTimeout(resolve, 500));
-    try {
-      const queryXml = `
-      <ENVELOPE>
-        <HEADER>
-          <VERSION>1</VERSION>
-          <TALLYREQUEST>Export</TALLYREQUEST>
-          <TYPE>Collection</TYPE>
-          <ID>MatchedVouchers</ID>
-        </HEADER>
-        <BODY>
-          <DESC>
-            <STATICVARIABLES>
-              <SVCURRENTCOMPANY>${esc(companyName)}</SVCURRENTCOMPANY>
-              <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
-            </STATICVARIABLES>
-            <TDL>
-              <TDLMESSAGE>
-                <COLLECTION NAME="MatchedVouchers" ISINITIALIZE="Yes">
-                  <TYPE>Voucher</TYPE>
-                  <FETCH>VoucherNumber</FETCH>
-                  <FILTER>NarrationFilter</FILTER>
-                </COLLECTION>
-                <SYSTEM NAME="NarrationFilter" TYPE="Formula">$Narration contains "${splitId}"</SYSTEM>
-              </TDLMESSAGE>
-            </TDL>
-          </DESC>
-        </BODY>
-      </ENVELOPE>`;
-
-      const queryRes = await axios.post(liveTallyUrl, queryXml, {
-        headers: { 'Content-Type': 'application/xml' },
-        timeout: 3000
-      });
-
-      const parsedQuery = await parser.parseStringPromise(queryRes.data);
-      const rawVoucher = parsedQuery?.ENVELOPE?.BODY?.DATA?.COLLECTION?.VOUCHER;
-      const vouchers = Array.isArray(rawVoucher) ? rawVoucher : (rawVoucher ? [rawVoucher] : []);
-      if (vouchers.length > 0) {
-        const vNumObj = vouchers[vouchers.length - 1].VOUCHERNUMBER;
-        const vNum = typeof vNumObj === 'string' ? vNumObj : (vNumObj?._ || '');
-        if (vNum) {
-          console.log(`Extracted Tally split voucher number for ${splitId}: ${vNum}`);
-          return vNum;
-        }
-      }
-    } catch (queryErr) {
-      console.error(`Failed to query voucher number from Tally for split ${splitId}:`, queryErr.message);
+    // Fast single-day Day Book lookup (matches exact MASTERID = LASTVCHID; avoids full-company <TYPE>Voucher</TYPE> scans)
+    const splitDayBook = await fetchTallyDayBookVoucher({
+      tallyUrl: liveTallyUrl,
+      companyName,
+      companyId,
+      dateStr,
+      voucherTypeName: 'Autofill Stock Journal',
+      narrationMatch: splitId,
+      lastVchId: lastCreatedVchId,
+      timeoutMs: 6000,
+    });
+    if (splitDayBook && splitDayBook.voucherNumber) {
+      console.log(`Extracted Tally split voucher number for ${splitId}: ${splitDayBook.voucherNumber}`);
+      return splitDayBook.voucherNumber;
     }
 
     // Fallback if import succeeded but the voucher number query timed out or failed
@@ -1259,10 +1131,8 @@ exports.createTallyMergeStockJournal = async (mergeId, mergeBarcodeDocs, parentB
     const dateStr = formatTallyDate(voucherDate);
     const esc = escapeXml;
 
-    const [godownsList, stockItemsList] = await Promise.all([
-      fetchTallyGodowns(liveTallyUrl, companyName, 2500).catch(() => []),
-      fetchTallyStockItems(liveTallyUrl, companyName, 2500).catch(() => []),
-    ]);
+    const godownsList = await fetchTallyGodowns(liveTallyUrl, companyName, 6000).catch(() => []);
+    const stockItemsList = await fetchTallyStockItems(liveTallyUrl, companyName, 6000).catch(() => []);
 
     const resolveG = async (g) => {
       const m = matchGodownFromList(g || ctx.defaultGodown, godownsList, ctx.defaultGodown);
@@ -1412,55 +1282,20 @@ exports.createTallyMergeStockJournal = async (mergeId, mergeBarcodeDocs, parentB
         : cmpInfoEx.IDINFO.LASTCREATEDVCHID;
     }
 
-    await new Promise(resolve => setTimeout(resolve, 500));
-    try {
-      const queryXml = `
-      <ENVELOPE>
-        <HEADER>
-          <VERSION>1</VERSION>
-          <TALLYREQUEST>Export</TALLYREQUEST>
-          <TYPE>Collection</TYPE>
-          <ID>VoucherNumbers</ID>
-        </HEADER>
-        <BODY>
-          <DESC>
-            <STATICVARIABLES>
-              <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
-              <SVCURRENTCOMPANY>${esc(companyName)}</SVCURRENTCOMPANY>
-            </STATICVARIABLES>
-            <TDL>
-              <TDLMESSAGE>
-                <COLLECTION NAME="VoucherNumbers" ISINITIALIZE="Yes">
-                  <TYPE>Voucher</TYPE>
-                  <FILTER>IsMergeJournal</FILTER>
-                  <FETCH>VoucherNumber, MasterId</FETCH>
-                </COLLECTION>
-                <SYSTEM TYPE="Formula" NAME="IsMergeJournal">$VoucherTypeName = "Autofill Stock Journal"</SYSTEM>
-              </TDLMESSAGE>
-            </TDL>
-          </DESC>
-        </BODY>
-      </ENVELOPE>`;
-
-      const queryRes = await axios.post(liveTallyUrl, queryXml, {
-        headers: { 'Content-Type': 'text/xml' },
-        timeout: 3000
-      });
-      const queryParsed = await parser.parseStringPromise(queryRes.data);
-      const rawVouchers = queryParsed?.ENVELOPE?.BODY?.DATA?.COLLECTION?.VOUCHER;
-      if (rawVouchers) {
-        const vList = Array.isArray(rawVouchers) ? rawVouchers : [rawVouchers];
-        const latest = vList[vList.length - 1];
-        if (latest) {
-          const vNum = typeof latest.VOUCHERNUMBER === 'object' ? latest.VOUCHERNUMBER._ : latest.VOUCHERNUMBER;
-          if (vNum) {
-            console.log(`Resolved Tally VoucherNumber for merge ${mergeId}: ${vNum}`);
-            return vNum;
-          }
-        }
-      }
-    } catch (queryErr) {
-      console.error(`Failed to query voucher number from Tally for merge ${mergeId}:`, queryErr.message);
+    // Fast single-day Day Book lookup (avoids full-company <TYPE>Voucher</TYPE> scans & raw keep-alive sockets)
+    const mergeDayBook = await fetchTallyDayBookVoucher({
+      tallyUrl: liveTallyUrl,
+      companyName,
+      companyId,
+      dateStr,
+      voucherTypeName: 'Autofill Stock Journal',
+      narrationMatch: mergeId,
+      lastVchId: lastCreatedVchId,
+      timeoutMs: 6000,
+    });
+    if (mergeDayBook && mergeDayBook.voucherNumber) {
+      console.log(`Resolved Tally VoucherNumber for merge ${mergeId}: ${mergeDayBook.voucherNumber}`);
+      return mergeDayBook.voucherNumber;
     }
 
     const fallbackVchNum = lastCreatedVchId ? `Tally-ID-${lastCreatedVchId}` : 'Tally-SUCCESS';
@@ -1475,179 +1310,86 @@ exports.createTallyMergeStockJournal = async (mergeId, mergeBarcodeDocs, parentB
 /**
  * Fetches current godown name, item name, and unit for a barcode directly from Tally Prime
  */
-exports.getBarcodeTallyDetails = async (barcodeStr, companyId = null) => {
+exports.getBarcodeTallyDetails = async (barcodeStr, companyId = null, materialNameHint = '') => {
   try {
-    const ctx = await resolveTallyContext(companyId, { timeoutMs: 1200 });
+    const ctx = await resolveTallyContext(companyId, { timeoutMs: 2500 });
     const liveTallyUrl = ctx.tallyUrl;
     const companyName = ctx.companyName;
     if (!liveTallyUrl || !companyName || ctx.offline) return null;
 
-    const parser = new xml2js.Parser({ explicitArray: false, ignoreAttrs: false });
+    const parser = new xml2js.Parser({ explicitArray: false, ignoreAttrs: false, strict: false });
 
-    // 2. Query all stock items with BatchAllocations
-    const xmlPayload = `
-    <ENVELOPE>
-      <HEADER>
-        <VERSION>1</VERSION>
-        <TALLYREQUEST>Export</TALLYREQUEST>
-        <TYPE>Collection</TYPE>
-        <ID>StockItemsCollection</ID>
-      </HEADER>
-      <BODY>
-        <DESC>
-          <STATICVARIABLES>
-            <SVCURRENTCOMPANY>${escapeXml(companyName.trim())}</SVCURRENTCOMPANY>
-            <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
-          </STATICVARIABLES>
-          <TDL>
-            <TDLMESSAGE>
-              <COLLECTION NAME="StockItemsCollection" ISINITIALIZE="Yes">
-                <TYPE>StockItem</TYPE>
-                <FETCH>Name, BaseUnits, BatchAllocations.List</FETCH>
-              </COLLECTION>
-            </TDLMESSAGE>
-          </TDL>
-        </DESC>
-      </BODY>
-    </ENVELOPE>`;
+    // 1. If material name is known, query ONLY that single StockItem (~150ms; avoids 25MB full-company dumps & 25s timeouts)
+    if (materialNameHint && String(materialNameHint).trim()) {
+      const targetItem = String(materialNameHint).trim();
+      const singleItemXml = `
+      <ENVELOPE>
+        <HEADER>
+          <VERSION>1</VERSION>
+          <TALLYREQUEST>Export</TALLYREQUEST>
+          <TYPE>Collection</TYPE>
+          <ID>SingleStockItemBatch</ID>
+        </HEADER>
+        <BODY>
+          <DESC>
+            <STATICVARIABLES>
+              <SVCURRENTCOMPANY>${escapeXml(companyName.trim())}</SVCURRENTCOMPANY>
+              <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
+            </STATICVARIABLES>
+            <TDL>
+              <TDLMESSAGE>
+                <COLLECTION NAME="SingleStockItemBatch" ISINITIALIZE="Yes">
+                  <TYPE>StockItem</TYPE>
+                  <FILTER>MatchSingleItem</FILTER>
+                  <FETCH>Name, BaseUnits, BatchAllocations.List</FETCH>
+                </COLLECTION>
+                <SYSTEM NAME="MatchSingleItem" TYPE="Formula">$Name = $$String:"${escapeXml(targetItem)}"</SYSTEM>
+              </TDLMESSAGE>
+            </TDL>
+          </DESC>
+        </BODY>
+      </ENVELOPE>`;
 
-    const response = await axios.post(liveTallyUrl, xmlPayload, {
-      headers: { 'Content-Type': 'application/xml' },
-      timeout: 1500
-    });
-
-    const rawXml = typeof response.data === 'string' ? response.data : String(response.data);
-    const sanitizedXml = rawXml.replace(/&(?!(amp|lt|gt|quot|apos);)/g, '&amp;');
-    const parsedData = await parser.parseStringPromise(sanitizedXml);
-    const rawItems = parsedData?.ENVELOPE?.BODY?.DATA?.COLLECTION?.STOCKITEM || [];
-    const stockItems = Array.isArray(rawItems) ? rawItems : [rawItems];
-
-    for (const item of stockItems) {
-      let itemName = '';
-      if (item.$ && item.$.NAME) itemName = item.$.NAME;
-      else if (item.NAME) itemName = typeof item.NAME === 'string' ? item.NAME : (item.NAME._ || '');
-      itemName = itemName.trim();
-
-      const rawAllocations = item['BATCHALLOCATIONS.LIST'] || item['batchallocations.list'];
-      if (rawAllocations) {
-        const allocations = Array.isArray(rawAllocations) ? rawAllocations : [rawAllocations];
-        for (const alloc of allocations) {
-          let batchName = '';
-          if (alloc.BATCHNAME) {
-            batchName = typeof alloc.BATCHNAME === 'object' ? alloc.BATCHNAME._ : alloc.BATCHNAME;
-          } else if (alloc.batchname) {
-            batchName = typeof alloc.batchname === 'object' ? alloc.batchname._ : alloc.batchname;
-          }
-
-          if (batchName && batchName.trim().toLowerCase() === barcodeStr.toLowerCase().trim()) {
-            let godownName = '';
-            if (alloc.GODOWNNAME) {
-              godownName = typeof alloc.GODOWNNAME === 'object' ? alloc.GODOWNNAME._ : alloc.GODOWNNAME;
-            } else if (alloc.godownname) {
-              godownName = typeof alloc.godownname === 'object' ? alloc.godownname._ : alloc.godownname;
-            }
-
-            let unit = 'pcs';
-            if (item.BASEUNITS) {
-              unit = typeof item.BASEUNITS === 'object' ? (item.BASEUNITS._ || 'pcs') : item.BASEUNITS;
+      const response = await postTallyXml(liveTallyUrl, singleItemXml, {
+        contentType: 'text/xml',
+        timeout: 5000,
+        companyId,
+      });
+      const parsedData = await parser.parseStringPromise(cleanTallyXml(response.data));
+      const rawItems = parsedData?.ENVELOPE?.BODY?.DATA?.COLLECTION?.STOCKITEM || [];
+      const stockItems = Array.isArray(rawItems) ? rawItems : [rawItems];
+      for (const item of stockItems) {
+        const itemName = ((item?.$?.NAME && String(item.$.NAME)) || (typeof item?.NAME === 'string' ? item.NAME : item?.NAME?._) || targetItem).trim();
+        const rawAllocations = item['BATCHALLOCATIONS.LIST'] || item['batchallocations.list'];
+        if (rawAllocations) {
+          const allocations = Array.isArray(rawAllocations) ? rawAllocations : [rawAllocations];
+          for (const alloc of allocations) {
+            const batchName = typeof alloc.BATCHNAME === 'object' ? alloc.BATCHNAME._ : (alloc.BATCHNAME || alloc.batchname?._ || alloc.batchname || '');
+            if (batchName && String(batchName).trim().toLowerCase() === String(barcodeStr).trim().toLowerCase()) {
+              const godownName = typeof alloc.GODOWNNAME === 'object' ? alloc.GODOWNNAME._ : (alloc.GODOWNNAME || alloc.godownname?._ || alloc.godownname || '');
+              let unit = typeof item.BASEUNITS === 'object' ? (item.BASEUNITS._ || 'pcs') : (item.BASEUNITS || 'pcs');
               if (unit === 'Not Applicable') unit = 'pcs';
+              return { itemName, godown: godownName || ctx.defaultGodown, unit: String(unit).trim() };
             }
-
-            return {
-              itemName,
-              godown: godownName || 'GOKUL SHIRGAON',
-              unit: unit.trim()
-            };
           }
         }
       }
     }
-    // 3. Fallback: Search Day Book vouchers
-    const voucherXmlPayload = `
-    <ENVELOPE>
-      <HEADER>
-        <VERSION>1</VERSION>
-        <TALLYREQUEST>Export</TALLYREQUEST>
-        <TYPE>Collection</TYPE>
-        <ID>VouchersByBatchCollection</ID>
-      </HEADER>
-      <BODY>
-        <DESC>
-          <STATICVARIABLES>
-            <SVCURRENTCOMPANY>${companyName.trim()}</SVCURRENTCOMPANY>
-            <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
-          </STATICVARIABLES>
-          <TDL>
-            <TDLMESSAGE>
-              <COLLECTION NAME="VouchersByBatchCollection" ISINITIALIZE="Yes">
-                <TYPE>Voucher</TYPE>
-                <FETCH>VoucherNumber, Date, VoucherTypeName, InventoryEntries.List, InventoryEntriesIn.List, InventoryEntriesOut.List, AllInventoryEntries.List</FETCH>
-                <FILTER>VchTypeFilter</FILTER>
-              </COLLECTION>
-              <SYSTEM NAME="VchTypeFilter" TYPE="Formula">$VoucherTypeName = "Autofill Stock Journal" or $VoucherTypeName = "Gokul Shirgaon Godown Transfer" or $VoucherTypeName = "Stock Journal" or $VoucherTypeName = "Purchase" or $VoucherTypeName = "Receipt Note"</SYSTEM>
-            </TDLMESSAGE>
-          </TDL>
-        </DESC>
-      </BODY>
-    </ENVELOPE>`;
 
-    const vResponse = await axios.post(liveTallyUrl, voucherXmlPayload, {
-      headers: { 'Content-Type': 'application/xml' },
-      timeout: 1500
+    // 2. Fast single-day Day Book lookup (~250ms; NEVER run <TYPE>Voucher</TYPE> full-company scans that hit 25s timeout!)
+    const dayBookMatch = await fetchTallyDayBookVoucher({
+      tallyUrl: liveTallyUrl,
+      companyName,
+      companyId,
+      narrationMatch: barcodeStr,
+      timeoutMs: 5000,
     });
-
-    const rawVXml = typeof vResponse.data === 'string' ? vResponse.data : String(vResponse.data);
-    const sanitizedVXml = rawVXml.replace(/&(?!(amp|lt|gt|quot|apos);)/g, '&amp;');
-    const parsedVData = await parser.parseStringPromise(sanitizedVXml);
-    const rawVouchers = parsedVData?.ENVELOPE?.BODY?.DATA?.COLLECTION?.VOUCHER || [];
-    const vouchers = Array.isArray(rawVouchers) ? rawVouchers : [rawVouchers];
-
-    for (const v of vouchers) {
-      const entries = [];
-      const addEntry = (list) => {
-        if (!list) return;
-        const array = Array.isArray(list) ? list : [list];
-        entries.push(...array);
+    if (dayBookMatch) {
+      return {
+        itemName: materialNameHint ? String(materialNameHint).trim() : null,
+        godown: ctx.defaultGodown,
+        unit: 'Nos',
       };
-      addEntry(v['INVENTORYENTRIES.LIST'] || v['inventoryentries.list']);
-      addEntry(v['INVENTORYENTRIESIN.LIST'] || v['inventoryentriesin.list']);
-      addEntry(v['INVENTORYENTRIESOUT.LIST'] || v['inventoryentriesout.list']);
-      addEntry(v['ALLINVENTORYENTRIES.LIST'] || v['allinventoryentries.list']);
-
-      for (const entry of entries) {
-        let entryMatName = '';
-        const nameKey = Object.keys(entry).find(k => k.toLowerCase() === 'stockitemname');
-        if (nameKey) {
-          const val = entry[nameKey];
-          entryMatName = typeof val === 'object' ? val._ : val;
-        }
-
-        const rawAllocations = entry['BATCHALLOCATIONS.LIST'] || entry['batchallocations.list'];
-        if (rawAllocations) {
-          const allocations = Array.isArray(rawAllocations) ? rawAllocations : [rawAllocations];
-          for (const alloc of allocations) {
-            let batchName = '';
-            if (alloc.BATCHNAME) {
-              batchName = typeof alloc.BATCHNAME === 'object' ? alloc.BATCHNAME._ : alloc.BATCHNAME;
-            } else if (alloc.batchname) {
-              batchName = typeof alloc.batchname === 'object' ? alloc.batchname._ : alloc.batchname;
-            }
-            if (batchName && batchName.trim().toLowerCase() === barcodeStr.toLowerCase().trim()) {
-              let godownName = '';
-              if (alloc.GODOWNNAME) {
-                godownName = typeof alloc.GODOWNNAME === 'object' ? alloc.GODOWNNAME._ : alloc.GODOWNNAME;
-              } else if (alloc.godownname) {
-                godownName = typeof alloc.godownname === 'object' ? alloc.godownname._ : alloc.godownname;
-              }
-              return {
-                itemName: entryMatName ? entryMatName.trim() : null,
-                godown: godownName || 'GOKUL SHIRGAON',
-                unit: 'Nos'
-              };
-            }
-          }
-        }
-      }
     }
 
     return null;
@@ -1684,10 +1426,8 @@ exports.createTallyExchangeStockJournal = async (exchangeId, oldBc, newBcDoc, pa
     // 3. Escape XML helper
     const esc = escapeXml;
 
-    const [godownsList, stockItemsList] = await Promise.all([
-      fetchTallyGodowns(liveTallyUrl, companyName, 2500).catch(() => []),
-      fetchTallyStockItems(liveTallyUrl, companyName, 2500).catch(() => []),
-    ]);
+    const godownsList = await fetchTallyGodowns(liveTallyUrl, companyName, 6000).catch(() => []);
+    const stockItemsList = await fetchTallyStockItems(liveTallyUrl, companyName, 6000).catch(() => []);
 
     let oldTallyName = oldBc.materialName;
     let oldTallyUnit = oldBc.unit || parentMaterial?.unit || 'Nos';
@@ -1839,55 +1579,20 @@ exports.createTallyExchangeStockJournal = async (exchangeId, oldBc, newBcDoc, pa
         : cmpInfoEx.IDINFO.LASTCREATEDVCHID;
     }
 
-    // Wait 500ms for Tally to persist, then query for the auto-generated Voucher Number
-    await new Promise(resolve => setTimeout(resolve, 500));
-    try {
-      const queryXml = `
-      <ENVELOPE>
-        <HEADER>
-          <VERSION>1</VERSION>
-          <TALLYREQUEST>Export</TALLYREQUEST>
-          <TYPE>Collection</TYPE>
-          <ID>MatchedVouchers</ID>
-        </HEADER>
-        <BODY>
-          <DESC>
-            <STATICVARIABLES>
-              <SVCURRENTCOMPANY>${esc(companyName)}</SVCURRENTCOMPANY>
-              <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
-            </STATICVARIABLES>
-            <TDL>
-              <TDLMESSAGE>
-                <COLLECTION NAME="MatchedVouchers" ISINITIALIZE="Yes">
-                  <TYPE>Voucher</TYPE>
-                  <FETCH>VoucherNumber</FETCH>
-                  <FILTER>NarrationFilter</FILTER>
-                </COLLECTION>
-                <SYSTEM NAME="NarrationFilter" TYPE="Formula">$Narration contains "${exchangeId}"</SYSTEM>
-              </TDLMESSAGE>
-            </TDL>
-          </DESC>
-        </BODY>
-      </ENVELOPE>`;
-
-      const queryRes = await axios.post(liveTallyUrl, queryXml, {
-        headers: { 'Content-Type': 'application/xml' },
-        timeout: 3000
-      });
-
-      const parsedQuery = await parser.parseStringPromise(queryRes.data);
-      const rawVoucher = parsedQuery?.ENVELOPE?.BODY?.DATA?.COLLECTION?.VOUCHER;
-      const vouchers = Array.isArray(rawVoucher) ? rawVoucher : (rawVoucher ? [rawVoucher] : []);
-      if (vouchers.length > 0) {
-        const vNumObj = vouchers[vouchers.length - 1].VOUCHERNUMBER;
-        const vNum = typeof vNumObj === 'string' ? vNumObj : (vNumObj?._ || '');
-        if (vNum) {
-          console.log(`Extracted Tally exchange voucher number for ${exchangeId}: ${vNum}`);
-          return vNum;
-        }
-      }
-    } catch (queryErr) {
-      console.error(`Failed to query voucher number from Tally for exchange ${exchangeId}:`, queryErr.message);
+    // Fast single-day Day Book lookup (avoids full-company <TYPE>Voucher</TYPE> scans & raw keep-alive sockets)
+    const exDayBook = await fetchTallyDayBookVoucher({
+      tallyUrl: liveTallyUrl,
+      companyName,
+      companyId,
+      dateStr,
+      voucherTypeName: 'Autofill Stock Journal',
+      narrationMatch: exchangeId,
+      lastVchId: lastCreatedVchId,
+      timeoutMs: 6000,
+    });
+    if (exDayBook && exDayBook.voucherNumber) {
+      console.log(`Extracted Tally exchange voucher number for ${exchangeId}: ${exDayBook.voucherNumber}`);
+      return exDayBook.voucherNumber;
     }
 
     // Fallback if import succeeded but the voucher number query timed out or failed

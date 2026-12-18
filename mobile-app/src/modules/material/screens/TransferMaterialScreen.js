@@ -1,10 +1,11 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { AlertCircle, Camera, CheckCircle2, ChevronDown, FileText, Paperclip, Search, Send, ShieldCheck, Trash2, User, X } from 'lucide-react-native';
+import { AlertCircle, Camera, Check, CheckCircle2, ChevronDown, FileText, Paperclip, Search, Send, ShieldCheck, Trash2, User, X } from 'lucide-react-native';
 import { useCallback, useEffect, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
   Image,
+  Modal,
   ScrollView,
   StyleSheet,
   Text,
@@ -17,6 +18,16 @@ import materialApi from '../api/materialApi';
 import GeoCameraModal from '../components/GeoCameraModal';
 import MaterialHeader from '../components/MaterialHeader';
 import MaterialImageZoomModal from '../components/MaterialImageZoomModal';
+import {
+  FormScreenShell,
+  FormContextCard,
+  FormSectionCard,
+  FormField,
+  FormStickyFooter,
+  FormHeaderBadge,
+  formStyles,
+  FORM_UI,
+} from '../components/MaterialFormUI';
 import * as DocumentPicker from 'expo-document-picker';
 import * as ImagePicker from 'expo-image-picker';
 
@@ -172,7 +183,7 @@ const TransferMaterialScreen = ({ route, navigation }) => {
       return barcodeDetail.materialName;
     }
 
-    return 'Laser Encoder';
+    return bc ? (bc.barcode || barcodeStr || 'Material') : 'Loading material...';
   };
 
   const getDeptDetails = (obj) => {
@@ -455,7 +466,7 @@ const TransferMaterialScreen = ({ route, navigation }) => {
       };
 
       const res = await materialApi.transferBarcode(payload);
-      if (res && (res.message || res.transfer || res.success)) {
+      if (res && res.success !== false && (res.transfer || res.data || res.success || (res.message && res.message.toLowerCase().includes('success')))) {
         setIsSubmitted(true);
         console.log('✅ Transfer Submitted Successfully & Saved in DB:', res);
         // Reset form states
@@ -558,335 +569,431 @@ const TransferMaterialScreen = ({ route, navigation }) => {
   const selectedMgmtEmpObj = employees.find((e) => e && (e._id || e.id) === managementApproverId);
 
   return (
-    <SafeAreaView style={styles.container}>
+    <FormScreenShell>
       <MaterialHeader
         title="Transfer Material"
         subtitle={`Barcode: ${barcodeStr || (bc && bc.barcode) || 'N/A'}`}
         navigation={navigation}
+        rightElement={
+          <FormHeaderBadge
+            label={((bc && bc.status) || 'ACTIVE').toString().toUpperCase()}
+            tone="green"
+          />
+        }
       />
 
-      <ScrollView contentContainerStyle={styles.scrollContent}>
-        {/* Fetched Real Material Info Card */}
-        <View style={styles.infoCard}>
-          <View style={styles.infoCol}>
-            <Text style={styles.infoLabelText}>MATERIAL NAME</Text>
-            <Text style={styles.infoValueMain}>
-              {getMaterialName()}
-            </Text>
-          </View>
-          <View style={styles.infoGridRow}>
-            <View style={styles.infoGridCol}>
-              <Text style={styles.infoLabelText}>CURRENT STATUS</Text>
-              <Text style={styles.infoValueText}>{(bc && bc.status) || 'Active'}</Text>
-            </View>
-            <View style={styles.infoGridCol}>
-              <Text style={styles.infoLabelText}>CURRENT OWNER</Text>
-              <Text style={styles.infoValueText}>
-                {currentOwnerName} ({currentOwnerDept})
+      <ScrollView
+        contentContainerStyle={formStyles.scrollContent}
+        keyboardShouldPersistTaps="handled"
+        showsVerticalScrollIndicator={false}
+      >
+        {/* Compact Material Context Card */}
+        <FormContextCard
+          title={getMaterialName()}
+          badge={((bc && bc.status) || 'Active').toString().toUpperCase()}
+          badgeTone="green"
+          accentColor={FORM_UI.primary}
+        >
+          <Text style={formStyles.contextMetaText}>
+            Serial: <Text style={formStyles.contextMetaBold}>{barcodeStr || (bc && bc.barcode) || 'N/A'}</Text>
+            {'  •  '}
+            Owner: <Text style={formStyles.contextMetaBold}>{currentOwnerName}</Text> ({currentOwnerDept})
+          </Text>
+        </FormContextCard>
+
+        {/* Section 01: Receiver & Department Routing */}
+        <FormSectionCard step="01" title="Receiver & Department Routing">
+          <FormField label="Select Receiver" required hint="Searchable list" last={!isCrossDept}>
+            <TouchableOpacity
+              style={formStyles.selectBtn}
+              onPress={() => {
+                setTargetSearch('');
+                setTargetDropdownOpen(true);
+              }}
+              activeOpacity={0.8}
+            >
+              <User size={17} color={FORM_UI.primary} />
+              <Text
+                style={selectedTargetEmpObj ? formStyles.selectText : formStyles.selectPlaceholder}
+                numberOfLines={1}
+              >
+                {selectedTargetEmpObj
+                  ? `${selectedTargetEmpObj.fullName || selectedTargetEmpObj.name} (${getEmpDeptName(selectedTargetEmpObj)})`
+                  : 'Select Receiver...'}
               </Text>
-            </View>
-          </View>
-        </View>
-
-        {/* Form Container */}
-        <View style={styles.formContainer}>
-          {/* Target Employee Dropdown */}
-          <Text style={styles.fieldLabel}>Target Employee *</Text>
-          <TouchableOpacity
-            style={styles.dropdownBtn}
-            onPress={() => setTargetDropdownOpen(!targetDropdownOpen)}
-          >
-            <Text style={styles.dropdownBtnText}>
-              {selectedTargetEmpObj
-                ? `${selectedTargetEmpObj.fullName || selectedTargetEmpObj.name} (${getEmpDeptName(selectedTargetEmpObj)})`
-                : 'Select Target Employee'}
-            </Text>
-            <ChevronDown size={18} color="#64748b" />
-          </TouchableOpacity>
-
-          {targetDropdownOpen && (
-            <View style={styles.dropdownMenu}>
-              <View style={styles.searchBoxContainer}>
-                <Search size={15} color="#64748b" />
-                <TextInput
-                  style={styles.searchTextInput}
-                  placeholder="Search employee by name, ID, dept..."
-                  placeholderTextColor="#94a3b8"
-                  value={targetSearch}
-                  onChangeText={setTargetSearch}
-                  autoCapitalize="none"
-                />
-                {targetSearch.length > 0 && (
-                  <TouchableOpacity onPress={() => setTargetSearch('')}>
-                    <X size={15} color="#94a3b8" />
-                  </TouchableOpacity>
-                )}
-              </View>
-              <ScrollView style={{ maxHeight: 180 }} nestedScrollEnabled keyboardShouldPersistTaps="handled">
-                {availableTargetEmployees.length === 0 ? (
-                  <Text style={styles.emptyDropdownText}>No matching employees found</Text>
-                ) : (
-                  availableTargetEmployees.map((emp) => {
-                    const empId = emp._id || emp.id;
-                    const empName = emp.fullName || emp.name;
-                    const deptName = getEmpDeptName(emp);
-
-                    return (
-                      <TouchableOpacity
-                        key={empId}
-                        style={styles.dropdownItem}
-                        onPress={() => handleSelectTargetUser(empId)}
-                      >
-                        <User size={15} color="#475569" />
-                        <Text style={styles.dropdownItemText}>
-                          {empName} <Text style={styles.deptBadge}>({deptName})</Text>
-                        </Text>
-                      </TouchableOpacity>
-                    );
-                  })
-                )}
-              </ScrollView>
-            </View>
-          )}
+              <ChevronDown size={17} color="#64748b" />
+            </TouchableOpacity>
+          </FormField>
 
           {/* Compulsory Management Approval Section (Shown automatically for Cross-Department) */}
           {isCrossDept && (
-            <View style={styles.crossDeptNoticeCard}>
-              <View style={styles.noticeHeader}>
-                <ShieldCheck size={18} color="#2563eb" />
-                <Text style={styles.noticeTitle}>Cross-Department Approval Required</Text>
-              </View>
-              <Text style={styles.noticeSubText}>
-                Target recipient belongs to a different department. Management approval is compulsory.
-              </Text>
-
-              <Text style={[styles.fieldLabel, { marginTop: 10 }]}>Select Management Approver *</Text>
-              <TouchableOpacity
-                style={styles.dropdownBtn}
-                onPress={() => setMgmtDropdownOpen(!mgmtDropdownOpen)}
-              >
-                <Text style={styles.dropdownBtnText}>
-                  {selectedMgmtEmpObj
-                    ? `${selectedMgmtEmpObj.fullName || selectedMgmtEmpObj.name} (${getEmpDeptName(selectedMgmtEmpObj)})`
-                    : 'Select Management Approver'}
+            <View style={{ marginTop: 2 }}>
+              <View style={[formStyles.noticeAmber, { marginBottom: 12 }]}>
+                <ShieldCheck size={17} color="#b45309" style={{ marginTop: 1 }} />
+                <Text style={formStyles.noticeAmberText}>
+                  <Text style={{ fontWeight: '800' }}>Cross-Department Transfer Detected: </Text>
+                  Receiver belongs to a different department. Management approval is required before handover.
                 </Text>
-                <ChevronDown size={18} color="#64748b" />
-              </TouchableOpacity>
+              </View>
 
-              {mgmtDropdownOpen && (
-                <View style={styles.dropdownMenu}>
-                  <View style={styles.searchBoxContainer}>
-                    <Search size={15} color="#64748b" />
-                    <TextInput
-                      style={styles.searchTextInput}
-                      placeholder="Search management approver..."
-                      placeholderTextColor="#94a3b8"
-                      value={mgmtSearch}
-                      onChangeText={setMgmtSearch}
-                      autoCapitalize="none"
-                    />
-                    {mgmtSearch.length > 0 && (
-                      <TouchableOpacity onPress={() => setMgmtSearch('')}>
-                        <X size={15} color="#94a3b8" />
-                      </TouchableOpacity>
-                    )}
-                  </View>
-                  <ScrollView style={{ maxHeight: 150 }} nestedScrollEnabled keyboardShouldPersistTaps="handled">
-                    {availableManagementApprovers.length === 0 ? (
-                      <Text style={styles.emptyDropdownText}>No management approvers found</Text>
-                    ) : (
-                      availableManagementApprovers.map((emp) => {
-                        const empId = emp._id || emp.id;
-                        const empName = emp.fullName || emp.name;
-                        const deptName = getEmpDeptName(emp);
-
-                        return (
-                          <TouchableOpacity
-                            key={empId}
-                            style={styles.dropdownItem}
-                            onPress={() => {
-                              setManagementApproverId(empId);
-                              setMgmtDropdownOpen(false);
-                            }}
-                          >
-                            <ShieldCheck size={15} color="#2563eb" />
-                            <Text style={styles.dropdownItemText}>
-                              {empName} {deptName !== 'No Dept' ? <Text style={styles.deptBadge}>({deptName})</Text> : null}
-                            </Text>
-                          </TouchableOpacity>
-                        );
-                      })
-                    )}
-                  </ScrollView>
-                </View>
-              )}
+              <FormField label="Management Approver" required hint="Cross-dept only" last>
+                <TouchableOpacity
+                  style={formStyles.selectBtn}
+                  onPress={() => {
+                    setMgmtSearch('');
+                    setMgmtDropdownOpen(true);
+                  }}
+                  activeOpacity={0.8}
+                >
+                  <ShieldCheck size={17} color={FORM_UI.primary} />
+                  <Text
+                    style={selectedMgmtEmpObj ? formStyles.selectText : formStyles.selectPlaceholder}
+                    numberOfLines={1}
+                  >
+                    {selectedMgmtEmpObj
+                      ? `${selectedMgmtEmpObj.fullName || selectedMgmtEmpObj.name} (${getEmpDeptName(selectedMgmtEmpObj)})`
+                      : 'Select Management Approver...'}
+                  </Text>
+                  <ChevronDown size={17} color="#64748b" />
+                </TouchableOpacity>
+              </FormField>
             </View>
           )}
+        </FormSectionCard>
 
-          {/* Material Condition Selection */}
-          <Text style={styles.fieldLabel}>Material Condition *</Text>
-          <View style={styles.conditionRow}>
-            <TouchableOpacity
-              style={[styles.conditionBtn, materialCondition === 'good' && styles.conditionGood]}
-              onPress={() => setMaterialCondition('good')}
-            >
-              <Text style={[styles.conditionBtnText, materialCondition === 'good' && styles.conditionBtnTextActive]}>
-                Good Condition
-              </Text>
-            </TouchableOpacity>
-            <TouchableOpacity
-              style={[styles.conditionBtn, materialCondition === 'damaged' && styles.conditionDamaged]}
-              onPress={() => setMaterialCondition('damaged')}
-            >
-              <Text style={[styles.conditionBtnText, materialCondition === 'damaged' && styles.conditionBtnTextActive]}>
-                Box Damaged
-              </Text>
-            </TouchableOpacity>
-            <TouchableOpacity
-              style={[styles.conditionBtn, materialCondition === 'needs_repair' && styles.conditionRepair]}
-              onPress={() => setMaterialCondition('needs_repair')}
-            >
-              <Text style={[styles.conditionBtnText, materialCondition === 'needs_repair' && styles.conditionBtnTextActive]}>
-                Unit Defective
-              </Text>
-            </TouchableOpacity>
-          </View>
+        {/* Section 02: Condition & Handover Notes */}
+        <FormSectionCard step="02" title="Condition & Handover Notes">
+          <FormField label="Material Condition" required>
+            <View style={formStyles.segmentedTrack}>
+              <TouchableOpacity
+                style={[
+                  formStyles.segmentedBtn,
+                  materialCondition === 'good' && styles.conditionGood,
+                ]}
+                onPress={() => setMaterialCondition('good')}
+              >
+                <Text
+                  style={[
+                    formStyles.segmentedText,
+                    materialCondition === 'good' && formStyles.segmentedTextActive,
+                  ]}
+                  numberOfLines={1}
+                >
+                  Good
+                </Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[
+                  formStyles.segmentedBtn,
+                  materialCondition === 'damaged' && styles.conditionDamaged,
+                ]}
+                onPress={() => setMaterialCondition('damaged')}
+              >
+                <Text
+                  style={[
+                    formStyles.segmentedText,
+                    materialCondition === 'damaged' && formStyles.segmentedTextActive,
+                  ]}
+                  numberOfLines={1}
+                >
+                  Box Damaged
+                </Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[
+                  formStyles.segmentedBtn,
+                  materialCondition === 'needs_repair' && styles.conditionRepair,
+                ]}
+                onPress={() => setMaterialCondition('needs_repair')}
+              >
+                <Text
+                  style={[
+                    formStyles.segmentedText,
+                    materialCondition === 'needs_repair' && formStyles.segmentedTextActive,
+                  ]}
+                  numberOfLines={1}
+                >
+                  Defective
+                </Text>
+              </TouchableOpacity>
+            </View>
+          </FormField>
 
-          {/* Remarks / Reason */}
-          <Text style={styles.fieldLabel}>Remarks / Reason *</Text>
-          <TextInput
-            style={styles.textArea}
-            multiline
-            numberOfLines={3}
-            placeholder="e.g., Transferring encoder for calibration testing."
-            placeholderTextColor="#94a3b8"
-            value={remarks}
-            onChangeText={setRemarks}
-          />
+          <FormField label="Remarks / Reason" required last>
+            <TextInput
+              style={formStyles.textArea}
+              multiline
+              numberOfLines={3}
+              placeholder="e.g., Handing over unit for calibration testing..."
+              placeholderTextColor="#94a3b8"
+              value={remarks}
+              onChangeText={setRemarks}
+            />
+          </FormField>
+        </FormSectionCard>
 
-          {/* Live Multiple Photos Attachment Section */}
-          <Text style={styles.fieldLabel}>Live Photo(s) with Metadata Overlay *</Text>
-
-          {capturedPhotos.length > 0 && (
-            <View style={styles.photosGrid}>
+        {/* Section 03: Live Geo-Photos & Documents */}
+        <FormSectionCard
+          step="03"
+          title="Live Geo-Photos & Documents"
+          rightAction={
+            capturedPhotos.length > 0 ? (
+              <FormHeaderBadge label={`${capturedPhotos.length} Photo${capturedPhotos.length > 1 ? 's' : ''}`} tone="blue" />
+            ) : null
+          }
+        >
+          <FormField label="Live Photos with GPS Metadata" required>
+            <View style={formStyles.photoStrip}>
               {capturedPhotos.map((url, idx) => (
-                <View key={idx} style={styles.photoThumbWrapper}>
+                <View key={idx} style={formStyles.photoThumbWrap}>
                   <TouchableOpacity
                     activeOpacity={0.85}
                     onPress={() => setZoomPhoto({ uri: url, title: `Transfer Photo #${idx + 1}` })}
+                    style={{ width: '100%', height: '100%' }}
                   >
-                    <Image source={{ uri: url }} style={styles.photoThumb} />
+                    <Image source={{ uri: url }} style={formStyles.photoThumb} />
                   </TouchableOpacity>
+                  {photoMeta ? (
+                    <View style={formStyles.gpsBadge}>
+                      <Text style={formStyles.gpsBadgeText} numberOfLines={1}>
+                        GPS OK
+                      </Text>
+                    </View>
+                  ) : null}
                   <TouchableOpacity
-                    style={styles.removePhotoBtn}
+                    style={formStyles.photoRemoveBtn}
                     onPress={() => handleRemovePhoto(idx)}
                   >
                     <X size={12} color="#ffffff" />
                   </TouchableOpacity>
                 </View>
               ))}
+
+              <TouchableOpacity
+                style={formStyles.addPhotoTile}
+                onPress={() => setCameraModalVisible(true)}
+                activeOpacity={0.8}
+              >
+                <Camera size={20} color={FORM_UI.primary} />
+                <Text style={formStyles.addPhotoText}>+ Photo</Text>
+              </TouchableOpacity>
             </View>
-          )}
+          </FormField>
 
-          <TouchableOpacity
-            style={[styles.geoCamBtn, capturedPhotos.length > 0 && styles.geoCamBtnSuccess]}
-            onPress={() => setCameraModalVisible(true)}
-          >
-            {capturedPhotos.length > 0 ? (
-              <CheckCircle2 size={18} color="#ffffff" />
-            ) : (
-              <Camera size={18} color="#2563eb" />
-            )}
-            <Text style={[styles.geoCamBtnText, capturedPhotos.length > 0 && styles.geoCamBtnTextSuccess]}>
-              {capturedPhotos.length > 0
-                ? `Add More: ${capturedPhotos.length} captured`
-                : 'Capture Live Photo with Metadata'}
-            </Text>
-          </TouchableOpacity>
-
-          {/* Document Attachment Section (Optional) */}
-          <Text style={styles.fieldLabel}>Attach Documents (Optional)</Text>
-          {transferDocuments.map((doc, dIdx) => {
-            const isPdf = doc.type === 'pdf' || (doc.name && doc.name.endsWith('.pdf'));
-            const isWord = doc.type === 'word' || (doc.name && (doc.name.endsWith('.doc') || doc.name.endsWith('.docx')));
-            const isImg = doc.type === 'image' || (doc.url && (doc.url.startsWith('data:image') || doc.url.startsWith('http') || doc.url.startsWith('file')));
-
-            return (
-              <View key={dIdx} style={styles.docItemCard}>
-                {isImg && doc.url ? (
-                  <TouchableOpacity
-                    activeOpacity={0.85}
-                    onPress={() => setZoomPhoto({ uri: doc.url, title: doc.name || `Attachment #${dIdx + 1}` })}
-                  >
-                    <Image source={{ uri: doc.url }} style={{ width: 38, height: 38, borderRadius: 6 }} />
-                  </TouchableOpacity>
+          <FormField label="Attach Documents" hint="Optional" last>
+            <View style={formStyles.docBtnRow}>
+              <TouchableOpacity
+                style={[formStyles.docBtn, uploadingDoc && { opacity: 0.6 }]}
+                onPress={pickDocumentFromDevice}
+                disabled={uploadingDoc}
+              >
+                {uploadingDoc ? (
+                  <ActivityIndicator size="small" color={FORM_UI.primary} />
                 ) : (
-                  <View style={[styles.docTypeBadge, isPdf ? { backgroundColor: '#fee2e2' } : { backgroundColor: '#e0e7ff' }]}>
-                    <FileText size={16} color={isPdf ? '#dc2626' : '#4338ca'} />
-                  </View>
+                  <Paperclip size={15} color={FORM_UI.primary} />
                 )}
-                <TouchableOpacity
-                  style={{ flex: 1, marginLeft: 10 }}
-                  activeOpacity={isImg && doc.url ? 0.75 : 1}
-                  onPress={() => {
-                    if (isImg && doc.url) setZoomPhoto({ uri: doc.url, title: doc.name || `Attachment #${dIdx + 1}` });
-                  }}
-                >
-                  <Text style={{ fontSize: 12, fontWeight: '700', color: '#1e293b' }} numberOfLines={1}>
-                    {doc.name || `Attachment #${dIdx + 1}`}
-                  </Text>
-                  <Text style={{ fontSize: 10, color: '#64748b' }}>
-                    {doc.mime || (isPdf ? 'PDF Document' : isWord ? 'Word Document' : 'Document Image')}
-                  </Text>
-                </TouchableOpacity>
-                <TouchableOpacity onPress={() => handleRemoveDocument(dIdx)} style={{ padding: 6 }}>
-                  <Trash2 size={16} color="#dc2626" />
-                </TouchableOpacity>
-              </View>
-            );
-          })}
+                <Text style={formStyles.docBtnText}>{uploadingDoc ? 'Uploading...' : 'Attach Doc'}</Text>
+              </TouchableOpacity>
 
-          <View style={{ flexDirection: 'row', gap: 10 }}>
-            <TouchableOpacity style={[styles.addDocBtn, { flex: 1 }, uploadingDoc && { opacity: 0.6 }]} onPress={pickDocumentFromDevice} disabled={uploadingDoc}>
-              {uploadingDoc ? (
-                <ActivityIndicator size="small" color="#2563eb" />
-              ) : (
-                <Paperclip size={16} color="#2563eb" />
-              )}
-              <Text style={styles.addDocBtnText}>{uploadingDoc ? 'Uploading...' : '+ Attach Doc'}</Text>
-            </TouchableOpacity>
-
-            <TouchableOpacity style={[styles.addDocBtn, { flex: 1 }, uploadingDoc && { opacity: 0.6 }]} onPress={capturePhotoWithCamera} disabled={uploadingDoc}>
-              <Camera size={16} color="#2563eb" />
-              <Text style={styles.addDocBtnText}>+ Take Photo</Text>
-            </TouchableOpacity>
-          </View>
-
-          {/* Error Banner */}
-          {error ? (
-            <View style={styles.errorBox}>
-              <AlertCircle size={16} color="#ef4444" />
-              <Text style={styles.errorText}>{error}</Text>
+              <TouchableOpacity
+                style={[formStyles.docBtn, uploadingDoc && { opacity: 0.6 }]}
+                onPress={capturePhotoWithCamera}
+                disabled={uploadingDoc}
+              >
+                <Camera size={15} color={FORM_UI.primary} />
+                <Text style={formStyles.docBtnText}>Take Photo</Text>
+              </TouchableOpacity>
             </View>
-          ) : null}
 
-          {/* Submit Action Button */}
-          <TouchableOpacity
-            style={styles.submitBtn}
-            onPress={handleSubmitTransfer}
-            disabled={submitting || isSubmitted}
-          >
-            {submitting ? (
-              <ActivityIndicator color="#ffffff" />
-            ) : (
-              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-                <Send size={18} color="#ffffff" />
-                <Text style={styles.submitBtnText}>Send Transfer Request</Text>
-              </View>
-            )}
-          </TouchableOpacity>
-        </View>
+            {transferDocuments.map((doc, dIdx) => {
+              const isPdf = doc.type === 'pdf' || (doc.name && doc.name.endsWith('.pdf'));
+              const isWord = doc.type === 'word' || (doc.name && (doc.name.endsWith('.doc') || doc.name.endsWith('.docx')));
+              const isImg = doc.type === 'image' || (doc.url && (doc.url.startsWith('data:image') || doc.url.startsWith('http') || doc.url.startsWith('file')));
+
+              return (
+                <View key={dIdx} style={formStyles.docItemRow}>
+                  {isImg && doc.url ? (
+                    <TouchableOpacity
+                      activeOpacity={0.85}
+                      onPress={() => setZoomPhoto({ uri: doc.url, title: doc.name || `Attachment #${dIdx + 1}` })}
+                    >
+                      <Image source={{ uri: doc.url }} style={{ width: 34, height: 34, borderRadius: 6 }} />
+                    </TouchableOpacity>
+                  ) : (
+                    <View style={[styles.docTypeBadge, isPdf ? { backgroundColor: '#fee2e2' } : { backgroundColor: '#e0e7ff' }]}>
+                      <FileText size={15} color={isPdf ? '#dc2626' : '#4338ca'} />
+                    </View>
+                  )}
+                  <TouchableOpacity
+                    style={{ flex: 1 }}
+                    activeOpacity={isImg && doc.url ? 0.75 : 1}
+                    onPress={() => {
+                      if (isImg && doc.url) setZoomPhoto({ uri: doc.url, title: doc.name || `Attachment #${dIdx + 1}` });
+                    }}
+                  >
+                    <Text style={formStyles.docItemName} numberOfLines={1}>
+                      {doc.name || `Attachment #${dIdx + 1}`}
+                    </Text>
+                    <Text style={{ fontSize: 10.5, color: '#64748b' }}>
+                      {doc.mime || (isPdf ? 'PDF Document' : isWord ? 'Word Document' : 'Document Image')}
+                    </Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity onPress={() => handleRemoveDocument(dIdx)} style={{ padding: 6 }}>
+                    <Trash2 size={15} color="#dc2626" />
+                  </TouchableOpacity>
+                </View>
+              );
+            })}
+          </FormField>
+        </FormSectionCard>
+
+        {/* Error Banner */}
+        {error ? (
+          <View style={[formStyles.noticeRed, { marginBottom: 14 }]}>
+            <AlertCircle size={16} color="#dc2626" />
+            <Text style={formStyles.noticeRedText}>{error}</Text>
+          </View>
+        ) : null}
       </ScrollView>
+
+      {/* Sticky Footer */}
+      <FormStickyFooter
+        onCancel={() => navigation.goBack()}
+        cancelLabel="Cancel"
+        onSubmit={handleSubmitTransfer}
+        submitLabel="Send Transfer Request"
+        submitIcon={<Send size={16} color="#ffffff" />}
+        submitTone="primary"
+        submitting={submitting}
+        submitDisabled={submitting || isSubmitted}
+      />
+
+      {/* Select Receiver Bottom-Sheet Modal */}
+      <Modal
+        visible={targetDropdownOpen}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setTargetDropdownOpen(false)}
+      >
+        <View style={formStyles.modalOverlay}>
+          <TouchableOpacity style={{ flex: 1 }} activeOpacity={1} onPress={() => setTargetDropdownOpen(false)} />
+          <View style={formStyles.modalSheet}>
+            <View style={formStyles.modalHeader}>
+              <Text style={formStyles.modalTitle}>Select Receiver</Text>
+              <TouchableOpacity onPress={() => setTargetDropdownOpen(false)} style={{ padding: 4 }}>
+                <X size={20} color="#64748b" />
+              </TouchableOpacity>
+            </View>
+            <View style={formStyles.modalSearchRow}>
+              <Search size={16} color="#94a3b8" />
+              <TextInput
+                style={formStyles.modalSearchInput}
+                placeholder="Search receiver by name, ID, dept..."
+                placeholderTextColor="#94a3b8"
+                value={targetSearch}
+                onChangeText={setTargetSearch}
+                autoCapitalize="none"
+              />
+              {targetSearch.length > 0 && (
+                <TouchableOpacity onPress={() => setTargetSearch('')}>
+                  <X size={16} color="#94a3b8" />
+                </TouchableOpacity>
+              )}
+            </View>
+            <ScrollView keyboardShouldPersistTaps="handled">
+              {availableTargetEmployees.length === 0 ? (
+                <Text style={styles.emptyDropdownText}>No matching employees found</Text>
+              ) : (
+                availableTargetEmployees.map((emp) => {
+                  const empId = emp._id || emp.id;
+                  const empName = emp.fullName || emp.name;
+                  const deptName = getEmpDeptName(emp);
+                  const isSel = String(targetUserId) === String(empId);
+                  return (
+                    <TouchableOpacity
+                      key={empId}
+                      style={[formStyles.modalOption, isSel && formStyles.modalOptionActive]}
+                      onPress={() => handleSelectTargetUser(empId)}
+                    >
+                      <View style={{ flex: 1 }}>
+                        <Text style={formStyles.modalOptionTitle}>{empName}</Text>
+                        <Text style={formStyles.modalOptionSub}>{deptName}</Text>
+                      </View>
+                      {isSel ? <Check size={18} color={FORM_UI.primary} /> : null}
+                    </TouchableOpacity>
+                  );
+                })
+              )}
+            </ScrollView>
+          </View>
+        </View>
+      </Modal>
+
+      {/* Select Management Approver Bottom-Sheet Modal */}
+      <Modal
+        visible={mgmtDropdownOpen}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setMgmtDropdownOpen(false)}
+      >
+        <View style={formStyles.modalOverlay}>
+          <TouchableOpacity style={{ flex: 1 }} activeOpacity={1} onPress={() => setMgmtDropdownOpen(false)} />
+          <View style={formStyles.modalSheet}>
+            <View style={formStyles.modalHeader}>
+              <Text style={formStyles.modalTitle}>Select Management Approver</Text>
+              <TouchableOpacity onPress={() => setMgmtDropdownOpen(false)} style={{ padding: 4 }}>
+                <X size={20} color="#64748b" />
+              </TouchableOpacity>
+            </View>
+            <View style={formStyles.modalSearchRow}>
+              <Search size={16} color="#94a3b8" />
+              <TextInput
+                style={formStyles.modalSearchInput}
+                placeholder="Search management approver..."
+                placeholderTextColor="#94a3b8"
+                value={mgmtSearch}
+                onChangeText={setMgmtSearch}
+                autoCapitalize="none"
+              />
+              {mgmtSearch.length > 0 && (
+                <TouchableOpacity onPress={() => setMgmtSearch('')}>
+                  <X size={16} color="#94a3b8" />
+                </TouchableOpacity>
+              )}
+            </View>
+            <ScrollView keyboardShouldPersistTaps="handled">
+              {availableManagementApprovers.length === 0 ? (
+                <Text style={styles.emptyDropdownText}>No management approvers found</Text>
+              ) : (
+                availableManagementApprovers.map((emp) => {
+                  const empId = emp._id || emp.id;
+                  const empName = emp.fullName || emp.name;
+                  const deptName = getEmpDeptName(emp);
+                  const isSel = String(managementApproverId) === String(empId);
+                  return (
+                    <TouchableOpacity
+                      key={empId}
+                      style={[formStyles.modalOption, isSel && formStyles.modalOptionActive]}
+                      onPress={() => {
+                        setManagementApproverId(empId);
+                        setMgmtDropdownOpen(false);
+                      }}
+                    >
+                      <View style={{ flex: 1 }}>
+                        <Text style={formStyles.modalOptionTitle}>{empName}</Text>
+                        {deptName !== 'No Dept' ? (
+                          <Text style={formStyles.modalOptionSub}>{deptName}</Text>
+                        ) : null}
+                      </View>
+                      {isSel ? <Check size={18} color={FORM_UI.primary} /> : null}
+                    </TouchableOpacity>
+                  );
+                })
+              )}
+            </ScrollView>
+          </View>
+        </View>
+      </Modal>
 
       {/* GeoCamera Checkpoint Modal */}
       <GeoCameraModal
@@ -902,7 +1009,7 @@ const TransferMaterialScreen = ({ route, navigation }) => {
         title={zoomPhoto?.title || 'Photo Preview'}
         onClose={() => setZoomPhoto(null)}
       />
-    </SafeAreaView>
+    </FormScreenShell>
   );
 };
 

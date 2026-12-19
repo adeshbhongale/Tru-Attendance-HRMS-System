@@ -14,6 +14,7 @@ const returnSchema = new mongoose.Schema(
     fromUser: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
     returnHandler: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
     previousHandler: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+    handlerHistory: [{ type: mongoose.Schema.Types.ObjectId, ref: 'User' }],
     store: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
     assignedStoreUser: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
     status: {

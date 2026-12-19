@@ -36,6 +36,7 @@ import GeoCameraModal from '../components/GeoCameraModal';
 import MaterialHeader from '../components/MaterialHeader';
 import MaterialImageZoomModal from '../components/MaterialImageZoomModal';
 import { formatIndianDate, formatIndianDateTime } from '../utils/dateFormat';
+import { filterEligibleHandlers, extractUsersArray } from '../utils/handlerFilter';
 import {
   FormScreenShell,
   FormContextCard,
@@ -104,17 +105,23 @@ const StoreDispatchScreen = ({ route, navigation }) => {
       setLoading(true);
 
       const userStr = await AsyncStorage.getItem('user');
-      if (userStr) setCurrentUser(JSON.parse(userStr));
+      let parsedCurrentUser = null;
+      if (userStr) {
+        parsedCurrentUser = JSON.parse(userStr);
+        setCurrentUser(parsedCurrentUser);
+      }
 
       // Load employees list
       const empRes = await materialApi.getUsers();
-      const empList = (empRes && (empRes.employees || empRes.data?.employees || empRes.data || (Array.isArray(empRes) ? empRes : []))) || [];
+      const empList = extractUsersArray(empRes);
       setEmployees(empList);
 
+      let resolvedStoreTl = null;
       try {
         const storeEmployeesRes = await materialApi.getStoreEmployees();
-        if (storeEmployeesRes?.teamLead) {
-          setStoreTeamLead(storeEmployeesRes.teamLead);
+        resolvedStoreTl = storeEmployeesRes?.data?.teamLead || storeEmployeesRes?.teamLead || null;
+        if (resolvedStoreTl) {
+          setStoreTeamLead(resolvedStoreTl);
         }
       } catch (e) { }
 
@@ -161,15 +168,12 @@ const StoreDispatchScreen = ({ route, navigation }) => {
         console.warn('Workflow context fetch warning:', wfErr.message);
       }
 
-      // Filter handlers to exclude requester and super_admins
+      // Shared handler filter (excludes Store TL, Web Admins, BOD, requester, and current user)
       const requesterId = String((txData.requester && (txData.requester._id || txData.requester.id || txData.requester)) || '');
-      const handlerList = empList.filter((emp) => {
-        if (!emp) return false;
-        const uid = String(emp._id || emp.id || '');
-        if (!uid) return false;
-        if (requesterId && uid === requesterId) return false;
-        if (emp.role === 'super_admin') return false;
-        return true;
+      const handlerList = filterEligibleHandlers(empList, {
+        currentUser: parsedCurrentUser,
+        requester: txData.requester,
+        storeTeamLead: resolvedStoreTl,
       });
       setHandlers(handlerList);
 
@@ -529,13 +533,14 @@ const StoreDispatchScreen = ({ route, navigation }) => {
       }
     }
 
-    if (docPhotos.length === 0) {
-      Alert.alert('Validation Error', 'At least one Gate Pass / Document attachment is required.');
+    if (!remarks || !remarks.trim()) {
+      Alert.alert('Validation Error', 'Store Dispatch Remarks is required before dispatch.');
       return;
     }
 
     try {
       setSubmitting(true);
+      const collectedMaterialPhotos = materialRows.flatMap((row) => row.photos || []);
       const payload = {
         receiver: receiverId,
         documentType: 'RDC',
@@ -553,7 +558,7 @@ const StoreDispatchScreen = ({ route, navigation }) => {
           barcodes: row.barcodes.map((bc) => String(bc).trim()),
           photos: row.photos,
         })),
-        photos: docPhotos,
+        photos: collectedMaterialPhotos,
       };
 
       let currentTaskId = storeTask?._id;
@@ -865,9 +870,11 @@ const StoreDispatchScreen = ({ route, navigation }) => {
                 );
               })}
 
-              {/* GeoPhoto Verification for Material */}
+              {/* GeoPhoto Verification for Material (Required) */}
               <View style={styles.photoContainer}>
-                <Text style={styles.subLabel}>Material Photos (Optional)</Text>
+                <Text style={styles.subLabel}>
+                  Material Photos (Required) <Text style={{ color: '#dc2626' }}>*</Text>
+                </Text>
                 <View style={formStyles.photoStrip}>
                   {(row.photos || []).map((p, pIdx) => (
                     <View key={pIdx} style={formStyles.photoThumbWrap}>
@@ -907,66 +914,9 @@ const StoreDispatchScreen = ({ route, navigation }) => {
           ))}
         </FormSectionCard>
 
-        {/* Section 03: Gate Pass Docs & Remarks */}
-        <FormSectionCard step="03" title="Gate Pass Docs & Remarks">
-          <FormField label="Attached Dispatch Documents" required hint="PDF / Word / Image">
-            <TouchableOpacity style={styles.attachBtn} onPress={handlePickDocument} activeOpacity={0.8}>
-              <Upload size={16} color={FORM_UI.primary} />
-              <Text style={styles.attachBtnText}>Upload Gate Pass / Dispatch Doc *</Text>
-            </TouchableOpacity>
-
-            {Platform.OS === 'web' && (
-              <input
-                ref={docFileInputRef}
-                type="file"
-                accept=".pdf,.doc,.docx,image/*"
-                style={{ display: 'none' }}
-                onChange={handleDocFileSelect}
-              />
-            )}
-
-            {docPhotos.map((dp, dIdx) => {
-              const isPdf = dp.type === 'pdf' || (dp.name && dp.name.endsWith('.pdf'));
-              const isWord = dp.type === 'word' || (dp.name && (dp.name.endsWith('.doc') || dp.name.endsWith('.docx')));
-              const isImg = dp.type === 'image' || (dp.url && (dp.url.startsWith('data:image') || dp.url.startsWith('http') || dp.url.startsWith('file')));
-
-              return (
-                <View key={dIdx} style={formStyles.docItemRow}>
-                  {isImg && dp.url ? (
-                    <TouchableOpacity
-                      activeOpacity={0.85}
-                      onPress={() => setZoomPhoto({ uri: dp.url, title: dp.name || `Document #${dIdx + 1}` })}
-                    >
-                      <Image source={{ uri: dp.url }} style={{ width: 34, height: 34, borderRadius: 6 }} />
-                    </TouchableOpacity>
-                  ) : (
-                    <View style={[styles.docTypeBadge, isPdf ? { backgroundColor: '#fee2e2' } : { backgroundColor: '#e0e7ff' }]}>
-                      <FileText size={16} color={isPdf ? '#dc2626' : '#4338ca'} />
-                    </View>
-                  )}
-                  <TouchableOpacity
-                    style={{ flex: 1 }}
-                    activeOpacity={isImg && dp.url ? 0.75 : 1}
-                    onPress={() => {
-                      if (isImg && dp.url) setZoomPhoto({ uri: dp.url, title: dp.name || `Document #${dIdx + 1}` });
-                    }}
-                  >
-                    <Text style={formStyles.docItemName} numberOfLines={1}>
-                      {dp.name || `Document #${dIdx + 1}`}
-                    </Text>
-                    <Text style={{ fontSize: 10.5, color: '#64748b' }}>
-                      {dp.mime || (isPdf ? 'PDF Document' : isWord ? 'Word Document' : 'Document Image')}
-                    </Text>
-                  </TouchableOpacity>
-                  <TouchableOpacity onPress={() => handleRemoveDocPhoto(dIdx)} style={{ padding: 6 }}>
-                    <Trash2 size={15} color="#dc2626" />
-                  </TouchableOpacity>
-                </View>
-              );
-            })}
-          </FormField>
-
-          <FormField label="Store Dispatch Remarks" hint="Optional">
+        {/* Section 03: Dispatch Remarks & Summary */}
+        <FormSectionCard step="03" title="Dispatch Remarks & Summary">
+          <FormField label="Store Dispatch Remarks" required>
             <TextInput
               style={formStyles.textArea}
               multiline

@@ -17,7 +17,26 @@ const photoSchema = new mongoose.Schema({
 
 const barcodeEntrySchema = new mongoose.Schema({
   barcode: { type: String, required: true },
-  status: { type: String, enum: ['Active', 'Returned', 'Closed', 'pending_acceptance', 'Exchanged', 'Cancelled'], default: 'Active' },
+  status: {
+    type: String,
+    enum: [
+      'Active',
+      'Returned',
+      'Closed',
+      'pending_acceptance',
+      'Exchanged',
+      'Cancelled',
+      'Merged',
+      'Split',
+      'Return Pending',
+      'Transfer Pending',
+      'Split Pending',
+      'Close Pending',
+      'Merge Pending',
+      'Exchange Pending',
+    ],
+    default: 'Active',
+  },
   owner: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
 });
 
@@ -90,6 +109,12 @@ const transactionSchema = new mongoose.Schema(
       type: mongoose.Schema.Types.ObjectId,
       ref: 'User',
     },
+    handlerHistory: [
+      {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'User',
+      },
+    ],
     receiver: {
       type: mongoose.Schema.Types.ObjectId,
       ref: 'User',
@@ -280,7 +305,7 @@ transactionSchema.index(
   { unique: true, partialFilterExpression: { idempotencyKey: { $type: 'string' } } }
 );
 
-// Auto generate transaction ID: RDC-YYYY-NNNNNN
+// Auto generate sequential transaction ID: RDC-YYYY-NNNNNN
 transactionSchema.pre('save', async function (next) {
   if (Array.isArray(this.materials)) {
     this.grandTotal = this.materials.reduce((sum, m) => sum + ((m.price || 0) * (m.quantity || 0)), 0);
@@ -288,8 +313,27 @@ transactionSchema.pre('save', async function (next) {
   if (!this.transactionId) {
     const docPrefix = this.documentType || 'RDC';
     const year = new Date().getFullYear();
-    const randomSuffix = Math.floor(100000 + Math.random() * 900000);
-    this.transactionId = `${docPrefix}-${year}-${randomSuffix}`;
+    const companyKey = this.companyId ? String(this.companyId) : 'default';
+    const counterKey = `txn:${companyKey}:${docPrefix}:${year}`;
+    const countersCol = this.constructor.db.collection('material_counters');
+
+    for (let attempt = 0; attempt < 10; attempt++) {
+      const counterRes = await countersCol.findOneAndUpdate(
+        { _id: counterKey },
+        { $inc: { seq: 1 } },
+        { upsert: true, returnDocument: 'after' }
+      );
+      const nextSeq = counterRes?.seq ?? counterRes?.value?.seq ?? 1;
+      const candidateId = `${docPrefix}-${year}-${String(nextSeq).padStart(6, '0')}`;
+      const exists = await this.constructor.exists({
+        ...(this.companyId ? { companyId: this.companyId } : {}),
+        transactionId: candidateId,
+      });
+      if (!exists) {
+        this.transactionId = candidateId;
+        break;
+      }
+    }
   }
   next();
 });

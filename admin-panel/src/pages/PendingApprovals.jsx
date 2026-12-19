@@ -2099,8 +2099,19 @@ const PendingApprovals = () => {
       };
     }),
 
-    // 3. Store Returns (pending physical acceptance, handler assignment, etc.)
-    ...returns.filter(r => !['completed', 'accepted', 'rejected', 'cancelled'].includes(r.status)).map(r => {
+    // 3. Store Returns (hide un-delivered handler returns from Store TL until handler accepts & delivers to store)
+    ...returns.filter(r => {
+      if (['completed', 'accepted', 'rejected', 'cancelled'].includes(r.status)) return false;
+      const curUid = String(user?._id || user?.id || '');
+      const hId = String(r.returnHandler?._id || r.returnHandler || '');
+      const reqId = String(r.fromUser?._id || r.fromUser || '');
+      const isHandlerSelf = curUid && hId && curUid === hId;
+      const isReqSelf = curUid && reqId && curUid === reqId;
+      const isHandlerUndelivered = (r.returnMethod === 'handler' || Boolean(hId) || ['handler_assigned', 'collected'].includes(r.status)) &&
+        !['store_received', 'ready_for_return_checklist'].includes(r.status);
+      if (isHandlerUndelivered && !isHandlerSelf && !isReqSelf) return false;
+      return true;
+    }).map(r => {
       const userName = r.fromUser?.fullName || r.fromUser?.name || 'Employee';
       const hasPendingTransfer = r.pendingHandlerTransfer?.status === 'pending';
       const targetHandlerName = r.pendingHandlerTransfer?.toHandler?.fullName || r.pendingHandlerTransfer?.toHandler?.name;

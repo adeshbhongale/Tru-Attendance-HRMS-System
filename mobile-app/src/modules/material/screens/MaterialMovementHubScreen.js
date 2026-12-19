@@ -1,124 +1,193 @@
+import React, { useEffect, useState } from 'react';
+import {
+  ScrollView,
+  StatusBar,
+  Text,
+  TouchableOpacity,
+  View,
+} from 'react-native';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import {
   ArrowRightLeft,
-  ChevronRight,
   Clock,
   FolderTree,
   House as Home,
   Package,
   PlusCircle,
-  RotateCcw
+  RotateCcw,
 } from 'lucide-react-native';
-import {
-  ScrollView,
-  StyleSheet,
-  Text,
-  TouchableOpacity,
-  View,
-} from 'react-native';
-import { SafeAreaView } from 'react-native-safe-area-context';
-import MaterialHeader from '../components/MaterialHeader';
 import MaterialModuleFooter from '../components/MaterialModuleFooter';
+import {
+  fetchLivePendingRequestsCount,
+  getCachedPendingCount,
+} from '../utils/pendingCount';
 
 const HUB_ITEMS = [
   {
     key: 'create_request',
-    title: 'Create Material Request',
-    description: 'Initiate new store sourcing voucher',
+    label: 'Create Request',
     icon: PlusCircle,
     iconColor: '#059669',
-    bgColor: '#ecfdf5',
+    bg: '#ecfdf5',
     screen: 'MaterialRequestScreen',
   },
   {
     key: 'dashboard',
-    title: 'Dashboard',
-    description: 'MMS Analytics & metrics overview',
+    label: 'Dashboard',
     icon: Home,
     iconColor: '#4f46e5',
-    bgColor: '#eef2ff',
+    bg: '#eef2ff',
     screen: 'MaterialDashboard',
   },
   {
     key: 'pending',
-    title: 'Pending Requests',
-    description: 'Awaiting TL, Mgt & Store sign-off',
+    label: 'Pending Requests',
     icon: Clock,
     iconColor: '#d97706',
-    bgColor: '#fef3c7',
+    bg: '#fef3c7',
     screen: 'PendingTransactionsScreen',
   },
   {
     key: 'transactions',
-    title: 'All Transactions',
-    description: 'Material movement vouchers log',
+    label: 'All Transactions',
     icon: Package,
     iconColor: '#2563eb',
-    bgColor: '#eff6ff',
+    bg: '#eff6ff',
     screen: 'MaterialListScreen',
   },
   {
     key: 'tree',
-    title: 'Materials Tree',
-    description: 'Master stock category hierarchy',
+    label: 'Materials Tree',
     icon: FolderTree,
     iconColor: '#9333ea',
-    bgColor: '#f3e8ff',
+    bg: '#f3e8ff',
     screen: 'MaterialsTreeScreen',
   },
   {
     key: 'transfers',
-    title: 'Transfers',
-    description: 'Peer-to-peer custody hand-offs',
+    label: 'Transfers',
     icon: ArrowRightLeft,
     iconColor: '#ea580c',
-    bgColor: '#ffedd5',
+    bg: '#ffedd5',
     screen: 'TransferListScreen',
   },
   {
     key: 'returns',
-    title: 'Returns',
-    description: 'Store warehouse return requests',
+    label: 'Returns',
     icon: RotateCcw,
     iconColor: '#dc2626',
-    bgColor: '#fef2f2',
+    bg: '#fef2f2',
     screen: 'ReturnListScreen',
   },
 ];
 
 const MaterialMovementHubScreen = ({ navigation }) => {
+  const [pendingCount, setPendingCount] = useState(0);
+
+  const loadPendingCount = async () => {
+    try {
+      const userStr = await AsyncStorage.getItem('user');
+      const u = userStr ? JSON.parse(userStr) : null;
+      const uid = String(u?._id || u?.id || u?.user?._id || u?.user?.id || '').trim();
+      if (uid) {
+        const cached = await getCachedPendingCount(uid);
+        if (cached !== null) setPendingCount(cached);
+      }
+      const live = await fetchLivePendingRequestsCount();
+      setPendingCount(live);
+    } catch (_) {}
+  };
+
+  useEffect(() => {
+    loadPendingCount();
+    const unsub = navigation?.addListener
+      ? navigation.addListener('focus', () => {
+          loadPendingCount();
+        })
+      : null;
+    return () => {
+      if (unsub) unsub();
+    };
+  }, [navigation]);
+
   return (
-    <SafeAreaView style={styles.container}>
-      <MaterialHeader
-        title="Material Movement"
-        subtitle="MMS Feature Hub & Quick Access"
-        navigation={navigation}
-        showBack={false}
-      />
+    <View className="flex-1 bg-[#f6f8fc]">
+      <StatusBar barStyle="light-content" backgroundColor="#1972e9" />
 
-      <ScrollView contentContainerStyle={styles.scrollContent}>
-        <Text style={styles.sectionHeader}>SELECT MODULE OR WORKFLOW</Text>
+      {/* Header matching HR Hub */}
+      <View className="bg-[#1972e9] pt-14 pb-6 px-6 rounded-b-[40px] shadow-sm flex-row items-center">
+        <View>
+          <Text className="text-white text-[20px] font-bold tracking-wide">
+            Material Movement
+          </Text>
+          <Text className="text-white/70 text-[12px] font-semibold mt-0.5">
+            MMS Feature Hub & Quick Access
+          </Text>
+        </View>
+      </View>
 
-        <View style={styles.hubGrid}>
+      <ScrollView
+        className="flex-1"
+        contentContainerStyle={{ padding: 20, paddingBottom: 20 }}
+        showsVerticalScrollIndicator={false}
+      >
+        <View className="flex-row flex-wrap justify-between">
           {HUB_ITEMS.map((item) => {
-            const IconComp = item.icon;
+            const Icon = item.icon;
+            const badgeCount = item.key === 'pending' ? pendingCount : 0;
 
             return (
               <TouchableOpacity
                 key={item.key}
-                activeOpacity={0.8}
-                style={styles.card}
+                activeOpacity={0.9}
                 onPress={() => navigation.navigate(item.screen)}
+                className="bg-white rounded-[28px] p-6 w-[47%] items-center justify-center mb-4 shadow-lg shadow-slate-100/50 relative overflow-visible"
               >
-                <View style={[styles.iconBox, { backgroundColor: item.bgColor }]}>
-                  <IconComp size={22} color={item.iconColor} />
-                </View>
+                {badgeCount > 0 ? (
+                  <View
+                    style={{
+                      position: 'absolute',
+                      top: 10,
+                      right: 12,
+                      backgroundColor: '#ef4444',
+                      minWidth: 22,
+                      height: 22,
+                      borderRadius: 11,
+                      paddingHorizontal: 6,
+                      justifyContent: 'center',
+                      alignItems: 'center',
+                      borderWidth: 2,
+                      borderColor: '#ffffff',
+                      shadowColor: '#ef4444',
+                      shadowOffset: { width: 0, height: 2 },
+                      shadowOpacity: 0.35,
+                      shadowRadius: 4,
+                      elevation: 4,
+                      zIndex: 10,
+                    }}
+                  >
+                    <Text
+                      style={{
+                        color: '#ffffff',
+                        fontSize: 11,
+                        fontWeight: '900',
+                        textAlign: 'center',
+                      }}
+                    >
+                      {badgeCount > 99 ? '99+' : badgeCount}
+                    </Text>
+                  </View>
+                ) : null}
 
-                <View style={styles.cardContent}>
-                  <Text style={styles.cardTitle}>{item.title}</Text>
-                  <Text style={styles.cardDesc}>{item.description}</Text>
+                <View
+                  className="w-14 h-14 rounded-full justify-center items-center mb-4"
+                  style={{ backgroundColor: item.bg }}
+                >
+                  <Icon size={24} color={item.iconColor} />
                 </View>
-
-                <ChevronRight size={20} color="#94a3b8" />
+                <Text className="text-slate-800 font-bold text-[14px] text-center tracking-wide">
+                  {item.label}
+                </Text>
               </TouchableOpacity>
             );
           })}
@@ -127,95 +196,8 @@ const MaterialMovementHubScreen = ({ navigation }) => {
 
       {/* Material Module Footer */}
       <MaterialModuleFooter navigation={navigation} currentScreen="hub" />
-    </SafeAreaView>
+    </View>
   );
 };
-
-const styles = StyleSheet.create({
-  container: {
-    flex: 1,
-    backgroundColor: '#f8fafc',
-  },
-  scrollContent: {
-    padding: 16,
-  },
-  sectionHeader: {
-    fontSize: 12,
-    fontWeight: 'bold',
-    color: '#64748b',
-    letterSpacing: 0.8,
-    marginBottom: 14,
-  },
-  hubGrid: {
-    gap: 12,
-  },
-  card: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: '#ffffff',
-    borderRadius: 14,
-    padding: 16,
-    borderWidth: 1,
-    borderColor: '#e2e8f0',
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.04,
-    shadowRadius: 6,
-    elevation: 2,
-  },
-  iconBox: {
-    width: 46,
-    height: 46,
-    borderRadius: 23,
-    justifyContent: 'center',
-    alignItems: 'center',
-    marginRight: 14,
-  },
-  cardContent: {
-    flex: 1,
-  },
-  cardTitle: {
-    fontSize: 16,
-    fontWeight: 'bold',
-    color: '#0f172a',
-  },
-  createRequestBanner: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: '#059669',
-    borderRadius: 16,
-    padding: 16,
-    marginBottom: 20,
-    shadowColor: '#059669',
-    shadowOffset: { width: 0, height: 4 },
-    shadowOpacity: 0.25,
-    shadowRadius: 8,
-    elevation: 4,
-  },
-  createRequestIconBox: {
-    width: 44,
-    height: 44,
-    borderRadius: 22,
-    backgroundColor: 'rgba(255, 255, 255, 0.2)',
-    justifyContent: 'center',
-    alignItems: 'center',
-    marginRight: 14,
-  },
-  createRequestTitle: {
-    fontSize: 16,
-    fontWeight: 'bold',
-    color: '#ffffff',
-  },
-  createRequestSubtitle: {
-    fontSize: 12,
-    color: 'rgba(255, 255, 255, 0.85)',
-    marginTop: 2,
-  },
-  cardDesc: {
-    fontSize: 12,
-    color: '#64748b',
-    marginTop: 2,
-  },
-});
 
 export default MaterialMovementHubScreen;

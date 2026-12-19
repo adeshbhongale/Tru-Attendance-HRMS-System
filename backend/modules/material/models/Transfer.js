@@ -39,7 +39,7 @@ const transferSchema = new mongoose.Schema(
     photos: [{ url: String, capturedAt: Date }],
     materialCondition: {
       type: String,
-      enum: ['good', 'damaged', 'needs_repair'],
+      trim: true,
       default: 'good',
     },
     documents: [

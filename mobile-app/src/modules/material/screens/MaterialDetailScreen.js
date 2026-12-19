@@ -389,8 +389,9 @@ const MaterialDetailScreen = ({ route, navigation }) => {
     return '';
   };
 
-  // Helper to filter active barcodes belonging to current logged-in employee
-  const getActiveUserBarcodes = () => {
+  // Helper to filter barcodes belonging to current logged-in employee
+  // includeExchanged = true ONLY for Return All (exchanged defective items can only be returned, never merged)
+  const getActiveUserBarcodes = (includeExchanged = false) => {
     if (!barcodes || barcodes.length === 0) return [];
     const txnStatus = (txn?.status || '').toString().toLowerCase();
     const isTxnReceived = ['active', 'received', 'partially_returned', 'completed'].includes(txnStatus);
@@ -399,12 +400,18 @@ const MaterialDetailScreen = ({ route, navigation }) => {
     const currentUserIdStr = extractIdStr(currentUser) || extractIdStr(currentUser?.user) || extractIdStr(currentUser?.data);
     if (!currentUserIdStr) return [];
 
+    const allowedStatuses = includeExchanged
+      ? ['active', 'issued', 'available', 'assigned', 'exchanged']
+      : ['active', 'issued', 'available', 'assigned'];
+    const blockedStatuses = includeExchanged
+      ? ['merged', 'merge pending', 'closed', 'returned', 'split', 'in_transit', 'dispatched', 'pending_acceptance']
+      : ['merged', 'merge pending', 'closed', 'returned', 'exchanged', 'split', 'in_transit', 'dispatched', 'pending_acceptance'];
+
     return barcodes.filter((bcItem) => {
       if (!bcItem) return false;
       const bCode = (typeof bcItem === 'string' ? bcItem : bcItem.barcode || '').trim().toUpperCase();
       const bStatus = (bcItem.status || 'Active').toString().toLowerCase();
-      const isBcActive = ['active', 'issued', 'available', 'assigned', 'exchanged'].includes(bStatus) &&
-        !['merged', 'merge pending', 'closed', 'returned', 'in_transit', 'dispatched', 'pending_acceptance'].includes(bStatus);
+      const isBcActive = allowedStatuses.includes(bStatus) && !blockedStatuses.includes(bStatus);
       if (!isBcActive) return false;
 
       // Exclude barcodes that are currently in pending conversion (DC/Invoice), return, or merge
@@ -431,10 +438,11 @@ const MaterialDetailScreen = ({ route, navigation }) => {
     });
   };
 
-  const activeUserBarcodes = getActiveUserBarcodes();
+  const activeUserBarcodes = getActiveUserBarcodes(false);
+  const returnableUserBarcodes = getActiveUserBarcodes(true);
 
   const handleOpenReturnMultipleModal = async () => {
-    const availList = activeUserBarcodes.map(b => typeof b === 'string' ? b : b.barcode).filter(Boolean);
+    const availList = returnableUserBarcodes.map(b => typeof b === 'string' ? b : b.barcode).filter(Boolean);
 
     if (availList.length === 0) {
       Alert.alert('No Barcodes', 'There are no active barcodes available for your account to return for this transaction.');
@@ -697,9 +705,9 @@ const MaterialDetailScreen = ({ route, navigation }) => {
         );
       }
 
-      const hasAccepted = txn.handlerAccepted === true || txn.status === 'collected' || (txn.timeline && txn.timeline.some(t => t.action?.toLowerCase().includes('handler accepted')));
+      const hasAccepted = txn.handlerAccepted === true;
 
-      // If handler has NOT accepted yet: Show Accept / Reject buttons (WITHOUT Send to Requester or Change Handler)
+      // If handler has NOT accepted yet: Show ONLY Accept / Reject buttons (WITHOUT Send to Requester or Change Handler)
       if (!hasAccepted && ['store_accepted', 'handler_assigned'].includes(txn.status)) {
         return (
           <View style={styles.btnRow}>
@@ -715,7 +723,7 @@ const MaterialDetailScreen = ({ route, navigation }) => {
         );
       }
 
-      // ONLY AFTER Handler accepts: Show "Send to Requester" and "Change Handler"
+      // ONLY AFTER Handler accepts (handlerAccepted === true): Show "Send to Requester" and "Change Handler"
       if (hasAccepted && ['store_accepted', 'handler_assigned', 'collected'].includes(txn.status)) {
         return (
           <View style={styles.btnRow}>
@@ -834,9 +842,8 @@ const MaterialDetailScreen = ({ route, navigation }) => {
       }
     }
 
-    // 5. Accept Material Request for recipient when dispatched (Receive or Reject)
+    // 5. Accept Material Request for recipient when dispatched (Receive Material only)
     if (txn.status === 'dispatched' && (isSender || isReceiver || role === 'super_admin')) {
-      const isDirectDispatch = !txn.handler || txn.dispatchMethod === 'direct' || txn.dispatchMethod === 'DIRECT' || txn.handlerStatus === 'dispatched_direct';
       return (
         <View style={styles.btnRow}>
           <TouchableOpacity
@@ -846,15 +853,6 @@ const MaterialDetailScreen = ({ route, navigation }) => {
             <CircleCheck size={18} color="#ffffff" />
             <Text style={styles.btnText}>Receive Material</Text>
           </TouchableOpacity>
-          {isDirectDispatch && (
-            <TouchableOpacity
-              onPress={handleRejectReceipt}
-              style={[styles.rejectBtn, { flex: 1, backgroundColor: '#dc2626' }]}
-            >
-              <CircleX size={18} color="#ffffff" />
-              <Text style={styles.btnText}>Reject</Text>
-            </TouchableOpacity>
-          )}
         </View>
       );
     }
@@ -1221,7 +1219,9 @@ const MaterialDetailScreen = ({ route, navigation }) => {
               quantity: matchingBarcodes.length || 1,
               unit: b.unit || 'Nos',
               price: b.price || 0,
-              description: b.parentBarcode ? `Split child of ${b.parentBarcode}` : 'New Material Item',
+              description: b.parentBarcode
+                ? (String(b.parentBarcode).includes(',') || b.isMerged ? `Merged from ${b.parentBarcode}` : `Split child of ${b.parentBarcode}`)
+                : 'New Material Item',
               isNew: true,
             });
           }
@@ -1726,11 +1726,11 @@ const MaterialDetailScreen = ({ route, navigation }) => {
               </TouchableOpacity>
             )}
 
-            {/* Return Multiple Material Button - ONLY SHOW IF TRANSACTION IS ACTIVE/RECEIVED, AT LEAST 2 ACTIVE BARCODES EXIST, AND NO RETURN OR MERGE IS PENDING */}
-            {['active', 'received', 'completed', 'partially_returned'].includes(txn.status) && activeUserBarcodes.length >= 2 && !hasPendingReturn && !hasPendingMerge && (
+            {/* Return Multiple Material Button - Includes Active + Exchanged barcodes owned by current user */}
+            {['active', 'received', 'completed', 'partially_returned'].includes(txn.status) && returnableUserBarcodes.length >= 2 && !hasPendingReturn && !hasPendingMerge && (
               <TouchableOpacity
                 style={styles.returnMultipleBtn}
-                onPress={() => navigation.navigate('ReturnMultipleScreen', { id: txn._id || txn.transactionId, availableBarcodes: activeUserBarcodes })}
+                onPress={() => navigation.navigate('ReturnMultipleScreen', { id: txn._id || txn.transactionId, availableBarcodes: returnableUserBarcodes })}
               >
                 <RotateCcw size={18} color="#ffffff" />
                 <Text style={styles.returnMultipleBtnText}>Return Multiple Materials</Text>

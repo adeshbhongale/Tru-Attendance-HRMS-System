@@ -1,3 +1,4 @@
+const mongoose = require('mongoose');
 const StoreTask = require('../models/StoreTask');
 const StoreConfiguration = require('../../../models/StoreConfiguration');
 const Transaction = require('../models/Transaction');
@@ -287,13 +288,26 @@ exports.escalateTask = async (req, res, next) => {
       if (retIds.length === 0) {
         return next(new ErrorResponse('At least one valid return request ID is required to escalate a return task.', 400));
       }
-      const activeReturnCount = await Return.countDocuments({
+      const targetReturns = await Return.find({
         _id: { $in: retIds },
         status: { $nin: ['completed', 'rejected', 'cancelled'] },
         ...companyQuery,
-      });
-      if (activeReturnCount === 0) {
+      }).select('barcode status returnMethod returnHandler').lean();
+      if (targetReturns.length === 0) {
         return next(new ErrorResponse('No active return requests found for this return task.', 400));
+      }
+      const undeliveredHandlerRet = targetReturns.find(
+        (r) =>
+          (r.returnMethod === 'handler' || Boolean(r.returnHandler) || ['handler_assigned', 'collected'].includes(r.status)) &&
+          !['store_received', 'ready_for_return_checklist', 'submitted_for_check'].includes(r.status)
+      );
+      if (undeliveredHandlerRet) {
+        return next(
+          new ErrorResponse(
+            `Cannot process return for barcode ${undeliveredHandlerRet.barcode || ''}: handler must accept and return the material to Store first (current status: ${undeliveredHandlerRet.status}).`,
+            400
+          )
+        );
       }
     }
 
@@ -313,17 +327,66 @@ exports.escalateTask = async (req, res, next) => {
       }
     }
 
-    const storeTask = await StoreTask.create({
-      companyId,
-      transactionId: targetTxn ? targetTxn._id : (mongoose.isValidObjectId(transactionId) ? transactionId : null),
-      taskType: normalizedTaskType,
-      returnId: retIds.length > 0 ? retIds[0] : null,
-      returnIds: retIds,
-      assignedTo,
-      assignedBy: req.user._id,
-      status: 'ESCALATED',
-      escalated: true,
-    });
+    const resolvedTxnObjId = targetTxn ? targetTxn._id : (mongoose.isValidObjectId(transactionId) ? transactionId : null);
+    const openTaskStatuses = ['PENDING_MANAGER', 'MANAGER_PROCESSING', 'ESCALATED', 'EMPLOYEE_PROCESSING', 'SENT_BACK'];
+
+    // Find any existing open StoreTask for this exact Dispatch/Return so re-escalation replaces it cleanly (no stale task left for previous employee)
+    const openTaskMatch = normalizedTaskType === 'RETURN'
+      ? {
+          ...companyQuery,
+          taskType: 'RETURN',
+          status: { $in: openTaskStatuses },
+          $or: [{ returnId: { $in: retIds } }, { returnIds: { $in: retIds } }],
+        }
+      : {
+          ...companyQuery,
+          taskType: 'DISPATCH',
+          transactionId: resolvedTxnObjId,
+          status: { $in: openTaskStatuses },
+        };
+
+    const existingOpenTasks = await StoreTask.find(openTaskMatch).sort({ updatedAt: -1 });
+    let previousAssignedTo = null;
+    let storeTask = null;
+
+    if (existingOpenTasks.length > 0) {
+      storeTask = existingOpenTasks[0];
+      previousAssignedTo = storeTask.assignedTo ? String(storeTask.assignedTo) : null;
+      storeTask.assignedTo = assignedTo;
+      storeTask.assignedBy = req.user._id;
+      storeTask.status = 'ESCALATED';
+      storeTask.escalated = true;
+      storeTask.assignedAt = new Date();
+      if (resolvedTxnObjId) storeTask.transactionId = resolvedTxnObjId;
+      if (normalizedTaskType === 'RETURN' && retIds.length > 0) {
+        storeTask.returnId = retIds[0];
+        storeTask.returnIds = retIds;
+      }
+      await storeTask.save();
+
+      // Remove any older duplicate open StoreTask rows for this same task so old assignees never retain visibility
+      if (existingOpenTasks.length > 1) {
+        const extraIds = existingOpenTasks.slice(1).map((t) => t._id);
+        await StoreTask.deleteMany({ _id: { $in: extraIds } });
+      }
+    } else {
+      storeTask = await StoreTask.create({
+        companyId,
+        transactionId: resolvedTxnObjId,
+        taskType: normalizedTaskType,
+        returnId: retIds.length > 0 ? retIds[0] : null,
+        returnIds: retIds,
+        assignedTo,
+        assignedBy: req.user._id,
+        status: 'ESCALATED',
+        escalated: true,
+      });
+    }
+
+    // Also capture previous assignedStoreUser on parent doc if no open task existed yet
+    if (!previousAssignedTo && normalizedTaskType === 'DISPATCH' && targetTxn?.assignedStoreUser) {
+      previousAssignedTo = String(targetTxn.assignedStoreUser);
+    }
 
     // Update Transaction and/or Return to mark the assigned store user
     if (normalizedTaskType === 'DISPATCH' && targetTxn) {
@@ -357,6 +420,46 @@ exports.escalateTask = async (req, res, next) => {
       }
     }
 
+    const tlName = req.user.fullName || req.user.name || 'Store Team Lead';
+    const txnRef = targetTxn?.transactionId || (retIds.length > 0 ? `${retIds.length} return item(s)` : 'Material Request');
+    const taskLabel = normalizedTaskType === 'RETURN' ? 'Store Return Inspection' : 'Store Material Dispatch';
+
+    // Notify previous store employee if task was reassigned away from them
+    if (
+      previousAssignedTo &&
+      previousAssignedTo !== String(assignedTo) &&
+      previousAssignedTo !== String(req.user._id)
+    ) {
+      try {
+        await sendNotification(
+          companyId,
+          previousAssignedTo,
+          'store_task_reassigned',
+          `${taskLabel} Reassigned`,
+          `${tlName} reassigned ${taskLabel} for ${txnRef} to another store team member. No further action is needed from you.`,
+          targetTxn?.transactionId || null
+        );
+      } catch (prevNotifErr) {
+        console.warn('escalateTask previous-assignee notification warning:', prevNotifErr.message);
+      }
+    }
+
+    // Notify the newly assigned store employee when Store TL escalates a task to them
+    if (String(assignedTo) !== String(req.user._id)) {
+      try {
+        await sendNotification(
+          companyId,
+          assignedTo,
+          'store_task_assigned',
+          `New ${taskLabel} Assigned`,
+          `${tlName} escalated ${taskLabel} for ${txnRef} to you. Please open Pending Requests to process it.`,
+          targetTxn?.transactionId || null
+        );
+      } catch (notifErr) {
+        console.warn('escalateTask notification warning:', notifErr.message);
+      }
+    }
+
     res.status(200).json({ success: true, data: storeTask });
   } catch (error) {
     next(error);
@@ -381,6 +484,15 @@ exports.submitTaskForCheck = async (req, res, next) => {
     const storeTask = await StoreTask.findOne({ _id: req.params.id, ...companyQuery });
 
     if (!storeTask) return next(new ErrorResponse('Task not found', 404));
+
+    // Prevent a previously assigned store employee from submitting after Store TL reassigned the task
+    if (
+      !auth.isStoreTLOrAdmin &&
+      storeTask.assignedTo &&
+      String(storeTask.assignedTo) !== String(req.user._id)
+    ) {
+      return next(new ErrorResponse('This store task has been reassigned to another store team member.', 403));
+    }
 
     if (!['PENDING_MANAGER', 'MANAGER_PROCESSING', 'ESCALATED', 'EMPLOYEE_PROCESSING', 'SENT_BACK'].includes(storeTask.status)) {
       return next(new ErrorResponse(`Task cannot be submitted for check from status "${storeTask.status}".`, 400));
@@ -736,7 +848,11 @@ exports.approveTask = async (req, res, next) => {
       // Now safely commit DB state (materials, barcodes, transaction)
       txn.materials = mappedMaterials;
       if (receiverId) txn.receiver = receiverId;
-      if (docPhotos && docPhotos.length > 0) txn.photos = docPhotos;
+      if (Array.isArray(docPhotos) && docPhotos.length > 0) {
+        txn.photos = docPhotos
+          .map((p) => (typeof p === 'string' ? { url: p } : (p && p.url ? p : null)))
+          .filter(Boolean);
+      }
       if (expectedReturnDate) txn.expectedReturnDate = expectedReturnDate;
       if (documentType) txn.documentType = documentType;
       if (remarks) txn.remarks = remarks;
@@ -1125,6 +1241,15 @@ exports.approveTask = async (req, res, next) => {
         }
         if (storeTask.transactionId) {
           txnLookupIds.add(String(storeTask.transactionId._id || storeTask.transactionId));
+        }
+        for (const rDoc of allReturns) {
+          if (rDoc.transactionId) {
+            if (mongoose.isValidObjectId(rDoc.transactionId)) {
+              txnLookupIds.add(String(rDoc.transactionId));
+            } else {
+              txnLookupCodes.add(String(rDoc.transactionId));
+            }
+          }
         }
 
         const txnOrClauses = [];

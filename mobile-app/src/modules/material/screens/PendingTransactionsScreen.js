@@ -28,7 +28,7 @@ import {
   X,
   XCircle
 } from 'lucide-react-native';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -47,6 +47,8 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import PdfPreviewModal from '../../hr/expense/components/PdfPreviewModal';
 import { resolveProofImageUrl } from '../../../utils/imageUrl';
 import materialApi from '../api/materialApi';
+import { filterEligibleHandlers, extractUsersArray } from '../utils/handlerFilter';
+import { saveCachedPendingCount } from '../utils/pendingCount';
 import BarcodeScannerModal from '../components/BarcodeScannerModal';
 import MaterialHeader from '../components/MaterialHeader';
 import MaterialImageZoomModal, { isImageAttachment } from '../components/MaterialImageZoomModal';
@@ -159,7 +161,8 @@ const ProofAttachmentTile = ({ url, label, labelColor = '#2563eb', isPdf, onOpen
   );
 };
 
-const PendingTransactionsScreen = ({ navigation }) => {
+const PendingTransactionsScreen = ({ navigation, route }) => {
+  const lastHandledNotifTsRef = useRef(null);
   const [currentUser, setCurrentUser] = useState(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -174,6 +177,7 @@ const PendingTransactionsScreen = ({ navigation }) => {
   const [exchanges, setExchanges] = useState([]);
   const [merges, setMerges] = useState([]);
   const [usersList, setUsersList] = useState([]);
+  const [allCompanyUsers, setAllCompanyUsers] = useState([]);
 
   // Search & Filter state
   const [search, setSearch] = useState('');
@@ -205,6 +209,7 @@ const PendingTransactionsScreen = ({ navigation }) => {
   const [actionGodown, setActionGodown] = useState('Main Store');
   const [actionSelectedHandlerId, setActionSelectedHandlerId] = useState('');
   const [handlerPickerDropdownOpen, setHandlerPickerDropdownOpen] = useState(false);
+  const [handlerSearchQuery, setHandlerSearchQuery] = useState('');
 
   // 2-Phase Split Approval State
   const [splitPhase, setSplitPhase] = useState(1); // 1 = Phase 1 (Accept & Tally Stock Journal), 2 = Phase 2 (Scan Barcode & Remark)
@@ -337,6 +342,7 @@ const PendingTransactionsScreen = ({ navigation }) => {
         exchangeRes,
         mergeRes,
         usersRes,
+        allUsersRes,
       ] = await Promise.all([
         materialApi.getTransactions().catch(() => ({ data: [] })),
         materialApi.getAllTransfers().catch(() => ({ data: [] })),
@@ -346,14 +352,17 @@ const PendingTransactionsScreen = ({ navigation }) => {
         materialApi.getAllExchanges().catch(() => ({ data: [] })),
         materialApi.getAllMerges().catch(() => ({ data: [] })),
         materialApi.getStoreEmployees().catch(() => []),
+        materialApi.getUsers().catch(() => []),
       ]);
 
       const extractArray = (res) => {
         if (!res) return [];
         if (Array.isArray(res)) return res;
         if (Array.isArray(res.data)) return res.data;
+        if (Array.isArray(res.employees)) return res.employees;
         if (Array.isArray(res.requests)) return res.requests;
         if (res.data && Array.isArray(res.data.data)) return res.data.data;
+        if (res.data && Array.isArray(res.data.employees)) return res.data.employees;
         if (res.data && Array.isArray(res.data.requests)) return res.data.requests;
         if (res.data && Array.isArray(res.data.transfers)) return res.data.transfers;
         if (Array.isArray(res.transfers)) return res.transfers;
@@ -380,6 +389,7 @@ const PendingTransactionsScreen = ({ navigation }) => {
       }
       if (!Array.isArray(uArr)) uArr = [];
       setUsersList(uArr);
+      setAllCompanyUsers(extractArray(allUsersRes));
       setStoreTeamLead(tl);
 
       setTxns(allTxns);
@@ -539,15 +549,15 @@ const PendingTransactionsScreen = ({ navigation }) => {
     // 'store_accepted', 'dispatched', and 'in_transit' are intermediate pending states
     // awaiting handler delivery, physical receiving, or requester rejection. Never treat as history final status!
     if (s === 'store_accepted' || s === 'dispatched' || s === 'in_transit') return false;
-    // Strictly accepted / approved / completed or rejected final outcomes
-    const isAccepted = ['approved', 'accepted', 'completed', 'received', 'closed', 'store_received', 'active'].includes(s);
+    // Strictly accepted / approved / completed or rejected final outcomes (store_received stays in Pending until Store TL completes return)
+    const isAccepted = ['approved', 'accepted', 'completed', 'received', 'closed', 'active'].includes(s);
     const isRejected = s.includes('reject');
     return isAccepted || isRejected;
   };
 
   const getReturnCardStatus = (item) => {
     if (!item) return 'pending';
-    if (item.status === 'completed' || item.status === 'closed' || item.status === 'store_received') {
+    if (item.status === 'completed' || item.status === 'closed') {
       return 'completed';
     }
     return item.status || 'pending';
@@ -571,23 +581,37 @@ const PendingTransactionsScreen = ({ navigation }) => {
     return idMatch || userMatch || matMatch;
   };
 
+  const isTrueSuperOrCompanyAdmin = (user) => {
+    if (!user) return false;
+    const userRole = String(user.role || user.user?.role || '').toLowerCase();
+    const roleCode = String(user.roleCode || user.user?.roleCode || '').toUpperCase();
+    return (
+      user.isSuperAdmin === true ||
+      user.scope === 'GLOBAL' ||
+      user.user?.scope === 'GLOBAL' ||
+      ['super_admin', 'superadmin', 'company_admin', 'companyadmin'].includes(userRole) ||
+      ['TCSA1', 'TCCA1'].includes(roleCode)
+    );
+  };
+
   const isAssignedStoreUser = (user, item) => {
     if (!user) return false;
     const userId = String(user._id || user.id || user.user?._id || user.user?.id || '');
     const name = String(user.fullName || user.name || user.user?.fullName || user.user?.name || '').toLowerCase();
     const userRole = String(user.role || user.user?.role || '').toLowerCase();
+    const roleCode = String(user.roleCode || user.user?.roleCode || '').toUpperCase();
 
     // Explicit block: Gokul Shirgaon and non-TL store staff are not store approvers
     if (name.includes('gokul')) return false;
 
-    // Super Admin and Company Admin override
-    if (
-      user.isSuperAdmin === true ||
-      user.isAdmin === true ||
-      user.scope === 'GLOBAL' ||
-      ['super_admin', 'company_admin', 'admin', 'superadmin', 'companyadmin'].includes(userRole)
-    ) {
+    // Super Admin, Company Admin, and Store Admin override (NEVER Management users with role === 'admin')
+    if (isTrueSuperOrCompanyAdmin(user) || ['store_admin', 'store'].includes(userRole) || roleCode === 'TCSTR1') {
       return true;
+    }
+
+    // Management users are NEVER Store approvers
+    if (userRole === 'management' || userRole === 'admin') {
+      return false;
     }
 
     // Team Lead match: Strictly Team Lead selected in Store Configuration (Ayush Patil)
@@ -621,8 +645,8 @@ const PendingTransactionsScreen = ({ navigation }) => {
     }
     const userRole = String(user.role || user.user?.role || '').toLowerCase();
     const adminType = String(user.adminType || user.departmentAdminType || user.user?.adminType || user.user?.departmentAdminType || '').toLowerCase();
-    if (userRole === 'management' || adminType === 'management') return true;
-    if (['super_admin', 'admin', 'company_admin'].includes(userRole)) return true;
+    if (userRole === 'management' || userRole === 'admin' || adminType === 'management') return true;
+    if (isTrueSuperOrCompanyAdmin(user)) return true;
     return false;
   };
 
@@ -634,7 +658,7 @@ const PendingTransactionsScreen = ({ navigation }) => {
     if (['accounts', 'account_admin', 'account', 'finance', 'tcacc1', 'tcacc2'].includes(userRole)) return true;
     if (userRole === 'department_admin' && (adminType === 'accounts' || adminType === 'account' || adminType === 'finance')) return true;
     if (['ACCOUNT_ADMIN', 'TCACC1', 'TCACC2', 'FINANCE'].includes(roleCode)) return true;
-    if (['super_admin', 'admin', 'company_admin'].includes(userRole)) return true;
+    if (isTrueSuperOrCompanyAdmin(user)) return true;
     return false;
   };
 
@@ -650,8 +674,8 @@ const PendingTransactionsScreen = ({ navigation }) => {
     const isMgt = isManagementUser(currentUser);
     const isAcc = isAccountsUser(currentUser);
     const isStore = isAssignedStoreUser(currentUser);
-    const isSuperOrCompanyAdmin = ['super_admin', 'company_admin', 'admin'].includes(role) || currentUser?.scope === 'GLOBAL';
-    const isPureMgt = (role === 'management' || adminType === 'management' || isMgt) && !isStore && !isSuperOrCompanyAdmin;
+    const isSuperOrCompanyAdmin = isTrueSuperOrCompanyAdmin(currentUser);
+    const isPureMgt = (role === 'management' || role === 'admin' || adminType === 'management' || isMgt) && !isStore && !isSuperOrCompanyAdmin;
 
     // 1. Material Requests
     if (['all', 'material'].includes(typeOverride)) {
@@ -721,7 +745,6 @@ const PendingTransactionsScreen = ({ navigation }) => {
 
           // 4. If status is 'dispatched' or 'handler_assigned' or 'in_transit' or 'store_accepted'
           if (['dispatched', 'handler_assigned', 'in_transit', 'store_accepted'].includes(status)) {
-            if (isPureMgt && !isSender) return false;
             const toHandlerId = String(typeof t.pendingHandlerTransfer?.toHandler === 'object' ? (t.pendingHandlerTransfer?.toHandler?._id || t.pendingHandlerTransfer?.toHandler?.id || '') : (t.pendingHandlerTransfer?.toHandler || ''));
             const toHandlerEmpId = String(typeof t.pendingHandlerTransfer?.toHandler === 'object' ? (t.pendingHandlerTransfer?.toHandler?.employeeId || '') : '');
             const fromHandlerId = String(typeof t.pendingHandlerTransfer?.fromHandler === 'object' ? (t.pendingHandlerTransfer?.fromHandler?._id || t.pendingHandlerTransfer?.fromHandler?.id || '') : (t.pendingHandlerTransfer?.fromHandler || ''));
@@ -732,6 +755,7 @@ const PendingTransactionsScreen = ({ navigation }) => {
 
             if (isPendingToHandler || isPendingFromHandler) return filterBySearch(t, 'transactionId');
             if (isHandler) return filterBySearch(t, 'transactionId');
+            if (isPureMgt && !isSender && !isReceiver) return false;
             if ((isSender || isReceiver || isSuperOrCompanyAdmin) && ['dispatched', 'in_transit'].includes(status)) return filterBySearch(t, 'transactionId');
             if ((isAssignedStore || isStore) && (status === 'store_accepted' || t.handlerRejected || t.handlerStatus === 'declined' || t.handlerStatus === 'rejected') && !isHandler) {
               if (isExplicitlyAssignedToSomeoneElse && !isSuperOrCompanyAdmin) return false;
@@ -743,7 +767,24 @@ const PendingTransactionsScreen = ({ navigation }) => {
           const isPending = ['submitted', 'tl_approved', 'mgt_approved', 'ready_for_dispatch', 'ready_for_dispatch_checklist', 'ready_for_return_checklist', 'store_accepted', 'handler_assigned', 'dispatched'].includes(status);
           if (!isPending) return false;
         } else {
-          // History tab: Strictly accepted (received, completed, closed, dispatched) or rejected requests
+          // History tab: completed/rejected requests + any request where this user was a past handler (handed off or declined)
+          const historyHandlerIds = Array.isArray(t.handlerHistory)
+            ? t.handlerHistory.map((h) => String(typeof h === 'object' ? (h?._id || h?.id || '') : (h || '')))
+            : [];
+          const resolvedFromH = String(typeof t.pendingHandlerTransfer?.fromHandler === 'object' ? (t.pendingHandlerTransfer?.fromHandler?._id || t.pendingHandlerTransfer?.fromHandler?.id || '') : (t.pendingHandlerTransfer?.fromHandler || ''));
+          const isPendingParty = t.pendingHandlerTransfer?.status === 'pending' && (
+            (userId && resolvedFromH && userId === resolvedFromH) ||
+            (userId && String(typeof t.pendingHandlerTransfer?.toHandler === 'object' ? (t.pendingHandlerTransfer?.toHandler?._id || t.pendingHandlerTransfer?.toHandler?.id || '') : (t.pendingHandlerTransfer?.toHandler || '')) === userId)
+          );
+          const isPastHandler = !isHandler && !isPendingParty && Boolean(
+            userId && (
+              historyHandlerIds.includes(userId) ||
+              (t.pendingHandlerTransfer?.status !== 'pending' && resolvedFromH && userId === resolvedFromH)
+            )
+          );
+          if (isPastHandler) {
+            return filterBySearch(t, 'transactionId');
+          }
           const isHistory = isHistoryFinalStatus(status);
           if (!isHistory) return false;
           if (isSuperOrCompanyAdmin || isSender || isAssignedTL || isTL || isAssignedMgt || isAssignedStore || isStore || isHandler) {
@@ -836,8 +877,6 @@ const PendingTransactionsScreen = ({ navigation }) => {
     if (['all', 'return'].includes(typeOverride)) {
       const filteredReturns = returns.filter((r) => {
         const isPending = ['pending', 'initiated', 'handler_assigned', 'collected', 'store_received', 'ready_for_return_checklist'].includes(r.status);
-        if (tabOverride === 'pending' ? !isPending : isPending) return false;
-
         const reqId = String(typeof (r.fromUser || r.requester) === 'object' ? ((r.fromUser || r.requester)?._id || (r.fromUser || r.requester)?.id || '') : (r.fromUser || r.requester || r.user?._id || r.user?.id || r.user || ''));
         const reqEmpId = String(typeof (r.fromUser || r.requester) === 'object' ? ((r.fromUser || r.requester)?.employeeId || '') : '');
         const returnHandlerId = String(typeof r.returnHandler === 'object' ? (r.returnHandler?._id || r.returnHandler?.id || '') : (r.returnHandler || ''));
@@ -846,19 +885,35 @@ const PendingTransactionsScreen = ({ navigation }) => {
         const toHandlerEmpId = String(typeof r.pendingHandlerTransfer?.toHandler === 'object' ? (r.pendingHandlerTransfer?.toHandler?.employeeId || '') : '');
         const fromHandlerId = String(typeof r.pendingHandlerTransfer?.fromHandler === 'object' ? (r.pendingHandlerTransfer?.fromHandler?._id || r.pendingHandlerTransfer?.fromHandler?.id || '') : (r.pendingHandlerTransfer?.fromHandler || ''));
         const fromHandlerEmpId = String(typeof r.pendingHandlerTransfer?.fromHandler === 'object' ? (r.pendingHandlerTransfer?.fromHandler?.employeeId || '') : '');
+        const prevHandlerId = String(typeof r.previousHandler === 'object' ? (r.previousHandler?._id || r.previousHandler?.id || '') : (r.previousHandler || ''));
+        const rejectedById = String(typeof r.rejectedBy === 'object' ? (r.rejectedBy?._id || r.rejectedBy?.id || '') : (r.rejectedBy || ''));
+        const retHistoryIds = Array.isArray(r.handlerHistory)
+          ? r.handlerHistory.map((h) => String(typeof h === 'object' ? (h?._id || h?.id || '') : (h || '')))
+          : [];
 
         const isRequester = (userId && reqId && userId === reqId) || (userEmpId && reqId && userEmpId === reqId) || (userEmpId && reqEmpId && userEmpId === reqEmpId);
         const isReturnHandler = (userId && returnHandlerId && userId === returnHandlerId) || (userEmpId && returnHandlerId && userEmpId === returnHandlerId) || (userEmpId && returnHandlerEmpId && userEmpId === returnHandlerEmpId);
         const isPendingReturnToHandler = r.pendingHandlerTransfer?.status === 'pending' && ((userId && toHandlerId && userId === toHandlerId) || (userEmpId && toHandlerId && userEmpId === toHandlerId) || (userEmpId && toHandlerEmpId && userEmpId === toHandlerEmpId));
         const isPendingReturnFromHandler = r.pendingHandlerTransfer?.status === 'pending' && ((userId && fromHandlerId && userId === fromHandlerId) || (userEmpId && fromHandlerId && userEmpId === fromHandlerId) || (userEmpId && fromHandlerEmpId && userEmpId === fromHandlerEmpId));
+        const isPastReturnHandler = !isReturnHandler && !isPendingReturnToHandler && !isPendingReturnFromHandler && Boolean(
+          userId && (
+            retHistoryIds.includes(userId) ||
+            (prevHandlerId && userId === prevHandlerId) ||
+            (rejectedById && userId === rejectedById) ||
+            (r.pendingHandlerTransfer?.status !== 'pending' && fromHandlerId && userId === fromHandlerId)
+          )
+        );
         const isStoreApprover = isAssignedStoreUser(currentUser, r);
 
         if (tabOverride === 'pending') {
-          if (isPureMgt && !isRequester) return false;
-          // If return has a handler assigned, Store MUST NOT see it until handler has sent it to store (status === 'store_received')!
+          if (!isPending) return false;
+          // Management users CAN see returns when they are the requester OR assigned/target Return Handler
+          if (isPureMgt && !isRequester && !isReturnHandler && !isPendingReturnToHandler && !isPendingReturnFromHandler) return false;
+          // If return has a handler assigned (or is in handler_assigned/collected), Store TL MUST NOT see it until handler delivers to store (store_received / ready_for_return_checklist)
           if (isStoreApprover || isSuperOrCompanyAdmin) {
-            if (r.returnMethod !== 'direct' && returnHandlerId && r.status !== 'store_received') {
-              return false; // Hidden from store until handler delivers!
+            const isHandlerFlow = r.returnMethod === 'handler' || (r.returnMethod !== 'direct' && Boolean(returnHandlerId)) || ['handler_assigned', 'collected'].includes(r.status);
+            if (isHandlerFlow && !['store_received', 'ready_for_return_checklist'].includes(r.status) && !isReturnHandler && !isPendingReturnToHandler && !isPendingReturnFromHandler && !isRequester) {
+              return false; // Hidden from Store TL until handler accepts & returns to store!
             }
             return filterBySearch(r, 'barcode');
           }
@@ -876,9 +931,12 @@ const PendingTransactionsScreen = ({ navigation }) => {
           return false;
         }
 
-        // History tab: strictly accepted (store_received, completed) or rejected
-        if (!isHistoryFinalStatus(r.status)) return false;
-        if (isPureMgt && !isRequester) return false;
+        // History tab: completed/rejected returns + any return where this user was a past handler (handed off or declined)
+        if (isPastReturnHandler) {
+          return filterBySearch(r, 'barcode');
+        }
+        if (isPending || !isHistoryFinalStatus(r.status)) return false;
+        if (isPureMgt && !isRequester && !isReturnHandler && !isPendingReturnToHandler && !isPendingReturnFromHandler) return false;
         if (isSuperOrCompanyAdmin || isReturnHandler || isStoreApprover || isRequester) {
           return filterBySearch(r, 'barcode');
         }
@@ -1075,11 +1133,152 @@ const PendingTransactionsScreen = ({ navigation }) => {
       list.push(...filteredMerges.map((m) => ({ ...m, _cardType: 'merge' })));
     }
 
+    if (tabOverride === 'history') {
+      const getHistoryTime = (item) => {
+        const raw =
+          item?.updatedAt ||
+          item?.approvedAt ||
+          item?.rejectedAt ||
+          item?.completedAt ||
+          item?.createdAt ||
+          0;
+        const ts = new Date(raw).getTime();
+        return Number.isNaN(ts) ? 0 : ts;
+      };
+      list.sort((a, b) => getHistoryTime(b) - getHistoryTime(a));
+    }
+
     return list;
   };
 
   const allPendingItems = getFilteredItems('pending', 'all');
   const allHistoryItems = getFilteredItems('history', 'all');
+
+  // Keep Material Hub pending badge count in sync with Pending Actions tab
+  useEffect(() => {
+    if (loading || !currentUser) return;
+    const uid = String(currentUser?._id || currentUser?.id || currentUser?.user?._id || currentUser?.user?.id || '').trim();
+    if (uid) {
+      saveCachedPendingCount(uid, allPendingItems.length);
+    }
+  }, [loading, currentUser, allPendingItems.length]);
+
+  // Deep-open request detail box when navigated from any notification (Pending OR History)
+  useEffect(() => {
+    const params = route?.params;
+    if (!params?.fromNotification || loading) return;
+    const notifTs = params.timestamp || `${params.openTransactionId || ''}_${params.openBarcode || ''}_${params.openCardType || ''}`;
+    if (lastHandledNotifTsRef.current === notifTs) return;
+
+    const targetTxn = String(params.openTransactionId || '').trim().toLowerCase();
+    const targetBc = String(params.openBarcode || '').trim().toLowerCase();
+    const preferredType = String(params.openCardType || '').trim().toLowerCase();
+    const bodyText = `${params.openTitle || ''} ${params.openBody || ''}`;
+    const fallbackBcMatches = (bodyText.match(/\b\d{6,14}\b/g) || []).map((s) => s.toLowerCase());
+
+    const extractItemBarcodes = (it) => {
+      const vals = [];
+      const push = (v) => {
+        if (!v) return;
+        if (typeof v === 'string' || typeof v === 'number') {
+          const s = String(v).trim().toLowerCase();
+          if (s) vals.push(s);
+        } else if (typeof v === 'object') {
+          push(v.barcode || v.code);
+        }
+      };
+      push(it?.barcode);
+      push(it?.oldBarcode);
+      push(it?.newBarcode);
+      push(it?.parentBarcode);
+      push(it?.originalBarcode);
+      push(it?.selectedParentBarcode);
+      (it?.barcodes || []).forEach(push);
+      (it?.mergeBarcodes || []).forEach(push);
+      (it?.sourceBarcodes || []).forEach(push);
+      (it?.groupedItems || []).forEach((g) => push(g?.barcode));
+      (it?.materials || []).forEach((m) => (m?.barcodes || []).forEach(push));
+      return vals;
+    };
+
+    const scoreItem = (it) => {
+      let score = 0;
+      const itemTxn = String(it?.transactionId || '').trim().toLowerCase();
+      const itemId = String(it?._id || it?.id || '').trim().toLowerCase();
+      const itemBarcodes = extractItemBarcodes(it);
+
+      if (targetBc && itemBarcodes.includes(targetBc)) score += 100;
+      if (targetTxn && (itemTxn === targetTxn || itemId === targetTxn)) score += 80;
+      if (!targetBc && fallbackBcMatches.length > 0 && fallbackBcMatches.some((bc) => itemBarcodes.includes(bc))) {
+        score += 50;
+      }
+      if (score > 0 && preferredType && String(it?._cardType || '').toLowerCase() === preferredType) {
+        score += 30;
+      }
+      return score;
+    };
+
+    const pickBest = (items) => {
+      let best = null;
+      let bestScore = 0;
+      for (const it of items) {
+        const sc = scoreItem(it);
+        if (sc > bestScore) {
+          bestScore = sc;
+          best = it;
+        }
+      }
+      return best ? { item: best, score: bestScore } : null;
+    };
+
+    const pendingMatch = pickBest(allPendingItems);
+    const historyMatch = pickBest(allHistoryItems);
+
+    let chosen = null;
+    let chosenTab = null;
+
+    if (pendingMatch && historyMatch) {
+      if (historyMatch.score > pendingMatch.score) {
+        chosen = historyMatch.item;
+        chosenTab = 'history';
+      } else {
+        chosen = pendingMatch.item;
+        chosenTab = 'pending';
+      }
+    } else if (pendingMatch) {
+      chosen = pendingMatch.item;
+      chosenTab = 'pending';
+    } else if (historyMatch) {
+      chosen = historyMatch.item;
+      chosenTab = 'history';
+    } else {
+      // Fallback search across raw loaded datasets so even older history items open their box
+      const rawPool = [
+        ...txns.map((t) => ({ ...t, _cardType: 'material' })),
+        ...transfers.map((tr) => ({ ...tr, _cardType: 'transfer' })),
+        ...splits.map((s) => ({ ...s, _cardType: 'split' })),
+        ...returns.map((r) => ({ ...r, _cardType: 'return' })),
+        ...closeRequests.map((c) => ({ ...c, _cardType: 'conversion' })),
+        ...exchanges.map((e) => ({ ...e, _cardType: 'exchange' })),
+        ...merges.map((m) => ({ ...m, _cardType: 'merge' })),
+      ];
+      const rawMatch = pickBest(rawPool);
+      if (rawMatch) {
+        chosen = rawMatch.item;
+        chosenTab = isHistoryFinalStatus(chosen.status) ? 'history' : 'pending';
+      }
+    }
+
+    if (chosen) {
+      lastHandledNotifTsRef.current = notifTs;
+      if (chosenTab) setStatusTab(chosenTab);
+      setRequestType('all');
+      setSelectedReturnItem(chosen);
+      setReturnDetailModalVisible(true);
+    } else if (txns.length > 0 || transfers.length > 0 || returns.length > 0 || splits.length > 0 || closeRequests.length > 0 || exchanges.length > 0 || merges.length > 0) {
+      lastHandledNotifTsRef.current = notifTs;
+    }
+  }, [route?.params, loading, txns, transfers, splits, returns, closeRequests, exchanges, merges]);
   const activeTabAllItems = statusTab === 'pending' ? allPendingItems : allHistoryItems;
   const displayedItems =
     requestType === 'all'
@@ -1135,7 +1334,11 @@ const PendingTransactionsScreen = ({ navigation }) => {
       } else {
         setModalTitle('Phase 1: Accept Exchange Request');
       }
-      setActionNewBarcode(item.newBarcode ? String(item.newBarcode) : '');
+      const prefillExchBc =
+        item.newBarcode && String(item.newBarcode).trim() !== String(item.oldBarcode || '').trim()
+          ? String(item.newBarcode).trim()
+          : '';
+      setActionNewBarcode(prefillExchBc);
       setActionRemarks(item.storeRemark || '');
     } else if (item._cardType === 'merge' && actionType === 'approve') {
       const is2Phase = item.parentBarcodeMode === 'new';
@@ -1150,7 +1353,11 @@ const PendingTransactionsScreen = ({ navigation }) => {
           setModalTitle('Phase 1: Accept Merge Request');
         }
       }
-      setActionNewBarcode(item.newBarcode ? String(item.newBarcode) : '');
+      const prefillExchBc =
+        item.newBarcode && String(item.newBarcode).trim() !== String(item.oldBarcode || '').trim()
+          ? String(item.newBarcode).trim()
+          : '';
+      setActionNewBarcode(prefillExchBc);
       setActionRemarks(item.storeRemark || '');
     } else {
       setActionNewBarcode(item.newBarcode ? String(item.newBarcode) : '');
@@ -1160,33 +1367,38 @@ const PendingTransactionsScreen = ({ navigation }) => {
     setActionRate(item.price || item.rate ? String(item.price || item.rate) : '');
     setActionGodown('Main Store');
 
-    const curUserId = String(currentUser?._id || currentUser?.id || '');
-    const curUserEmpId = String(currentUser?.employeeId || currentUser?.user?.employeeId || '');
-    const reqId = String(item.requester?._id || item.requester?.id || item.requester || item.fromUser?._id || item.fromUser?.id || item.fromUser || '');
-    const reqEmpId = String(item.requester?.employeeId || item.fromUser?.employeeId || '');
-    const hId = String(item.handler?._id || item.handler?.id || item.handler || item.returnHandler?._id || item.returnHandler?.id || item.returnHandler || '');
-    const hEmpId = String(item.handler?.employeeId || item.returnHandler?.employeeId || '');
+    const isHandlerPickerAction = ['assign-return-handler', 'handler-transfer', 'store-assign-handler'].includes(actionType);
+    const handlerFilterOpts = {
+      currentUser,
+      requester: item.requester || item.fromUser || null,
+      currentHandler: item.handler || item.returnHandler || null,
+      storeTeamLead,
+    };
 
-    const eligibleHandlers = (usersList || []).filter((u) => {
-      if (!u) return false;
-      const uId = String(u._id || u.id || '');
-      const uEmpId = String(u.employeeId || '');
-      if (!uId) return false;
-      if (curUserId && uId === curUserId) return false;
-      if (curUserEmpId && uEmpId && curUserEmpId === uEmpId) return false;
-      if (hId && uId === hId) return false;
-      if (hEmpId && uEmpId && hEmpId === uEmpId) return false;
-      if (reqId && uId === reqId) return false;
-      if (reqEmpId && uEmpId && reqEmpId === uEmpId) return false;
-      if (u.role === 'super_admin') return false;
-      return true;
-    });
+    if (isHandlerPickerAction && allCompanyUsers.length === 0) {
+      materialApi.getUsers().then((res) => {
+        const loaded = extractUsersArray(res);
+        if (loaded.length > 0) {
+          setAllCompanyUsers(loaded);
+          const filteredLoaded = filterEligibleHandlers(loaded, handlerFilterOpts);
+          if (filteredLoaded.length > 0) {
+            setActionSelectedHandlerId((prev) => prev || filteredLoaded[0]._id || filteredLoaded[0].id);
+          }
+        }
+      }).catch(() => {});
+    }
+
+    const eligibleHandlers = isHandlerPickerAction
+      ? filterEligibleHandlers(allCompanyUsers, handlerFilterOpts)
+      : filterEligibleHandlers(usersList, handlerFilterOpts);
 
     if (eligibleHandlers.length > 0) {
       setActionSelectedHandlerId(eligibleHandlers[0]._id || eligibleHandlers[0].id);
     } else {
       setActionSelectedHandlerId('');
     }
+    setHandlerSearchQuery('');
+    setHandlerPickerDropdownOpen(false);
     setModalVisible(true);
   };
 
@@ -1316,6 +1528,9 @@ const PendingTransactionsScreen = ({ navigation }) => {
                 storeRemark: actionRemarks.trim() || modalItem?.storeRemark,
               };
               setModalItem(updatedItem);
+              setSplits((prev) =>
+                prev.map((sp) => (String(sp._id || sp.id) === String(itemId) ? { ...sp, ...updatedItem } : sp))
+              );
               setModalTitle('Phase 2: Barcode Assignment');
               const children = getSplitChildItems(updatedItem);
               const initialBarcodes = {};
@@ -1502,7 +1717,8 @@ const PendingTransactionsScreen = ({ navigation }) => {
             });
             if (res && res.success !== false) {
               const vNum = res.tallyVoucherNumber || res.voucherNumber || res.exchangeReq?.tallyVoucherNumber || 'Auto-generated';
-              const repBc = res.newBarcode || res.exchangeReq?.newBarcode || modalItem?.newBarcode || '';
+              const rawRepBc = String(res.newBarcode || res.exchangeReq?.newBarcode || modalItem?.newBarcode || '').trim();
+              const repBc = rawRepBc && rawRepBc !== String(modalItem?.oldBarcode || '').trim() ? rawRepBc : '';
               const updatedItem = {
                 ...modalItem,
                 status: 'store_accepted',
@@ -1511,9 +1727,12 @@ const PendingTransactionsScreen = ({ navigation }) => {
                 storeRemark: actionRemarks.trim() || modalItem?.storeRemark,
               };
               setModalItem(updatedItem);
+              setExchanges((prev) =>
+                prev.map((ex) => (String(ex._id || ex.id) === String(itemId) ? { ...ex, ...updatedItem } : ex))
+              );
               setSplitPhase(2);
               setSplitTallyVoucherNumber(vNum);
-              if (repBc) setActionNewBarcode(repBc);
+              setActionNewBarcode(repBc);
               setModalTitle('Phase 2: Exchange Barcode Assignment');
               setActionRemarks('');
               setActionSubmitting(false);
@@ -1756,6 +1975,10 @@ const PendingTransactionsScreen = ({ navigation }) => {
       return 'Action Required: TL Final Checklist';
     }
 
+    if (isStoreTeamLeadUser && item.status === 'ready_for_return_checklist') {
+      return 'Action Required: Store TL Final Return Checklist';
+    }
+
     if (isStoreTeamLeadUser && item.assignedStoreUser) {
       const assignedId = String(typeof item.assignedStoreUser === 'object' ? (item.assignedStoreUser._id || item.assignedStoreUser.id) : item.assignedStoreUser);
       if (assignedId !== String(userId)) {
@@ -1768,28 +1991,6 @@ const PendingTransactionsScreen = ({ navigation }) => {
         }
         return `Assigned to: ${assignedName}`;
       }
-    }
-
-    if (isHandler) {
-      if (item.status === 'store_accepted') return 'Action Required: Collect from Store';
-      if (item.status === 'handler_assigned') return 'Action Required: Deliver Material to Requester';
-    }
-
-    if (role === 'team_lead') {
-      if (item.status === 'submitted') return 'Action Required: Review & Approve Request';
-      return `Tracking: Awaiting ${item.status === 'tl_approved' ? 'Management Approval' : 'Sourcing'}`;
-    }
-
-    if (role === 'department_admin' && adminType === 'management') {
-      if (item.status === 'tl_approved') return 'Action Required: Management Approval';
-      return `Tracking: Awaiting ${item.status === 'submitted' ? 'TL Approval' : 'Store Processing'}`;
-    }
-
-    if (role === 'department_admin' && adminType === 'store') {
-      if (['mgt_approved', 'ready_for_dispatch'].includes(item.status)) return 'Action Required: Store Dispatch';
-      if (item.status === 'ready_for_dispatch_checklist') return 'Action Required: TL Final Checklist';
-      if (item.status === 'store_accepted') return 'Action Required: Assign Sourcing Handler';
-      return 'Tracking: Dispatched / In Transit';
     }
 
     if (item._cardType === 'split') {
@@ -1807,9 +2008,57 @@ const PendingTransactionsScreen = ({ navigation }) => {
       }
     }
 
+    if (item._cardType === 'exchange') {
+      if (item.status === 'pending') {
+        return 'Phase 1: Awaiting Store Acceptance & Tally Stock Journal';
+      }
+      if (item.status === 'store_accepted') {
+        return 'Phase 2: Store Accepted — Awaiting Replacement Barcode Assignment';
+      }
+      if (item.status === 'approved') {
+        return `Exchange Done: New Barcode ${item.newBarcode || ''}`;
+      }
+      if (item.status === 'rejected') {
+        return `Exchange Rejected: ${item.storeRemark || item.rejectionReason || 'Declined'}`;
+      }
+    }
+
+    if (item._cardType === 'merge') {
+      if (item.status === 'pending') {
+        return 'Awaiting Store Merge Approval & Tally Stock Journal';
+      }
+      if (item.status === 'store_accepted') {
+        return 'Phase 2: Store Accepted — Awaiting Master Barcode Assignment';
+      }
+      if (item.status === 'approved') {
+        return `Merge Done: Parent Barcode ${item.newParentBarcode || item.targetParentBarcode || ''}`;
+      }
+      if (item.status === 'rejected') {
+        return `Merge Rejected: ${item.storeRemark || item.rejectionReason || 'Declined'}`;
+      }
+    }
+
     if (item._cardType === 'return') {
       if (item.status === 'completed' || item.status === 'closed') {
         return 'Tracking: Received & Accepted by Store';
+      }
+      if (item.pendingHandlerTransfer?.status === 'pending') {
+        const toName = item.pendingHandlerTransfer?.toHandler?.fullName || item.pendingHandlerTransfer?.toHandler?.name || 'Next Handler';
+        return `Action Required: Handler Transfer Pending (${toName})`;
+      }
+      if (item.status === 'ready_for_return_checklist') {
+        return 'Action Required: Store TL Final Return Checklist';
+      }
+      if (item.status === 'store_received') {
+        return 'Action Required: Delivered to Store — Pending Store Acceptance';
+      }
+      if (item.status === 'collected') {
+        return 'Action Required: Handler Accepted — Return to Store or Change Handler';
+      }
+      if (item.status === 'handler_assigned') {
+        const hObj = item.returnHandler;
+        const hName = hObj ? (typeof hObj === 'object' ? (hObj.fullName || hObj.name) : 'Handler') : 'Handler';
+        return `Action Required: Awaiting Handler Acceptance (${hName})`;
       }
       if (item.returnMethod === 'direct' || !item.returnHandler) {
         return 'Tracking: Direct Store Return (Pending Store Acceptance)';
@@ -1842,11 +2091,62 @@ const PendingTransactionsScreen = ({ navigation }) => {
       }
     }
 
+    if (item._cardType === 'material') {
+      const toHId = String(item.pendingHandlerTransfer?.toHandler?._id || item.pendingHandlerTransfer?.toHandler?.id || item.pendingHandlerTransfer?.toHandler || '');
+      const fromHId = String(item.pendingHandlerTransfer?.fromHandler?._id || item.pendingHandlerTransfer?.fromHandler?.id || item.pendingHandlerTransfer?.fromHandler || '');
+      if (item.pendingHandlerTransfer?.status === 'pending' && userId && toHId === String(userId)) {
+        return 'Action Required: Handler Transfer Pending — Accept or Reject';
+      }
+      if (item.pendingHandlerTransfer?.status === 'pending' && userId && fromHId === String(userId)) {
+        return 'Tracking: Awaiting Next Handler Acceptance';
+      }
+    }
+
+    if (isHandler) {
+      if (item.status === 'store_accepted') return 'Action Required: Accept or Reject Handler Request';
+      if (item.status === 'handler_assigned') {
+        return item.handlerAccepted === true
+          ? 'Action Required: Handler Accepted — Send to Requester or Change Handler'
+          : 'Action Required: Accept or Reject Handler Request';
+      }
+    }
+
+    if (role === 'team_lead') {
+      if (item.status === 'submitted') return 'Action Required: Review & Approve Request';
+      return `Tracking: Awaiting ${item.status === 'tl_approved' ? 'Management Approval' : 'Sourcing'}`;
+    }
+
+    if (role === 'department_admin' && adminType === 'management') {
+      if (item.status === 'tl_approved') return 'Action Required: Management Approval';
+      return `Tracking: Awaiting ${item.status === 'submitted' ? 'TL Approval' : 'Store Processing'}`;
+    }
+
+    if (role === 'department_admin' && adminType === 'store') {
+      if (['mgt_approved', 'ready_for_dispatch'].includes(item.status)) return 'Action Required: Store Dispatch';
+      if (item.status === 'ready_for_dispatch_checklist') return 'Action Required: TL Final Checklist';
+      if (item.status === 'ready_for_return_checklist') return 'Action Required: Store TL Final Return Checklist';
+      if (item.status === 'store_accepted') return 'Action Required: Assign Sourcing Handler';
+      return 'Tracking: Dispatched / In Transit';
+    }
+
+    if (isAssignedStoreUser(currentUser, item) && !isStoreTeamLeadUser) {
+      if (['mgt_approved', 'ready_for_dispatch'].includes(item.status)) {
+        return 'Action Required: Assigned Store Dispatch Task';
+      }
+      if (item.status === 'ready_for_dispatch_checklist') {
+        return 'Tracking: Submitted for Store TL Final Checklist';
+      }
+      if (item.status === 'ready_for_return_checklist') {
+        return 'Tracking: Submitted for Store TL Return Checklist';
+      }
+    }
+
     if (role === 'employee' || isRequester) {
       if (item.status === 'submitted') return 'Tracking: Awaiting Team Lead Approval';
       if (item.status === 'tl_approved') return 'Tracking: Awaiting Management Approval';
       if (item.status === 'mgt_approved' || item.status === 'ready_for_dispatch') return 'Tracking: Awaiting Store Sourcing';
       if (item.status === 'ready_for_dispatch_checklist') return 'Tracking: Awaiting TL Final Checklist';
+      if (item.status === 'ready_for_return_checklist') return 'Tracking: Awaiting Store TL Final Return Checklist';
       if (item.status === 'store_accepted') return 'Tracking: Sourcing Handler Assigned';
       if (item.status === 'dispatched') return 'Action Required: Receive or Reject Materials';
       return `Tracking: ${(item.status || '').replace('_', ' ').toUpperCase()}`;
@@ -2121,7 +2421,7 @@ const PendingTransactionsScreen = ({ navigation }) => {
     const isMgt = isManagementUser(currentUser, item);
     const isAcc = isAccountsUser(currentUser);
     const isStore = isAssignedStoreUser(currentUser, item);
-    const isSuperOrCompanyAdmin = ['super_admin', 'company_admin', 'admin'].includes(role) || currentUser?.scope === 'GLOBAL';
+    const isSuperOrCompanyAdmin = isTrueSuperOrCompanyAdmin(currentUser);
 
     const handlerId = item.handler ? String(item.handler._id || item.handler.id || item.handler) : '';
     const handlerEmpId = item.handler?.employeeId ? String(item.handler.employeeId) : '';
@@ -2179,7 +2479,7 @@ const PendingTransactionsScreen = ({ navigation }) => {
           );
         }
 
-        const hasAccepted = item.handlerAccepted === true || item.status === 'collected' || (item.timeline && item.timeline.some(t => t.action?.toLowerCase().includes('handler accepted')));
+        const hasAccepted = item.handlerAccepted === true;
 
         // If handler has NOT accepted yet: Show Accept / Reject buttons (WITHOUT Send to Requester or Change Handler)
         if (!hasAccepted && ['store_accepted', 'handler_assigned'].includes(item.status)) {
@@ -2230,10 +2530,8 @@ const PendingTransactionsScreen = ({ navigation }) => {
         }
       }
 
-      // Requester actions on dispatched materials
-      // Show Reject button when dispatch was direct (no handler or direct dispatch), hide when handler is assigned
+      // Requester actions on dispatched materials (Receive Material only — Reject hidden for direct dispatch)
       if (['dispatched', 'in_transit'].includes(item.status) && (isRequester || isReceiver || role === 'super_admin')) {
-        const isDirectDispatch = !item.handler || item.dispatchMethod === 'direct' || item.dispatchMethod === 'DIRECT' || item.handlerStatus === 'dispatched_direct';
         return (
           <View style={styles.actionPairRow}>
             <TouchableOpacity
@@ -2244,16 +2542,6 @@ const PendingTransactionsScreen = ({ navigation }) => {
               <CheckCircle2 size={15} color="#ffffff" />
               <Text style={styles.miniBtnText}>Receive Material</Text>
             </TouchableOpacity>
-            {isDirectDispatch && (
-              <TouchableOpacity
-                style={[styles.miniBtn, styles.miniBtnDangerOutline]}
-                activeOpacity={0.82}
-                onPress={() => handleOpenActionModal(item, 'reject_receipt', 'Reject Material Receipt')}
-              >
-                <XCircle size={15} color="#dc2626" />
-                <Text style={styles.miniBtnDangerText}>Reject</Text>
-              </TouchableOpacity>
-            )}
           </View>
         );
       }
@@ -2322,14 +2610,6 @@ const PendingTransactionsScreen = ({ navigation }) => {
                   <Text style={styles.miniBtnText}>2. New Handler</Text>
                 </TouchableOpacity>
               </View>
-              <TouchableOpacity
-                style={styles.miniBtnSlateOutline}
-                activeOpacity={0.8}
-                onPress={() => navigation.navigate('StoreDispatchScreen', { id: item._id || item.transactionId })}
-              >
-                <Package size={14} color="#475569" />
-                <Text style={styles.miniBtnSlateText}>Edit Allocated Barcodes</Text>
-              </TouchableOpacity>
             </View>
           );
         }
@@ -2409,7 +2689,7 @@ const PendingTransactionsScreen = ({ navigation }) => {
       const mgmtId = item.managementApprover ? (item.managementApprover._id || item.managementApprover) : null;
       const isRecipient = userId && toUserId && String(toUserId) === String(userId);
       const isMgmtApprover = userId && mgmtId && String(mgmtId) === String(userId);
-      const isSuperAdmin = ['super_admin', 'admin', 'company_admin'].includes(role);
+      const isSuperAdmin = isTrueSuperOrCompanyAdmin(currentUser);
 
       if (item.status === 'pending' && (isMgmtApprover || isSuperAdmin)) {
         return (
@@ -2501,6 +2781,99 @@ const PendingTransactionsScreen = ({ navigation }) => {
       const isStoreTeamLeadUser = storeTeamLead && (String(storeTeamLead._id || storeTeamLead.id || '') === String(userId));
       const rStatus = String(item.status || '').toLowerCase().trim();
 
+      const retHandlerId = String(typeof item.returnHandler === 'object' ? (item.returnHandler?._id || item.returnHandler?.id || '') : (item.returnHandler || ''));
+      const retHandlerEmpId = String(typeof item.returnHandler === 'object' ? (item.returnHandler?.employeeId || '') : '');
+      const toRetHandlerId = String(typeof item.pendingHandlerTransfer?.toHandler === 'object' ? (item.pendingHandlerTransfer?.toHandler?._id || item.pendingHandlerTransfer?.toHandler?.id || '') : (item.pendingHandlerTransfer?.toHandler || ''));
+      const toRetHandlerEmpId = String(typeof item.pendingHandlerTransfer?.toHandler === 'object' ? (item.pendingHandlerTransfer?.toHandler?.employeeId || '') : '');
+      const fromRetHandlerId = String(typeof item.pendingHandlerTransfer?.fromHandler === 'object' ? (item.pendingHandlerTransfer?.fromHandler?._id || item.pendingHandlerTransfer?.fromHandler?.id || '') : (item.pendingHandlerTransfer?.fromHandler || ''));
+      const fromRetHandlerEmpId = String(typeof item.pendingHandlerTransfer?.fromHandler === 'object' ? (item.pendingHandlerTransfer?.fromHandler?.employeeId || '') : '');
+
+      const isMyReturnHandler = (userId && retHandlerId && userId === retHandlerId) || (userEmpId && retHandlerEmpId && userEmpId === retHandlerEmpId);
+      const isTargetReturnHandler = item.pendingHandlerTransfer?.status === 'pending' && ((userId && toRetHandlerId && userId === toRetHandlerId) || (userEmpId && toRetHandlerEmpId && userEmpId === toRetHandlerEmpId));
+      const isSenderReturnHandler = item.pendingHandlerTransfer?.status === 'pending' && ((userId && fromRetHandlerId && userId === fromRetHandlerId) || (userEmpId && fromRetHandlerEmpId && userEmpId === fromRetHandlerEmpId));
+
+      // A. Next Handler receiving a Handler Transfer Request -> Accept / Reject
+      if (isTargetReturnHandler) {
+        return (
+          <View style={styles.actionPairRow}>
+            <TouchableOpacity
+              style={[styles.miniBtn, styles.miniBtnPrimary]}
+              activeOpacity={0.82}
+              onPress={() => handleOpenActionModal(item, 'accept_return_handler_transfer', 'Accept Handler Request')}
+            >
+              <CheckCircle2 size={15} color="#ffffff" />
+              <Text style={styles.miniBtnText}>Accept</Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={[styles.miniBtn, styles.miniBtnDangerOutline]}
+              activeOpacity={0.82}
+              onPress={() => handleOpenActionModal(item, 'reject_return_handler_transfer', 'Reject Handler Request')}
+            >
+              <XCircle size={15} color="#dc2626" />
+              <Text style={styles.miniBtnDangerText}>Reject</Text>
+            </TouchableOpacity>
+          </View>
+        );
+      }
+
+      // B. Previous Handler waiting for Next Handler acceptance
+      if (isSenderReturnHandler) {
+        return (
+          <View style={styles.statusNoticeAmber}>
+            <Clock size={14} color="#b45309" />
+            <Text style={styles.statusNoticeAmberText}>Awaiting Next Handler Acceptance</Text>
+          </View>
+        );
+      }
+
+      // C. Assigned Return Handler (employee OR management user): Step 1 (handler_assigned) -> Accept / Reject
+      if (isMyReturnHandler && rStatus === 'handler_assigned') {
+        return (
+          <View style={styles.actionPairRow}>
+            <TouchableOpacity
+              style={[styles.miniBtn, styles.miniBtnPrimary]}
+              activeOpacity={0.82}
+              onPress={() => handleOpenActionModal(item, 'return-collect', 'Accept Return Handler Request')}
+            >
+              <CheckCircle2 size={15} color="#ffffff" />
+              <Text style={styles.miniBtnText}>Accept</Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={[styles.miniBtn, styles.miniBtnDangerOutline]}
+              activeOpacity={0.82}
+              onPress={() => handleOpenActionModal(item, 'return-reject', 'Reject Return Handler Request')}
+            >
+              <XCircle size={15} color="#dc2626" />
+              <Text style={styles.miniBtnDangerText}>Reject</Text>
+            </TouchableOpacity>
+          </View>
+        );
+      }
+
+      // D. Assigned Return Handler after Accepting (collected) -> Return to Store (remark only) OR Change Handler
+      if (isMyReturnHandler && rStatus === 'collected') {
+        return (
+          <View style={styles.actionPairRow}>
+            <TouchableOpacity
+              style={[styles.miniBtn, styles.miniBtnBlue]}
+              activeOpacity={0.82}
+              onPress={() => handleOpenActionModal(item, 'return-deliver', 'Return to Store')}
+            >
+              <Package size={15} color="#ffffff" />
+              <Text style={styles.miniBtnText}>Return to Store</Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={[styles.miniBtn, styles.miniBtnAmber]}
+              activeOpacity={0.82}
+              onPress={() => handleOpenActionModal(item, 'assign-return-handler', 'Change Handler')}
+            >
+              <ArrowRightLeft size={15} color="#ffffff" />
+              <Text style={styles.miniBtnText}>Change Handler</Text>
+            </TouchableOpacity>
+          </View>
+        );
+      }
+
       // Final Checklist review stage (submitted by employee, awaiting TL final verification)
       if (rStatus === 'ready_for_return_checklist') {
         if (isStoreTeamLeadUser || isSuperOrCompanyAdmin) {
@@ -2536,9 +2909,9 @@ const PendingTransactionsScreen = ({ navigation }) => {
         }
       }
 
-      const isPending = ['pending', 'handler_assigned', 'initiated', 'collected', 'store_received', 'submitted'].includes(rStatus);
+      const isPending = ['pending', 'initiated', 'store_received', 'submitted'].includes(rStatus);
 
-      if (isPending && (isStoreApprover || isSuperOrCompanyAdmin) && !isRequester) {
+      if (isPending && (isStoreApprover || isSuperOrCompanyAdmin) && !isRequester && !isMyReturnHandler) {
         return (
           <View style={styles.actionPairRow}>
             <TouchableOpacity
@@ -2998,10 +3371,10 @@ const PendingTransactionsScreen = ({ navigation }) => {
           ].filter((type) => {
             const uRole = String(currentUser?.role || currentUser?.user?.role || '').toLowerCase();
             const uAdmin = String(currentUser?.adminType || currentUser?.departmentAdminType || currentUser?.user?.adminType || currentUser?.user?.departmentAdminType || '').toLowerCase();
-            const uIsSuper = ['super_admin', 'company_admin', 'admin'].includes(uRole) || currentUser?.scope === 'GLOBAL';
+            const uIsSuper = isTrueSuperOrCompanyAdmin(currentUser);
             const uIsStore = isAssignedStoreUser(currentUser);
-            const uIsPureMgt = (uRole === 'management' || uAdmin === 'management' || isManagementUser(currentUser)) && !uIsStore && !uIsSuper;
-            if (uIsPureMgt && ['split', 'return', 'exchange', 'merge'].includes(type.id)) {
+            const uIsPureMgt = (uRole === 'management' || uRole === 'admin' || uAdmin === 'management' || isManagementUser(currentUser)) && !uIsStore && !uIsSuper;
+            if (uIsPureMgt && ['split', 'exchange', 'merge'].includes(type.id)) {
               return false;
             }
             return true;
@@ -3417,7 +3790,7 @@ const PendingTransactionsScreen = ({ navigation }) => {
                       </Text>
                     </View>
 
-                    {modalItem?.newBarcode ? (
+                    {modalItem?.newBarcodeMode === 'existing' && modalItem?.newBarcode && String(modalItem.newBarcode).trim() !== String(modalItem.oldBarcode || '').trim() ? (
                       <View style={{ backgroundColor: '#f0fdf4', borderWidth: 1, borderColor: '#bbf7d0', borderRadius: 8, padding: 12, gap: 4 }}>
                         <Text style={{ fontSize: 11, fontWeight: '700', color: '#166534', letterSpacing: 0.5 }}>REPLACEMENT BARCODE (SCANNED BY REQUESTER)</Text>
                         <Text style={{ fontSize: 18, fontWeight: '800', color: '#15803d' }}>{modalItem.newBarcode}</Text>
@@ -3427,30 +3800,28 @@ const PendingTransactionsScreen = ({ navigation }) => {
                       </View>
                     ) : (
                       <View style={{ gap: 8 }}>
-                        <Text style={styles.fieldLabel}>REPLACEMENT BARCODE SERIAL ID (SCAN ONLY) *</Text>
-                        {actionNewBarcode ? (
-                          <View style={{ backgroundColor: '#f0fdf4', borderWidth: 1, borderColor: '#bbf7d0', borderRadius: 8, padding: 12, flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
-                            <View>
-                              <Text style={{ fontSize: 11, fontWeight: '600', color: '#166534' }}>Scanned Replacement Barcode:</Text>
-                              <Text style={{ fontSize: 17, fontWeight: '800', color: '#15803d' }}>{actionNewBarcode}</Text>
-                            </View>
-                            <TouchableOpacity
-                              onPress={() => setScannerVisible(true)}
-                              style={{ paddingHorizontal: 12, paddingVertical: 8, backgroundColor: '#16a34a', borderRadius: 6 }}
-                            >
-                              <Text style={{ color: '#ffffff', fontSize: 12, fontWeight: '700' }}>Re-scan</Text>
-                            </TouchableOpacity>
-                          </View>
-                        ) : (
+                        <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
+                          <Text style={styles.fieldLabel}>REPLACEMENT BARCODE SERIAL ID *</Text>
                           <TouchableOpacity
                             onPress={() => setScannerVisible(true)}
-                            style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, backgroundColor: '#2563eb', paddingVertical: 12, borderRadius: 8 }}
+                            style={{ flexDirection: 'row', alignItems: 'center', gap: 5, paddingHorizontal: 10, paddingVertical: 6, backgroundColor: '#2563eb', borderRadius: 6 }}
                             activeOpacity={0.8}
                           >
-                            <QrCode size={18} color="#ffffff" />
-                            <Text style={{ color: '#ffffff', fontWeight: '700', fontSize: 13 }}>Scan Replacement Barcode</Text>
+                            <QrCode size={14} color="#ffffff" />
+                            <Text style={{ color: '#ffffff', fontWeight: '700', fontSize: 11 }}>Camera Scan</Text>
                           </TouchableOpacity>
-                        )}
+                        </View>
+                        <TextInput
+                          style={styles.modalInput}
+                          placeholder="Scan or enter numeric replacement barcode..."
+                          placeholderTextColor="#94a3b8"
+                          keyboardType="numeric"
+                          value={actionNewBarcode}
+                          onChangeText={setActionNewBarcode}
+                        />
+                        <Text style={{ fontSize: 11, color: '#64748b' }}>
+                          Store Admin can scan the replacement barcode sticker with camera/hardware scanner, or type manually.
+                        </Text>
                       </View>
                     )}
 
@@ -3630,7 +4001,8 @@ const PendingTransactionsScreen = ({ navigation }) => {
                   <Text style={{ fontSize: 13, color: '#0f172a', fontWeight: '600' }} numberOfLines={1}>
                     {actionSelectedHandlerId
                       ? (() => {
-                        const h = (usersList || []).find((u) => (u._id || u.id) === actionSelectedHandlerId);
+                        const pool = ['assign-return-handler', 'handler-transfer', 'store-assign-handler'].includes(modalActionType) ? allCompanyUsers : usersList;
+                        const h = (pool || []).find((u) => (u._id || u.id) === actionSelectedHandlerId);
                         return h ? (h.fullName || h.name) : 'Selected Handler';
                       })()
                       : 'Select Handler...'}
@@ -3639,52 +4011,83 @@ const PendingTransactionsScreen = ({ navigation }) => {
                 </TouchableOpacity>
 
                 {handlerPickerDropdownOpen && (
-                  <ScrollView style={styles.dropdownListContainer} nestedScrollEnabled>
-                    {(() => {
-                      const curUserId = String(currentUser?._id || currentUser?.id || '');
-                      const reqId = String(modalItem?.requester?._id || modalItem?.requester?.id || modalItem?.requester || modalItem?.fromUser?._id || modalItem?.fromUser?.id || modalItem?.fromUser || '');
-                      const hId = String(modalItem?.handler?._id || modalItem?.handler?.id || modalItem?.handler || modalItem?.returnHandler?._id || modalItem?.returnHandler?.id || modalItem?.returnHandler || '');
+                  <View style={styles.dropdownListContainer}>
+                    <View
+                      style={{
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        gap: 6,
+                        paddingHorizontal: 10,
+                        paddingVertical: 6,
+                        borderBottomWidth: 1,
+                        borderBottomColor: '#e2e8f0',
+                        backgroundColor: '#f8fafc',
+                      }}
+                    >
+                      <Search size={14} color="#64748b" />
+                      <TextInput
+                        style={{ flex: 1, fontSize: 13, color: '#0f172a', paddingVertical: 4 }}
+                        value={handlerSearchQuery}
+                        onChangeText={setHandlerSearchQuery}
+                        placeholder="Search handler by name, ID or department..."
+                        placeholderTextColor="#94a3b8"
+                      />
+                      {handlerSearchQuery.length > 0 && (
+                        <TouchableOpacity onPress={() => setHandlerSearchQuery('')}>
+                          <X size={14} color="#64748b" />
+                        </TouchableOpacity>
+                      )}
+                    </View>
+                    <ScrollView style={{ maxHeight: 170 }} nestedScrollEnabled keyboardShouldPersistTaps="handled">
+                      {(() => {
+                        const q = handlerSearchQuery.trim().toLowerCase();
+                        const eligibleHandlers = filterEligibleHandlers(allCompanyUsers, {
+                          currentUser,
+                          requester: modalItem?.requester || modalItem?.fromUser || null,
+                          currentHandler: modalItem?.handler || modalItem?.returnHandler || null,
+                          storeTeamLead,
+                        }).filter((h) => {
+                          if (!q) return true;
+                          return (
+                            (h.fullName || h.name || '').toLowerCase().includes(q) ||
+                            (h.employeeId || '').toLowerCase().includes(q) ||
+                            (h.department?.name || h.designation || '').toLowerCase().includes(q)
+                          );
+                        });
 
-                      const eligibleHandlers = (usersList || []).filter((u) => {
-                        if (!u) return false;
-                        const uId = String(u._id || u.id || '');
-                        if (!uId) return false;
-                        if (uId === curUserId) return false;
-                        if (hId && uId === hId) return false;
-                        if (reqId && uId === reqId) return false;
-                        if (u.role === 'super_admin') return false;
-                        return true;
-                      });
+                        if (eligibleHandlers.length === 0) {
+                          return (
+                            <View style={{ padding: 12 }}>
+                              <Text style={{ fontSize: 12, color: '#94a3b8', fontStyle: 'italic' }}>
+                                {q ? 'No matching handlers found' : 'No other handlers available'}
+                              </Text>
+                            </View>
+                          );
+                        }
 
-                      if (eligibleHandlers.length === 0) {
-                        return (
-                          <View style={{ padding: 12 }}>
-                            <Text style={{ fontSize: 12, color: '#94a3b8', fontStyle: 'italic' }}>No other handlers available</Text>
-                          </View>
-                        );
-                      }
-
-                      return eligibleHandlers.map((h) => {
-                        const hid = h._id || h.id;
-                        const isSelected = actionSelectedHandlerId === hid;
-                        return (
-                          <TouchableOpacity
-                            key={hid}
-                            style={[styles.dropdownItem, isSelected && styles.dropdownItemActive]}
-                            onPress={() => {
-                              setActionSelectedHandlerId(hid);
-                              setHandlerPickerDropdownOpen(false);
-                            }}
-                          >
-                            <Text style={[styles.dropdownItemText, isSelected && styles.dropdownItemTextActive]}>
-                              {h.fullName || h.name}
-                            </Text>
-                            {isSelected && <Check size={14} color="#2563eb" />}
-                          </TouchableOpacity>
-                        );
-                      });
-                    })()}
-                  </ScrollView>
+                        return eligibleHandlers.map((h) => {
+                          const hid = h._id || h.id;
+                          const isSelected = actionSelectedHandlerId === hid;
+                          return (
+                            <TouchableOpacity
+                              key={hid}
+                              style={[styles.dropdownItem, isSelected && styles.dropdownItemActive]}
+                              onPress={() => {
+                                setActionSelectedHandlerId(hid);
+                                setHandlerPickerDropdownOpen(false);
+                                setHandlerSearchQuery('');
+                              }}
+                            >
+                              <Text style={[styles.dropdownItemText, isSelected && styles.dropdownItemTextActive]}>
+                                {h.fullName || h.name}
+                              </Text>
+                              {isSelected && <Check size={14} color="#2563eb" />}
+                            </TouchableOpacity>
+                          );
+                        });
+                      })()}
+                    </ScrollView>
+                  </View>
                 )}
               </View>
             )}
@@ -4096,7 +4499,15 @@ const PendingTransactionsScreen = ({ navigation }) => {
                   </View>
                   <View style={styles.detailRow}>
                     <Text style={styles.detailLabel}>Split Quantity:</Text>
-                    <Text style={styles.detailValueBold}>{selectedReturnItem.newQuantity} {selectedReturnItem.unit || 'Nos'}</Text>
+                    <Text style={styles.detailValueBold}>
+                      {selectedReturnItem.newQuantity ??
+                        selectedReturnItem.splitQuantity ??
+                        selectedReturnItem.quantity ??
+                        (Array.isArray(selectedReturnItem.childItems) && selectedReturnItem.childItems.length > 0
+                          ? selectedReturnItem.childItems.reduce((sum, c) => sum + (Number(c.quantity) || 1), 0)
+                          : 1)}{' '}
+                      {selectedReturnItem.unit || 'Nos'}
+                    </Text>
                   </View>
                   {selectedReturnItem.status === 'approved' && selectedReturnItem.newBarcode ? (
                     <View style={styles.detailRow}>
@@ -4331,7 +4742,7 @@ const PendingTransactionsScreen = ({ navigation }) => {
                 const reqId = String(selectedReturnItem.requester?._id || selectedReturnItem.requester?.id || selectedReturnItem.requester || '');
                 const reqEmpId = String(selectedReturnItem.requester?.employeeId || '');
                 const isOwner = (curId && reqId && curId === reqId) || (curEmpId && reqId && curEmpId === reqId) || (curEmpId && reqEmpId && curEmpId === reqEmpId);
-                const isSuper = ['super_admin', 'admin', 'company_admin'].includes(currentUser?.role);
+                const isSuper = isTrueSuperOrCompanyAdmin(currentUser);
                 if (!isOwner && !isSuper) return null;
 
                 return (
@@ -4358,13 +4769,148 @@ const PendingTransactionsScreen = ({ navigation }) => {
                 );
               })()}
 
+              {/* Dispatch Handler & Requester Receiving Buttons inside Material Detail Modal */}
+              {selectedReturnItem?._cardType === 'material' && statusTab === 'pending' && ['store_accepted', 'handler_assigned', 'collected', 'dispatched', 'in_transit'].includes(String(selectedReturnItem?.status || '').toLowerCase()) && (() => {
+                const curId = String(currentUser?._id || currentUser?.id || currentUser?.user?._id || currentUser?.user?.id || '');
+                const curEmpId = String(currentUser?.employeeId || currentUser?.user?.employeeId || '');
+                const hId = String(selectedReturnItem.handler?._id || selectedReturnItem.handler?.id || selectedReturnItem.handler || '');
+                const hEmpId = String(selectedReturnItem.handler?.employeeId || '');
+                const toHId = String(selectedReturnItem.pendingHandlerTransfer?.toHandler?._id || selectedReturnItem.pendingHandlerTransfer?.toHandler?.id || selectedReturnItem.pendingHandlerTransfer?.toHandler || '');
+                const toHEmpId = String(selectedReturnItem.pendingHandlerTransfer?.toHandler?.employeeId || '');
+                const fromHId = String(selectedReturnItem.pendingHandlerTransfer?.fromHandler?._id || selectedReturnItem.pendingHandlerTransfer?.fromHandler?.id || selectedReturnItem.pendingHandlerTransfer?.fromHandler || '');
+                const fromHEmpId = String(selectedReturnItem.pendingHandlerTransfer?.fromHandler?.employeeId || '');
+                const reqId = String(selectedReturnItem.requester?._id || selectedReturnItem.requester?.id || selectedReturnItem.requester || '');
+                const reqEmpId = String(selectedReturnItem.requester?.employeeId || '');
+                const recId = String(selectedReturnItem.receiver?._id || selectedReturnItem.receiver?.id || selectedReturnItem.receiver || '');
+                const recEmpId = String(selectedReturnItem.receiver?.employeeId || '');
+
+                const isMyHandler = (curId && hId && curId === hId) || (curEmpId && hEmpId && curEmpId === hEmpId);
+                const isTargetHandler = selectedReturnItem.pendingHandlerTransfer?.status === 'pending' && ((curId && toHId && curId === toHId) || (curEmpId && toHEmpId && curEmpId === toHEmpId));
+                const isSenderHandler = selectedReturnItem.pendingHandlerTransfer?.status === 'pending' && ((curId && fromHId && curId === fromHId) || (curEmpId && fromHEmpId && curEmpId === fromHEmpId));
+                const isMyRequester = (curId && reqId && curId === reqId) || (curEmpId && reqEmpId && curEmpId === reqEmpId) || (curId && recId && curId === recId) || (curEmpId && recEmpId && curEmpId === recEmpId);
+
+                if (isTargetHandler) {
+                  return (
+                    <View style={{ flexDirection: 'row', gap: 10 }}>
+                      <TouchableOpacity
+                        style={{ flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, backgroundColor: '#16a34a', borderRadius: 12, paddingVertical: 14 }}
+                        onPress={() => {
+                          const targetItem = selectedReturnItem;
+                          setReturnDetailModalVisible(false);
+                          handleOpenActionModal(targetItem, 'accept_handler_transfer', 'Accept Handler Assignment');
+                        }}
+                      >
+                        <CheckCircle2 size={16} color="#ffffff" />
+                        <Text style={{ fontSize: 14, fontWeight: 'bold', color: '#ffffff' }}>Accept</Text>
+                      </TouchableOpacity>
+                      <TouchableOpacity
+                        style={{ flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, backgroundColor: '#fef2f2', borderWidth: 1, borderColor: '#fecaca', borderRadius: 12, paddingVertical: 14 }}
+                        onPress={() => {
+                          const targetItem = selectedReturnItem;
+                          setReturnDetailModalVisible(false);
+                          handleOpenActionModal(targetItem, 'reject_handler_transfer', 'Reject Handler Assignment');
+                        }}
+                      >
+                        <XCircle size={16} color="#dc2626" />
+                        <Text style={{ fontSize: 14, fontWeight: 'bold', color: '#dc2626' }}>Reject</Text>
+                      </TouchableOpacity>
+                    </View>
+                  );
+                }
+
+                if (isSenderHandler) {
+                  return (
+                    <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'center', backgroundColor: '#fef3c7', padding: 14, borderRadius: 12, gap: 8 }}>
+                      <Clock size={18} color="#d97706" />
+                      <Text style={{ fontSize: 14, color: '#d97706', fontWeight: '700' }}>Awaiting Next Handler Acceptance</Text>
+                    </View>
+                  );
+                }
+
+                if (isMyHandler && ['store_accepted', 'handler_assigned', 'collected'].includes(selectedReturnItem.status)) {
+                  const hasAcc = selectedReturnItem.handlerAccepted === true;
+                  if (!hasAcc) {
+                    return (
+                      <View style={{ flexDirection: 'row', gap: 10 }}>
+                        <TouchableOpacity
+                          style={{ flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, backgroundColor: '#16a34a', borderRadius: 12, paddingVertical: 14 }}
+                          onPress={() => {
+                            const targetItem = selectedReturnItem;
+                            setReturnDetailModalVisible(false);
+                            handleOpenActionModal(targetItem, 'handler-accept', 'Accept Handler Assignment');
+                          }}
+                        >
+                          <CheckCircle2 size={16} color="#ffffff" />
+                          <Text style={{ fontSize: 14, fontWeight: 'bold', color: '#ffffff' }}>Accept</Text>
+                        </TouchableOpacity>
+                        <TouchableOpacity
+                          style={{ flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, backgroundColor: '#fef2f2', borderWidth: 1, borderColor: '#fecaca', borderRadius: 12, paddingVertical: 14 }}
+                          onPress={() => {
+                            const targetItem = selectedReturnItem;
+                            setReturnDetailModalVisible(false);
+                            handleOpenActionModal(targetItem, 'handler-decline', 'Reject Handler Assignment');
+                          }}
+                        >
+                          <XCircle size={16} color="#dc2626" />
+                          <Text style={{ fontSize: 14, fontWeight: 'bold', color: '#dc2626' }}>Reject</Text>
+                        </TouchableOpacity>
+                      </View>
+                    );
+                  }
+                  return (
+                    <View style={{ flexDirection: 'row', gap: 10 }}>
+                      <TouchableOpacity
+                        style={{ flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, backgroundColor: '#2563eb', borderRadius: 12, paddingVertical: 14 }}
+                        onPress={() => {
+                          const targetItem = selectedReturnItem;
+                          setReturnDetailModalVisible(false);
+                          handleOpenActionModal(targetItem, 'handler-deliver', 'Send Material to Requester');
+                        }}
+                      >
+                        <Package size={16} color="#ffffff" />
+                        <Text style={{ fontSize: 14, fontWeight: 'bold', color: '#ffffff' }}>Send to Requester</Text>
+                      </TouchableOpacity>
+                      <TouchableOpacity
+                        style={{ flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, backgroundColor: '#d97706', borderRadius: 12, paddingVertical: 14 }}
+                        onPress={() => {
+                          const targetItem = selectedReturnItem;
+                          setReturnDetailModalVisible(false);
+                          handleOpenActionModal(targetItem, 'handler-transfer', 'Change Handler');
+                        }}
+                      >
+                        <ArrowRightLeft size={16} color="#ffffff" />
+                        <Text style={{ fontSize: 14, fontWeight: 'bold', color: '#ffffff' }}>Change Handler</Text>
+                      </TouchableOpacity>
+                    </View>
+                  );
+                }
+
+                if (['dispatched', 'in_transit'].includes(selectedReturnItem.status) && isMyRequester) {
+                  return (
+                    <TouchableOpacity
+                      style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, backgroundColor: '#16a34a', borderRadius: 12, paddingVertical: 14 }}
+                      onPress={() => {
+                        const targetItem = selectedReturnItem;
+                        setReturnDetailModalVisible(false);
+                        navigation.navigate('ReceivingFormScreen', { id: targetItem._id || targetItem.transactionId, mode: 'receive' });
+                      }}
+                    >
+                      <CheckCircle2 size={18} color="#ffffff" />
+                      <Text style={{ fontSize: 14, fontWeight: 'bold', color: '#ffffff' }}>Receive Material</Text>
+                    </TouchableOpacity>
+                  );
+                }
+
+                return null;
+              })()}
+
               {/* Transfer Action Buttons inside Detail Modal */}
               {selectedReturnItem?._cardType === 'transfer' && statusTab === 'pending' && (() => {
                 const trStatus = String(selectedReturnItem?.status || '').toLowerCase().trim();
                 if (!['pending', 'approved'].includes(trStatus)) return null;
                 const curUserId = String(currentUser?._id || currentUser?.id || currentUser?.user?._id || currentUser?.user?.id || '');
                 const role = String(currentUser?.role || currentUser?.user?.role || '').toLowerCase();
-                const isSuperAdmin = ['super_admin', 'admin', 'company_admin'].includes(role);
+                const isSuperAdmin = isTrueSuperOrCompanyAdmin(currentUser);
                 const toUserId = selectedReturnItem?.toUser ? (selectedReturnItem.toUser._id || selectedReturnItem.toUser.id || selectedReturnItem.toUser) : null;
                 const mgmtId = selectedReturnItem?.managementApprover ? (selectedReturnItem.managementApprover._id || selectedReturnItem.managementApprover.id || selectedReturnItem.managementApprover) : null;
                 const isRecipient = Boolean(curUserId && toUserId && String(toUserId) === curUserId);
@@ -4436,13 +4982,125 @@ const PendingTransactionsScreen = ({ navigation }) => {
                 return null;
               })()}
 
-              {selectedReturnItem?._cardType === 'return' && statusTab === 'pending' && isAssignedStoreUser(currentUser, selectedReturnItem) && (() => {
+              {selectedReturnItem?._cardType === 'return' && statusTab === 'pending' && (() => {
                 const rStatus = String(selectedReturnItem?.status || '').toLowerCase().trim();
-                const isReady = rStatus === 'ready_for_return_checklist';
                 const currentUserId = String(currentUser?._id || currentUser?.id || currentUser?.user?._id || currentUser?.user?.id || '');
+                const currentUserEmpId = String(currentUser?.employeeId || currentUser?.user?.employeeId || '');
+                const retHId = String(typeof selectedReturnItem.returnHandler === 'object' ? (selectedReturnItem.returnHandler?._id || selectedReturnItem.returnHandler?.id || '') : (selectedReturnItem.returnHandler || ''));
+                const retHEmpId = String(typeof selectedReturnItem.returnHandler === 'object' ? (selectedReturnItem.returnHandler?.employeeId || '') : '');
+                const toRetHId = String(typeof selectedReturnItem.pendingHandlerTransfer?.toHandler === 'object' ? (selectedReturnItem.pendingHandlerTransfer?.toHandler?._id || selectedReturnItem.pendingHandlerTransfer?.toHandler?.id || '') : (selectedReturnItem.pendingHandlerTransfer?.toHandler || ''));
+                const toRetHEmpId = String(typeof selectedReturnItem.pendingHandlerTransfer?.toHandler === 'object' ? (selectedReturnItem.pendingHandlerTransfer?.toHandler?.employeeId || '') : '');
+                const fromRetHId = String(typeof selectedReturnItem.pendingHandlerTransfer?.fromHandler === 'object' ? (selectedReturnItem.pendingHandlerTransfer?.fromHandler?._id || selectedReturnItem.pendingHandlerTransfer?.fromHandler?.id || '') : (selectedReturnItem.pendingHandlerTransfer?.fromHandler || ''));
+                const fromRetHEmpId = String(typeof selectedReturnItem.pendingHandlerTransfer?.fromHandler === 'object' ? (selectedReturnItem.pendingHandlerTransfer?.fromHandler?.employeeId || '') : '');
+
+                const isMyRetHandler = (currentUserId && retHId && currentUserId === retHId) || (currentUserEmpId && retHEmpId && currentUserEmpId === retHEmpId);
+                const isTargetRetHandler = selectedReturnItem.pendingHandlerTransfer?.status === 'pending' && ((currentUserId && toRetHId && currentUserId === toRetHId) || (currentUserEmpId && toRetHEmpId && currentUserEmpId === toRetHEmpId));
+                const isSenderRetHandler = selectedReturnItem.pendingHandlerTransfer?.status === 'pending' && ((currentUserId && fromRetHId && currentUserId === fromRetHId) || (currentUserEmpId && fromRetHEmpId && currentUserEmpId === fromRetHEmpId));
+
+                // Handler NEVER opens ReceivingFormScreen: only Accept/Reject, then Return to Store (remark only) / Change Handler
+                if (isTargetRetHandler) {
+                  return (
+                    <View style={{ flexDirection: 'row', gap: 10 }}>
+                      <TouchableOpacity
+                        style={{ flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, backgroundColor: '#16a34a', borderRadius: 12, paddingVertical: 14 }}
+                        onPress={() => {
+                          const targetItem = selectedReturnItem;
+                          setReturnDetailModalVisible(false);
+                          handleOpenActionModal(targetItem, 'accept_return_handler_transfer', 'Accept Handler Request');
+                        }}
+                      >
+                        <CheckCircle2 size={16} color="#ffffff" />
+                        <Text style={{ fontSize: 14, fontWeight: 'bold', color: '#ffffff' }}>Accept</Text>
+                      </TouchableOpacity>
+                      <TouchableOpacity
+                        style={{ flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, backgroundColor: '#fef2f2', borderWidth: 1, borderColor: '#fecaca', borderRadius: 12, paddingVertical: 14 }}
+                        onPress={() => {
+                          const targetItem = selectedReturnItem;
+                          setReturnDetailModalVisible(false);
+                          handleOpenActionModal(targetItem, 'reject_return_handler_transfer', 'Reject Handler Request');
+                        }}
+                      >
+                        <XCircle size={16} color="#dc2626" />
+                        <Text style={{ fontSize: 14, fontWeight: 'bold', color: '#dc2626' }}>Reject</Text>
+                      </TouchableOpacity>
+                    </View>
+                  );
+                }
+
+                if (isSenderRetHandler) {
+                  return (
+                    <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'center', backgroundColor: '#fef3c7', padding: 14, borderRadius: 12, gap: 8 }}>
+                      <Clock size={18} color="#d97706" />
+                      <Text style={{ fontSize: 14, color: '#d97706', fontWeight: '700' }}>Awaiting Next Handler Acceptance</Text>
+                    </View>
+                  );
+                }
+
+                if (isMyRetHandler && rStatus === 'handler_assigned') {
+                  return (
+                    <View style={{ flexDirection: 'row', gap: 10 }}>
+                      <TouchableOpacity
+                        style={{ flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, backgroundColor: '#16a34a', borderRadius: 12, paddingVertical: 14 }}
+                        onPress={() => {
+                          const targetItem = selectedReturnItem;
+                          setReturnDetailModalVisible(false);
+                          handleOpenActionModal(targetItem, 'return-collect', 'Accept Return Handler Request');
+                        }}
+                      >
+                        <CheckCircle2 size={16} color="#ffffff" />
+                        <Text style={{ fontSize: 14, fontWeight: 'bold', color: '#ffffff' }}>Accept</Text>
+                      </TouchableOpacity>
+                      <TouchableOpacity
+                        style={{ flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, backgroundColor: '#fef2f2', borderWidth: 1, borderColor: '#fecaca', borderRadius: 12, paddingVertical: 14 }}
+                        onPress={() => {
+                          const targetItem = selectedReturnItem;
+                          setReturnDetailModalVisible(false);
+                          handleOpenActionModal(targetItem, 'return-reject', 'Reject Return Handler Request');
+                        }}
+                      >
+                        <XCircle size={16} color="#dc2626" />
+                        <Text style={{ fontSize: 14, fontWeight: 'bold', color: '#dc2626' }}>Reject</Text>
+                      </TouchableOpacity>
+                    </View>
+                  );
+                }
+
+                if (isMyRetHandler && rStatus === 'collected') {
+                  return (
+                    <View style={{ flexDirection: 'row', gap: 10 }}>
+                      <TouchableOpacity
+                        style={{ flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, backgroundColor: '#2563eb', borderRadius: 12, paddingVertical: 14 }}
+                        onPress={() => {
+                          const targetItem = selectedReturnItem;
+                          setReturnDetailModalVisible(false);
+                          handleOpenActionModal(targetItem, 'return-deliver', 'Return to Store');
+                        }}
+                      >
+                        <Package size={16} color="#ffffff" />
+                        <Text style={{ fontSize: 14, fontWeight: 'bold', color: '#ffffff' }}>Return to Store</Text>
+                      </TouchableOpacity>
+                      <TouchableOpacity
+                        style={{ flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, backgroundColor: '#d97706', borderRadius: 12, paddingVertical: 14 }}
+                        onPress={() => {
+                          const targetItem = selectedReturnItem;
+                          setReturnDetailModalVisible(false);
+                          handleOpenActionModal(targetItem, 'assign-return-handler', 'Change Handler');
+                        }}
+                      >
+                        <ArrowRightLeft size={16} color="#ffffff" />
+                        <Text style={{ fontSize: 14, fontWeight: 'bold', color: '#ffffff' }}>Change Handler</Text>
+                      </TouchableOpacity>
+                    </View>
+                  );
+                }
+
+                if (!isAssignedStoreUser(currentUser, selectedReturnItem) || ['handler_assigned', 'collected'].includes(rStatus)) {
+                  return null;
+                }
+
+                const isReady = rStatus === 'ready_for_return_checklist';
                 const isStoreTeamLeadUser = storeTeamLead && (String(storeTeamLead._id || storeTeamLead.id || '') === currentUserId);
-                const role = String(currentUser?.role || currentUser?.user?.role || '').toLowerCase();
-                const isSuperOrCompanyAdmin = ['super_admin', 'company_admin', 'admin'].includes(role) || currentUser?.scope === 'GLOBAL';
+                const isSuperOrCompanyAdmin = isTrueSuperOrCompanyAdmin(currentUser);
 
                 if (isReady) {
                   if (isStoreTeamLeadUser || isSuperOrCompanyAdmin) {
@@ -4505,8 +5163,7 @@ const PendingTransactionsScreen = ({ navigation }) => {
 
               {/* Split Action: Both Phase 1 and Phase 2 visible in Detail Modal */}
               {selectedReturnItem?._cardType === 'split' && ['pending', 'submitted', 'initiated', 'store_accepted'].includes(String(selectedReturnItem?.status || '').toLowerCase().trim()) && (() => {
-                const role = String(currentUser?.role || currentUser?.user?.role || '').toLowerCase();
-                const isSuperOrCompanyAdmin = ['super_admin', 'company_admin', 'admin'].includes(role) || currentUser?.scope === 'GLOBAL';
+                const isSuperOrCompanyAdmin = isTrueSuperOrCompanyAdmin(currentUser);
                 const isStore = isAssignedStoreUser(currentUser, selectedReturnItem);
                 if (!isStore && !isSuperOrCompanyAdmin) return null;
 
@@ -4558,8 +5215,7 @@ const PendingTransactionsScreen = ({ navigation }) => {
 
               {/* Exchange Action: Both Phase 1 and Phase 2 visible in Detail Modal */}
               {selectedReturnItem?._cardType === 'exchange' && ['pending', 'store_accepted'].includes(String(selectedReturnItem?.status || '').toLowerCase().trim()) && (() => {
-                const role = String(currentUser?.role || currentUser?.user?.role || '').toLowerCase();
-                const isSuperOrCompanyAdmin = ['super_admin', 'company_admin', 'admin'].includes(role) || currentUser?.scope === 'GLOBAL';
+                const isSuperOrCompanyAdmin = isTrueSuperOrCompanyAdmin(currentUser);
                 const isStore = isAssignedStoreUser(currentUser, selectedReturnItem);
                 const curUserId = String(currentUser?._id || currentUser?.id || '');
                 const curUserEmpId = String(currentUser?.employeeId || currentUser?.user?.employeeId || '');
@@ -4616,8 +5272,7 @@ const PendingTransactionsScreen = ({ navigation }) => {
 
               {/* Merge Action: Both Phase 1 and Phase 2 visible in Detail Modal */}
               {selectedReturnItem?._cardType === 'merge' && ['pending', 'store_accepted'].includes(String(selectedReturnItem?.status || '').toLowerCase().trim()) && (() => {
-                const role = String(currentUser?.role || currentUser?.user?.role || '').toLowerCase();
-                const isSuperOrCompanyAdmin = ['super_admin', 'company_admin', 'admin'].includes(role) || currentUser?.scope === 'GLOBAL';
+                const isSuperOrCompanyAdmin = isTrueSuperOrCompanyAdmin(currentUser);
                 const isStore = isAssignedStoreUser(currentUser, selectedReturnItem);
                 const curUserId = String(currentUser?._id || currentUser?.id || '');
                 const curUserEmpId = String(currentUser?.employeeId || currentUser?.user?.employeeId || '');
@@ -5904,7 +6559,7 @@ const styles = StyleSheet.create({
     height: 42,
   },
   dropdownListContainer: {
-    maxHeight: 140,
+    maxHeight: 230,
     backgroundColor: '#ffffff',
     borderWidth: 1,
     borderColor: '#cbd5e1',

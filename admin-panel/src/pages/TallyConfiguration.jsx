@@ -1004,7 +1004,7 @@ const TallyConfiguration = () => {
           <div className="overflow-x-auto border border-slate-200/80 rounded-2xl">
             <table className="w-full text-left border-collapse text-xs">
               <thead>
-                <tr className="bg-slate-50 border-b border-slate-200 text-[11px] uppercase tracking-wider text-slate-500">
+                <tr className="bg-slate-50 border-b border-slate-200 text-[11px] tracking-wider text-slate-500">
                   <th className="py-2.5 px-3 font-extrabold">Flow / Type</th>
                   <th className="py-2.5 px-3 font-extrabold">Status</th>
                   <th className="py-2.5 px-3 font-extrabold">Tally Voucher / Error</th>

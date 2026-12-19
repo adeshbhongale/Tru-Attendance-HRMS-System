@@ -97,20 +97,19 @@ const isUserStoreApprover = (user) => {
     return false;
   }
 
-  // SUPER ADMIN & COMPANY ADMIN OVERRIDE: Super Admin and Company Admin have universal oversight
+  // SUPER ADMIN & COMPANY ADMIN OVERRIDE: Strictly Super Admin, Company Admin, or Store Admin (NEVER Management users with role === 'admin')
   if (
     user.isSuperAdmin === true ||
-    user.isAdmin === true ||
     user.scope === 'GLOBAL' ||
-    ['superadmin', 'companyadmin', 'admin'].includes(normalizedRole) ||
-    ['super_admin', 'company_admin', 'admin', 'superadmin', 'companyadmin', 'tcsa1', 'tcca1'].includes(uRole) ||
-    ['TCSA1', 'TCCA1', 'SUPER_ADMIN', 'COMPANY_ADMIN', 'ADMIN'].includes(roleCode)
+    ['superadmin', 'companyadmin', 'storeadmin'].includes(normalizedRole) ||
+    ['super_admin', 'company_admin', 'superadmin', 'companyadmin', 'store_admin', 'tcsa1', 'tcca1', 'tcstr1'].includes(uRole) ||
+    ['TCSA1', 'TCCA1', 'TCSTR1', 'SUPER_ADMIN', 'COMPANY_ADMIN', 'STORE_ADMIN'].includes(roleCode)
   ) {
     return true;
   }
 
-  // Strictly block management or accounts unless they are explicitly superadmin
-  if (adminType === 'management' || adminType === 'accounts' || uRole === 'management') {
+  // Strictly block management or accounts unless they are explicitly superadmin/company_admin
+  if (adminType === 'management' || adminType === 'accounts' || uRole === 'management' || uRole === 'admin') {
     return false;
   }
 
@@ -270,7 +269,7 @@ exports.getBarcodeDetail = async (req, res) => {
 
     const SplitRequest = require('../models/SplitRequest');
     const allSplits = await SplitRequest.find({ barcode: targetBarcodeString, ...companyQuery })
-      .populate('requester', 'fullName employeeId email')
+      .populate('requester', 'fullName name employeeId email')
       .sort({ createdAt: -1 });
 
     const CloseRequest = require('../models/CloseRequest');
@@ -530,13 +529,14 @@ const IN_FLIGHT_BARCODE_STATUSES = [
   'Split Pending', 'Close Pending', 'Merge Pending'
 ];
 
-// Atomic barcode lock acquisition: guarantees only ONE action can transition a barcode out of 'Active'
-const acquireBarcodeLock = async (barcodeStr, companyId, pendingStatus, userId, isOverride = false) => {
+// Atomic barcode lock acquisition: guarantees only ONE action can transition a barcode out of an allowed status (default 'Active')
+const acquireBarcodeLock = async (barcodeStr, companyId, pendingStatus, userId, isOverride = false, allowedStatuses = ['Active']) => {
   const normalized = barcodeStr ? barcodeStr.trim().toUpperCase() : '';
+  const statusList = Array.isArray(allowedStatuses) && allowedStatuses.length > 0 ? allowedStatuses : ['Active'];
   const baseQuery = {
     barcode: normalized,
     ...(companyId ? { $or: [{ companyId }, { companyId: null }, { company: companyId }] } : {}),
-    status: 'Active'
+    status: statusList.length === 1 ? statusList[0] : { $in: statusList }
   };
   if (!isOverride && userId) {
     baseQuery.owner = userId;
@@ -548,8 +548,8 @@ const acquireBarcodeLock = async (barcodeStr, companyId, pendingStatus, userId, 
   );
 };
 
-// Release barcode lock back to Active on rollback/error
-const releaseBarcodeLock = async (barcodeStr, companyId, expectedPendingStatus) => {
+// Release barcode lock back to prior status (default Active) on rollback/error
+const releaseBarcodeLock = async (barcodeStr, companyId, expectedPendingStatus, restoreStatus = 'Active') => {
   const normalized = barcodeStr ? barcodeStr.trim().toUpperCase() : '';
   if (!normalized) return;
   await Barcode.updateOne(
@@ -558,7 +558,7 @@ const releaseBarcodeLock = async (barcodeStr, companyId, expectedPendingStatus) 
       ...(companyId ? { $or: [{ companyId }, { companyId: null }, { company: companyId }] } : {}),
       ...(expectedPendingStatus ? { status: expectedPendingStatus } : {})
     },
-    { $set: { status: 'Active' } }
+    { $set: { status: restoreStatus || 'Active' } }
   ).catch(() => { });
 };
 
@@ -1096,8 +1096,8 @@ exports.handleTransfer = async (req, res) => {
           .filter(Boolean);
       }
       if (req.body.materialCondition) {
-        const normCond = String(req.body.materialCondition).toLowerCase().trim();
-        if (['good', 'damaged', 'needs_repair'].includes(normCond)) {
+        const normCond = String(req.body.materialCondition).trim();
+        if (normCond) {
           claimedTransfer.materialCondition = normCond;
         }
       }
@@ -1271,8 +1271,8 @@ exports.returnBarcode = async (req, res) => {
 
     const existingBc = await Barcode.findOne({ barcode: normalizedBarcode, companyId });
     if (!existingBc) return res.status(404).json({ message: 'Barcode not found.' });
-    if (existingBc.status !== 'Active') {
-      return res.status(400).json({ message: `Barcode is not Active (current status: ${existingBc.status}).` });
+    if (!['Active', 'Exchanged'].includes(existingBc.status)) {
+      return res.status(400).json({ message: `Barcode cannot be returned (current status: ${existingBc.status}).` });
     }
 
     const isSuperOrCompanyAdmin = isUserStoreApprover(req.user) || ['super_admin', 'superadmin', 'company_admin', 'admin'].includes(req.user.role) || req.user.scope === 'GLOBAL';
@@ -1301,10 +1301,10 @@ exports.returnBarcode = async (req, res) => {
       return res.status(400).json({ message: 'Store configuration or Store Team Lead is missing. Please configure it in the admin panel.' });
     }
 
-    // ATOMIC LOCK: Active -> Return Pending
-    const bc = await acquireBarcodeLock(normalizedBarcode, companyId, 'Return Pending', req.user._id, isSuperOrCompanyAdmin);
+    // ATOMIC LOCK: Active/Exchanged -> Return Pending
+    const bc = await acquireBarcodeLock(normalizedBarcode, companyId, 'Return Pending', req.user._id, isSuperOrCompanyAdmin, ['Active', 'Exchanged']);
     if (!bc) {
-      return res.status(400).json({ message: 'Barcode is no longer Active or already locked by another pending action.' });
+      return res.status(400).json({ message: 'Barcode is no longer returnable or already locked by another pending action.' });
     }
     lockAcquired = true;
     lockedBarcode = normalizedBarcode;
@@ -1481,8 +1481,8 @@ exports.returnMultipleBarcodes = async (req, res) => {
       if (!isSuperOrCompanyAdmin && bc.owner && bc.owner.toString() !== req.user._id.toString()) {
         return res.status(403).json({ message: `You are not the owner of barcode "${barcodeStr}".` });
       }
-      if (bc.status !== 'Active') {
-        return res.status(400).json({ message: `Barcode "${barcodeStr}" is not Active (current status: ${bc.status}).` });
+      if (!['Active', 'Exchanged'].includes(bc.status)) {
+        return res.status(400).json({ message: `Barcode "${barcodeStr}" cannot be returned (current status: ${bc.status}).` });
       }
       const pendingError = await checkBarcodePendingActions(barcodeStr, companyId);
       if (pendingError) {
@@ -1500,7 +1500,7 @@ exports.returnMultipleBarcodes = async (req, res) => {
     // ATOMICALLY LOCK ALL BARCODES (rollback all if any single lock loses a race)
     const lockedDocs = [];
     for (const bc of validatedBarcodes) {
-      const locked = await acquireBarcodeLock(bc.barcode, companyId, 'Return Pending', req.user._id, isSuperOrCompanyAdmin);
+      const locked = await acquireBarcodeLock(bc.barcode, companyId, 'Return Pending', req.user._id, isSuperOrCompanyAdmin, ['Active', 'Exchanged']);
       if (!locked) {
         for (const prevBc of lockedBarcodes) {
           await releaseBarcodeLock(prevBc, companyId, 'Return Pending');
@@ -2099,6 +2099,15 @@ exports.handleReturnHandlerAction = async (req, res) => {
     const currentUser = await UserModel.findById(req.user._id);
     const currentUserName = currentUser ? currentUser.fullName : (isSuperOrAdmin ? 'Admin' : 'Handler');
 
+    const recordReturnHandlerHistory = (uid) => {
+      if (!uid) return;
+      const uidStr = String(uid._id || uid);
+      if (!Array.isArray(returnDoc.handlerHistory)) returnDoc.handlerHistory = [];
+      if (!returnDoc.handlerHistory.some((h) => String(h?._id || h) === uidStr)) {
+        returnDoc.handlerHistory.push(uid._id || uid);
+      }
+    };
+
     if (actionType === 'accept_transfer' || ((actionType === 'accept' || actionType === 'approve') && returnDoc.pendingHandlerTransfer?.status === 'pending')) {
       if (!returnDoc.pendingHandlerTransfer || returnDoc.pendingHandlerTransfer.status !== 'pending') {
         return res.status(400).json({ message: 'No pending return handler transfer request found.' });
@@ -2107,6 +2116,8 @@ exports.handleReturnHandlerAction = async (req, res) => {
         return res.status(403).json({ message: 'You are not the target of this handler transfer request.' });
       }
 
+      recordReturnHandlerHistory(fromHandlerId);
+      recordReturnHandlerHistory(toHandlerId || req.user._id);
       returnDoc.previousHandler = fromHandlerId;
       returnDoc.returnHandler = toHandlerId || req.user._id;
       returnDoc.status = 'collected';
@@ -2148,6 +2159,7 @@ exports.handleReturnHandlerAction = async (req, res) => {
         return res.status(403).json({ message: 'You are not the target of this handler transfer request.' });
       }
 
+      recordReturnHandlerHistory(req.user._id);
       returnDoc.pendingHandlerTransfer.status = 'rejected';
       returnDoc.pendingHandlerTransfer.rejectReason = remarks || `Return handler transfer rejected by ${currentUserName}`;
       returnDoc.pendingHandlerTransfer.resolvedAt = new Date();
@@ -2168,6 +2180,7 @@ exports.handleReturnHandlerAction = async (req, res) => {
       returnDoc.status = 'collected';
       returnDoc.collectedAt = new Date();
       returnDoc.returnHandler = req.user._id;
+      recordReturnHandlerHistory(req.user._id);
 
       const bc = await Barcode.findOne({ barcode: returnDoc.barcode, ...(targetCompId ? { companyId: targetCompId } : {}) });
       if (bc) {
@@ -2184,6 +2197,7 @@ exports.handleReturnHandlerAction = async (req, res) => {
       }
       returnDoc.status = 'store_received';
       returnDoc.receivedAt = new Date();
+      recordReturnHandlerHistory(returnDoc.returnHandler || req.user._id);
 
       const bc = await Barcode.findOne({ barcode: returnDoc.barcode, ...(targetCompId ? { companyId: targetCompId } : {}) });
       if (bc) {
@@ -2202,10 +2216,13 @@ exports.handleReturnHandlerAction = async (req, res) => {
       let prevHandlerId = returnDoc.previousHandler;
 
       if (isReverted) {
+        recordReturnHandlerHistory(req.user._id);
+        recordReturnHandlerHistory(prevHandlerId);
         returnDoc.status = 'collected';
         returnDoc.returnHandler = prevHandlerId;
         returnDoc.previousHandler = null;
       } else {
+        recordReturnHandlerHistory(returnDoc.returnHandler || req.user._id);
         returnDoc.status = 'rejected';
         returnDoc.returnHandler = null;
         returnDoc.rejectedBy = req.user._id;
@@ -2221,7 +2238,13 @@ exports.handleReturnHandlerAction = async (req, res) => {
       const bc = await Barcode.findOne({ barcode: returnDoc.barcode, ...(targetCompId ? { companyId: targetCompId } : {}) });
       if (bc) {
         if (!isReverted) {
-          bc.status = 'Active';
+          const ExchangeRequest = require('../models/ExchangeRequest');
+          const wasExchanged = await ExchangeRequest.exists({
+            oldBarcode: bc.barcode,
+            status: 'approved',
+            ...(targetCompId ? { companyId: targetCompId } : {}),
+          });
+          bc.status = wasExchanged ? 'Exchanged' : 'Active';
         }
         bc.history.push({
           action: isStore || isSuperOrAdmin ? 'Return Rejected by Store / Admin' : (isReverted ? 'Return Reassignment Declined by Handler' : 'Return Assignment Declined by Handler'),
@@ -2337,12 +2360,17 @@ exports.createSplitRequest = async (req, res) => {
       }));
     }
 
+    const resolvedRequestedMatName =
+      requestedMaterialName ||
+      finalChildItems.map(c => c.materialName).filter(Boolean).join(' + ') ||
+      bc.materialName;
+
     const splitReq = await SplitRequest.create({
       companyId,
       transactionId: bc.transactionId,
       barcode: normalizedBarcode,
       materialName: bc.materialName,
-      requestedMaterialName,
+      requestedMaterialName: resolvedRequestedMatName,
       childItems: finalChildItems,
       requester: req.user._id,
       reason,
@@ -2383,7 +2411,7 @@ exports.getPendingSplitRequests = async (req, res) => {
 
     const SplitRequest = require('../models/SplitRequest');
     const requests = await SplitRequest.find(filter)
-      .populate('requester', 'fullName employeeId');
+      .populate('requester', 'fullName name employeeId');
 
     res.json({ data: requests, requests });
   } catch (error) {
@@ -2641,14 +2669,18 @@ exports.approveSplitRequest = async (req, res) => {
         };
       });
     } else if (Array.isArray(childBarcodes) && childBarcodes.length > 0) {
+      const savedChildren = Array.isArray(splitReq.childItems) ? splitReq.childItems : [];
       const parts = (splitReq.requestedMaterialName || parentBc.materialName).split(/[+,]/).map(s => s.trim()).filter(Boolean);
-      itemsToProcess = childBarcodes.map((bcStr, idx) => ({
-        materialName: parts[idx] || (idx === 0 ? (materialName || parentBc.materialName) : `Child Lot #${idx + 1}`),
-        barcode: String(bcStr || '').trim().toUpperCase(),
-        quantity: 1,
-        unit: unit || parentBc.unit || 'Nos',
-        price: price || parentBc.price || 0
-      }));
+      itemsToProcess = childBarcodes.map((bcStr, idx) => {
+        const saved = savedChildren[idx];
+        return {
+          materialName: (saved && saved.materialName) || parts[idx] || (idx === 0 ? (materialName || parentBc.materialName) : `Child Lot #${idx + 1}`),
+          barcode: String(bcStr || '').trim().toUpperCase(),
+          quantity: (saved && saved.quantity) ? Number(saved.quantity) : 1,
+          unit: (saved && saved.unit) || unit || parentBc.unit || 'Nos',
+          price: (saved && saved.price !== undefined) ? Number(saved.price) : (price || parentBc.price || 0)
+        };
+      });
     } else if (Array.isArray(splitReq.childItems) && splitReq.childItems.length > 0) {
       itemsToProcess = splitReq.childItems.map((c, idx) => ({
         materialName: c.materialName || `Child Lot #${idx + 1}`,
@@ -3430,6 +3462,8 @@ exports.getPendingReturns = async (req, res) => {
         $or: [
           { fromUser: req.user._id },
           { returnHandler: req.user._id },
+          { 'pendingHandlerTransfer.toHandler': req.user._id, 'pendingHandlerTransfer.status': 'pending' },
+          { 'pendingHandlerTransfer.fromHandler': req.user._id, 'pendingHandlerTransfer.status': 'pending' },
           { assignedStoreUser: req.user._id, status: { $in: ['store_received', 'ready_for_return_checklist', 'submitted_for_check'] } }
         ],
         status: { $in: ['pending', 'initiated', 'handler_assigned', 'collected', 'store_received', 'ready_for_return_checklist', 'submitted_for_check'] }
@@ -3562,7 +3596,7 @@ exports.getAllReturns = async (req, res) => {
     const filter = { ...companyFilter };
     const uRole = String(req.user.role || '').toLowerCase();
     const uAdminType = String(req.user.departmentAdminType || req.user.adminType || '').toLowerCase();
-    const isMgt = uRole === 'management' || uAdminType === 'management';
+    const isMgt = uRole === 'management' || uRole === 'admin' || uAdminType === 'management';
     const isUserOnly = req.query.userOnly === 'true' || req.query.myReturns === 'true';
 
     const authUserId = req.user._id || req.user.id || req.user;
@@ -3574,19 +3608,55 @@ exports.getAllReturns = async (req, res) => {
       const userScope = {
         $or: [
           { fromUser: userQuery },
-          { returnHandler: userQuery }
+          { returnHandler: userQuery },
+          { previousHandler: userQuery },
+          { handlerHistory: userQuery },
+          { rejectedBy: userQuery },
+          { 'pendingHandlerTransfer.toHandler': userQuery, 'pendingHandlerTransfer.status': 'pending' },
+          { 'pendingHandlerTransfer.fromHandler': userQuery }
         ]
       };
       filter.$and = filter.$and ? [...filter.$and, userScope] : [userScope];
     } else if (isMgt) {
-      // Management should not see any store returns unless they personally requested them
-      filter.fromUser = userQuery;
+      // Management sees returns they personally requested OR where they are/were assigned/targeted as a Return Handler
+      const mgtScope = {
+        $or: [
+          { fromUser: userQuery },
+          { returnHandler: userQuery },
+          { previousHandler: userQuery },
+          { handlerHistory: userQuery },
+          { rejectedBy: userQuery },
+          { 'pendingHandlerTransfer.toHandler': userQuery, 'pendingHandlerTransfer.status': 'pending' },
+          { 'pendingHandlerTransfer.fromHandler': userQuery }
+        ]
+      };
+      filter.$and = filter.$and ? [...filter.$and, mgtScope] : [mgtScope];
+    } else if (isStore) {
+      // Store TL / Store users MUST NOT see handler returns until the handler has accepted (collected) and returned them to store (store_received)
+      const storeScope = {
+        $or: [
+          { fromUser: userQuery },
+          { returnHandler: userQuery },
+          { previousHandler: userQuery },
+          { handlerHistory: userQuery },
+          { rejectedBy: userQuery },
+          { 'pendingHandlerTransfer.toHandler': userQuery, 'pendingHandlerTransfer.status': 'pending' },
+          { 'pendingHandlerTransfer.fromHandler': userQuery },
+          { status: { $nin: ['handler_assigned', 'collected'] } },
+        ]
+      };
+      filter.$and = filter.$and ? [...filter.$and, storeScope] : [storeScope];
     } else if (!isStore) {
       const roleScope = {
         $or: [
           { fromUser: userQuery },
           { returnHandler: userQuery },
-          { assignedStoreUser: userQuery, status: { $in: ['store_received', 'ready_for_return_checklist', 'submitted_for_check', 'completed', 'rejected'] } }
+          { previousHandler: userQuery },
+          { handlerHistory: userQuery },
+          { rejectedBy: userQuery },
+          { 'pendingHandlerTransfer.toHandler': userQuery, 'pendingHandlerTransfer.status': 'pending' },
+          { 'pendingHandlerTransfer.fromHandler': userQuery },
+          { assignedStoreUser: userQuery, status: { $in: ['pending', 'initiated', 'store_received', 'ready_for_return_checklist', 'submitted_for_check', 'completed', 'rejected'] } }
         ]
       };
       filter.$and = filter.$and ? [...filter.$and, roleScope] : [roleScope];
@@ -3927,8 +3997,12 @@ exports.assignReturnHandler = async (req, res) => {
     const handlerUser = await User.findOne({ _id: handlerId, ...(targetCompId ? { companyId: targetCompId } : {}) });
     const newHandlerName = handlerUser ? handlerUser.fullName : 'Handler';
 
-    // If current handler initiates reassignment, create a pending transfer
-    if (isAssignedHandler && !isStore) {
+    // Whenever the currently assigned handler (employee OR management user OR admin acting as handler)
+    // selects another handler, always create a pendingHandlerTransfer so the next handler MUST Accept or Reject!
+    if (isAssignedHandler) {
+      if (returnDoc.status !== 'collected') {
+        return res.status(400).json({ message: 'Please accept the return handler request first before changing handler.' });
+      }
       if (returnDoc.pendingHandlerTransfer && returnDoc.pendingHandlerTransfer.status === 'pending') {
         return res.status(400).json({ message: 'There is already a pending handler transfer request.' });
       }
@@ -4274,7 +4348,7 @@ exports.getPendingCloseRequests = async (req, res) => {
     const adminType = (req.user.departmentAdminType || '').toLowerCase();
 
     const isSuperAdmin = userRole === 'super_admin' || userRole === 'superadmin' || userRoleCode === 'TCSA1' || req.user.scope === 'GLOBAL';
-    const isCompanyAdmin = userRole === 'company_admin' || userRole === 'admin' || userRoleCode === 'TCCA1';
+    const isCompanyAdmin = userRole === 'company_admin' || userRoleCode === 'TCCA1';
 
     let isWorkflowAssignedStore = false;
     try {
@@ -4317,7 +4391,7 @@ exports.getPendingCloseRequests = async (req, res) => {
 
     const isStoreAdmin = isUserStoreApprover(req.user) || userRole === 'store' || userRole === 'store_admin' || isWorkflowAssignedStore || (userRole === 'department_admin' && (adminType === 'store' || adminType === 'warehouse'));
     const isAccountsAdmin = userRole === 'accounts' || userRole === 'account_admin' || userRole === 'account' || userRoleCode === 'TCACC1' || userRoleCode === 'TCACC2' || userRoleCode === 'ACCOUNT_ADMIN' || (userRole === 'department_admin' && (adminType === 'accounts' || adminType === 'account'));
-    const isManagementAdmin = userRole === 'management' || (userRole === 'department_admin' && adminType === 'management');
+    const isManagementAdmin = userRole === 'management' || userRole === 'admin' || (userRole === 'department_admin' && adminType === 'management');
     const isTeamLead = userRole === 'team_lead' || userRole === 'tl' || userRole === 'teamlead' || userRoleCode === 'TCTL1' || userRoleCode.includes('TL') || Boolean(req.user.isTeamLead) || subordinateIds.length > 0 || tlTxnIds.length > 0 || hasAssignedClose;
 
     const deptId = (req.user.department?._id || req.user.department)?.toString();
@@ -4332,27 +4406,48 @@ exports.getPendingCloseRequests = async (req, res) => {
 
     if (isSuperAdmin || isCompanyAdmin) {
       query.status = { $in: ['pending', 'pending_accounts_approval', 'pending_store_acceptance'] };
-    } else if (isTeamLead) {
-      query.status = 'pending';
-      query.documentType = 'DC Internal';
-      query.$or = [
-        { teamLead: req.user._id },
-        ...(subordinateIds.length > 0 ? [{ requester: { $in: subordinateIds } }] : []),
-        ...(deptUserIds.length > 0 ? [{ requester: { $in: deptUserIds } }] : []),
-        ...(tlTxnIds.length > 0 ? [{ transactionId: { $in: tlTxnIds } }] : [])
-      ];
-    } else if (isManagementAdmin) {
-      query.status = 'pending';
-      query.documentType = { $in: ['DC FOC', 'Invoice'] };
-      query.managementApprover = req.user._id;
-    } else if (isAccountsAdmin) {
-      query.status = 'pending_accounts_approval';
-      query.documentType = { $in: ['DC FOC', 'Invoice'] };
-    } else if (isStoreAdmin) {
-      query.status = 'pending_store_acceptance';
-      query.documentType = { $in: ['DC Internal', 'DC FOC', 'Invoice'] };
     } else {
-      return res.json({ data: [], requests: [] });
+      const roleClauses = [];
+      if (isTeamLead) {
+        roleClauses.push({
+          status: 'pending',
+          documentType: 'DC Internal',
+          $or: [
+            { teamLead: req.user._id },
+            ...(subordinateIds.length > 0 ? [{ requester: { $in: subordinateIds } }] : []),
+            ...(deptUserIds.length > 0 ? [{ requester: { $in: deptUserIds } }] : []),
+            ...(tlTxnIds.length > 0 ? [{ transactionId: { $in: tlTxnIds } }] : [])
+          ]
+        });
+      }
+      if (isManagementAdmin) {
+        roleClauses.push({
+          status: 'pending',
+          documentType: { $in: ['DC FOC', 'Invoice'] },
+          managementApprover: req.user._id
+        });
+      }
+      if (isAccountsAdmin) {
+        roleClauses.push({
+          status: 'pending_accounts_approval',
+          documentType: { $in: ['DC FOC', 'Invoice'] }
+        });
+      }
+      if (isStoreAdmin) {
+        roleClauses.push({
+          status: 'pending_store_acceptance',
+          documentType: { $in: ['DC Internal', 'DC FOC', 'Invoice'] }
+        });
+      }
+
+      if (roleClauses.length === 0) {
+        return res.json({ data: [], requests: [] });
+      }
+      if (roleClauses.length === 1) {
+        Object.assign(query, roleClauses[0]);
+      } else {
+        query = { $and: [companyQuery, { $or: roleClauses }] };
+      }
     }
 
     const requests = await CloseRequest.find(query)
@@ -4401,7 +4496,7 @@ exports.handleCloseRequest = async (req, res) => {
     const adminType = (req.user.departmentAdminType || '').toLowerCase();
 
     const isSuperAdmin = userRole === 'super_admin' || userRole === 'superadmin' || userRoleCode === 'TCSA1' || req.user.scope === 'GLOBAL';
-    const isCompanyAdmin = userRole === 'company_admin' || userRole === 'admin' || userRoleCode === 'TCCA1';
+    const isCompanyAdmin = userRole === 'company_admin' || userRoleCode === 'TCCA1';
 
     // Block self-approval (unless super_admin)
     const requesterIdStr = String(closeReq.requester?._id || closeReq.requester || '');
@@ -4424,7 +4519,7 @@ exports.handleCloseRequest = async (req, res) => {
 
     const isStoreAdmin = isUserStoreApprover(req.user) || userRole === 'store' || userRole === 'store_admin' || isWorkflowAssignedStore || (userRole === 'department_admin' && (adminType === 'store' || adminType === 'warehouse'));
     const isAccountsAdmin = userRole === 'accounts' || userRole === 'account_admin' || userRole === 'account' || userRoleCode === 'TCACC1' || userRoleCode === 'TCACC2' || userRoleCode === 'ACCOUNT_ADMIN' || (userRole === 'department_admin' && (adminType === 'accounts' || adminType === 'account'));
-    const isManagementAdmin = userRole === 'management' || (userRole === 'department_admin' && adminType === 'management');
+    const isManagementAdmin = userRole === 'management' || userRole === 'admin' || (userRole === 'department_admin' && adminType === 'management');
     const isTeamLead = userRole === 'team_lead' || userRole === 'tl' || userRole === 'teamlead' || userRoleCode === 'TCTL1' || userRoleCode.includes('TL') || Boolean(req.user.isTeamLead);
 
     if (!isSuperAdmin && !isCompanyAdmin) {
@@ -5164,11 +5259,17 @@ exports.acceptExchangeRequest = async (req, res) => {
     exchangeReq.tallyVoucherNumber = tallyVoucherNumber;
     exchangeReq.tallyVoucherDate = tallyVoucherDate;
     exchangeReq.tallyOperationState = tallyVoucherNumber === PENDING_SYNC_VOUCHER_MARKER ? 'pending_sync' : 'posted';
-    if (tallyNewBarcode) {
-      if (!exchangeReq.newBarcode) {
-        exchangeReq.newBarcode = tallyNewBarcode;
+    const distinctTallyNewBc =
+      tallyNewBarcode && String(tallyNewBarcode).trim() !== String(exchangeReq.oldBarcode || '').trim()
+        ? String(tallyNewBarcode).trim()
+        : null;
+    if (distinctTallyNewBc) {
+      if (!exchangeReq.newBarcode || String(exchangeReq.newBarcode).trim() === String(exchangeReq.oldBarcode || '').trim()) {
+        exchangeReq.newBarcode = distinctTallyNewBc;
       }
-      exchangeReq.tallyGeneratedBarcode = tallyNewBarcode;
+      exchangeReq.tallyGeneratedBarcode = distinctTallyNewBc;
+    } else if (exchangeReq.newBarcode && String(exchangeReq.newBarcode).trim() === String(exchangeReq.oldBarcode || '').trim()) {
+      exchangeReq.newBarcode = '';
     }
     await exchangeReq.save();
 
@@ -5583,7 +5684,7 @@ exports.getAllSplitRequests = async (req, res) => {
     }
     const SplitRequest = require('../models/SplitRequest');
     const requests = await SplitRequest.find(filter)
-      .populate('requester', 'fullName employeeId')
+      .populate('requester', 'fullName name employeeId')
       .sort({ createdAt: -1 });
     res.json({ data: requests });
   } catch (error) {
@@ -6341,10 +6442,20 @@ exports.approveMergeRequest = async (req, res) => {
 
       try {
         const TransactionModel = require('../models/Transaction');
+        const mergedSet = new Set((mergeReq.mergeBarcodes || []).map(c => String(c || '').trim().toUpperCase()));
         const distinctTxnIds = [...new Set(mergeBarcodeDocs.map(b => b.transactionId).filter(Boolean))];
         for (const txId of distinctTxnIds) {
           const txnDoc = await TransactionModel.findOne({ transactionId: txId, companyId });
           if (txnDoc) {
+            let embeddedUpdated = false;
+            for (const mat of (txnDoc.materials || [])) {
+              for (const bItem of (mat.barcodes || [])) {
+                if (typeof bItem === 'object' && bItem && mergedSet.has(String(bItem.barcode || '').trim().toUpperCase())) {
+                  bItem.status = 'Merged';
+                  embeddedUpdated = true;
+                }
+              }
+            }
             const remainingActive = await Barcode.countDocuments({
               transactionId: txId,
               status: { $in: IN_FLIGHT_BARCODE_STATUSES },
@@ -6361,6 +6472,9 @@ exports.approveMergeRequest = async (req, res) => {
                 description: 'All barcodes in transaction have been merged into master lots or returned',
                 user: req.user._id,
               });
+              await txnDoc.save();
+            } else if (embeddedUpdated) {
+              txnDoc.markModified('materials');
               await txnDoc.save();
             }
           }
@@ -6517,10 +6631,20 @@ exports.approveMergeRequest = async (req, res) => {
 
       try {
         const TransactionModel = require('../models/Transaction');
+        const mergedSet = new Set((otherBarcodes || []).map(c => String(c || '').trim().toUpperCase()));
         const distinctTxnIds = [...new Set(mergeBarcodeDocs.map(b => b.transactionId).filter(Boolean))];
         for (const txId of distinctTxnIds) {
           const txnDoc = await TransactionModel.findOne({ transactionId: txId, companyId });
           if (txnDoc) {
+            let embeddedUpdated = false;
+            for (const mat of (txnDoc.materials || [])) {
+              for (const bItem of (mat.barcodes || [])) {
+                if (typeof bItem === 'object' && bItem && mergedSet.has(String(bItem.barcode || '').trim().toUpperCase())) {
+                  bItem.status = 'Merged';
+                  embeddedUpdated = true;
+                }
+              }
+            }
             const remainingActive = await Barcode.countDocuments({
               transactionId: txId,
               status: { $in: IN_FLIGHT_BARCODE_STATUSES },
@@ -6537,6 +6661,9 @@ exports.approveMergeRequest = async (req, res) => {
                 description: 'All barcodes in transaction have been merged into master lots or returned',
                 user: req.user._id,
               });
+              await txnDoc.save();
+            } else if (embeddedUpdated) {
+              txnDoc.markModified('materials');
               await txnDoc.save();
             }
           }

@@ -29,6 +29,7 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as DocumentPicker from 'expo-document-picker';
 import materialApi from '../api/materialApi';
+import { filterEligibleHandlers } from '../utils/handlerFilter';
 import GeoCameraModal from '../components/GeoCameraModal';
 import MaterialHeader from '../components/MaterialHeader';
 import MaterialImageZoomModal, { isImageAttachment } from '../components/MaterialImageZoomModal';
@@ -93,11 +94,12 @@ const ReturnMultipleScreen = ({ route, navigation }) => {
   const fetchInitialData = async () => {
     try {
       setLoadingBarcodes(true);
-      const [bcRes, uRes] = await Promise.all([
+      const [bcRes, uRes, storeRes] = await Promise.all([
         transactionId
           ? materialApi.getBarcodesByTransaction(transactionId)
           : materialApi.getMyActiveBarcodes(),
         materialApi.getUsers(),
+        materialApi.getStoreEmployees().catch(() => null),
       ]);
 
       let bcList = bcRes?.barcodes || bcRes?.data || bcRes || [];
@@ -174,14 +176,14 @@ const ReturnMultipleScreen = ({ route, navigation }) => {
         if (pendingSet.has(bCode)) return false;
 
         const bStatus = String(typeof b === 'object' ? (b.status || 'Active') : 'Active').toLowerCase().trim();
-        // Strictly exclude closed, pending, or non-active statuses
-        if (['closed', 'returned', 'merged', 'exchanged', 'split', 'in_transit', 'dispatched', 'pending_acceptance'].includes(bStatus)) {
+        // Strictly exclude closed, pending, or non-returnable statuses (Exchanged barcodes ARE allowed for Return All)
+        if (['closed', 'returned', 'merged', 'split', 'in_transit', 'dispatched', 'pending_acceptance'].includes(bStatus)) {
           return false;
         }
         if (bStatus.includes('pending') || bStatus.includes('close') || bStatus.includes('return')) {
           return false;
         }
-        if (!(bStatus === 'active' || bStatus === 'issued')) return false;
+        if (!(bStatus === 'active' || bStatus === 'issued' || bStatus === 'exchanged')) return false;
 
         if (typeof b === 'object' && b.owner && curUserId) {
           const ownerId = String(typeof b.owner === 'object' ? (b.owner._id || b.owner.id || '') : b.owner).trim();
@@ -204,16 +206,9 @@ const ReturnMultipleScreen = ({ route, navigation }) => {
       setBarcodes(activeBarcodesOnly);
       setSelectedBarcodes(activeBarcodesOnly.map((b) => (typeof b === 'string' ? b : (b.barcode || b))).filter(Boolean));
 
-      let uList = uRes?.employees || uRes?.data?.employees || uRes?.data || (Array.isArray(uRes) ? uRes : []);
-      if (!Array.isArray(uList)) uList = [];
-
-      const eligibleHandlers = uList.filter((e) => {
-        if (!e) return false;
-        const uid = String(e._id || e.id || '');
-        if (!uid) return false;
-        if (curUserId && uid === curUserId) return false;
-        if (e.role === 'super_admin') return false;
-        return true;
+      const eligibleHandlers = filterEligibleHandlers(uRes, {
+        currentUserId: curUserId,
+        storeTeamLead: storeRes?.data?.teamLead || storeRes?.teamLead || null,
       });
 
       setHandlers(eligibleHandlers);
@@ -383,7 +378,7 @@ const ReturnMultipleScreen = ({ route, navigation }) => {
     <FormScreenShell>
       <MaterialHeader
         title="Return Multiple Barcodes"
-        subtitle={`TXN: ${transactionId || 'Active Inventory'}`}
+        subtitle={`TXN: ${barcodes[0]?.transactionId || route.params?.transactionCode || transactionId || 'Active Inventory'}`}
         navigation={navigation}
         rightElement={
           <FormHeaderBadge

@@ -144,7 +144,7 @@ const MaterialDashboardScreen = ({ navigation }) => {
             (t.materials || []).forEach((m) => {
               (m.barcodes || []).forEach((b) => {
                 const bStatus = String(typeof b === 'object' ? b.status : '').toLowerCase();
-                if (!bStatus || bStatus === 'active' || bStatus === 'exchanged') {
+                if (!bStatus || bStatus === 'active') {
                   countFromTxns++;
                 }
               });

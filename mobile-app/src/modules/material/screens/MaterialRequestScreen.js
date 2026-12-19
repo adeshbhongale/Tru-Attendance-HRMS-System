@@ -139,65 +139,170 @@ const MaterialRequestScreen = ({ route, navigation }) => {
   const [calendarViewDate, setCalendarViewDate] = useState(() => new Date());
   const [activeItemIndex, setActiveItemIndex] = useState(0);
 
-  // Pre-fill form if editing an existing request before approval
-  useEffect(() => {
-    if (editTransaction) {
-      if (editTransaction.customerName) {
-        setCustomerName(editTransaction.customerName);
+  // Helper: hydrate EVERY form field cleanly from a transaction object (edit mode)
+  const applyTransactionToForm = (tx) => {
+    if (!tx || typeof tx !== 'object') return;
+    setIsSubmitted(false);
+
+    // 1. Customer Name
+    setCustomerName(String(tx.customerName || '').trim());
+
+    // 2. Purpose (normalize case/whitespace to match radio cards exactly)
+    const rawPurpose = String(tx.purpose || '').trim();
+    const purposeOptions = ['Testing', 'Repair', 'Demo', 'Warranty Replacement'];
+    const matchedPurpose = purposeOptions.find((p) => p.toLowerCase() === rawPurpose.toLowerCase()) || rawPurpose;
+    setPurpose(matchedPurpose);
+
+    // 3. Printer Info (nested object or top-level fallback)
+    const pInfo = tx.printerInfo || {};
+    setPrinterType(String(pInfo.printerType || tx.printerType || '').trim());
+    setPrinterSerialNumber(String(pInfo.serialNumber || tx.printerSerialNumber || '').trim());
+    setPrinterBarcode(String(pInfo.barcode || tx.printerBarcode || '').trim());
+
+    // 4. Proofs / Attachments (Job Card, Previous Job Card, Warranty Form)
+    const extractPhotos = (arr, single, fallbackPhotos = []) => {
+      const collected = [];
+      if (Array.isArray(arr) && arr.length > 0) {
+        arr.forEach((p) => {
+          const u = typeof p === 'string' ? p : (p?.url || '');
+          if (u && !collected.includes(u)) collected.push(u);
+        });
       }
-      if (editTransaction.purpose) {
-        setPurpose(editTransaction.purpose);
+      if (single && typeof single === 'string' && !collected.includes(single)) {
+        collected.push(single);
       }
-      if (editTransaction.printerInfo) {
-        setPrinterType(editTransaction.printerInfo.printerType || '');
-        setPrinterSerialNumber(editTransaction.printerInfo.serialNumber || '');
-        setPrinterBarcode(editTransaction.printerInfo.barcode || '');
+      if (collected.length === 0 && Array.isArray(fallbackPhotos) && fallbackPhotos.length > 0) {
+        fallbackPhotos.forEach((p) => {
+          const u = typeof p === 'string' ? p : (p?.url || '');
+          if (u && !collected.includes(u)) collected.push(u);
+        });
       }
-      const extractPhotos = (arr, single) => {
-        if (Array.isArray(arr) && arr.length > 0) return arr.map(p => (typeof p === 'string' ? p : (p?.url || ''))).filter(Boolean);
-        if (single && typeof single === 'string') return [single];
-        return [];
-      };
-      setJobCardFiles(urlsToMaterialFiles(extractPhotos(editTransaction.jobCardPhotos, editTransaction.jobCardPhoto), 'JobCard'));
-      setPreviousJobCardFiles(urlsToMaterialFiles(extractPhotos(editTransaction.previousJobCardPhotos, editTransaction.previousJobCardPhoto), 'JobCard'));
-      setWarrantyFormFiles(urlsToMaterialFiles(extractPhotos(editTransaction.warrantyFormPhotos, editTransaction.warrantyFormPhoto), 'WarrantyForm'));
-      if (editTransaction.description || editTransaction.remarks) {
-        setDescription(editTransaction.description || editTransaction.remarks);
+      return collected;
+    };
+    const fallbackJobPhotos = Array.isArray(tx.photos)
+      ? tx.photos.filter((p) => /job\s*card/i.test(String(p?.metadata?.address || '')))
+      : [];
+    setJobCardFiles(urlsToMaterialFiles(extractPhotos(tx.jobCardPhotos, tx.jobCardPhoto, fallbackJobPhotos), 'JobCard'));
+    setPreviousJobCardFiles(urlsToMaterialFiles(extractPhotos(tx.previousJobCardPhotos, tx.previousJobCardPhoto), 'JobCard'));
+    setWarrantyFormFiles(urlsToMaterialFiles(extractPhotos(tx.warrantyFormPhotos, tx.warrantyFormPhoto), 'WarrantyForm'));
+
+    // 5. Remark / Description
+    setDescription(String(tx.description || tx.remarks || '').trim());
+
+    // 6. Expected Return Date (preserve exact YYYY-MM-DD without UTC timezone shift)
+    const rawDate = tx.expectedReturnDate || tx.dueDate;
+    if (rawDate) {
+      const strDate = String(rawDate).trim();
+      const isoMatch = strDate.match(/^(\d{4}-\d{2}-\d{2})/);
+      let resolvedIso = '';
+      if (isoMatch) {
+        resolvedIso = isoMatch[1];
+      } else {
+        const d = new Date(rawDate);
+        resolvedIso = !isNaN(d.getTime()) ? formatLocalISODate(d) : strDate.split('T')[0];
       }
-      const rawDate = editTransaction.expectedReturnDate || editTransaction.dueDate;
-      if (rawDate) {
-        try {
-          const d = new Date(rawDate);
-          if (!isNaN(d.getTime())) {
-            setExpectedReturnDate(d.toISOString().split('T')[0]);
-          } else {
-            setExpectedReturnDate(String(rawDate).split('T')[0]);
-          }
-        } catch (_) {
-          setExpectedReturnDate(String(rawDate).split('T')[0]);
-        }
-      }
-      if (Array.isArray(editTransaction.materials) && editTransaction.materials.length > 0) {
-        setMaterials(
-          editTransaction.materials.map((m) => ({
-            name: m.materialName || m.name || '',
-            qty: String(m.quantity || m.qty || 1),
-            unit: m.unit || 'Nos',
-            partNo: m.partNo || '',
-            hsnCode: m.hsnCode || '',
-            imageUrl: m.imageUrl ? (getFullProfileImageUrl(m.imageUrl) || m.imageUrl) : '',
-          }))
-        );
-      }
-      if (editTransaction.managementApprover) {
-        const mId =
-          typeof editTransaction.managementApprover === 'object'
-            ? editTransaction.managementApprover._id || editTransaction.managementApprover.id
-            : editTransaction.managementApprover;
-        if (mId) setSelectedMgt(String(mId));
+      setExpectedReturnDate(resolvedIso);
+      const parsedCal = parseISODateLocal(resolvedIso);
+      if (parsedCal) setCalendarViewDate(parsedCal);
+    }
+
+    // 7. Department & Step 1 Team Lead (if already saved on transaction)
+    if (tx.department) {
+      const deptStr = typeof tx.department === 'object'
+        ? (tx.department.name || tx.department.departmentName || '')
+        : (!/^[0-9a-fA-F]{24}$/.test(String(tx.department).trim()) ? String(tx.department).trim() : '');
+      if (deptStr) setUserDepartment(deptStr);
+    }
+    if (tx.teamLead) {
+      const tlId = typeof tx.teamLead === 'object' ? (tx.teamLead._id || tx.teamLead.id || '') : tx.teamLead;
+      const tlName = typeof tx.teamLead === 'object' ? (tx.teamLead.fullName || tx.teamLead.name || '') : '';
+      if (tlId) setDeptTLId(String(tlId));
+      if (tlName) {
+        setTeamLeadName(tlName);
+        setHasTeamLead(true);
       }
     }
-  }, [editTransaction]);
+
+    // 8. Step 2 Management Approver (ensure it is present in mgtApprovers so dropdown NEVER shows blank)
+    if (tx.managementApprover) {
+      const mObj = typeof tx.managementApprover === 'object' ? tx.managementApprover : null;
+      const mId = String(mObj ? (mObj._id || mObj.id || '') : tx.managementApprover).trim();
+      if (mId) {
+        setSelectedMgt(mId);
+        setSelectedApproversByStep((prev) => ({ ...prev, 2: mId }));
+        const mName = mObj ? (mObj.fullName || mObj.name || '') : '';
+        if (mName) {
+          const mCode = mObj.designation || mObj.role || 'Management';
+          setMgtApprovers((prev) => {
+            if (prev.some((e) => String(e.id) === mId)) return prev;
+            return [{ id: mId, label: mName, name: mName, code: mCode }, ...prev];
+          });
+        }
+      }
+    }
+
+    // 9. Materials list (Name, Qty, Unit, Part No, HSN, Thumbnail)
+    if (Array.isArray(tx.materials) && tx.materials.length > 0) {
+      const mappedMats = tx.materials.map((m) => ({
+        name: String(m.materialName || m.name || '').trim(),
+        qty: String(m.quantity ?? m.qty ?? 1),
+        unit: m.unit || 'Nos',
+        partNo: String(m.partNo || '').trim(),
+        hsnCode: String(m.hsnCode || '').trim(),
+        imageUrl: m.imageUrl ? (getFullProfileImageUrl(m.imageUrl) || m.imageUrl) : '',
+      }));
+      setMaterials(mappedMats);
+
+      // Enrich missing Part No / HSN / Product Thumbnail from Product Master so edit view never shows blank metadata
+      if (mappedMats.some((m) => m.name && (!m.partNo || !m.hsnCode || !m.imageUrl))) {
+        materialApi.getMasterProducts().then((pRes) => {
+          const pList = Array.isArray(pRes) ? pRes : (pRes?.products || pRes?.data || []);
+          if (!Array.isArray(pList) || pList.length === 0) return;
+          const byName = new Map();
+          pList.forEach((p) => {
+            const key = String(p?.name || p?.materialName || '').trim().toLowerCase();
+            if (key) byName.set(key, p);
+          });
+          setMaterials((prev) =>
+            prev.map((row) => {
+              const hit = byName.get(String(row.name || '').trim().toLowerCase());
+              if (!hit) return row;
+              const rawImg = hit.imageUrl || hit.image || hit.photo || '';
+              return {
+                ...row,
+                partNo: row.partNo || String(hit.partNo || '').trim(),
+                hsnCode: row.hsnCode || String(hit.hsnCode || '').trim(),
+                unit: row.unit || hit.unit || 'Nos',
+                imageUrl: row.imageUrl || (rawImg ? (getFullProfileImageUrl(rawImg) || rawImg) : ''),
+              };
+            })
+          );
+        }).catch(() => {});
+      }
+    }
+  };
+
+  // Pre-fill form if editing an existing request before approval (immediate + fresh full fetch by ID)
+  useEffect(() => {
+    if (!editTransaction) return;
+    let active = true;
+    applyTransactionToForm(editTransaction);
+
+    const editId = editTransaction._id || editTransaction.id || editTransaction.transactionId;
+    if (editId) {
+      materialApi.getTransactionById(editId).then((res) => {
+        if (!active) return;
+        const fullTx = res?.transaction || res?.data || res;
+        if (fullTx && typeof fullTx === 'object' && (fullTx._id || fullTx.transactionId)) {
+          applyTransactionToForm(fullTx);
+        }
+      }).catch(() => {});
+    }
+
+    return () => {
+      active = false;
+    };
+  }, [editTransaction?._id, editTransaction?.transactionId]);
 
   // Fetch Dynamic Approval Steps & Customer Master
   useEffect(() => {
@@ -246,8 +351,10 @@ const MaterialRequestScreen = ({ route, navigation }) => {
         const meRes = await api.get('/auth/me').catch(() => api.get('/employees/me'));
         const u = meRes.data?.user || meRes.data?.data || meRes.data;
         if (u) {
-          currentDept = u.department || (typeof u.department === 'object' ? u.department?.name : '') || '';
-          setUserDepartment(currentDept);
+          currentDept = typeof u.department === 'object'
+            ? (u.department?.name || u.department?.departmentName || '')
+            : (!/^[0-9a-fA-F]{24}$/.test(String(u.department || '').trim()) ? String(u.department || '').trim() : '');
+          if (currentDept) setUserDepartment((prev) => prev || currentDept);
 
           // Direct reportsTo check (for Immediate Manager or direct supervisor)
           if (u.reportsTo) {
@@ -313,10 +420,10 @@ const MaterialRequestScreen = ({ route, navigation }) => {
       }
 
       if (directTLName) {
-        setTeamLeadName(directTLName);
+        setTeamLeadName((prev) => (isEditMode && prev ? prev : directTLName));
         setHasTeamLead(true);
-        setDeptTLId(foundTLId);
-      } else {
+        setDeptTLId((prev) => (isEditMode && prev ? prev : foundTLId));
+      } else if (!isEditMode) {
         setTeamLeadName('');
         setHasTeamLead(false);
         setDeptTLId(null);
@@ -368,7 +475,7 @@ const MaterialRequestScreen = ({ route, navigation }) => {
           }
         });
 
-        setSelectedApproversByStep(initialSelections);
+        setSelectedApproversByStep((prev) => ({ ...initialSelections, ...(isEditMode ? prev : {}) }));
 
         if (foundMgtCandidates.length === 0 && activeSteps[1] && activeSteps[1].candidates && activeSteps[1].candidates.length > 0) {
           foundMgtCandidates = activeSteps[1].candidates.map((c) => ({
@@ -381,7 +488,15 @@ const MaterialRequestScreen = ({ route, navigation }) => {
       }
 
       if (foundMgtCandidates.length > 0) {
-        setMgtApprovers(foundMgtCandidates);
+        setMgtApprovers((prev) => {
+          const merged = [...foundMgtCandidates];
+          prev.forEach((existing) => {
+            if (existing?.id && !merged.some((m) => String(m.id) === String(existing.id))) {
+              merged.unshift(existing);
+            }
+          });
+          return merged;
+        });
         setSelectedMgt((prev) => prev || foundMgtCandidates[0].id);
       } else {
         // 5. Fallback ONLY if no management candidates configured in Store Config or workflow context
@@ -396,7 +511,15 @@ const MaterialRequestScreen = ({ route, navigation }) => {
           })) : [];
 
           if (formatted.length > 0) {
-            setMgtApprovers(formatted);
+            setMgtApprovers((prev) => {
+              const merged = [...formatted];
+              prev.forEach((existing) => {
+                if (existing?.id && !merged.some((m) => String(m.id) === String(existing.id))) {
+                  merged.unshift(existing);
+                }
+              });
+              return merged;
+            });
             setSelectedMgt((prev) => prev || formatted[0].id);
           }
         } catch (_) {}

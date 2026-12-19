@@ -15,6 +15,7 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import materialApi from '../api/materialApi';
+import { loadEligibleHandlers } from '../utils/handlerFilter';
 import GeoCameraModal from '../components/GeoCameraModal';
 import MaterialHeader from '../components/MaterialHeader';
 import MaterialImageZoomModal, { isImageAttachment } from '../components/MaterialImageZoomModal';
@@ -87,25 +88,12 @@ const ReturnMaterialScreen = ({ route, navigation }) => {
 
   const loadHandlers = async () => {
     try {
-      const res = await materialApi.getUsers();
-      let list = res.employees || res.data?.employees || res.data || (Array.isArray(res) ? res : []);
-      if (!Array.isArray(list)) list = [];
-      let curUserId = '';
+      let curUserObj = null;
       try {
         const uStr = await AsyncStorage.getItem('user');
-        if (uStr) {
-          const uObj = JSON.parse(uStr);
-          curUserId = String(uObj._id || uObj.id || uObj.user?._id || uObj.user?.id || '');
-        }
+        if (uStr) curUserObj = JSON.parse(uStr);
       } catch (e) {}
-      const filtered = list.filter((e) => {
-        if (!e) return false;
-        const uid = String(e._id || e.id || '');
-        if (!uid) return false;
-        if (curUserId && uid === curUserId) return false;
-        if (e.role === 'super_admin') return false;
-        return true;
-      });
+      const filtered = await loadEligibleHandlers({ currentUser: curUserObj });
       setHandlers(filtered);
       if (filtered.length > 0 && !selectedHandlerId) {
         setSelectedHandlerId(filtered[0]._id || filtered[0].id);

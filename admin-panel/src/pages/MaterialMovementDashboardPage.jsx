@@ -59,6 +59,7 @@ const MaterialMovementDashboardPage = () => {
   // Modal states for Barcode Actions
   const [activeBarcodeAction, setActiveBarcodeAction] = useState(null);
   const [selectedTxnBarcodesModal, setSelectedTxnBarcodesModal] = useState(null);
+  const [modalLiveBarcodes, setModalLiveBarcodes] = useState(null);
   const [employees, setEmployees] = useState([]);
 
   // Action loading state
@@ -305,8 +306,32 @@ const MaterialMovementDashboardPage = () => {
     }
   };
 
+  const openTxnBarcodesModal = async (txn) => {
+    setModalLiveBarcodes(null);
+    setSelectedTxnBarcodesModal(txn);
+    if (!txn) return;
+    try {
+      const lookupId = txn.transactionId || txn._id;
+      const res = await api.get(`/material/barcodes/transaction/${encodeURIComponent(lookupId)}`);
+      const liveList = Array.isArray(res.data?.barcodes)
+        ? res.data.barcodes
+        : (Array.isArray(res.data?.data) ? res.data.data : null);
+      if (liveList && liveList.length > 0) {
+        setModalLiveBarcodes(liveList);
+      }
+    } catch (_) {
+      // Fallback gracefully to getBarcodesForTxn
+    }
+  };
+
   const getBarcodesForTxn = (txn) => {
     if (!txn) return [];
+    const liveByCode = new Map();
+    barcodes.forEach((b) => {
+      const code = String(b?.barcode || '').trim().toUpperCase();
+      if (code) liveByCode.set(code, b);
+    });
+
     // 1. Match from fetched barcodes list
     const txnBcs = barcodes.filter(b =>
       b.transactionId === txn.transactionId ||
@@ -315,25 +340,33 @@ const MaterialMovementDashboardPage = () => {
     );
     if (txnBcs.length > 0) return txnBcs;
 
-    // 2. Fallback: extract embedded barcodes from materials array
+    // 2. Fallback: extract embedded barcodes from materials array, overlaid with live Barcode collection status/owner when available
     if (txn.materials && Array.isArray(txn.materials)) {
       const extracted = [];
       txn.materials.forEach(m => {
         if (Array.isArray(m.barcodes)) {
           m.barcodes.forEach(b => {
             if (typeof b === 'string') {
+              const live = liveByCode.get(b.trim().toUpperCase());
               extracted.push({
                 barcode: b,
-                materialName: m.name || m.materialName || 'Material Unit',
-                status: ['closed', 'completed'].includes(txn.status) ? 'Closed' : 'Active',
-                owner: txn.requester
+                materialName: live?.materialName || m.name || m.materialName || 'Material Unit',
+                status: live?.status || (['closed', 'completed'].includes(txn.status) ? 'Closed' : 'Active'),
+                owner: live?.owner || txn.requester
               });
             } else if (b && (b.barcode || b.code)) {
+              const codeStr = String(b.barcode || b.code).trim();
+              const live = liveByCode.get(codeStr.toUpperCase());
+              const rawOwner = live?.owner || b.owner;
+              const resolvedOwner =
+                (rawOwner && typeof rawOwner === 'object' && (rawOwner.fullName || rawOwner.name))
+                  ? rawOwner
+                  : (txn.requester && typeof txn.requester === 'object' ? txn.requester : (rawOwner || txn.requester));
               extracted.push({
-                barcode: b.barcode || b.code,
-                materialName: m.name || m.materialName || 'Material Unit',
-                status: b.status || (['closed', 'completed'].includes(txn.status) ? 'Closed' : 'Active'),
-                owner: b.owner || txn.requester
+                barcode: codeStr,
+                materialName: live?.materialName || m.name || m.materialName || 'Material Unit',
+                status: live?.status || b.status || (['closed', 'completed'].includes(txn.status) ? 'Closed' : 'Active'),
+                owner: resolvedOwner
               });
             }
           });
@@ -410,7 +443,9 @@ const MaterialMovementDashboardPage = () => {
 
               <div className="overflow-y-auto py-4 flex-1 space-y-3">
                 {(() => {
-                  const txnBcs = getBarcodesForTxn(selectedTxnBarcodesModal);
+                  const txnBcs = modalLiveBarcodes && modalLiveBarcodes.length > 0
+                    ? modalLiveBarcodes
+                    : getBarcodesForTxn(selectedTxnBarcodesModal);
                   if (txnBcs.length === 0) {
                     return (
                       <div className="text-center py-10 text-slate-400 font-semibold text-xs">
@@ -419,7 +454,17 @@ const MaterialMovementDashboardPage = () => {
                     );
                   }
                   return txnBcs.map((bc) => {
-                    const isBcActive = ['active', 'exchanged', 'issued'].includes((bc.status || '').toLowerCase());
+                    const bcStatusLower = (bc.status || '').toLowerCase();
+                    const isBcActive = ['active', 'issued'].includes(bcStatusLower);
+                    const isBcReturnable = ['active', 'issued', 'exchanged'].includes(bcStatusLower);
+                    const isHexId = (v) => typeof v === 'string' && /^[a-f0-9]{24}$/i.test(v.trim());
+                    const resolvedCustodian =
+                      bc.owner?.fullName ||
+                      bc.owner?.name ||
+                      (typeof bc.owner === 'string' && !isHexId(bc.owner) ? bc.owner : null) ||
+                      selectedTxnBarcodesModal?.requester?.fullName ||
+                      selectedTxnBarcodesModal?.requester?.name ||
+                      'Active Owner';
                     return (
                       <div
                         key={bc._id || bc.barcode}
@@ -437,13 +482,15 @@ const MaterialMovementDashboardPage = () => {
                               {bc.barcode}
                             </span>
                             <span
-                              className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${(bc.status || '').toLowerCase() === 'active'
+                              className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${bcStatusLower === 'active'
                                   ? 'bg-emerald-100 text-emerald-800'
-                                  : (bc.status || '').toLowerCase() === 'exchanged'
+                                  : bcStatusLower === 'exchanged'
                                     ? 'bg-blue-100 text-blue-800'
-                                    : (bc.status || '').toLowerCase() === 'returned'
-                                      ? 'bg-amber-100 text-amber-800'
-                                      : 'bg-slate-200 text-slate-700'
+                                    : bcStatusLower === 'merged'
+                                      ? 'bg-purple-100 text-purple-800'
+                                      : bcStatusLower === 'returned'
+                                        ? 'bg-amber-100 text-amber-800'
+                                        : 'bg-slate-200 text-slate-700'
                                 }`}
                             >
                               {bc.status || 'Active'}
@@ -453,45 +500,47 @@ const MaterialMovementDashboardPage = () => {
                             {bc.materialName || 'Material Unit'}
                           </p>
                           <p className="text-[11px] text-slate-500 font-medium">
-                            Custodian: {bc.owner?.fullName || bc.owner?.name || (typeof bc.owner === 'string' ? bc.owner : 'Active Owner')}
+                            Custodian: {resolvedCustodian}
                           </p>
                         </div>
 
                         {/* Barcode Quick Actions */}
                         <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
                           {isBcActive && (
-                            <>
-                              <button
-                                onClick={() => {
-                                  setSelectedTxnBarcodesModal(null);
-                                  setActiveBarcodeAction({ type: 'transfer', barcode: bc });
-                                }}
-                                className="px-2.5 py-1.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 rounded-xl text-xs font-bold transition flex items-center gap-1 cursor-pointer"
-                              >
-                                <Send size={12} />
-                                Transfer
-                              </button>
-                              <button
-                                onClick={() => {
-                                  setSelectedTxnBarcodesModal(null);
-                                  setActiveBarcodeAction({ type: 'return', barcode: bc });
-                                }}
-                                className="px-2.5 py-1.5 bg-amber-50 hover:bg-amber-100 text-amber-700 rounded-xl text-xs font-bold transition flex items-center gap-1 cursor-pointer"
-                              >
-                                <Reply size={12} />
-                                Return
-                              </button>
-                              <button
-                                onClick={() => {
-                                  setSelectedTxnBarcodesModal(null);
-                                  setActiveBarcodeAction({ type: 'split', barcode: bc });
-                                }}
-                                className="px-2.5 py-1.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 rounded-xl text-xs font-bold transition flex items-center gap-1 cursor-pointer"
-                              >
-                                <Split size={12} />
-                                Split
-                              </button>
-                            </>
+                            <button
+                              onClick={() => {
+                                setSelectedTxnBarcodesModal(null);
+                                setActiveBarcodeAction({ type: 'transfer', barcode: bc });
+                              }}
+                              className="px-2.5 py-1.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 rounded-xl text-xs font-bold transition flex items-center gap-1 cursor-pointer"
+                            >
+                              <Send size={12} />
+                              Transfer
+                            </button>
+                          )}
+                          {isBcReturnable && (
+                            <button
+                              onClick={() => {
+                                setSelectedTxnBarcodesModal(null);
+                                setActiveBarcodeAction({ type: 'return', barcode: bc });
+                              }}
+                              className="px-2.5 py-1.5 bg-amber-50 hover:bg-amber-100 text-amber-700 rounded-xl text-xs font-bold transition flex items-center gap-1 cursor-pointer"
+                            >
+                              <Reply size={12} />
+                              Return
+                            </button>
+                          )}
+                          {isBcActive && (
+                            <button
+                              onClick={() => {
+                                setSelectedTxnBarcodesModal(null);
+                                setActiveBarcodeAction({ type: 'split', barcode: bc });
+                              }}
+                              className="px-2.5 py-1.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 rounded-xl text-xs font-bold transition flex items-center gap-1 cursor-pointer"
+                            >
+                              <Split size={12} />
+                              Split
+                            </button>
                           )}
                           <button
                             onClick={() => {
@@ -989,7 +1038,7 @@ const MaterialMovementDashboardPage = () => {
                   year: 'numeric'
                 });
                 const txnBcs = getBarcodesForTxn(t);
-                const activeBcs = txnBcs.filter(b => ['active', 'exchanged', 'issued'].includes((b.status || '').toLowerCase()));
+                const activeBcs = txnBcs.filter(b => ['active', 'issued'].includes((b.status || '').toLowerCase()));
                 const isPendingApproval = ['submitted', 'tl_approved', 'mgt_approved'].includes((t.status || '').toLowerCase());
                 const isApproverRole = ['super_admin', 'admin', 'company_admin', 'team_lead'].includes(activeRole.role) ||
                   (activeRole.role === 'department_admin' && activeRole.adminType === 'management');
@@ -1031,7 +1080,7 @@ const MaterialMovementDashboardPage = () => {
                         <div className="flex items-center gap-1.5">
                           {txnBcs.length > 0 ? (
                             <button
-                              onClick={() => setSelectedTxnBarcodesModal(t)}
+                              onClick={() => openTxnBarcodesModal(t)}
                               className="text-[10px] font-bold text-indigo-600 bg-indigo-50 hover:bg-indigo-100 px-2 py-0.5 rounded-md border border-indigo-100 flex items-center gap-1 cursor-pointer"
                             >
                               <Package size={10} />
@@ -1084,7 +1133,7 @@ const MaterialMovementDashboardPage = () => {
                         {/* Barcodes Quick Actions Button */}
                         {txnBcs.length > 0 && (
                           <button
-                            onClick={() => setSelectedTxnBarcodesModal(t)}
+                            onClick={() => openTxnBarcodesModal(t)}
                             className="px-2.5 py-1.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 rounded-xl text-xs font-bold transition border border-indigo-200/80 flex items-center gap-1 cursor-pointer"
                             title="Inspect Barcodes & Perform Actions"
                           >

@@ -14,6 +14,7 @@ import {
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import materialApi from '../api/materialApi';
+import { loadEligibleHandlers } from '../utils/handlerFilter';
 import MaterialHeader from '../components/MaterialHeader';
 import { formatIndianDateTime } from '../utils/dateFormat';
 import {
@@ -47,73 +48,29 @@ const HandlerAssignmentScreen = ({ route, navigation }) => {
   const loadHandlers = async () => {
     try {
       setLoading(true);
-      let curUserId = '';
-      let curEmpId = '';
-      let curEmail = '';
+      let curUserObj = null;
       try {
         const uStr = await AsyncStorage.getItem('user');
-        if (uStr) {
-          const uObj = JSON.parse(uStr);
-          curUserId = String(uObj._id || uObj.id || uObj.user?._id || uObj.user?.id || '').toLowerCase();
-          curEmpId = String(uObj.employeeId || uObj.user?.employeeId || '').toLowerCase();
-          curEmail = String(uObj.email || uObj.user?.email || '').toLowerCase();
-        }
+        if (uStr) curUserObj = JSON.parse(uStr);
       } catch (e) { }
 
-      let reqId = '';
-      let reqEmpId = '';
-      let reqEmail = '';
-      let hId = '';
-      let hEmpId = '';
+      let txnObj = null;
       if (transactionId) {
         try {
           const txRes = await materialApi.getTransactionById(transactionId);
-          const t = txRes?.data || txRes?.transaction || txRes;
-          if (t) {
-            reqId = String(typeof t.requester === 'object' ? (t.requester?._id || t.requester?.id || '') : (t.requester || '')).toLowerCase();
-            reqEmpId = String(typeof t.requester === 'object' ? (t.requester?.employeeId || '') : '').toLowerCase();
-            reqEmail = String(typeof t.requester === 'object' ? (t.requester?.email || '') : '').toLowerCase();
-
-            hId = String(typeof t.handler === 'object' ? (t.handler?._id || t.handler?.id || '') : (t.handler || '')).toLowerCase();
-            hEmpId = String(typeof t.handler === 'object' ? (t.handler?.employeeId || '') : '').toLowerCase();
-          }
+          txnObj = txRes?.data || txRes?.transaction || txRes || null;
         } catch (e) { }
       }
 
-      const res = await materialApi.getUsers();
-      if (res && (res.employees || res.data?.employees || res.data || Array.isArray(res))) {
-        const list = res.employees || res.data?.employees || res.data || (Array.isArray(res) ? res : []);
-        const filtered = list.filter((h) => {
-          if (!h) return false;
-          const uid = String(h._id || h.id || '').toLowerCase();
-          const empId = String(h.employeeId || '').toLowerCase();
-          const email = String(h.email || '').toLowerCase();
-          const hRole = String(h.role || '').toLowerCase();
+      const filtered = await loadEligibleHandlers({
+        currentUser: curUserObj,
+        requester: txnObj?.requester || null,
+        currentHandler: txnObj?.handler || null,
+      });
 
-          // 1. Exclude Current User (name, ID, email)
-          if (curUserId && uid === curUserId) return false;
-          if (curEmpId && empId === curEmpId) return false;
-          if (curEmail && email === curEmail) return false;
-
-          // 2. Exclude Current Assigned Handler
-          if (hId && uid === hId) return false;
-          if (hEmpId && empId === hEmpId) return false;
-
-          // 3. Exclude Requester (name, ID, email)
-          if (reqId && uid === reqId) return false;
-          if (reqEmpId && empId === reqEmpId) return false;
-          if (reqEmail && email === reqEmail) return false;
-
-          // 4. Exclude Company Admin, Super Admin, and System Admin
-          if (['company_admin', 'super_admin', 'admin'].includes(hRole)) return false;
-
-          return true;
-        });
-
-        setHandlers(filtered);
-        if (filtered.length > 0) {
-          setSelectedHandlerId(filtered[0]._id || filtered[0].id);
-        }
+      setHandlers(filtered);
+      if (filtered.length > 0) {
+        setSelectedHandlerId(filtered[0]._id || filtered[0].id);
       }
     } catch (err) {
       console.warn('Failed to load handlers list', err);

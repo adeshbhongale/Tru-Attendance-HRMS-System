@@ -465,21 +465,27 @@ const BarcodeDetailScreen = ({ route, navigation }) => {
     rawStatus === 'transfer pending' ||
     Boolean(pendingTransfer);
 
-  // Barcode is active if it has NO active pending action on this specific barcode and is not in transit, closed, returned, or transfer pending
+  // Barcode is active if it has NO active pending action on this specific barcode and is not in transit, closed, returned, exchanged, split, merged, or transfer pending
   const isBarcodeActive = !hasPendingAction && !isUnderDelivery && !isReturnedToStore && !isTransferPending &&
-    !['closed', 'locked', 'damaged', 'lost', 'merged', 'returned', 'transfer pending'].includes(rawStatus);
+    !['closed', 'locked', 'damaged', 'lost', 'merged', 'returned', 'transfer pending', 'exchanged', 'split'].includes(rawStatus);
 
   const displayStatus = isUnderDelivery
     ? 'In-Transit'
     : isReturnedToStore
       ? 'Returned'
-      : (hasPendingAction || isTransferPending)
-        ? 'Pending'
-        : isBarcodeActive
-          ? 'Active'
-          : (rawStatus === 'dispatched' || rawStatus === 'in_transit')
-            ? 'In-Transit'
-            : (rawStatus === 'closed' ? 'Closed' : 'Active');
+      : rawStatus === 'exchanged'
+        ? 'Exchanged'
+        : rawStatus === 'merged'
+          ? 'Merged'
+          : rawStatus === 'split'
+            ? 'Split'
+            : (hasPendingAction || isTransferPending)
+              ? 'Pending'
+              : isBarcodeActive
+                ? 'Active'
+                : (rawStatus === 'dispatched' || rawStatus === 'in_transit')
+                  ? 'In-Transit'
+                  : (rawStatus === 'closed' ? 'Closed' : (bc.status || 'Closed'));
 
   const currentUserIdStr = (
     extractId(currentUser) ||
@@ -1205,6 +1211,30 @@ const BarcodeDetailScreen = ({ route, navigation }) => {
                       ? `Cross-department transfer is awaiting Management approval (${getCleanName(pendingTransfer.managementApprover, 'Management Approver')}). Barcode actions are locked until approved.`
                       : `Transfer request is awaiting recipient acceptance by ${getCleanName(pendingTransfer?.toUser, 'recipient')}. Barcode actions are locked until accepted.`}
                   </Text>
+                </View>
+              ) : rawStatus === 'exchanged' ? (
+                <View style={{ gap: 12 }}>
+                  <View style={{ backgroundColor: '#f5f3ff', borderWidth: 1, borderColor: '#ddd6fe', padding: 14, borderRadius: 10 }}>
+                    <Text style={{ fontSize: 13, fontWeight: '800', color: '#6d28d9' }}>
+                      Barcode Exchanged (Return Only)
+                    </Text>
+                    <Text style={{ fontSize: 12, color: '#5b21b6', marginTop: 4, lineHeight: 16 }}>
+                      This defective barcode has been exchanged. Only returning it to Central Store (single return or Return All) is permitted.
+                    </Text>
+                  </View>
+                  {isOwner && !hasPendingAction && !isReturnedToStore && !isUnderDelivery && (
+                    <TouchableOpacity
+                      style={[styles.actionBtn, { backgroundColor: '#fef2f2', borderColor: '#fca5a5' }]}
+                      onPress={() => navigation.navigate('ReturnMaterialScreen', { barcode: bc.barcode })}
+                    >
+                      <RotateCcw size={20} color="#dc2626" />
+                      <View style={styles.actionTextCol}>
+                        <Text style={[styles.actionTitle, { color: '#991b1b' }]}>Return to Store</Text>
+                        <Text style={styles.actionSubText}>Return exchanged defective barcode to central store</Text>
+                      </View>
+                      <ChevronRight size={18} color="#dc2626" />
+                    </TouchableOpacity>
+                  )}
                 </View>
               ) : rawStatus === 'merged' ? (
                 <View style={{ backgroundColor: '#f8fafc', borderWidth: 1, borderColor: '#cbd5e1', padding: 14, borderRadius: 10, marginBottom: 12 }}>

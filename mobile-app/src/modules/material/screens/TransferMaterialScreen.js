@@ -30,11 +30,13 @@ import {
 } from '../components/MaterialFormUI';
 import * as DocumentPicker from 'expo-document-picker';
 import * as ImagePicker from 'expo-image-picker';
+import { filterEligibleHandlers, extractUsersArray } from '../utils/handlerFilter';
 
 const TransferMaterialScreen = ({ route, navigation }) => {
   const barcodeStr = (route && route.params && route.params.barcode) || '';
   const [currentUser, setCurrentUser] = useState(null);
   const [employees, setEmployees] = useState([]);
+  const [storeTeamLead, setStoreTeamLead] = useState(null);
   const [targetUserId, setTargetUserId] = useState('');
   const [managementApproverId, setManagementApproverId] = useState('');
   const [remarks, setRemarks] = useState('');
@@ -48,13 +50,25 @@ const TransferMaterialScreen = ({ route, navigation }) => {
   const [zoomPhoto, setZoomPhoto] = useState(null);
   const [cameraModalVisible, setCameraModalVisible] = useState(false);
   const [materialCondition, setMaterialCondition] = useState('good');
+  const [customCondition, setCustomCondition] = useState('');
   const [transferDocuments, setTransferDocuments] = useState([]);
 
   // Dropdown expansion toggles & search terms
   const [targetDropdownOpen, setTargetDropdownOpen] = useState(false);
   const [mgmtDropdownOpen, setMgmtDropdownOpen] = useState(false);
+  const [conditionDropdownOpen, setConditionDropdownOpen] = useState(false);
   const [targetSearch, setTargetSearch] = useState('');
   const [mgmtSearch, setMgmtSearch] = useState('');
+
+  const MATERIAL_CONDITION_OPTIONS = [
+    { value: 'good', label: 'Good', color: '#16a34a' },
+    { value: 'defective', label: 'Defective', color: '#dc2626' },
+    { value: 'damaged', label: 'Damaged', color: '#d97706' },
+    { value: 'no_document', label: 'No Document', color: '#7c3aed' },
+    { value: 'other', label: 'Other', color: '#475569' },
+  ];
+  const selectedConditionObj =
+    MATERIAL_CONDITION_OPTIONS.find((opt) => opt.value === materialCondition) || null;
 
   useEffect(() => {
     loadData();
@@ -70,10 +84,14 @@ const TransferMaterialScreen = ({ route, navigation }) => {
         setCurrentUser(loggedUser);
       }
 
-      // 1. Fetch employee master list
-      const empRes = await materialApi.getUsers();
-      const list = (empRes && (empRes.data || empRes)) || [];
-      setEmployees(Array.isArray(list) ? list : []);
+      // 1. Fetch employee master list and Store Team Lead (for shared handler dropdown exclusion)
+      const [empRes, storeRes] = await Promise.all([
+        materialApi.getUsers(),
+        materialApi.getStoreEmployees().catch(() => null),
+      ]);
+      const list = extractUsersArray(empRes);
+      setEmployees(list);
+      setStoreTeamLead(storeRes?.data?.teamLead || storeRes?.teamLead || null);
 
       // 2. Fetch Barcode Details
       if (barcodeStr) {
@@ -267,8 +285,15 @@ const TransferMaterialScreen = ({ route, navigation }) => {
       }
 
       setIsCrossDept(isDifferent);
+      if (isDifferent) {
+        const autoMgr = getDirectReportingManager() || reportingManagersList[0] || null;
+        setManagementApproverId(autoMgr ? (autoMgr._id || autoMgr.id) : '');
+      } else {
+        setManagementApproverId('');
+      }
     } else {
       setIsCrossDept(false);
+      setManagementApproverId('');
     }
   };
 
@@ -432,6 +457,10 @@ const TransferMaterialScreen = ({ route, navigation }) => {
       setError('Please select the material condition before submitting.');
       return;
     }
+    if (materialCondition === 'other' && !customCondition.trim()) {
+      setError('Please enter the material condition when "Other" is selected.');
+      return;
+    }
     if (!remarks.trim()) {
       setError('Remarks / Reason is required.');
       return;
@@ -440,8 +469,12 @@ const TransferMaterialScreen = ({ route, navigation }) => {
       setError('Please capture at least one Live GeoCamera photo before sending transfer request.');
       return;
     }
-    if (isCrossDept && !managementApproverId) {
-      setError('Please select a Management Approver for cross-department transfer.');
+    const resolvedReportingManagerId =
+      managementApproverId ||
+      (reportingManagersList[0] && (reportingManagersList[0]._id || reportingManagersList[0].id)) ||
+      '';
+    if (isCrossDept && !resolvedReportingManagerId) {
+      setError('Reporting Manager is not assigned for your account.');
       return;
     }
 
@@ -453,11 +486,11 @@ const TransferMaterialScreen = ({ route, navigation }) => {
         barcode: barcodeStr || (bc && bc.barcode),
         targetUserId,
         toUser: targetUserId,
-        remarks: remarks.trim() + (isCrossDept ? ' [Cross-Dept: Requires Management Approval]' : ''),
+        remarks: remarks.trim() + (isCrossDept ? ' [Cross-Dept: Requires Reporting Manager Approval]' : ''),
         requiresMgmtApproval: isCrossDept,
         requiresApproval: isCrossDept,
-        managementApprover: isCrossDept ? managementApproverId : undefined,
-        materialCondition: materialCondition || 'good',
+        managementApprover: isCrossDept ? resolvedReportingManagerId : undefined,
+        materialCondition: materialCondition === 'other' ? customCondition.trim() : (materialCondition || 'good'),
         documents: transferDocuments,
         gps: photoMeta
           ? { lat: photoMeta.latitude || photoMeta.lat || 18.5204, lng: photoMeta.longitude || photoMeta.lng || 73.8567 }
@@ -472,6 +505,7 @@ const TransferMaterialScreen = ({ route, navigation }) => {
         // Reset form states
         setTargetUserId('');
         setRemarks('');
+        setCustomCondition('');
         setCapturedPhotos([]);
         setTransferDocuments([]);
         setManagementApproverId('');
@@ -480,7 +514,7 @@ const TransferMaterialScreen = ({ route, navigation }) => {
         Alert.alert(
           'Transfer Submitted',
           isCrossDept
-            ? 'Cross-department transfer initiated! Request sent to Management for approval.'
+            ? 'Cross-department transfer initiated! Request sent to Reporting Manager for approval.'
             : 'Transfer request submitted successfully! Request sent to recipient for acceptance.',
           [
             {
@@ -514,9 +548,13 @@ const TransferMaterialScreen = ({ route, navigation }) => {
     return 'No Dept';
   };
 
-  // Filtered target employees: excludes current owner/logged-in user and super_admin
-  const availableTargetEmployees = employees
-    .filter((emp) => emp && !isCurrentOwnerOrUser(emp) && emp.role !== 'super_admin')
+  // Filtered target employees: uses shared handler dropdown user list (excludes Store TL, web admins, BOD/CEO, current user/owner; A-Z sorted)
+  const availableTargetEmployees = filterEligibleHandlers(employees, {
+    currentUser,
+    requester: currentOwnerObj,
+    storeTeamLead,
+  })
+    .filter((emp) => emp && !isCurrentOwnerOrUser(emp))
     .filter((emp) => {
       if (!targetSearch.trim()) return true;
       const q = targetSearch.toLowerCase().trim();
@@ -527,35 +565,101 @@ const TransferMaterialScreen = ({ route, navigation }) => {
       return name.includes(q) || empId.includes(q) || dept.includes(q) || email.includes(q);
     });
 
-  // Filter Management Approver candidates: ONLY Management Category users (excludes leadership, team leads, current owner)
-  const managementApproversList = employees.filter((emp) => {
-    if (!emp || isCurrentOwnerOrUser(emp)) return false;
+  // Exclude VPs, Management, BOD/CEO, and Company Web Admins from Reporting Manager selection
+  const isVPOrManagementOrWebAdmin = (emp) => {
+    if (!emp) return true;
+    const roleLower = String(emp.role || '').toLowerCase().trim();
+    const roleCodeUpper = String(emp.roleCode || '').toUpperCase().trim();
+    const adminTypeLower = String(emp.departmentAdminType || emp.adminType || '').toLowerCase().trim();
+    const desig = String(emp.designation || '').trim();
+    const catLower = String(emp.category || emp.levelCategory || emp.effectiveCategory || '').toLowerCase().trim();
     const dName = getEmpDeptName(emp).toLowerCase();
-    const roleLower = String(emp.role || '').toLowerCase();
-    const adminTypeLower = String(emp.departmentAdminType || emp.adminType || '').toLowerCase();
-    const catLower = String(emp.category || emp.levelCategory || emp.effectiveCategory || '').toLowerCase();
 
-    // Must be management category (NOT leadership or general team lead)
-    const isMgmt =
-      adminTypeLower === 'management' ||
-      roleLower === 'management' ||
+    if (
+      emp.isSuperAdmin === true ||
+      ['super_admin', 'superadmin', 'company_admin', 'hr_admin', 'store_admin', 'account_admin', 'accounts_admin', 'department_admin', 'admin', 'management', 'bod', 'ceo', 'director'].includes(roleLower) ||
+      ['management'].includes(adminTypeLower) ||
+      catLower === 'management' ||
       dName.includes('management') ||
-      catLower === 'management';
+      roleCodeUpper.startsWith('TCMN') ||
+      roleCodeUpper.startsWith('TCDI') ||
+      ['TCSA1', 'TCCA1', 'TCSTR1', 'TCACC1', 'TCACC2', 'TCSF2A'].includes(roleCodeUpper) ||
+      /\b(vp|avp|vice\s*president|ceo|bod|board\s+of\s+director|director|super\s*admin|company\s*admin|hr\s*admin|store\s*admin|account\s*admin)\b/i.test(desig)
+    ) {
+      return true;
+    }
+    return false;
+  };
 
-    return isMgmt;
-  });
+  // Resolve sender's direct Reporting Manager (reportsTo / reportingTo) if not a VP/Management/Web Admin
+  const getDirectReportingManager = () => {
+    const myId = String(currentUser?._id || currentUser?.id || currentUser?.user?._id || currentUser?.user?.id || '').trim();
+    const meInEmp = employees.find((e) => e && String(e._id || e.id) === myId);
+    const rawMgr =
+      meInEmp?.reportsTo ||
+      meInEmp?.reportingTo ||
+      currentUser?.reportsTo ||
+      currentUser?.reportingTo ||
+      currentUser?.user?.reportsTo ||
+      currentUser?.user?.reportingTo ||
+      currentOwnerObj?.reportsTo ||
+      currentOwnerObj?.reportingTo ||
+      null;
+    const mgrId = String(typeof rawMgr === 'object' ? (rawMgr?._id || rawMgr?.id || '') : (rawMgr || '')).trim();
+    if (!mgrId) return null;
+    const mgrEmp = employees.find((e) => e && String(e._id || e.id) === mgrId);
+    if (!mgrEmp || isCurrentOwnerOrUser(mgrEmp) || isVPOrManagementOrWebAdmin(mgrEmp)) return null;
+    return mgrEmp;
+  };
 
-  const availableManagementApprovers = (
-    managementApproversList.length > 0
-      ? managementApproversList
-      : employees.filter(
-          (emp) =>
-            emp &&
-            !isCurrentOwnerOrUser(emp) &&
-            (String(emp.departmentAdminType || emp.adminType || '').toLowerCase() === 'management' ||
-              String(emp.role || '').toLowerCase() === 'management')
-        )
-  ).filter((emp) => {
+  // Collect all user IDs referenced as a direct reporting manager (reportsTo / reportingTo)
+  const referencedManagerIds = new Set(
+    employees
+      .map((e) => {
+        const r = e?.reportsTo || e?.reportingTo;
+        return String(typeof r === 'object' ? (r?._id || r?.id || '') : (r || '')).trim();
+      })
+      .filter(Boolean)
+  );
+
+  const directReportingManager = getDirectReportingManager();
+
+  // Cross-department approver: ONLY the sender's own Reporting Manager (fallback: same-department reporting manager / TL if no direct reportsTo)
+  const ownerDeptInfo = getOwnerDeptDetails();
+  const isSameDepartmentAsOwner = (emp) => {
+    const empDept = getDeptDetails(emp);
+    if (ownerDeptInfo.id && empDept.id) {
+      return ownerDeptInfo.id.toString() === empDept.id.toString();
+    }
+    if (ownerDeptInfo.name && empDept.name) {
+      return ownerDeptInfo.name.toLowerCase().trim() === empDept.name.toLowerCase().trim();
+    }
+    return false;
+  };
+
+  const reportingManagersList = directReportingManager
+    ? [directReportingManager]
+    : employees
+        .filter((emp) => {
+          if (!emp || isCurrentOwnerOrUser(emp) || isVPOrManagementOrWebAdmin(emp)) return false;
+          if (!isSameDepartmentAsOwner(emp)) return false;
+          const empId = String(emp._id || emp.id || '').trim();
+          const roleLower = String(emp.role || '').toLowerCase().trim();
+          const desigLower = String(emp.designation || '').toLowerCase();
+          return (
+            referencedManagerIds.has(empId) ||
+            ['team_lead', 'tl', 'teamlead', 'lead', 'manager', 'reporting_manager'].includes(roleLower) ||
+            desigLower.includes('team lead') ||
+            desigLower.includes('manager')
+          );
+        })
+        .sort((a, b) =>
+          String(a.fullName || a.name || '').localeCompare(String(b.fullName || b.name || ''), undefined, {
+            sensitivity: 'base',
+          })
+        );
+
+  const availableManagementApprovers = reportingManagersList.filter((emp) => {
     if (!mgmtSearch.trim()) return true;
     const q = mgmtSearch.toLowerCase().trim();
     const name = (emp.fullName || emp.name || '').toLowerCase();
@@ -566,7 +670,10 @@ const TransferMaterialScreen = ({ route, navigation }) => {
   });
 
   const selectedTargetEmpObj = employees.find((e) => e && (e._id || e.id) === targetUserId);
-  const selectedMgmtEmpObj = employees.find((e) => e && (e._id || e.id) === managementApproverId);
+  const selectedMgmtEmpObj =
+    employees.find((e) => e && (e._id || e.id) === managementApproverId) ||
+    reportingManagersList[0] ||
+    null;
 
   return (
     <FormScreenShell>
@@ -625,37 +732,29 @@ const TransferMaterialScreen = ({ route, navigation }) => {
             </TouchableOpacity>
           </FormField>
 
-          {/* Compulsory Management Approval Section (Shown automatically for Cross-Department) */}
+          {/* Compulsory Reporting Manager Approval Section (Shown automatically for Cross-Department) */}
           {isCrossDept && (
             <View style={{ marginTop: 2 }}>
               <View style={[formStyles.noticeAmber, { marginBottom: 12 }]}>
                 <ShieldCheck size={17} color="#b45309" style={{ marginTop: 1 }} />
                 <Text style={formStyles.noticeAmberText}>
                   <Text style={{ fontWeight: '800' }}>Cross-Department Transfer Detected: </Text>
-                  Receiver belongs to a different department. Management approval is required before handover.
+                  Receiver belongs to a different department. Reporting Manager approval is required before handover.
                 </Text>
               </View>
 
-              <FormField label="Management Approver" required hint="Cross-dept only" last>
-                <TouchableOpacity
-                  style={formStyles.selectBtn}
-                  onPress={() => {
-                    setMgmtSearch('');
-                    setMgmtDropdownOpen(true);
-                  }}
-                  activeOpacity={0.8}
-                >
+              <FormField label="Reporting Manager" required hint="Cross-dept only" last>
+                <View style={[formStyles.selectBtn, { backgroundColor: '#f8fafc' }]}>
                   <ShieldCheck size={17} color={FORM_UI.primary} />
                   <Text
                     style={selectedMgmtEmpObj ? formStyles.selectText : formStyles.selectPlaceholder}
                     numberOfLines={1}
                   >
                     {selectedMgmtEmpObj
-                      ? `${selectedMgmtEmpObj.fullName || selectedMgmtEmpObj.name} (${getEmpDeptName(selectedMgmtEmpObj)})`
-                      : 'Select Management Approver...'}
+                      ? (selectedMgmtEmpObj.fullName || selectedMgmtEmpObj.name)
+                      : 'No Reporting Manager Assigned'}
                   </Text>
-                  <ChevronDown size={17} color="#64748b" />
-                </TouchableOpacity>
+                </View>
               </FormField>
             </View>
           )}
@@ -664,60 +763,40 @@ const TransferMaterialScreen = ({ route, navigation }) => {
         {/* Section 02: Condition & Handover Notes */}
         <FormSectionCard step="02" title="Condition & Handover Notes">
           <FormField label="Material Condition" required>
-            <View style={formStyles.segmentedTrack}>
-              <TouchableOpacity
-                style={[
-                  formStyles.segmentedBtn,
-                  materialCondition === 'good' && styles.conditionGood,
-                ]}
-                onPress={() => setMaterialCondition('good')}
+            <TouchableOpacity
+              style={formStyles.selectBtn}
+              onPress={() => setConditionDropdownOpen(true)}
+              activeOpacity={0.8}
+            >
+              <View
+                style={{
+                  width: 10,
+                  height: 10,
+                  borderRadius: 5,
+                  backgroundColor: selectedConditionObj ? selectedConditionObj.color : '#94a3b8',
+                }}
+              />
+              <Text
+                style={selectedConditionObj ? formStyles.selectText : formStyles.selectPlaceholder}
+                numberOfLines={1}
               >
-                <Text
-                  style={[
-                    formStyles.segmentedText,
-                    materialCondition === 'good' && formStyles.segmentedTextActive,
-                  ]}
-                  numberOfLines={1}
-                >
-                  Good
-                </Text>
-              </TouchableOpacity>
-              <TouchableOpacity
-                style={[
-                  formStyles.segmentedBtn,
-                  materialCondition === 'damaged' && styles.conditionDamaged,
-                ]}
-                onPress={() => setMaterialCondition('damaged')}
-              >
-                <Text
-                  style={[
-                    formStyles.segmentedText,
-                    materialCondition === 'damaged' && formStyles.segmentedTextActive,
-                  ]}
-                  numberOfLines={1}
-                >
-                  Box Damaged
-                </Text>
-              </TouchableOpacity>
-              <TouchableOpacity
-                style={[
-                  formStyles.segmentedBtn,
-                  materialCondition === 'needs_repair' && styles.conditionRepair,
-                ]}
-                onPress={() => setMaterialCondition('needs_repair')}
-              >
-                <Text
-                  style={[
-                    formStyles.segmentedText,
-                    materialCondition === 'needs_repair' && formStyles.segmentedTextActive,
-                  ]}
-                  numberOfLines={1}
-                >
-                  Defective
-                </Text>
-              </TouchableOpacity>
-            </View>
+                {selectedConditionObj ? selectedConditionObj.label : 'Select Material Condition...'}
+              </Text>
+              <ChevronDown size={17} color="#64748b" />
+            </TouchableOpacity>
           </FormField>
+
+          {materialCondition === 'other' && (
+            <FormField label="Specify Condition" required>
+              <TextInput
+                style={formStyles.input}
+                placeholder="Type material condition..."
+                placeholderTextColor="#94a3b8"
+                value={customCondition}
+                onChangeText={setCustomCondition}
+              />
+            </FormField>
+          )}
 
           <FormField label="Remarks / Reason" required last>
             <TextInput
@@ -868,6 +947,55 @@ const TransferMaterialScreen = ({ route, navigation }) => {
         submitDisabled={submitting || isSubmitted}
       />
 
+      {/* Select Material Condition Bottom-Sheet Modal */}
+      <Modal
+        visible={conditionDropdownOpen}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setConditionDropdownOpen(false)}
+      >
+        <View style={formStyles.modalOverlay}>
+          <TouchableOpacity style={{ flex: 1 }} activeOpacity={1} onPress={() => setConditionDropdownOpen(false)} />
+          <View style={formStyles.modalSheet}>
+            <View style={formStyles.modalHeader}>
+              <Text style={formStyles.modalTitle}>Select Material Condition</Text>
+              <TouchableOpacity onPress={() => setConditionDropdownOpen(false)} style={{ padding: 4 }}>
+                <X size={20} color="#64748b" />
+              </TouchableOpacity>
+            </View>
+            <ScrollView keyboardShouldPersistTaps="handled">
+              {MATERIAL_CONDITION_OPTIONS.map((opt) => {
+                const isSel = materialCondition === opt.value;
+                return (
+                  <TouchableOpacity
+                    key={opt.value}
+                    style={[formStyles.modalOption, isSel && formStyles.modalOptionActive]}
+                    onPress={() => {
+                      setMaterialCondition(opt.value);
+                      if (opt.value !== 'other') setCustomCondition('');
+                      setConditionDropdownOpen(false);
+                    }}
+                  >
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10, flex: 1 }}>
+                      <View
+                        style={{
+                          width: 10,
+                          height: 10,
+                          borderRadius: 5,
+                          backgroundColor: opt.color,
+                        }}
+                      />
+                      <Text style={formStyles.modalOptionTitle}>{opt.label}</Text>
+                    </View>
+                    {isSel ? <Check size={18} color={FORM_UI.primary} /> : null}
+                  </TouchableOpacity>
+                );
+              })}
+            </ScrollView>
+          </View>
+        </View>
+      </Modal>
+
       {/* Select Receiver Bottom-Sheet Modal */}
       <Modal
         visible={targetDropdownOpen}
@@ -929,7 +1057,7 @@ const TransferMaterialScreen = ({ route, navigation }) => {
         </View>
       </Modal>
 
-      {/* Select Management Approver Bottom-Sheet Modal */}
+      {/* Select Reporting Manager Bottom-Sheet Modal */}
       <Modal
         visible={mgmtDropdownOpen}
         transparent
@@ -940,7 +1068,7 @@ const TransferMaterialScreen = ({ route, navigation }) => {
           <TouchableOpacity style={{ flex: 1 }} activeOpacity={1} onPress={() => setMgmtDropdownOpen(false)} />
           <View style={formStyles.modalSheet}>
             <View style={formStyles.modalHeader}>
-              <Text style={formStyles.modalTitle}>Select Management Approver</Text>
+              <Text style={formStyles.modalTitle}>Select Reporting Manager</Text>
               <TouchableOpacity onPress={() => setMgmtDropdownOpen(false)} style={{ padding: 4 }}>
                 <X size={20} color="#64748b" />
               </TouchableOpacity>
@@ -949,7 +1077,7 @@ const TransferMaterialScreen = ({ route, navigation }) => {
               <Search size={16} color="#94a3b8" />
               <TextInput
                 style={formStyles.modalSearchInput}
-                placeholder="Search management approver..."
+                placeholder="Search reporting manager..."
                 placeholderTextColor="#94a3b8"
                 value={mgmtSearch}
                 onChangeText={setMgmtSearch}
@@ -963,7 +1091,7 @@ const TransferMaterialScreen = ({ route, navigation }) => {
             </View>
             <ScrollView keyboardShouldPersistTaps="handled">
               {availableManagementApprovers.length === 0 ? (
-                <Text style={styles.emptyDropdownText}>No management approvers found</Text>
+                <Text style={styles.emptyDropdownText}>No reporting managers found</Text>
               ) : (
                 availableManagementApprovers.map((emp) => {
                   const empId = emp._id || emp.id;

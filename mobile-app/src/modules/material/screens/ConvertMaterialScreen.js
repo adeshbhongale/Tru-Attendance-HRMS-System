@@ -50,6 +50,7 @@ import {
   FORM_UI,
 } from '../components/MaterialFormUI';
 import materialApi from '../api/materialApi';
+import api from '../../../api/axios';
 
 const ConvertMaterialScreen = ({ route, navigation }) => {
   const initialBarcode = route.params?.barcode || '';
@@ -105,34 +106,53 @@ const ConvertMaterialScreen = ({ route, navigation }) => {
       }
       loadTallyCustomers();
 
-      // Load logged-in user profile & employees list
-      const empRes = await materialApi.getUsers().catch(() => ({ data: [] }));
+      // Load logged-in user profile, Store Config management approvers (same as Create Request page), & employees list
+      const [empRes, storeConfRes] = await Promise.all([
+        materialApi.getUsers().catch(() => ({ data: [] })),
+        api.get('/store-config').catch(() => null),
+      ]);
       const allUsers = (empRes && (empRes.data || empRes)) || [];
       const usersList = Array.isArray(allUsers) ? allUsers : [];
 
-      // Filter management approver candidates
-      const mgmtList = usersList.filter((emp) => {
-        if (!emp) return false;
-        const roleLower = String(emp.role || '').toLowerCase();
-        const adminTypeLower = String(emp.departmentAdminType || emp.adminType || '').toLowerCase();
-        const catLower = String(emp.category || emp.levelCategory || emp.effectiveCategory || '').toLowerCase();
-        const dName = String(emp.department?.name || emp.department || '').toLowerCase();
-        return (
-          adminTypeLower === 'management' ||
-          roleLower === 'management' ||
-          dName.includes('management') ||
-          catLower === 'management'
-        );
-      });
-      setManagementUsers(
-        mgmtList.length > 0
-          ? mgmtList
-          : usersList.filter(
-              (u) =>
-                String(u.role || '').toLowerCase().includes('admin') ||
-                String(u.departmentAdminType || '').toLowerCase() === 'management'
-            )
-      );
+      // Primary source: Management Approvers configured in Store Configuration (exact same list as Create Request page)
+      const storeMgtRaw = storeConfRes?.data?.data?.managementApprovers || [];
+      let resolvedMgmtUsers = [];
+      if (Array.isArray(storeMgtRaw) && storeMgtRaw.length > 0) {
+        resolvedMgmtUsers = storeMgtRaw
+          .map((emp) => {
+            const empId = emp?._id || emp?.id || (typeof emp === 'string' ? emp : null);
+            if (!empId) return null;
+            const matched = usersList.find((u) => String(u?._id || u?.id) === String(empId));
+            if (matched) return matched;
+            return typeof emp === 'object'
+              ? { ...emp, _id: String(empId), fullName: emp.fullName || emp.name || 'Management Approver' }
+              : { _id: String(empId), fullName: 'Management Approver', role: 'management' };
+          })
+          .filter(Boolean);
+      }
+
+      if (resolvedMgmtUsers.length === 0) {
+        // Fallback only if Store Config has no managementApprovers configured
+        const mgmtList = usersList.filter((emp) => {
+          if (!emp) return false;
+          const roleLower = String(emp.role || '').toLowerCase();
+          const adminTypeLower = String(emp.departmentAdminType || emp.adminType || '').toLowerCase();
+          const catLower = String(emp.category || emp.levelCategory || emp.effectiveCategory || '').toLowerCase();
+          const dName = String(emp.department?.name || emp.department || '').toLowerCase();
+          return (
+            adminTypeLower === 'management' ||
+            roleLower === 'management' ||
+            dName.includes('management') ||
+            catLower === 'management'
+          );
+        });
+        resolvedMgmtUsers = mgmtList;
+      }
+
+      setManagementUsers(resolvedMgmtUsers);
+      if (resolvedMgmtUsers.length > 0) {
+        setManagementApproverId((prev) => prev || String(resolvedMgmtUsers[0]._id || resolvedMgmtUsers[0].id));
+      }
 
       // Resolve current user profile for reportsTo / Team Lead
       const userStr = await AsyncStorage.getItem('user');
@@ -874,14 +894,6 @@ const ConvertMaterialScreen = ({ route, navigation }) => {
             })}
           </FormField>
         </FormSectionCard>
-
-        {/* Governance Notice */}
-        <View style={[styles.superAdminNotice, { marginBottom: 8 }]}>
-          <Info size={14} color="#64748b" />
-          <Text style={styles.superAdminNoticeText}>
-            Accounts Admin and Super Admin govern approvals at every stage of the material movement lifecycle.
-          </Text>
-        </View>
       </ScrollView>
 
       {/* Sticky Footer */}
@@ -1032,7 +1044,7 @@ const ConvertMaterialScreen = ({ route, navigation }) => {
                         {item.fullName || item.name}
                       </Text>
                       <Text style={styles.listItemSub}>
-                        {item.role || 'Management'}{deptName ? ` • ${deptName}` : ''}
+                        {item.designation || item.role || 'Management'}{deptName ? ` • ${deptName}` : ''}
                       </Text>
                     </View>
                     {isSelected && <Check size={16} color="#4f46e5" />}

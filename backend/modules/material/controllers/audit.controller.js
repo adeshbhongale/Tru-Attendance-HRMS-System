@@ -364,7 +364,8 @@ exports.getMaterialMovementActivities = async (req, res) => {
       auditLogs: filteredLogs.slice(0, parseInt(limit)),
       transactions,
       transfers,
-      returns
+      returns,
+      barcodes
     });
   } catch (error) {
     console.error('Material movement activities error:', error);

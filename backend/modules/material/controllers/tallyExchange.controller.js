@@ -102,8 +102,29 @@ const resolveNextExchangeBarcode = async (liveTallyUrl, companyName, materialNam
         }
       }
       candidateBatches.sort((a, b) => (BigInt(a) < BigInt(b) ? -1 : 1));
-      const highest = candidateBatches[candidateBatches.length - 1];
-      const nextNum = (BigInt(highest) + 1n).toString().padStart(highest.length, '0');
+      let highestBig = BigInt(candidateBatches[candidateBatches.length - 1]);
+      const targetLen = candidateBatches[candidateBatches.length - 1].length;
+      if (/^\d+$/.test(cleanOld) && cleanOld.length === targetLen && BigInt(cleanOld) > highestBig) {
+        highestBig = BigInt(cleanOld);
+      }
+      // Also check MongoDB Barcodes in the same series so we never collide with an existing or old barcode
+      try {
+        const mongoose = require('mongoose');
+        if (mongoose.connection && mongoose.connection.readyState === 1) {
+          const BarcodeModel = require('../models/Barcode');
+          const prefix4 = /^\d{6,14}$/.test(cleanOld) ? cleanOld.slice(0, 4) : candidateBatches[candidateBatches.length - 1].slice(0, 4);
+          const dbSame = await BarcodeModel.find({
+            barcode: new RegExp(`^${prefix4}\\d{${Math.max(1, targetLen - prefix4.length)}}$`),
+          }).select('barcode').lean();
+          for (const d of dbSame) {
+            const bStr = String(d.barcode || '').trim();
+            if (/^\d+$/.test(bStr) && bStr.length === targetLen && BigInt(bStr) > highestBig) {
+              highestBig = BigInt(bStr);
+            }
+          }
+        }
+      } catch (_) { }
+      const nextNum = (highestBig + 1n).toString().padStart(targetLen, '0');
       return nextNum;
     }
   } catch (err) {
@@ -340,7 +361,8 @@ exports.postTallyBarcodeExchange = async (
       </INVENTORYENTRIESOUT.LIST>`;
 
     // 8. Destination Entries (<INVENTORYENTRIESIN.LIST>):
-    // Include oldBarcode entry as-is on destination side as well, alongside newBarcode inward entry
+    // Include oldBarcode entry as-is on destination side alongside newBarcode inward entry
+    // (old defective unit stays in employee godown until physically returned to Store; new replacement unit is also issued)
     const oldInwardXml = `
       <INVENTORYENTRIESIN.LIST>
         <STOCKITEMNAME>${esc(itemName)}</STOCKITEMNAME>

@@ -412,9 +412,10 @@ const GlobalAppFooter = ({ navigation, currentScreen }) => {
 
             {/* Submenu Icons rendered along circular arc [-162°, -18°] above bottom bar */}
             {menuItems.map((item, index) => {
+              const totalSpan = Math.max(totalItems, 1) * ANGLE_STEP;
               const rawOffset = index * ANGLE_STEP + rotationAngle;
-              const cyclicOffset = ((rawOffset % 180) + 180) % 180;
-              const angleDeg = -162 + (cyclicOffset / 180) * 144;
+              const cyclicOffset = ((rawOffset % totalSpan) + totalSpan) % totalSpan;
+              const angleDeg = -162 + (cyclicOffset / totalSpan) * 144;
 
               const rad = (angleDeg * Math.PI) / 180;
               const x = RADIUS * Math.cos(rad);
@@ -479,14 +480,16 @@ const GlobalAppFooter = ({ navigation, currentScreen }) => {
       {/* ── UNIFIED FIXED 4-TAB FOOTER BAR ── */}
       <View style={[styles.footer, { paddingBottom: bottomPadding }]}>
         {/* TAB 1 (FIXED POSITION 1 - LEFT): HOME */}
-        <View style={styles.tabContainer}>
-          <TouchableOpacity
-            activeOpacity={0.85}
-            onPress={() => {
-              if (currentScreen !== 'Home' && currentScreen !== 'Dashboard') {
-                navigation.navigate('Main');
-              }
-            }}
+        <TouchableOpacity
+          activeOpacity={0.85}
+          onPress={() => {
+            if (currentScreen !== 'Home' && currentScreen !== 'Dashboard') {
+              navigation.navigate('Main');
+            }
+          }}
+          style={styles.tabContainer}
+        >
+          <View
             style={[
               styles.fabButton,
               styles.homeFab,
@@ -494,7 +497,7 @@ const GlobalAppFooter = ({ navigation, currentScreen }) => {
             ]}
           >
             <Home size={20} color="white" />
-          </TouchableOpacity>
+          </View>
           <Text
             style={[
               styles.footerLabel,
@@ -504,37 +507,39 @@ const GlobalAppFooter = ({ navigation, currentScreen }) => {
           >
             Home
           </Text>
-        </View>
+        </TouchableOpacity>
 
         {/* TAB 2 (FIXED POSITION 2): HR */}
-        <View style={styles.tabContainer}>
-          <TouchableOpacity
-            activeOpacity={0.85}
-            onPress={() => {
-              if (menuOpen) {
-                closeMenu();
-              } else {
-                openMenu();
-              }
-            }}
-            style={[styles.fabButton, styles.hrFab, menuOpen && styles.fabActive]}
-          >
+        <TouchableOpacity
+          activeOpacity={0.85}
+          onPress={() => {
+            if (menuOpen) {
+              closeMenu();
+            } else {
+              openMenu();
+            }
+          }}
+          style={styles.tabContainer}
+        >
+          <View style={[styles.fabButton, styles.hrFab, menuOpen && styles.fabActive]}>
             {menuOpen ? <X size={20} color="white" /> : <Users size={20} color="white" />}
-          </TouchableOpacity>
+          </View>
           <Text style={[styles.footerLabel, menuOpen && { color: '#e91e63', fontWeight: '800' }]}>
             HR
           </Text>
-        </View>
+        </TouchableOpacity>
 
         {/* TAB 3 (FIXED POSITION 3): REPORTS */}
-        <View style={styles.tabContainer}>
-          <TouchableOpacity
-            activeOpacity={0.85}
-            onPress={() => {
-              if (currentScreen !== 'Reports') {
-                navigation.navigate('Reports');
-              }
-            }}
+        <TouchableOpacity
+          activeOpacity={0.85}
+          onPress={() => {
+            if (currentScreen !== 'Reports') {
+              navigation.navigate('Reports');
+            }
+          }}
+          style={styles.tabContainer}
+        >
+          <View
             style={[
               styles.fabButton,
               styles.reportsFab,
@@ -542,7 +547,7 @@ const GlobalAppFooter = ({ navigation, currentScreen }) => {
             ]}
           >
             <TrendingUp size={20} color="white" />
-          </TouchableOpacity>
+          </View>
           <Text
             style={[
               styles.footerLabel,
@@ -551,17 +556,19 @@ const GlobalAppFooter = ({ navigation, currentScreen }) => {
           >
             Reports
           </Text>
-        </View>
+        </TouchableOpacity>
 
         {/* TAB 4 (FIXED POSITION 4 - RIGHT): DEPARTMENT / ORG CHART */}
-        <View style={styles.tabContainer}>
-          <TouchableOpacity
-            activeOpacity={0.85}
-            onPress={() => {
-              if (currentScreen !== 'OrgChartScreen' && currentScreen !== 'orgChart') {
-                navigation.navigate('OrgChartScreen');
-              }
-            }}
+        <TouchableOpacity
+          activeOpacity={0.85}
+          onPress={() => {
+            if (currentScreen !== 'OrgChartScreen' && currentScreen !== 'orgChart') {
+              navigation.navigate('OrgChartScreen');
+            }
+          }}
+          style={styles.tabContainer}
+        >
+          <View
             style={[
               styles.fabButton,
               styles.matFab,
@@ -569,7 +576,7 @@ const GlobalAppFooter = ({ navigation, currentScreen }) => {
             ]}
           >
             <Building2 size={20} color="white" />
-          </TouchableOpacity>
+          </View>
           <Text
             style={[
               styles.footerLabel,
@@ -578,7 +585,7 @@ const GlobalAppFooter = ({ navigation, currentScreen }) => {
           >
             Dept.
           </Text>
-        </View>
+        </TouchableOpacity>
       </View>
     </>
   );

@@ -191,11 +191,57 @@ export function resolveNotificationTarget(data = {}) {
   const meta = data?.metadata && typeof data.metadata === 'object' ? data.metadata : {};
   const autoType = String(data?.autoType || meta?.autoType || '').trim();
   const title = String(data?.title || '').toLowerCase();
+  const body = String(data?.body || data?.description || '').toLowerCase();
+  const combinedText = `${title} ${body}`;
   const leaveId = data?.leaveId || meta?.leaveId || data?.params?.leaveId || null;
   const claimId = data?.claimId || meta?.claimId || null;
   const requestId = data?.requestId || meta?.requestId || null;
   const tab = data?.tab || meta?.tab || null;
   let screen = data?.screen || meta?.screen || null;
+
+  // Material Movement notifications: always open PendingTransactionsScreen and auto-open the matching request box (Pending OR History)
+  const rawActionType = String(meta?.actionType || data?.actionType || '').toLowerCase().trim();
+  const rawTxnId = meta?.transactionId || data?.transactionId || null;
+  const rawBarcodeId = meta?.barcodeId || meta?.barcode || data?.barcodeId || data?.barcode || null;
+  const rdcMatch = `${data?.title || ''} ${data?.body || data?.description || ''}`.match(/\bRDC-\d{4}-\d+\b/i);
+  const extractedTxnId = rawTxnId ? String(rawTxnId).trim() : (rdcMatch ? rdcMatch[0].toUpperCase() : null);
+  const isMaterialNotif =
+    String(meta?.module || '').toLowerCase() === 'material' ||
+    Boolean(extractedTxnId) ||
+    Boolean(rawBarcodeId) ||
+    Boolean(rawActionType && /(material|request_|handler_|transfer_|return_|split_|exchange_|merge_|close_|store_task)/.test(rawActionType)) ||
+    /\b(material|handler|barcode|rdc-|dc foc|dc internal|tax invoice|return request|split request|merge request|exchange request|store task|final checklist)\b/i.test(combinedText);
+
+  if (!screen && isMaterialNotif) {
+    let openCardType = 'material';
+    if (rawActionType.startsWith('transfer_') || (/\btransfer\b/i.test(combinedText) && !/handler\s+transfer/i.test(combinedText))) {
+      openCardType = 'transfer';
+    } else if (rawActionType.startsWith('return_') || /\breturn\b/i.test(combinedText)) {
+      openCardType = 'return';
+    } else if (rawActionType.startsWith('split_') || /\bsplit\b/i.test(combinedText)) {
+      openCardType = 'split';
+    } else if (rawActionType.startsWith('exchange_') || /\bexchange\b/i.test(combinedText)) {
+      openCardType = 'exchange';
+    } else if (rawActionType.startsWith('merge_') || /\bmerge\b/i.test(combinedText)) {
+      openCardType = 'merge';
+    } else if (rawActionType.startsWith('close_') || /\b(dc foc|dc internal|tax invoice|conversion|close request)\b/i.test(combinedText)) {
+      openCardType = 'conversion';
+    }
+
+    return {
+      screen: 'PendingTransactionsScreen',
+      params: {
+        fromNotification: true,
+        openTransactionId: extractedTxnId,
+        openBarcode: rawBarcodeId ? String(rawBarcodeId).trim() : null,
+        openActionType: rawActionType || null,
+        openCardType,
+        openTitle: String(data?.title || ''),
+        openBody: String(data?.body || data?.description || ''),
+        timestamp: Date.now(),
+      },
+    };
+  }
 
   if (!screen) {
     if (autoType === 'Leave requested' || title.includes('new leave request')) {

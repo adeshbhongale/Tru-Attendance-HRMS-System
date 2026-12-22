@@ -934,9 +934,9 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
 
         if (tabOverride === 'pending') {
           // 1. If status is 'submitted', ONLY the assigned Team Lead (or TL in same department) can see it for approval action!
-          // Subordinates and other departments MUST NOT see it!
+          // Outgoing requests sent by the requester MUST NOT appear in the requester's Pending Actions tab.
           if (status === 'submitted') {
-            if (isSender) return filterBySearch(t, 'transactionId');
+            if (isSender) return false;
             if (isAssignedTL) return filterBySearch(t, 'transactionId');
             if (isTL) {
               const userDept = currentUser?.department || currentUser?.user?.department;
@@ -955,18 +955,19 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
           }
 
           // 2. If status is 'tl_approved':
-          // Strictly visible to Requester and Management Approver for management authorization.
+          // Strictly visible to Management Approver for management authorization (NOT to outgoing requester).
           // Store only sees it AFTER management approves ('mgt_approved').
           if (status === 'tl_approved') {
-            if (isSender) return filterBySearch(t, 'transactionId');
+            if (isSender) return false;
             if (isMgt || isAssignedMgt) return filterBySearch(t, 'transactionId');
             return false;
           }
 
           if (['mgt_approved', 'ready_for_dispatch', 'ready_for_dispatch_checklist', 'ready_for_return_checklist'].includes(status)) {
-            // Strictly visible only to Store Config Team Lead, Store Staff, Requester, and Super Admin (NEVER Management)
-            if (isPureMgt && !isSender) return false;
-            if (isStoreTeamLead || isStore || isAssignedStore || isSender || isSuperOrCompanyAdmin) {
+            // Strictly visible only to Store Config Team Lead, Store Staff, and Super Admin (NEVER Management or outgoing Requester)
+            if (isSender) return false;
+            if (isPureMgt) return false;
+            if (isStoreTeamLead || isStore || isAssignedStore || isSuperOrCompanyAdmin) {
               return filterBySearch(t, 'transactionId');
             }
             return false;
@@ -976,13 +977,10 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
           if (['dispatched', 'handler_assigned', 'in_transit', 'store_accepted'].includes(status)) {
             const toHandlerId = String(typeof t.pendingHandlerTransfer?.toHandler === 'object' ? (t.pendingHandlerTransfer?.toHandler?._id || t.pendingHandlerTransfer?.toHandler?.id || '') : (t.pendingHandlerTransfer?.toHandler || ''));
             const toHandlerEmpId = String(typeof t.pendingHandlerTransfer?.toHandler === 'object' ? (t.pendingHandlerTransfer?.toHandler?.employeeId || '') : '');
-            const fromHandlerId = String(typeof t.pendingHandlerTransfer?.fromHandler === 'object' ? (t.pendingHandlerTransfer?.fromHandler?._id || t.pendingHandlerTransfer?.fromHandler?.id || '') : (t.pendingHandlerTransfer?.fromHandler || ''));
-            const fromHandlerEmpId = String(typeof t.pendingHandlerTransfer?.fromHandler === 'object' ? (t.pendingHandlerTransfer?.fromHandler?.employeeId || '') : '');
 
             const isPendingToHandler = t.pendingHandlerTransfer?.status === 'pending' && ((userId && toHandlerId && userId === toHandlerId) || (userEmpId && toHandlerId && userEmpId === toHandlerId) || (userEmpId && toHandlerEmpId && userEmpId === toHandlerEmpId));
-            const isPendingFromHandler = t.pendingHandlerTransfer?.status === 'pending' && ((userId && fromHandlerId && userId === fromHandlerId) || (userEmpId && fromHandlerId && userEmpId === fromHandlerId) || (userEmpId && fromHandlerEmpId && userEmpId === fromHandlerEmpId));
 
-            if (isPendingToHandler || isPendingFromHandler) return filterBySearch(t, 'transactionId');
+            if (isPendingToHandler) return filterBySearch(t, 'transactionId');
             if (isHandler) return filterBySearch(t, 'transactionId');
             if (isPureMgt && !isSender && !isReceiver) return false;
             if ((isSender || isReceiver || isSuperOrCompanyAdmin) && ['dispatched', 'in_transit'].includes(status)) return filterBySearch(t, 'transactionId');
@@ -1063,6 +1061,7 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
         const isPending = ['pending', 'approved'].includes(tr.status);
         if (tabOverride === 'pending') {
           if (!isPending) return false;
+          if (isSender) return false;
           // If cross-department / requires management approval and currently pending management approval (status === 'pending')
           if (tr.requiresApproval && tr.status === 'pending') {
             // ONLY the designated Management Approver sees it in Pending
@@ -1108,9 +1107,10 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
         const isRequester = (userId && reqId && userId === reqId) || (userEmpId && reqId && userEmpId === reqId) || (userEmpId && reqEmpId && userEmpId === reqEmpId);
 
         if (tabOverride === 'pending') {
-          // Store approvers, universal admins, and the requester can see pending split requests
-          if (isPureMgt && !isRequester) return false;
-          if (isStoreApprover || isSuperOrCompanyAdmin || isRequester) {
+          // Only Store approvers and universal admins see pending split requests (never the outgoing requester)
+          if (isRequester) return false;
+          if (isPureMgt) return false;
+          if (isStoreApprover || isSuperOrCompanyAdmin) {
             return filterBySearch(s, 'barcode');
           }
           return false;
@@ -1161,24 +1161,22 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
 
         if (tabOverride === 'pending') {
           if (!isPending) return false;
-          // Management users CAN see returns when they are the requester OR assigned/target Return Handler
-          if (isPureMgt && !isRequester && !isReturnHandler && !isPendingReturnToHandler && !isPendingReturnFromHandler) return false;
+          // Outgoing return initiated by the requester MUST NOT appear in the requester's Pending Actions tab
+          if (isRequester && !isReturnHandler && !isPendingReturnToHandler) return false;
+          // Management users CAN see returns only when they are the assigned/target Return Handler
+          if (isPureMgt && !isReturnHandler && !isPendingReturnToHandler) return false;
           // If return has an internal handler assigned (or is in handler_assigned/collected), Store TL MUST NOT see it until handler delivers to store (store_received / ready_for_return_checklist).
           // External ("Other") non-employee handlers skip handler flow and go straight to Store as 'pending'.
           if (isStoreApprover || isSuperOrCompanyAdmin) {
             const isExternalReturnHandler = Boolean(r.otherHandlerName) && !returnHandlerId;
             const isHandlerFlow = !isExternalReturnHandler && (r.returnMethod === 'handler' || (r.returnMethod !== 'direct' && Boolean(returnHandlerId)) || ['handler_assigned', 'collected'].includes(r.status));
-            if (isHandlerFlow && !['store_received', 'ready_for_return_checklist'].includes(r.status) && !isReturnHandler && !isPendingReturnToHandler && !isPendingReturnFromHandler && !isRequester) {
+            if (isHandlerFlow && !['store_received', 'ready_for_return_checklist'].includes(r.status) && !isReturnHandler && !isPendingReturnToHandler) {
               return false; // Hidden from Store TL until handler accepts & returns to store!
             }
             return filterBySearch(r, 'barcode');
           }
 
-          if (isRequester) {
-            return filterBySearch(r, 'barcode');
-          }
-
-          if (isPendingReturnToHandler || isPendingReturnFromHandler) {
+          if (isPendingReturnToHandler) {
             return filterBySearch(r, 'barcode');
           }
           if (isReturnHandler) {
@@ -1290,6 +1288,7 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
 
         if (tabOverride === 'pending') {
           if (!isPending) return false;
+          if (isRequester) return false;
           // STAGE 1: 'pending' -> Only Team Lead (for DC Internal) or Assigned Management Approver (for DC FOC / Invoice)
           if (c.status === 'pending') {
             if (c.documentType === 'DC Internal') {
@@ -1352,9 +1351,10 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
         const isRequester = (userId && reqId && userId === reqId) || (userEmpId && reqId && userEmpId === reqId) || (userEmpId && reqEmpId && userEmpId === reqEmpId);
 
         if (tabOverride === 'pending') {
-          if (isPureMgt && !isRequester) return false;
-          // Store approver, super admin, and the requester can see pending exchanges
-          if (isStoreApprover || isSuperOrCompanyAdmin || isRequester) {
+          if (isRequester) return false;
+          if (isPureMgt) return false;
+          // Only Store approver and super admin see pending exchanges (never outgoing requester)
+          if (isStoreApprover || isSuperOrCompanyAdmin) {
             return filterBySearch(e, 'oldBarcode');
           }
           return false;
@@ -1384,9 +1384,10 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
         const isRequester = (userId && reqId && userId === reqId) || (userEmpId && reqId && userEmpId === reqId) || (userEmpId && reqEmpId && userEmpId === reqEmpId);
 
         if (tabOverride === 'pending') {
-          if (isPureMgt && !isRequester) return false;
-          // Store approver, super admin, and the requester can see pending merges
-          if (isStoreApprover || isSuperOrCompanyAdmin || isRequester) {
+          if (isRequester) return false;
+          if (isPureMgt) return false;
+          // Only Store approver and super admin see pending merges (never outgoing requester)
+          if (isStoreApprover || isSuperOrCompanyAdmin) {
             return filterBySearch(m, 'transactionId');
           }
           return false;

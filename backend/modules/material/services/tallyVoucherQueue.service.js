@@ -18,6 +18,56 @@ let syncTimer = null;
 let isSyncRunning = false;
 
 /**
+ * Extract normalized dependency tokens (barcodes + transaction IDs) from a queued voucher or payload
+ * so vouchers touching the SAME barcode/transaction are strictly ordered (FIFO) without blocking unrelated ones.
+ */
+const extractDependencyTokens = (docOrMeta = {}) => {
+  const tokens = new Set();
+  const p = docOrMeta?.payload || docOrMeta || {};
+
+  if (docOrMeta?.relatedTransactionId) {
+    tokens.add(`txn:${String(docOrMeta.relatedTransactionId).trim()}`);
+  }
+  const narration = String(p?.narrationId || '').trim();
+  if (narration && !/^dc internal$/i.test(narration)) {
+    tokens.add(`nar:${narration.toUpperCase()}`);
+  }
+
+  const addBarcode = (raw) => {
+    if (!raw) return;
+    const val = typeof raw === 'string' ? raw : (raw.barcode || raw.code || '');
+    const clean = String(val || '').trim().toUpperCase();
+    if (clean) tokens.add(`bc:${clean}`);
+  };
+
+  addBarcode(p.barcodeStr);
+  addBarcode(p.oldBarcode);
+  addBarcode(p.newBarcode);
+  addBarcode(p.parentBarcode);
+  addBarcode(p.childBarcode);
+  if (Array.isArray(p.childBarcodes)) p.childBarcodes.forEach(addBarcode);
+  if (Array.isArray(p.materials)) {
+    for (const m of p.materials) {
+      if (Array.isArray(m?.barcodes)) m.barcodes.forEach(addBarcode);
+    }
+  }
+  return tokens;
+};
+
+const hasTokenOverlap = (setA, setB) => {
+  if (!setA || !setB || setA.size === 0 || setB.size === 0) return false;
+  for (const t of setA) {
+    if (setB.has(t)) return true;
+  }
+  return false;
+};
+
+const mergeTokensInto = (targetSet, sourceSet) => {
+  if (!targetSet || !sourceSet) return;
+  for (const t of sourceSet) targetSet.add(t);
+};
+
+/**
  * Determine whether an error means Tally Prime is closed, offline, unreachable,
  * or the configured Tally company is not currently open (vs. a genuine Tally XML
  * data/validation rejection such as LINEERROR / ERRORS > 0 / CREATED: 0).
@@ -248,6 +298,84 @@ const executeOrQueueVoucher = async ({
   queuedBy = null,
   executeFn,
 }) => {
+  // Drain-Before-Live Guard: never let a new live approval jump ahead of an older unsynced voucher
+  // for the SAME barcode/transaction. Flush older prerequisites first; if still unsynced, queue behind them.
+  try {
+    const liveTokens = extractDependencyTokens({ payload, relatedTransactionId });
+    if (liveTokens.size > 0 && mongoose.connection?.readyState === 1) {
+      const olderQuery = {
+        status: { $in: ['Pending Sync', 'Syncing', 'Failed'] },
+        ...(companyId ? { companyId } : {}),
+        ...(idempotencyKey ? { idempotencyKey: { $ne: String(idempotencyKey) } } : {}),
+      };
+      const olderUnsynced = await TallyVoucherQueue.find(olderQuery)
+        .select('_id status payload relatedTransactionId createdAt')
+        .sort({ createdAt: 1 })
+        .limit(100)
+        .lean();
+
+      const dependentOlder = olderUnsynced.filter((q) =>
+        hasTokenOverlap(extractDependencyTokens(q), liveTokens)
+      );
+
+      if (dependentOlder.length > 0) {
+        const prereqIds = new Set(
+          dependentOlder.filter((q) => q.status === 'Pending Sync').map((q) => String(q._id))
+        );
+        if (prereqIds.size > 0) {
+          await syncPendingVouchers({ companyId, force: true, targetIds: prereqIds }).catch(() => {});
+        }
+
+        const stillBlockedCount = await TallyVoucherQueue.countDocuments({
+          _id: { $in: dependentOlder.map((q) => q._id) },
+          status: { $in: ['Pending Sync', 'Syncing', 'Failed'] },
+        });
+
+        if (stillBlockedCount > 0) {
+          const waitReason = 'Queued behind an earlier Pending Sync Tally voucher for the same material/transaction.';
+          const { alreadySynced, queueDoc } = await enqueuePendingVoucher({
+            companyId,
+            idempotencyKey,
+            voucherType,
+            flowLabel,
+            payload,
+            sourceModel,
+            sourceId,
+            sourceIds,
+            relatedTransactionId,
+            queuedBy,
+            reason: waitReason,
+            needsReconciliation: false,
+          });
+          if (alreadySynced) {
+            return {
+              ok: true,
+              status: 'posted',
+              pendingSync: false,
+              voucherNumber: queueDoc.tallyVoucherNumber,
+              voucherDate: queueDoc.syncedAt || new Date(),
+              tallyNewBarcode: queueDoc.tallyGeneratedBarcode || null,
+              queueId: queueDoc._id,
+            };
+          }
+          console.warn(`[Tally Offline Queue] Deferred ${flowLabel} (${idempotencyKey}) behind ${stillBlockedCount} earlier pending voucher(s).`);
+          return {
+            ok: true,
+            status: 'pending_sync',
+            pendingSync: true,
+            voucherNumber: PENDING_SYNC_VOUCHER_MARKER,
+            voucherDate: new Date(),
+            tallyNewBarcode: null,
+            queueId: queueDoc._id,
+            reason: waitReason,
+          };
+        }
+      }
+    }
+  } catch (guardErr) {
+    console.warn('[Tally Offline Queue] Drain-before-live guard check warning:', guardErr.message);
+  }
+
   try {
     const rawResult = await executeFn();
     const norm = normalizeTallyResult(rawResult);
@@ -570,9 +698,12 @@ const checkCompanyTallyReady = async (companyId) => {
 };
 
 /**
- * Process all Pending Sync vouchers in chronological FIFO order per company.
+ * Process Pending Sync vouchers in dependency-aware chronological FIFO order per company.
+ * - Vouchers touching the SAME barcode/transaction are strictly ordered (older failure/backoff blocks dependent newer entries).
+ * - Unrelated transactions/barcodes are never blocked by a single failing voucher.
+ * - Optional `targetIds` (Set of string IDs) limits execution to a clicked voucher + its earlier prerequisites.
  */
-const syncPendingVouchers = async ({ companyId = null, force = false, retryFailed = false } = {}) => {
+const syncPendingVouchers = async ({ companyId = null, force = false, retryFailed = false, targetIds = null } = {}) => {
   if (!mongoose.connection || mongoose.connection.readyState !== 1) {
     return { skipped: true, reason: 'DB not connected', synced: 0, stillPending: 0, failed: 0 };
   }
@@ -607,36 +738,82 @@ const syncPendingVouchers = async ({ companyId = null, force = false, retryFaile
       });
     }
 
+    // Fetch ALL unsynced entries (Pending Sync + Failed) in strict chronological FIFO order
+    // so dependency blocking works even when an older entry is in backoff or Failed.
     const query = {
-      status: 'Pending Sync',
-      ...(force ? {} : { nextRetryAt: { $lte: new Date() } }),
+      status: { $in: ['Pending Sync', 'Failed'] },
     };
     if (companyId) {
       query.companyId = companyId;
     }
 
-    const pendingItems = await TallyVoucherQueue.find(query).sort({ createdAt: 1 }).limit(100).lean();
-    if (pendingItems.length === 0) {
+    const unsyncedItems = await TallyVoucherQueue.find(query).sort({ createdAt: 1 }).limit(200).lean();
+    if (unsyncedItems.length === 0) {
       return summary;
     }
 
     // Group items by companyId so we do ONE fast readiness check per company
     const groups = new Map();
-    for (const item of pendingItems) {
+    for (const item of unsyncedItems) {
       const key = item.companyId ? String(item.companyId) : '__default__';
       if (!groups.has(key)) groups.set(key, []);
       groups.get(key).push(item);
     }
 
+    const now = new Date();
+    const targetIdSet = targetIds ? new Set(Array.from(targetIds, (id) => String(id))) : null;
+
     for (const [compKey, items] of groups.entries()) {
       const targetCompanyId = compKey === '__default__' ? null : compKey;
-      const readiness = await checkCompanyTallyReady(targetCompanyId);
-      if (!readiness.ready) {
-        summary.stillPending += items.length;
-        continue;
-      }
+      const blockedTokens = new Set();
+      let readinessChecked = false;
+      let companyReady = false;
 
       for (const item of items) {
+        const itemIdStr = String(item._id);
+        const itemTokens = extractDependencyTokens(item);
+
+        // Failed older items block newer vouchers touching the same barcode/transaction
+        if (item.status === 'Failed') {
+          mergeTokensInto(blockedTokens, itemTokens);
+          continue;
+        }
+
+        // If an earlier voucher for the same barcode/transaction is blocked (failed/backoff/deferred), block this one too
+        if (hasTokenOverlap(itemTokens, blockedTokens)) {
+          mergeTokensInto(blockedTokens, itemTokens);
+          if (!targetIdSet || targetIdSet.has(itemIdStr)) {
+            summary.stillPending += 1;
+          }
+          continue;
+        }
+
+        // In single-item prerequisite mode, skip unrelated items (still let them block their own dependents above if Failed)
+        if (targetIdSet && !targetIdSet.has(itemIdStr)) {
+          // If an unrelated earlier Pending Sync item wasn't in targetIds, mark its tokens blocked just in case
+          mergeTokensInto(blockedTokens, itemTokens);
+          continue;
+        }
+
+        // Respect backoff window on automatic ticks (force=false), while blocking dependent newer vouchers from skipping ahead
+        if (!force && item.nextRetryAt && new Date(item.nextRetryAt) > now) {
+          mergeTokensInto(blockedTokens, itemTokens);
+          summary.stillPending += 1;
+          continue;
+        }
+
+        // Lazy company readiness check (only once per company when at least one item is eligible to sync)
+        if (!readinessChecked) {
+          readinessChecked = true;
+          const readiness = await checkCompanyTallyReady(targetCompanyId);
+          companyReady = Boolean(readiness.ready);
+        }
+        if (!companyReady) {
+          mergeTokensInto(blockedTokens, itemTokens);
+          summary.stillPending += 1;
+          continue;
+        }
+
         // Atomic claim to prevent concurrent double-posting
         const claimed = await TallyVoucherQueue.findOneAndUpdate(
           { _id: item._id, status: 'Pending Sync' },
@@ -694,6 +871,7 @@ const syncPendingVouchers = async ({ companyId = null, force = false, retryFaile
             );
           } else {
             const errMsg = replayRes.error || 'Tally voucher replay failed.';
+            mergeTokensInto(blockedTokens, itemTokens);
             if (isTallyOfflineError(errMsg)) {
               claimed.status = 'Pending Sync';
               claimed.lastError = errMsg;
@@ -726,6 +904,7 @@ const syncPendingVouchers = async ({ companyId = null, force = false, retryFaile
           }
         } catch (err) {
           const errMsg = err?.message || 'Unexpected error during Tally voucher replay.';
+          mergeTokensInto(blockedTokens, itemTokens);
           if (isTallyOfflineError(err)) {
             claimed.status = 'Pending Sync';
             claimed.lastError = errMsg;
@@ -765,7 +944,9 @@ const syncPendingVouchers = async ({ companyId = null, force = false, retryFaile
 };
 
 /**
- * Retry a single queued/failed voucher immediately.
+ * Retry a single queued/failed voucher immediately using Prerequisite-First Single Sync:
+ * finds any older unsynced vouchers for the same barcode/transaction, syncs those prerequisites
+ * strictly oldest-first, then syncs the clicked voucher — without flushing unrelated queued entries.
  */
 const retryQueueItem = async (queueId, companyId = null) => {
   if (!queueId || !mongoose.Types.ObjectId.isValid(String(queueId))) {
@@ -786,9 +967,56 @@ const retryQueueItem = async (queueId, companyId = null) => {
   doc.nextRetryAt = new Date();
   await doc.save();
 
-  const syncRes = await syncPendingVouchers({ companyId: doc.companyId || companyId, force: true });
+  // Collect transitive earlier unsynced prerequisites sharing any barcode or transaction with this item
+  const targetCompId = doc.companyId || companyId || null;
+  const neededTokens = extractDependencyTokens(doc);
+  const targetIds = new Set([String(doc._id)]);
+  const failedPrereqIds = [];
+
+  if (neededTokens.size > 0) {
+    const earlierDocs = await TallyVoucherQueue.find({
+      ...(targetCompId ? { companyId: targetCompId } : {}),
+      status: { $in: ['Pending Sync', 'Failed'] },
+      createdAt: { $lte: doc.createdAt },
+      _id: { $ne: doc._id },
+    })
+      .select('_id status payload relatedTransactionId createdAt')
+      .sort({ createdAt: -1 })
+      .limit(200)
+      .lean();
+
+    for (const prev of earlierDocs) {
+      const prevTokens = extractDependencyTokens(prev);
+      if (hasTokenOverlap(prevTokens, neededTokens)) {
+        targetIds.add(String(prev._id));
+        mergeTokensInto(neededTokens, prevTokens);
+        if (prev.status === 'Failed') {
+          failedPrereqIds.push(prev._id);
+        }
+      }
+    }
+
+    // Re-open any Failed prerequisite in this chain so the user's explicit retry can attempt them in order
+    if (failedPrereqIds.length > 0) {
+      await TallyVoucherQueue.updateMany(
+        { _id: { $in: failedPrereqIds } },
+        { $set: { status: 'Pending Sync', nextRetryAt: new Date() } }
+      );
+    }
+  }
+
+  const syncRes = await syncPendingVouchers({
+    companyId: targetCompId,
+    force: true,
+    targetIds,
+  });
   const refreshed = await TallyVoucherQueue.findById(doc._id).lean();
-  return { found: true, data: refreshed, syncSummary: syncRes };
+  return {
+    found: true,
+    data: refreshed,
+    syncSummary: syncRes,
+    prerequisitesCount: Math.max(0, targetIds.size - 1),
+  };
 };
 
 /**

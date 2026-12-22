@@ -25,6 +25,7 @@ import BarcodeScannerModal from '../components/BarcodeScannerModal';
 import StatusBadge from '../components/StatusBadge';
 import materialApi from '../api/materialApi';
 import { formatIndianDate } from '../utils/dateFormat';
+import { fetchLivePendingRequestsCount } from '../utils/pendingCount';
 
 const formatDate = (dateStr) => formatIndianDate(dateStr, '');
 
@@ -73,10 +74,11 @@ const MaterialDashboardScreen = ({ navigation }) => {
         setCurrentUser(userObj);
       }
 
-      // 2. Fetch all transactions and user-active barcodes concurrently
-      const [txnsRes, barcodesRes] = await Promise.all([
+      // 2. Fetch all transactions, user-active barcodes, and live incoming pending-action count concurrently
+      const [txnsRes, barcodesRes, livePendingActionCount] = await Promise.all([
         materialApi.getTransactions({ limit: 1000, tab: 'all', status: 'all' }).catch(() => ({ data: [] })),
         materialApi.getMyActiveBarcodes().catch(() => ({ count: 0, data: [] })),
+        fetchLivePendingRequestsCount().catch(() => 0),
       ]);
 
       // 3. Extract transaction array safely across possible API envelope formats
@@ -135,21 +137,8 @@ const MaterialDashboardScreen = ({ navigation }) => {
         barcodesInHand = barcodesRes.barcodes.length;
       }
 
-      // Pending Action (Requests awaiting team lead, management, or store action)
-      const pendingStatuses = [
-        'submitted',
-        'tl_approved',
-        'mgt_approved',
-        'store_accepted',
-        'ready_for_dispatch',
-        'ready_for_dispatch_checklist',
-        'ready_for_return_checklist',
-        'handler_assigned',
-        'pending',
-      ];
-      const pendingApprovals = userTxns.filter((t) =>
-        pendingStatuses.includes(String(t.status || '').toLowerCase())
-      ).length;
+      // Pending Action (strictly incoming requests actionable by the current user, matching PendingTransactionsScreen)
+      const pendingApprovals = Number(livePendingActionCount) || 0;
 
       // Dispatched Items count
       const dispatchedCount = userTxns.filter((t) =>

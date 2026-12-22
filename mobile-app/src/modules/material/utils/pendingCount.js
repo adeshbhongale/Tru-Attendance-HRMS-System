@@ -156,7 +156,8 @@ export const fetchLivePendingRequestsCount = async () => {
       const isExplicitlyAssignedToSomeoneElse = assignedStoreIds.length > 0 && !assignedStoreIds.includes(userId) && !isStoreTeamLead;
 
       if (status === 'submitted') {
-        if (isSender || isAssignedTL) { count += 1; return; }
+        if (isSender) return;
+        if (isAssignedTL) { count += 1; return; }
         if (isTL) {
           const userDept = currentUser?.department || currentUser?.user?.department;
           const userDeptId = String(typeof userDept === 'object' ? (userDept?._id || userDept?.id || '') : (userDept || ''));
@@ -170,19 +171,20 @@ export const fetchLivePendingRequestsCount = async () => {
         return;
       }
       if (status === 'tl_approved') {
-        if (isSender || isMgt || isAssignedMgt) count += 1;
+        if (isSender) return;
+        if (isMgt || isAssignedMgt) count += 1;
         return;
       }
       if (['mgt_approved', 'ready_for_dispatch', 'ready_for_dispatch_checklist', 'ready_for_return_checklist'].includes(status)) {
-        if (isPureMgt && !isSender) return;
-        if (isStoreTeamLead || isStore || assignedStoreIds.includes(userId) || isSender || isSuperOrCompanyAdmin) count += 1;
+        if (isSender) return;
+        if (isPureMgt) return;
+        if (isStoreTeamLead || isStore || assignedStoreIds.includes(userId) || isSuperOrCompanyAdmin) count += 1;
         return;
       }
       if (['dispatched', 'handler_assigned', 'in_transit', 'store_accepted'].includes(status)) {
         const toH = String(typeof t.pendingHandlerTransfer?.toHandler === 'object' ? (t.pendingHandlerTransfer?.toHandler?._id || t.pendingHandlerTransfer?.toHandler?.id || '') : (t.pendingHandlerTransfer?.toHandler || ''));
-        const fromH = String(typeof t.pendingHandlerTransfer?.fromHandler === 'object' ? (t.pendingHandlerTransfer?.fromHandler?._id || t.pendingHandlerTransfer?.fromHandler?.id || '') : (t.pendingHandlerTransfer?.fromHandler || ''));
-        const isPendingTransferParty = t.pendingHandlerTransfer?.status === 'pending' && (userId === toH || userId === fromH);
-        if (isPendingTransferParty || isHandler) { count += 1; return; }
+        const isPendingToHandler = t.pendingHandlerTransfer?.status === 'pending' && Boolean(userId && toH && userId === toH);
+        if (isPendingToHandler || isHandler) { count += 1; return; }
         if (isPureMgt && !isSender && !isReceiver) return;
         if ((isSender || isReceiver || isSuperOrCompanyAdmin) && ['dispatched', 'in_transit'].includes(status)) { count += 1; return; }
         if ((isStore || assignedStoreIds.includes(userId)) && (status === 'store_accepted' || t.handlerRejected || t.handlerStatus === 'declined' || t.handlerStatus === 'rejected') && !isHandler) {
@@ -194,8 +196,10 @@ export const fetchLivePendingRequestsCount = async () => {
     // 2. Transfers
     transfers.forEach((tr) => {
       if (!['pending', 'approved'].includes(tr.status)) return;
+      const fromId = String(typeof tr.fromUser === 'object' ? (tr.fromUser?._id || tr.fromUser?.id || '') : (tr.fromUser || ''));
       const toId = String(typeof tr.toUser === 'object' ? (tr.toUser?._id || tr.toUser?.id || '') : (tr.toUser || ''));
       const mgmtId = String(typeof tr.managementApprover === 'object' ? (tr.managementApprover?._id || tr.managementApprover?.id || '') : (tr.managementApprover || ''));
+      if (userId && fromId && userId === fromId) return;
       if (tr.requiresApproval && tr.status === 'pending') {
         if (userId === mgmtId || role === 'super_admin') count += 1;
         return;
@@ -209,8 +213,9 @@ export const fetchLivePendingRequestsCount = async () => {
       if (!['pending', 'submitted', 'initiated', 'store_accepted'].includes(sStatus)) return;
       const reqId = String(typeof (s.requester || s.requestedBy) === 'object' ? ((s.requester || s.requestedBy)?._id || (s.requester || s.requestedBy)?.id || '') : (s.requester || s.requestedBy || ''));
       const isRequester = Boolean(userId && reqId && userId === reqId);
-      if (isPureMgt && !isRequester) return;
-      if (isStore || isSuperOrCompanyAdmin || isRequester) count += 1;
+      if (isRequester) return;
+      if (isPureMgt) return;
+      if (isStore || isSuperOrCompanyAdmin) count += 1;
     });
 
     // 4. Returns (grouped like PendingTransactionsScreen)
@@ -220,16 +225,16 @@ export const fetchLivePendingRequestsCount = async () => {
       const fromId = String(typeof r.fromUser === 'object' ? (r.fromUser?._id || r.fromUser?.id || '') : (r.fromUser || ''));
       const handlerId = String(typeof r.returnHandler === 'object' ? (r.returnHandler?._id || r.returnHandler?.id || '') : (r.returnHandler || ''));
       const toRetH = String(typeof r.pendingHandlerTransfer?.toHandler === 'object' ? (r.pendingHandlerTransfer?.toHandler?._id || r.pendingHandlerTransfer?.toHandler?.id || '') : (r.pendingHandlerTransfer?.toHandler || ''));
-      const fromRetH = String(typeof r.pendingHandlerTransfer?.fromHandler === 'object' ? (r.pendingHandlerTransfer?.fromHandler?._id || r.pendingHandlerTransfer?.fromHandler?.id || '') : (r.pendingHandlerTransfer?.fromHandler || ''));
       const isRequester = Boolean(userId && fromId && userId === fromId);
       const isRetHandler = Boolean(userId && handlerId && userId === handlerId);
-      const isPendingRetParty = r.pendingHandlerTransfer?.status === 'pending' && (userId === toRetH || userId === fromRetH);
+      const isPendingRetTo = r.pendingHandlerTransfer?.status === 'pending' && Boolean(userId && toRetH && userId === toRetH);
       const isExternalReturnHandler = Boolean(r.otherHandlerName) && !handlerId;
       const isHandlerFlow = !isExternalReturnHandler && (r.returnMethod === 'handler' || Boolean(handlerId) || ['handler_assigned', 'collected'].includes(r.status));
 
-      if (isPureMgt && !isRequester && !isRetHandler && !isPendingRetParty) return;
-      if (isHandlerFlow && !['store_received', 'ready_for_return_checklist'].includes(r.status) && !isRetHandler && !isPendingRetParty && !isRequester) return;
-      if (!(isStore || isSuperOrCompanyAdmin || isRequester || isRetHandler || isPendingRetParty)) return;
+      if (isRequester && !isRetHandler && !isPendingRetTo) return;
+      if (isPureMgt && !isRetHandler && !isPendingRetTo) return;
+      if (isHandlerFlow && !['store_received', 'ready_for_return_checklist'].includes(r.status) && !isRetHandler && !isPendingRetTo) return;
+      if (!(isStore || isSuperOrCompanyAdmin || isRetHandler || isPendingRetTo)) return;
 
       const handlerGroupToken = handlerId || (r.otherHandlerName ? `ext_${String(r.otherHandlerName).trim().toLowerCase()}` : 'direct');
       const groupKey = r.bulkReturnId
@@ -248,17 +253,17 @@ export const fetchLivePendingRequestsCount = async () => {
       const tlId = String(typeof cr.teamLead === 'object' ? (cr.teamLead?._id || cr.teamLead?.id || '') : (cr.teamLead || ''));
       const mgtId = String(typeof cr.managementApprover === 'object' ? (cr.managementApprover?._id || cr.managementApprover?.id || '') : (cr.managementApprover || ''));
       const isRequester = Boolean(userId && reqId && userId === reqId);
+      if (isRequester) return;
       const isAssignedTL = Boolean(userId && tlId && userId === tlId);
       const isAssignedMgt = Boolean(userId && mgtId && userId === mgtId);
 
       if (cr.status === 'pending') {
-        if (cr.documentType === 'DC Internal' && (isRequester || isAssignedTL || isTL || isSuperOrCompanyAdmin)) count += 1;
-        else if (['DC FOC', 'Invoice'].includes(cr.documentType) && (isRequester || isAssignedMgt || (!mgtId && isMgt) || isSuperOrCompanyAdmin)) count += 1;
+        if (cr.documentType === 'DC Internal' && (isAssignedTL || isTL || isSuperOrCompanyAdmin) && !isMgt) count += 1;
+        else if (['DC FOC', 'Invoice'].includes(cr.documentType) && (isAssignedMgt || (!mgtId && isMgt))) count += 1;
       } else if (cr.status === 'pending_accounts_approval') {
-        if (isRequester || isAcc || isSuperOrCompanyAdmin) count += 1;
+        if (isAcc && !isMgt) count += 1;
       } else if (cr.status === 'pending_store_acceptance') {
-        if (isPureMgt && !isRequester) return;
-        if (isRequester || isStore || isSuperOrCompanyAdmin) count += 1;
+        if (isStore && !isMgt && !isPureMgt) count += 1;
       }
     });
 
@@ -267,8 +272,9 @@ export const fetchLivePendingRequestsCount = async () => {
       if (!['pending', 'store_accepted'].includes(String(ex.status || '').toLowerCase())) return;
       const reqId = String(typeof ex.requester === 'object' ? (ex.requester?._id || ex.requester?.id || '') : (ex.requester || ''));
       const isRequester = Boolean(userId && reqId && userId === reqId);
-      if (isPureMgt && !isRequester) return;
-      if (isStore || isSuperOrCompanyAdmin || isRequester) count += 1;
+      if (isRequester) return;
+      if (isPureMgt) return;
+      if (isStore || isSuperOrCompanyAdmin) count += 1;
     });
 
     // 7. Merges
@@ -276,8 +282,9 @@ export const fetchLivePendingRequestsCount = async () => {
       if (!['pending', 'store_accepted'].includes(String(m.status || '').toLowerCase())) return;
       const reqId = String(typeof m.requester === 'object' ? (m.requester?._id || m.requester?.id || '') : (m.requester || ''));
       const isRequester = Boolean(userId && reqId && userId === reqId);
-      if (isPureMgt && !isRequester) return;
-      if (isStore || isSuperOrCompanyAdmin || isRequester) count += 1;
+      if (isRequester) return;
+      if (isPureMgt) return;
+      if (isStore || isSuperOrCompanyAdmin) count += 1;
     });
 
     await saveCachedPendingCount(userId, count);

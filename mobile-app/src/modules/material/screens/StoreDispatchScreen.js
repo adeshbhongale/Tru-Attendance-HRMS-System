@@ -221,6 +221,7 @@ const StoreDispatchScreen = ({ route, navigation }) => {
           unit: (matchedTally && matchedTally.unit) || m.unit || 'pcs',
           description: m.description || '',
           price: (matchedTally && matchedTally.price) || m.price || 10,
+          units: Array.isArray(m.units) ? m.units : [],
           barcodes: bcInputs,
           photos: [],
           isPreExisting: true,
@@ -567,6 +568,7 @@ const StoreDispatchScreen = ({ route, navigation }) => {
           unit: row.unit,
           description: row.description,
           price: Number(row.price) || 0,
+          units: Array.isArray(row.units) ? row.units : [],
           barcodes: row.barcodes.map((bc) => String(bc).trim()),
           photos: row.photos,
         })),
@@ -866,9 +868,30 @@ const StoreDispatchScreen = ({ route, navigation }) => {
               {row.barcodes.map((bcVal, bcIdx) => {
                 const errorKey = `${matIdx}-${bcIdx}`;
                 const errText = barcodeErrors[errorKey];
+                const unitMeta = Array.isArray(row.units) ? row.units[bcIdx] : null;
+                const unitCust = String(unitMeta?.customerName || '').trim();
+                const unitPrinterParts = [
+                  unitMeta?.printerInfo?.printerType || unitMeta?.printerType || '',
+                  (unitMeta?.printerInfo?.serialNumber || unitMeta?.serialNumber) ? `SN: ${unitMeta?.printerInfo?.serialNumber || unitMeta?.serialNumber}` : '',
+                  (unitMeta?.printerInfo?.barcode || unitMeta?.barcode) ? `BC: ${unitMeta?.printerInfo?.barcode || unitMeta?.barcode}` : '',
+                ].filter(Boolean);
 
                 return (
                   <View key={bcIdx} style={styles.barcodeInputWrapper}>
+                    {(unitCust || unitPrinterParts.length > 0) ? (
+                      <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginBottom: 4 }}>
+                        {unitCust ? (
+                          <Text style={{ fontSize: 10.5, fontWeight: '700', color: '#4338ca', backgroundColor: '#eef2ff', paddingHorizontal: 6, paddingVertical: 2, borderRadius: 5 }}>
+                            Unit #{bcIdx + 1} Customer: {unitCust}
+                          </Text>
+                        ) : null}
+                        {unitPrinterParts.length > 0 ? (
+                          <Text style={{ fontSize: 10.5, fontWeight: '600', color: '#475569', backgroundColor: '#f1f5f9', paddingHorizontal: 6, paddingVertical: 2, borderRadius: 5 }}>
+                            {unitPrinterParts.join(' • ')}
+                          </Text>
+                        ) : null}
+                      </View>
+                    ) : null}
                     <TouchableOpacity
                       activeOpacity={0.75}
                       style={[

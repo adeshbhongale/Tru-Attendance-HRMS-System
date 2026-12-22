@@ -621,7 +621,8 @@ const replayQueuedVoucher = async (queueDoc) => {
       p.destinationGodown,
       p.materials,
       p.voucherDate ? new Date(p.voucherDate) : new Date(),
-      compId
+      compId,
+      { isDispatch: Boolean(p.isDispatch) }
     );
     return normalizeTallyResult(raw);
   }

@@ -367,7 +367,14 @@ exports.postTallyDeliveryNote = async (barcodeStr, customerName, documentNumber,
 
             <!-- Inventory Entry (Outward / Credit) -->
             <ALLINVENTORYENTRIES.LIST>
-              <STOCKITEMNAME>${escItemName}</STOCKITEMNAME>
+              <STOCKITEMNAME>${escItemName}</STOCKITEMNAME>${(() => {
+                const descCustomer = String(bc?.customerName || customerName || '').trim();
+                if (!descCustomer) return '';
+                return `
+              <BASICUSERDESCRIPTION.LIST TYPE="String">
+                <BASICUSERDESCRIPTION>${esc(descCustomer)}</BASICUSERDESCRIPTION>
+              </BASICUSERDESCRIPTION.LIST>`;
+              })()}
               <ISDEEMEDPOSITIVE>No</ISDEEMEDPOSITIVE>
               <RATE>${price}/${escUnit}</RATE>
               <AMOUNT>${price}</AMOUNT>

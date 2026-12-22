@@ -356,6 +356,34 @@ export default function BarcodeDetail() {
                 <span className="font-extrabold text-indigo-700 text-xs">{bc.customerName || bc.transaction?.customerName || data?.customerName}</span>
               </div>
             )}
+            {(() => {
+              const pInfo = (bc.printerInfo && (bc.printerInfo.printerType || bc.printerInfo.serialNumber || bc.printerInfo.barcode))
+                ? bc.printerInfo
+                : (bc.transaction?.printerInfo || null);
+              if (!pInfo || (!pInfo.printerType && !pInfo.serialNumber && !pInfo.barcode)) return null;
+              return (
+                <>
+                  {pInfo.printerType && (
+                    <div>
+                      <span className="text-[10px] text-slate-400 font-extrabold tracking-wider block mb-1">Type of Printer</span>
+                      <span className="font-extrabold text-slate-800 text-xs">{pInfo.printerType}</span>
+                    </div>
+                  )}
+                  {pInfo.serialNumber && (
+                    <div>
+                      <span className="text-[10px] text-slate-400 font-extrabold tracking-wider block mb-1">Printer Serial No.</span>
+                      <span className="font-extrabold text-slate-800 text-xs font-mono">{pInfo.serialNumber}</span>
+                    </div>
+                  )}
+                  {pInfo.barcode && (
+                    <div>
+                      <span className="text-[10px] text-slate-400 font-extrabold tracking-wider block mb-1">Printer Barcode</span>
+                      <span className="font-extrabold text-slate-800 text-xs font-mono">{pInfo.barcode}</span>
+                    </div>
+                  )}
+                </>
+              );
+            })()}
             {(bc.purpose || bc.transaction?.purpose || data?.purpose) && (
               <div>
                 <span className="text-[10px] text-slate-400 font-extrabold tracking-wider block mb-1">Purpose</span>

@@ -770,19 +770,65 @@ exports.approveTask = async (req, res, next) => {
         }
       }
 
-      const mappedMaterials = formMaterials.map((m) => ({
-        name: m.name,
-        description: m.description || '',
-        quantity: Number(m.quantity) || 1,
-        unit: m.unit || 'pcs',
-        price: Number(m.price) || 0,
-        barcodes: (m.barcodes || []).map((bcStr) => ({
-          barcode: typeof bcStr === 'string' ? bcStr.trim() : String(bcStr.barcode || bcStr.code || '').trim(),
-          status: 'pending_acceptance',
-          owner: txn.requester?._id || txn.requester,
-        })),
-        photos: m.photos || [],
-      }));
+      const origTxnMaterials = Array.isArray(txn.materials) ? txn.materials : [];
+      const fallbackPrinterInfo = {
+        printerType: String(txn.printerInfo?.printerType || '').trim(),
+        serialNumber: String(txn.printerInfo?.serialNumber || '').trim(),
+        barcode: String(txn.printerInfo?.barcode || '').trim(),
+      };
+
+      const mappedMaterials = formMaterials.map((m, mIdx) => {
+        const matNameNorm = String(m.name || '').trim().toLowerCase();
+        const origMat = origTxnMaterials.find((om) => String(om?.name || '').trim().toLowerCase() === matNameNorm)
+          || origTxnMaterials[mIdx]
+          || null;
+        const sourceUnits = (Array.isArray(m.units) && m.units.length > 0)
+          ? m.units
+          : (Array.isArray(origMat?.units) ? origMat.units : []);
+        const normalizedUnits = sourceUnits.map((u) => ({
+          customerName: String(u?.customerName || '').trim(),
+          printerInfo: {
+            printerType: String(u?.printerInfo?.printerType || u?.printerType || '').trim(),
+            serialNumber: String(u?.printerInfo?.serialNumber || u?.serialNumber || '').trim(),
+            barcode: String(u?.printerInfo?.barcode || u?.barcode || '').trim(),
+          },
+        }));
+
+        return {
+          name: m.name,
+          description: m.description || '',
+          quantity: Number(m.quantity) || 1,
+          unit: m.unit || 'pcs',
+          price: Number(m.price) || 0,
+          units: normalizedUnits,
+          barcodes: (m.barcodes || []).map((bcStr, bcIdx) => {
+            const unitMeta = normalizedUnits[bcIdx] || null;
+            const resolvedUnitCust = String(
+              (typeof bcStr === 'object' && bcStr?.customerName) ||
+              unitMeta?.customerName ||
+              txn.customerName ||
+              ''
+            ).trim();
+            const rawUnitPrinter = (typeof bcStr === 'object' && bcStr?.printerInfo) || unitMeta?.printerInfo || null;
+            const hasUnitPrinter = Boolean(rawUnitPrinter && (rawUnitPrinter.printerType || rawUnitPrinter.serialNumber || rawUnitPrinter.barcode));
+            const resolvedUnitPrinter = hasUnitPrinter
+              ? {
+                  printerType: String(rawUnitPrinter.printerType || '').trim(),
+                  serialNumber: String(rawUnitPrinter.serialNumber || '').trim(),
+                  barcode: String(rawUnitPrinter.barcode || '').trim(),
+                }
+              : fallbackPrinterInfo;
+            return {
+              barcode: typeof bcStr === 'string' ? bcStr.trim() : String(bcStr.barcode || bcStr.code || '').trim(),
+              status: 'pending_acceptance',
+              owner: txn.requester?._id || txn.requester,
+              customerName: resolvedUnitCust,
+              printerInfo: resolvedUnitPrinter,
+            };
+          }),
+          photos: m.photos || [],
+        };
+      });
 
       // Resolve Godown names
       const sourceGodown = defaultStoreGodown;
@@ -797,6 +843,7 @@ exports.approveTask = async (req, res, next) => {
         const dispatchPayload = {
           narrationId: txn.transactionId,
           flowType: 'transfer',
+          isDispatch: true,
           sourceGodown,
           destinationGodown: destGodown,
           materials: mappedMaterials,
@@ -821,7 +868,8 @@ exports.approveTask = async (req, res, next) => {
               destGodown,
               mappedMaterials,
               voucherDate,
-              companyId
+              companyId,
+              { isDispatch: true }
             ),
         });
 
@@ -887,10 +935,18 @@ exports.approveTask = async (req, res, next) => {
       if (documentType) txn.documentType = documentType;
       if (remarks) txn.remarks = remarks;
 
-      for (const mat of formMaterials) {
+      for (const mat of mappedMaterials) {
         for (const bc of (mat.barcodes || [])) {
           const bcStr = typeof bc === 'string' ? bc.trim() : String(bc.barcode || bc.code || '').trim();
           if (!bcStr) continue;
+          const unitCustomerName = String((typeof bc === 'object' && bc.customerName) || txn.customerName || '').trim();
+          const unitPrinterInfo = (typeof bc === 'object' && bc.printerInfo)
+            ? {
+                printerType: String(bc.printerInfo.printerType || '').trim(),
+                serialNumber: String(bc.printerInfo.serialNumber || '').trim(),
+                barcode: String(bc.printerInfo.barcode || '').trim(),
+              }
+            : fallbackPrinterInfo;
           const existingBc = await Barcode.findOne({ ...companyQuery, barcode: bcStr });
           if (existingBc) {
             existingBc.transactionId = txn.transactionId;
@@ -898,7 +954,8 @@ exports.approveTask = async (req, res, next) => {
             existingBc.materialName = mat.name;
             existingBc.unit = mat.unit || existingBc.unit || 'pcs';
             existingBc.price = Number(mat.price) || existingBc.price || 0;
-            existingBc.customerName = txn.customerName || '';
+            existingBc.customerName = unitCustomerName;
+            existingBc.printerInfo = unitPrinterInfo;
             existingBc.purpose = txn.purpose || '';
             existingBc.jobCardPhoto = txn.jobCardPhoto || (txn.jobCardPhotos?.[0] || '');
             existingBc.jobCardPhotos = txn.jobCardPhotos || (txn.jobCardPhoto ? [txn.jobCardPhoto] : []);
@@ -950,7 +1007,8 @@ exports.approveTask = async (req, res, next) => {
               materialName: mat.name,
               unit: mat.unit || 'pcs',
               price: Number(mat.price) || 0,
-              customerName: txn.customerName || '',
+              customerName: unitCustomerName,
+              printerInfo: unitPrinterInfo,
               purpose: txn.purpose || '',
               jobCardPhoto: txn.jobCardPhoto || (txn.jobCardPhotos?.[0] || ''),
               jobCardPhotos: txn.jobCardPhotos || (txn.jobCardPhoto ? [txn.jobCardPhoto] : []),

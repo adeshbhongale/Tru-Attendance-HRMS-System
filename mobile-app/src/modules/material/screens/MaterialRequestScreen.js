@@ -96,22 +96,44 @@ const formatDisplayDate = (isoStr) => {
   return formatIndianDate(dt, isoStr || '');
 };
 
+const createEmptyUnit = () => ({
+  customerName: '',
+  printerType: '',
+  serialNumber: '',
+  barcode: '',
+});
+
+const syncUnitsToQty = (existingUnits, rawQty) => {
+  const parsed = parseInt(String(rawQty || '').trim(), 10);
+  const count = Number.isFinite(parsed) && parsed > 0 ? Math.min(parsed, 50) : 1;
+  const src = Array.isArray(existingUnits) ? existingUnits : [];
+  const next = [];
+  for (let i = 0; i < count; i++) {
+    const u = src[i] || {};
+    next.push({
+      customerName: String(u.customerName || ''),
+      printerType: String(u.printerType || u.printerInfo?.printerType || ''),
+      serialNumber: String(u.serialNumber || u.printerInfo?.serialNumber || ''),
+      barcode: String(u.barcode || u.printerInfo?.barcode || ''),
+    });
+  }
+  return next;
+};
+
 const MaterialRequestScreen = ({ route, navigation }) => {
   const editTransaction = route?.params?.editTransaction;
   const isEditMode = Boolean(editTransaction);
 
   // Form State matching CreateTransactionPage.jsx web page
   const [expectedReturnDate, setExpectedReturnDate] = useState('');
-  const [customerName, setCustomerName] = useState('');
   const [purpose, setPurpose] = useState(''); // 'Testing' | 'Repair' | 'Demo' | 'Warranty Replacement'
-  const [printerType, setPrinterType] = useState('');
   const [printerTypesList, setPrinterTypesList] = useState([]);
   const [printerTypesLoading, setPrinterTypesLoading] = useState(false);
   const [printerTypeDropdownVisible, setPrinterTypeDropdownVisible] = useState(false);
   const [printerTypeSearchQuery, setPrinterTypeSearchQuery] = useState('');
-  const [printerSerialNumber, setPrinterSerialNumber] = useState('');
-  const [printerBarcode, setPrinterBarcode] = useState('');
+  const [activePrinterTypeTarget, setActivePrinterTypeTarget] = useState({ matIdx: 0, unitIdx: 0 });
   const [printerScannerVisible, setPrinterScannerVisible] = useState(false);
+  const [activeScannerTarget, setActiveScannerTarget] = useState({ matIdx: 0, unitIdx: 0 });
   const [jobCardFiles, setJobCardFiles] = useState([]);
   const [previousJobCardFiles, setPreviousJobCardFiles] = useState([]);
   const [warrantyFormFiles, setWarrantyFormFiles] = useState([]);
@@ -132,8 +154,9 @@ const MaterialRequestScreen = ({ route, navigation }) => {
   const [customersLoading, setCustomersLoading] = useState(false);
   const [customerDropdownVisible, setCustomerDropdownVisible] = useState(false);
   const [customerSearchQuery, setCustomerSearchQuery] = useState('');
+  const [activeCustomerTarget, setActiveCustomerTarget] = useState({ matIdx: 0, unitIdx: 0 });
   const [materials, setMaterials] = useState([
-    { name: '', qty: '1', unit: 'Nos', partNo: '', hsnCode: '', imageUrl: '' },
+    { name: '', qty: '1', unit: 'Nos', partNo: '', hsnCode: '', imageUrl: '', units: [createEmptyUnit()] },
   ]);
 
   const [loading, setLoading] = useState(false);
@@ -153,20 +176,18 @@ const MaterialRequestScreen = ({ route, navigation }) => {
     if (tx.status) setEditStatus(tx.status);
     if (tx.rejectionReason !== undefined) setEditRejectionReason(String(tx.rejectionReason || '').trim());
 
-    // 1. Customer Name
-    setCustomerName(String(tx.customerName || '').trim());
+    // 1. Legacy fallback values (used if editing an older transaction without per-unit data)
+    const legacyCustomer = String(tx.customerName || '').trim();
+    const pInfo = tx.printerInfo || {};
+    const legacyPrinterType = String(pInfo.printerType || tx.printerType || '').trim();
+    const legacySerialNumber = String(pInfo.serialNumber || tx.printerSerialNumber || '').trim();
+    const legacyPrinterBarcode = String(pInfo.barcode || tx.printerBarcode || '').trim();
 
     // 2. Purpose (normalize case/whitespace to match radio cards exactly)
     const rawPurpose = String(tx.purpose || '').trim();
     const purposeOptions = ['Testing', 'Repair', 'Demo', 'Warranty Replacement'];
     const matchedPurpose = purposeOptions.find((p) => p.toLowerCase() === rawPurpose.toLowerCase()) || rawPurpose;
     setPurpose(matchedPurpose);
-
-    // 3. Printer Info (nested object or top-level fallback)
-    const pInfo = tx.printerInfo || {};
-    setPrinterType(String(pInfo.printerType || tx.printerType || '').trim());
-    setPrinterSerialNumber(String(pInfo.serialNumber || tx.printerSerialNumber || '').trim());
-    setPrinterBarcode(String(pInfo.barcode || tx.printerBarcode || '').trim());
 
     // 4. Proofs / Attachments (Job Card, Previous Job Card, Warranty Form)
     const extractPhotos = (arr, single, fallbackPhotos = []) => {
@@ -258,16 +279,33 @@ const MaterialRequestScreen = ({ route, navigation }) => {
       }
     }
 
-    // 9. Materials list (Name, Qty, Unit, Part No, HSN, Thumbnail)
+    // 9. Materials list (Name, Qty, Unit, Part No, HSN, Thumbnail, and Per-Unit Customer & Printer Info)
     if (Array.isArray(tx.materials) && tx.materials.length > 0) {
-      const mappedMats = tx.materials.map((m) => ({
-        name: String(m.materialName || m.name || '').trim(),
-        qty: String(m.quantity ?? m.qty ?? 1),
-        unit: m.unit || 'Nos',
-        partNo: String(m.partNo || '').trim(),
-        hsnCode: String(m.hsnCode || '').trim(),
-        imageUrl: m.imageUrl ? (getFullProfileImageUrl(m.imageUrl) || m.imageUrl) : '',
-      }));
+      const mappedMats = tx.materials.map((m) => {
+        const qtyVal = Number(m.quantity ?? m.qty ?? 1) || 1;
+        const rawUnits = (Array.isArray(m.units) && m.units.length > 0)
+          ? m.units
+          : (Array.isArray(m.barcodes) && m.barcodes.length > 0
+              ? m.barcodes.map((b) => ({
+                  customerName: b?.customerName || legacyCustomer,
+                  printerInfo: b?.printerInfo || { printerType: legacyPrinterType, serialNumber: legacySerialNumber, barcode: legacyPrinterBarcode },
+                }))
+              : Array.from({ length: qtyVal }, () => ({
+                  customerName: legacyCustomer,
+                  printerType: legacyPrinterType,
+                  serialNumber: legacySerialNumber,
+                  barcode: legacyPrinterBarcode,
+                })));
+        return {
+          name: String(m.materialName || m.name || '').trim(),
+          qty: String(qtyVal),
+          unit: m.unit || 'Nos',
+          partNo: String(m.partNo || '').trim(),
+          hsnCode: String(m.hsnCode || '').trim(),
+          imageUrl: m.imageUrl ? (getFullProfileImageUrl(m.imageUrl) || m.imageUrl) : '',
+          units: syncUnitsToQty(rawUnits, qtyVal),
+        };
+      });
       setMaterials(mappedMats);
 
       // Enrich missing Part No / HSN / Product Thumbnail from Product Master so edit view never shows blank metadata
@@ -561,7 +599,7 @@ const MaterialRequestScreen = ({ route, navigation }) => {
   const handleAddMaterial = () => {
     setMaterials([
       ...materials,
-      { name: '', qty: '1', unit: 'Nos', partNo: '', hsnCode: '', imageUrl: '' },
+      { name: '', qty: '1', unit: 'Nos', partNo: '', hsnCode: '', imageUrl: '', units: [createEmptyUnit()] },
     ]);
   };
 
@@ -571,9 +609,77 @@ const MaterialRequestScreen = ({ route, navigation }) => {
   };
 
   const handleMaterialChange = (index, field, value) => {
-    const updated = [...materials];
-    updated[index][field] = value ?? '';
-    setMaterials(updated);
+    setMaterials((prev) =>
+      prev.map((row, idx) => {
+        if (idx !== index) return row;
+        const nextRow = { ...row, [field]: value ?? '' };
+        if (field === 'qty') {
+          nextRow.units = syncUnitsToQty(row.units, value);
+        }
+        return nextRow;
+      })
+    );
+  };
+
+  const handleUnitFieldChange = (matIdx, unitIdx, field, value) => {
+    setMaterials((prev) =>
+      prev.map((row, mIdx) => {
+        if (mIdx !== matIdx) return row;
+        const units = syncUnitsToQty(row.units, row.qty);
+        if (!units[unitIdx]) units[unitIdx] = createEmptyUnit();
+        units[unitIdx] = { ...units[unitIdx], [field]: value ?? '' };
+        return { ...row, units };
+      })
+    );
+  };
+
+  const handleApplyUnit1ToAll = (matIdx) => {
+    setMaterials((prev) => {
+      const sourceRow = prev[matIdx];
+      if (!sourceRow) return prev;
+      const sourceUnits = syncUnitsToQty(sourceRow.units, sourceRow.qty);
+      const first = sourceUnits[0] || createEmptyUnit();
+      const applyValues = {
+        customerName: first.customerName,
+        printerType: first.printerType,
+        serialNumber: first.serialNumber,
+        barcode: first.barcode,
+      };
+      return prev.map((row, mIdx) => {
+        const units = syncUnitsToQty(row.units, row.qty);
+        return {
+          ...row,
+          units: units.map((u, idx) => (mIdx === matIdx && idx === 0 ? u : { ...u, ...applyValues })),
+        };
+      });
+    });
+  };
+
+  const openUnitPrinterTypeDropdown = async (matIdx, unitIdx) => {
+    setActivePrinterTypeTarget({ matIdx, unitIdx });
+    setPrinterTypeSearchQuery('');
+    setPrinterTypeDropdownVisible(true);
+    if (printerTypesList.length === 0 && !printerTypesLoading) {
+      try {
+        setPrinterTypesLoading(true);
+        const confRes = await api.get('/store-config');
+        const list = Array.isArray(confRes?.data?.data?.printerTypes)
+          ? confRes.data.data.printerTypes.map((p) => String(p || '').trim()).filter(Boolean)
+          : [];
+        setPrinterTypesList(list);
+      } catch (_) {} finally {
+        setPrinterTypesLoading(false);
+      }
+    }
+  };
+
+  const openUnitCustomerDropdown = (matIdx, unitIdx) => {
+    setActiveCustomerTarget({ matIdx, unitIdx });
+    setCustomerSearchQuery('');
+    setCustomerDropdownVisible(true);
+    if (masterCustomers.length === 0 && !customersLoading) {
+      loadMasterCustomers();
+    }
   };
 
   const handleOpenTallyPicker = (index) => {
@@ -635,14 +741,6 @@ const MaterialRequestScreen = ({ route, navigation }) => {
       Alert.alert('Validation Error', 'Please select a Purpose for this material request.');
       return;
     }
-    if (!printerType.trim()) {
-      Alert.alert('Validation Error', 'Type of Printer is required in Printer Info.');
-      return;
-    }
-    if (!printerSerialNumber.trim()) {
-      Alert.alert('Validation Error', 'Printer Serial Number is required in Printer Info.');
-      return;
-    }
 
     const activeProofFiles = ['Testing', 'Repair', 'Demo'].includes(purpose)
       ? jobCardFiles
@@ -702,6 +800,19 @@ const MaterialRequestScreen = ({ route, navigation }) => {
         Alert.alert('Validation Error', `Quantity must be greater than 0 for Row #${i + 1}`);
         return;
       }
+
+      const rowUnits = syncUnitsToQty(mat.units, reqQty);
+      for (let uIdx = 0; uIdx < rowUnits.length; uIdx++) {
+        const u = rowUnits[uIdx];
+        if (!String(u.printerType || '').trim()) {
+          Alert.alert('Validation Error', `Type of Printer is required for "${matName}" (Unit #${uIdx + 1}).`);
+          return;
+        }
+        if (!String(u.serialNumber || '').trim()) {
+          Alert.alert('Validation Error', `Printer Serial Number is required for "${matName}" (Unit #${uIdx + 1}).`);
+          return;
+        }
+      }
     }
 
     try {
@@ -711,12 +822,12 @@ const MaterialRequestScreen = ({ route, navigation }) => {
 
       const payload = {
         isSimplified: true,
-        customerName: customerName.trim(),
+        customerName: '',
         purpose: purpose,
         printerInfo: {
-          printerType: printerType.trim(),
-          serialNumber: printerSerialNumber.trim(),
-          barcode: printerBarcode.trim(),
+          printerType: '',
+          serialNumber: '',
+          barcode: '',
         },
         jobCardPhoto: ['Testing', 'Repair', 'Demo'].includes(purpose) ? (jobCardUrls[0] || '') : '',
         jobCardPhotos: ['Testing', 'Repair', 'Demo'].includes(purpose) ? jobCardUrls : [],
@@ -735,16 +846,28 @@ const MaterialRequestScreen = ({ route, navigation }) => {
           1: step1Approver,
           2: selectedMgt
         },
-        materials: materials.map(m => ({
-          name: m.name.trim(),
-          materialName: m.name.trim(),
-          quantity: Number(m.qty) || 1,
-          unit: m.unit || 'Nos',
-          partNo: m.partNo || '',
-          hsnCode: m.hsnCode || '',
-          imageUrl: m.imageUrl || '',
-          barcodes: [],
-        })),
+        materials: materials.map((m) => {
+          const qtyVal = Number(m.qty) || 1;
+          const rowUnits = syncUnitsToQty(m.units, qtyVal).map((u) => ({
+            customerName: String(u.customerName || '').trim(),
+            printerInfo: {
+              printerType: String(u.printerType || '').trim(),
+              serialNumber: String(u.serialNumber || '').trim(),
+              barcode: String(u.barcode || '').trim(),
+            },
+          }));
+          return {
+            name: m.name.trim(),
+            materialName: m.name.trim(),
+            quantity: qtyVal,
+            unit: m.unit || 'Nos',
+            partNo: m.partNo || '',
+            hsnCode: m.hsnCode || '',
+            imageUrl: m.imageUrl || '',
+            units: rowUnits,
+            barcodes: [],
+          };
+        }),
         documentType: 'RDC',
       };
 
@@ -754,17 +877,13 @@ const MaterialRequestScreen = ({ route, navigation }) => {
         if (res && (res.success || res._id || res.transactionId || res.transaction || (res.message && res.message.includes('successfully')))) {
           setIsSubmitted(true);
           // Reset form state so back button never reveals stale form
-          setCustomerName('');
           setPurpose('');
-          setPrinterType('');
-          setPrinterSerialNumber('');
-          setPrinterBarcode('');
           setJobCardFiles([]);
           setPreviousJobCardFiles([]);
           setWarrantyFormFiles([]);
           setDescription('');
           setExpectedReturnDate('');
-          setMaterials([{ name: '', qty: '1', unit: 'Nos', partNo: '', hsnCode: '', imageUrl: '' }]);
+          setMaterials([{ name: '', qty: '1', unit: 'Nos', partNo: '', hsnCode: '', imageUrl: '', units: [createEmptyUnit()] }]);
 
           const successMsg = `Material Request #${editTransaction.transactionId || ''} updated and resubmitted successfully!`;
           if (Platform.OS === 'web') {
@@ -793,17 +912,13 @@ const MaterialRequestScreen = ({ route, navigation }) => {
         if (res && (res.success || res._id || res.transactionId || res.transaction || (res.message && res.message.includes('successfully')))) {
           setIsSubmitted(true);
           // Reset form state so back button never reveals stale form
-          setCustomerName('');
           setPurpose('');
-          setPrinterType('');
-          setPrinterSerialNumber('');
-          setPrinterBarcode('');
           setJobCardFiles([]);
           setPreviousJobCardFiles([]);
           setWarrantyFormFiles([]);
           setDescription('');
           setExpectedReturnDate('');
-          setMaterials([{ name: '', qty: '1', unit: 'Nos', partNo: '', hsnCode: '', imageUrl: '' }]);
+          setMaterials([{ name: '', qty: '1', unit: 'Nos', partNo: '', hsnCode: '', imageUrl: '', units: [createEmptyUnit()] }]);
 
           const createdId = res.transaction?.transactionId || res.data?.transactionId || res.transactionId || '';
           const successMsg = `Material Request ${createdId ? '#' + createdId + ' ' : ''}created successfully!`;
@@ -968,51 +1083,6 @@ const MaterialRequestScreen = ({ route, navigation }) => {
               );
             })()}
           </FormField>
-
-          <FormField label="Customer Name (Customer Master)" hint="Optional" last>
-            <View style={formStyles.selectBtn}>
-              <TouchableOpacity
-                activeOpacity={0.8}
-                style={{ flex: 1, flexDirection: 'row', alignItems: 'center', gap: 8 }}
-                onPress={() => {
-                  setCustomerSearchQuery('');
-                  setCustomerDropdownVisible(true);
-                  if (masterCustomers.length === 0 && !customersLoading) {
-                    loadMasterCustomers();
-                  }
-                }}
-              >
-                <Building2 size={17} color={FORM_UI.primary} />
-                <Text
-                  style={customerName ? formStyles.selectText : formStyles.selectPlaceholder}
-                  numberOfLines={1}
-                >
-                  {customerName || 'Select customer from Customer Master...'}
-                </Text>
-              </TouchableOpacity>
-              {customerName ? (
-                <TouchableOpacity
-                  hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-                  onPress={() => setCustomerName('')}
-                >
-                  <X size={16} color="#94a3b8" />
-                </TouchableOpacity>
-              ) : (
-                <TouchableOpacity
-                  hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-                  onPress={() => {
-                    setCustomerSearchQuery('');
-                    setCustomerDropdownVisible(true);
-                    if (masterCustomers.length === 0 && !customersLoading) {
-                      loadMasterCustomers();
-                    }
-                  }}
-                >
-                  <ChevronDown size={17} color="#64748b" />
-                </TouchableOpacity>
-              )}
-            </View>
-          </FormField>
         </FormSectionCard>
 
         {/* Section 02: Purpose & Required Proofs */}
@@ -1156,96 +1226,9 @@ const MaterialRequestScreen = ({ route, navigation }) => {
           </FormField>
         </FormSectionCard>
 
-        {/* Section 03: Printer Info */}
-        <FormSectionCard step="03" title="Printer Info">
-          <FormField label="Type of Printer" required>
-            {(() => {
-              const openPrinterDropdown = async () => {
-                setPrinterTypeSearchQuery('');
-                setPrinterTypeDropdownVisible(true);
-                if (printerTypesList.length === 0 && !printerTypesLoading) {
-                  try {
-                    setPrinterTypesLoading(true);
-                    const confRes = await api.get('/store-config');
-                    const list = Array.isArray(confRes?.data?.data?.printerTypes)
-                      ? confRes.data.data.printerTypes.map((p) => String(p || '').trim()).filter(Boolean)
-                      : [];
-                    setPrinterTypesList(list);
-                  } catch (_) {} finally {
-                    setPrinterTypesLoading(false);
-                  }
-                }
-              };
-              return (
-                <View style={formStyles.selectBtn}>
-                  <TouchableOpacity
-                    activeOpacity={0.8}
-                    style={{ flex: 1, flexDirection: 'row', alignItems: 'center', gap: 8 }}
-                    onPress={openPrinterDropdown}
-                  >
-                    <Printer size={17} color={FORM_UI.primary} />
-                    <Text
-                      style={printerType ? formStyles.selectText : formStyles.selectPlaceholder}
-                      numberOfLines={1}
-                    >
-                      {printerType || 'Select type of printer...'}
-                    </Text>
-                  </TouchableOpacity>
-                  {printerType ? (
-                    <TouchableOpacity
-                      hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-                      onPress={() => setPrinterType('')}
-                    >
-                      <X size={16} color="#94a3b8" />
-                    </TouchableOpacity>
-                  ) : (
-                    <TouchableOpacity
-                      hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-                      onPress={openPrinterDropdown}
-                    >
-                      <ChevronDown size={17} color="#64748b" />
-                    </TouchableOpacity>
-                  )}
-                </View>
-              );
-            })()}
-          </FormField>
-
-          <FormField label="Serial Number" required>
-            <TextInput
-              style={formStyles.input}
-              placeholder="Enter printer serial number..."
-              placeholderTextColor="#94a3b8"
-              value={printerSerialNumber}
-              onChangeText={setPrinterSerialNumber}
-              autoCapitalize="characters"
-            />
-          </FormField>
-
-          <FormField label="Barcode" hint="Optional" last>
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-              <TextInput
-                style={[formStyles.input, { flex: 1 }]}
-                placeholder="Enter or scan printer barcode..."
-                placeholderTextColor="#94a3b8"
-                value={printerBarcode}
-                onChangeText={setPrinterBarcode}
-                autoCapitalize="characters"
-              />
-              <TouchableOpacity
-                style={styles.scanMiniBtn}
-                onPress={() => setPrinterScannerVisible(true)}
-                activeOpacity={0.8}
-              >
-                <QrCode size={18} color={FORM_UI.primary} />
-              </TouchableOpacity>
-            </View>
-          </FormField>
-        </FormSectionCard>
-
-        {/* Section 04: Materials Needed */}
+        {/* Section 03: Materials Needed (with Per-Unit Customer & Printer Info) */}
         <FormSectionCard
-          step="04"
+          step="03"
           title="Materials Needed"
           required
           rightAction={
@@ -1255,7 +1238,9 @@ const MaterialRequestScreen = ({ route, navigation }) => {
             </TouchableOpacity>
           }
         >
-          {materials.map((mat, idx) => (
+          {materials.map((mat, idx) => {
+            const rowUnits = syncUnitsToQty(mat.units, mat.qty);
+            return (
             <View key={idx} style={[styles.itemCard, idx === materials.length - 1 && { marginBottom: 0 }]}>
               <View style={styles.itemRowHeader}>
                 <Text style={styles.itemIndexText}>Item #{idx + 1}</Text>
@@ -1327,8 +1312,156 @@ const MaterialRequestScreen = ({ route, navigation }) => {
                   />
                 </View>
               </View>
+
+              {/* Per-Quantity Customer & Printer Info Sub-Cards */}
+              <View style={{ marginTop: 10, gap: 8 }}>
+                <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
+                  <Text style={{ fontSize: 11.5, fontWeight: '800', color: '#334155' }}>
+                    Customer & Printer Details ({rowUnits.length} {rowUnits.length === 1 ? 'Unit' : 'Units'})
+                  </Text>
+                  <TouchableOpacity
+                    activeOpacity={0.8}
+                    onPress={() => handleApplyUnit1ToAll(idx)}
+                    style={{
+                      backgroundColor: '#4f46e5',
+                      paddingHorizontal: 12,
+                      paddingVertical: 6,
+                      borderRadius: 8,
+                    }}
+                  >
+                    <Text style={{ fontSize: 11, fontWeight: '800', color: '#ffffff' }}>Apply to All</Text>
+                  </TouchableOpacity>
+                </View>
+
+                {rowUnits.map((unitObj, uIdx) => (
+                  <View
+                    key={`u-${uIdx}`}
+                    style={{
+                      backgroundColor: '#f8fafc',
+                      borderWidth: 1,
+                      borderColor: '#e2e8f0',
+                      borderRadius: 10,
+                      padding: 10,
+                      gap: 8,
+                    }}
+                  >
+                    <Text style={{ fontSize: 11, fontWeight: '800', color: '#4f46e5' }}>
+                      Unit #{uIdx + 1}
+                    </Text>
+
+                    {/* Per-Unit Customer Name (Optional) */}
+                    <View style={{ gap: 4 }}>
+                      <Text style={styles.fieldLabel}>Customer Name (Optional)</Text>
+                      <View style={formStyles.selectBtn}>
+                        <TouchableOpacity
+                          activeOpacity={0.8}
+                          style={{ flex: 1, flexDirection: 'row', alignItems: 'center', gap: 8 }}
+                          onPress={() => openUnitCustomerDropdown(idx, uIdx)}
+                        >
+                          <Building2 size={15} color={FORM_UI.primary} />
+                          <Text
+                            style={unitObj.customerName ? formStyles.selectText : formStyles.selectPlaceholder}
+                            numberOfLines={1}
+                          >
+                            {unitObj.customerName || 'Select customer...'}
+                          </Text>
+                        </TouchableOpacity>
+                        {unitObj.customerName ? (
+                          <TouchableOpacity
+                            hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                            onPress={() => handleUnitFieldChange(idx, uIdx, 'customerName', '')}
+                          >
+                            <X size={15} color="#94a3b8" />
+                          </TouchableOpacity>
+                        ) : (
+                          <TouchableOpacity
+                            hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                            onPress={() => openUnitCustomerDropdown(idx, uIdx)}
+                          >
+                            <ChevronDown size={15} color="#64748b" />
+                          </TouchableOpacity>
+                        )}
+                      </View>
+                    </View>
+
+                    {/* Per-Unit Type of Printer (Required) */}
+                    <View style={{ gap: 4 }}>
+                      <Text style={styles.fieldLabel}>Type of Printer *</Text>
+                      <View style={formStyles.selectBtn}>
+                        <TouchableOpacity
+                          activeOpacity={0.8}
+                          style={{ flex: 1, flexDirection: 'row', alignItems: 'center', gap: 8 }}
+                          onPress={() => openUnitPrinterTypeDropdown(idx, uIdx)}
+                        >
+                          <Printer size={15} color={FORM_UI.primary} />
+                          <Text
+                            style={unitObj.printerType ? formStyles.selectText : formStyles.selectPlaceholder}
+                            numberOfLines={1}
+                          >
+                            {unitObj.printerType || 'Select type of printer...'}
+                          </Text>
+                        </TouchableOpacity>
+                        {unitObj.printerType ? (
+                          <TouchableOpacity
+                            hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                            onPress={() => handleUnitFieldChange(idx, uIdx, 'printerType', '')}
+                          >
+                            <X size={15} color="#94a3b8" />
+                          </TouchableOpacity>
+                        ) : (
+                          <TouchableOpacity
+                            hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                            onPress={() => openUnitPrinterTypeDropdown(idx, uIdx)}
+                          >
+                            <ChevronDown size={15} color="#64748b" />
+                          </TouchableOpacity>
+                        )}
+                      </View>
+                    </View>
+
+                    {/* Per-Unit Printer Serial Number (Required) */}
+                    <View style={{ gap: 4 }}>
+                      <Text style={styles.fieldLabel}>Printer Serial Number *</Text>
+                      <TextInput
+                        style={styles.itemInput}
+                        placeholder="Enter printer serial number..."
+                        placeholderTextColor="#94a3b8"
+                        value={unitObj.serialNumber}
+                        onChangeText={(val) => handleUnitFieldChange(idx, uIdx, 'serialNumber', val)}
+                        autoCapitalize="characters"
+                      />
+                    </View>
+
+                    {/* Per-Unit Printer Barcode (Optional) */}
+                    <View style={{ gap: 4 }}>
+                      <Text style={styles.fieldLabel}>Printer Barcode (Optional)</Text>
+                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                        <TextInput
+                          style={[styles.itemInput, { flex: 1 }]}
+                          placeholder="Enter or scan printer barcode..."
+                          placeholderTextColor="#94a3b8"
+                          value={unitObj.barcode}
+                          onChangeText={(val) => handleUnitFieldChange(idx, uIdx, 'barcode', val)}
+                          autoCapitalize="characters"
+                        />
+                        <TouchableOpacity
+                          style={styles.scanMiniBtn}
+                          onPress={() => {
+                            setActiveScannerTarget({ matIdx: idx, unitIdx: uIdx });
+                            setPrinterScannerVisible(true);
+                          }}
+                          activeOpacity={0.8}
+                        >
+                          <QrCode size={17} color={FORM_UI.primary} />
+                        </TouchableOpacity>
+                      </View>
+                    </View>
+                  </View>
+                ))}
+              </View>
             </View>
-          ))}
+            );
+          })}
         </FormSectionCard>
       </ScrollView>
 
@@ -1356,7 +1489,7 @@ const MaterialRequestScreen = ({ route, navigation }) => {
         visible={printerScannerVisible}
         onClose={() => setPrinterScannerVisible(false)}
         onScanSuccess={(code) => {
-          setPrinterBarcode(String(code || '').trim());
+          handleUnitFieldChange(activeScannerTarget.matIdx, activeScannerTarget.unitIdx, 'barcode', String(code || '').trim());
           setPrinterScannerVisible(false);
         }}
         title="Scan Printer Barcode"
@@ -1754,12 +1887,13 @@ const MaterialRequestScreen = ({ route, navigation }) => {
               })}
               keyExtractor={(item, idx) => `${item}-${idx}`}
               renderItem={({ item }) => {
-                const isSelected = printerType === item;
+                const currentUnitPrinter = materials[activePrinterTypeTarget.matIdx]?.units?.[activePrinterTypeTarget.unitIdx]?.printerType || '';
+                const isSelected = currentUnitPrinter === item;
                 return (
                   <TouchableOpacity
                     style={[styles.dropdownItem, isSelected && styles.dropdownItemActive]}
                     onPress={() => {
-                      setPrinterType(item);
+                      handleUnitFieldChange(activePrinterTypeTarget.matIdx, activePrinterTypeTarget.unitIdx, 'printerType', item);
                       setPrinterTypeDropdownVisible(false);
                     }}
                   >
@@ -1859,7 +1993,8 @@ const MaterialRequestScreen = ({ route, navigation }) => {
               keyExtractor={(item, idx) => String(item._id || item.id || item.customerName || idx)}
               renderItem={({ item }) => {
                 const cName = String(item.customerName || item.name || '').trim();
-                const isSelected = customerName === cName;
+                const currentUnitCust = materials[activeCustomerTarget.matIdx]?.units?.[activeCustomerTarget.unitIdx]?.customerName || '';
+                const isSelected = currentUnitCust === cName;
                 const metaParts = [
                   item.customerCode ? `Code: ${item.customerCode}` : '',
                   item.registeredOffice?.city || '',
@@ -1869,7 +2004,7 @@ const MaterialRequestScreen = ({ route, navigation }) => {
                   <TouchableOpacity
                     style={[styles.dropdownItem, isSelected && styles.dropdownItemActive]}
                     onPress={() => {
-                      setCustomerName(cName);
+                      handleUnitFieldChange(activeCustomerTarget.matIdx, activeCustomerTarget.unitIdx, 'customerName', cName);
                       setCustomerDropdownVisible(false);
                     }}
                   >

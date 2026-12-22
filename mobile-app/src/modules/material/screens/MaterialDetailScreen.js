@@ -1685,16 +1685,6 @@ const MaterialDetailScreen = ({ route, navigation }) => {
               </Text>
             </View>
 
-            {txn.customerName ? (
-              <View style={styles.infoRow}>
-                <User size={16} color="#64748b" />
-                <Text style={styles.infoLabel}>Customer Name:</Text>
-                <Text style={[styles.infoVal, { color: '#0f172a', fontWeight: '700' }]}>
-                  {txn.customerName}
-                </Text>
-              </View>
-            ) : null}
-
             {txn.purpose ? (
               <View style={styles.infoRow}>
                 <FileText size={16} color="#64748b" />
@@ -1921,10 +1911,10 @@ const MaterialDetailScreen = ({ route, navigation }) => {
                       <Text style={styles.matDesc}>{mat.description}</Text>
                     ) : null}
 
-                    {/* Serialized Barcodes Chips matching TransactionDetailPage.jsx */}
+                    {/* Pending Barcode Chips matching TransactionDetailPage.jsx */}
                     <View style={styles.barcodesContainer}>
                       <Text style={styles.barcodesLabel}>
-                        Serialized Barcode Units ({matBarcodes.length}):
+                        Pending Barcode Units ({matBarcodes.length}):
                       </Text>
                       {matBarcodes.length > 0 ? (
                         <View style={styles.barcodeChipsGrid}>

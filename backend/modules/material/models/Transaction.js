@@ -15,6 +15,23 @@ const photoSchema = new mongoose.Schema({
   },
 });
 
+const printerInfoSubSchema = new mongoose.Schema(
+  {
+    printerType: { type: String, default: '', trim: true },
+    serialNumber: { type: String, default: '', trim: true },
+    barcode: { type: String, default: '', trim: true },
+  },
+  { _id: false }
+);
+
+const materialUnitSchema = new mongoose.Schema(
+  {
+    customerName: { type: String, default: '', trim: true },
+    printerInfo: { type: printerInfoSubSchema, default: () => ({}) },
+  },
+  { _id: false }
+);
+
 const barcodeEntrySchema = new mongoose.Schema({
   barcode: { type: String, required: true },
   status: {
@@ -38,6 +55,8 @@ const barcodeEntrySchema = new mongoose.Schema({
     default: 'Active',
   },
   owner: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+  customerName: { type: String, default: '', trim: true },
+  printerInfo: { type: printerInfoSubSchema, default: () => ({}) },
 });
 
 const materialSchema = new mongoose.Schema({
@@ -46,6 +65,7 @@ const materialSchema = new mongoose.Schema({
   quantity: { type: Number, required: true, min: 1 },
   unit: { type: String, default: 'pcs', trim: true },
   price: { type: Number, default: 0 },
+  units: [materialUnitSchema],
   barcodes: [barcodeEntrySchema],
   photos: [photoSchema],
 });

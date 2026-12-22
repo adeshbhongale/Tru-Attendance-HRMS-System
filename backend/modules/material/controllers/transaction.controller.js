@@ -427,18 +427,34 @@ exports.createTransaction = async (req, res) => {
       ],
       description: description || remarks || '',
       remarks: remarks || description || '',
-      materials: materials.map((m) => ({
-        name: String(m.name || m.materialName || '').trim(),
-        description: m.description || '',
-        quantity: Number(m.quantity ?? m.qty) || 1,
-        unit: m.unit || 'pcs',
-        price: Number(m.price || m.rate) || 0,
-        barcodes: isSimplified ? [] : (m.barcodes || []).map((b) => ({
-          barcode: String(b.barcode || b).trim(),
-          status: 'pending_acceptance',
-          owner: req.user._id,
-        })),
-      })),
+      materials: materials.map((m) => {
+        const qty = Number(m.quantity ?? m.qty) || 1;
+        const normalizedUnits = Array.isArray(m.units)
+          ? m.units.slice(0, qty).map((u) => ({
+              customerName: String(u?.customerName || '').trim(),
+              printerInfo: {
+                printerType: String(u?.printerInfo?.printerType || u?.printerType || '').trim(),
+                serialNumber: String(u?.printerInfo?.serialNumber || u?.serialNumber || '').trim(),
+                barcode: String(u?.printerInfo?.barcode || u?.barcode || '').trim(),
+              },
+            }))
+          : [];
+        return {
+          name: String(m.name || m.materialName || '').trim(),
+          description: m.description || '',
+          quantity: qty,
+          unit: m.unit || 'pcs',
+          price: Number(m.price || m.rate) || 0,
+          units: normalizedUnits,
+          barcodes: isSimplified ? [] : (m.barcodes || []).map((b, bIdx) => ({
+            barcode: String(b.barcode || b).trim(),
+            status: 'pending_acceptance',
+            owner: req.user._id,
+            customerName: String(b?.customerName || normalizedUnits[bIdx]?.customerName || '').trim(),
+            printerInfo: normalizedUnits[bIdx]?.printerInfo || { printerType: '', serialNumber: '', barcode: '' },
+          })),
+        };
+      }),
       totalItems: Number(totalItems) || 1,
       activeItems: isSimplified ? 0 : (Number(totalItems) || 1),
       approvalChain: [],
@@ -1525,8 +1541,22 @@ exports.getTransaction = async (req, res) => {
             const live = bCode ? liveBcMap.get(String(bCode).trim().toUpperCase()) : null;
             if (!live) return bEntry;
             return typeof bEntry === 'object'
-              ? { ...bEntry, status: live.status, owner: live.owner || bEntry.owner }
-              : { barcode: bCode, status: live.status, owner: live.owner };
+              ? {
+                  ...bEntry,
+                  status: live.status,
+                  owner: live.owner || bEntry.owner,
+                  customerName: bEntry.customerName || live.customerName || '',
+                  printerInfo: (bEntry.printerInfo && (bEntry.printerInfo.printerType || bEntry.printerInfo.serialNumber || bEntry.printerInfo.barcode))
+                    ? bEntry.printerInfo
+                    : (live.printerInfo || bEntry.printerInfo),
+                }
+              : {
+                  barcode: bCode,
+                  status: live.status,
+                  owner: live.owner,
+                  customerName: live.customerName || '',
+                  printerInfo: live.printerInfo || { printerType: '', serialNumber: '', barcode: '' },
+                };
           }),
         };
       });
@@ -3440,14 +3470,28 @@ exports.updateTransaction = async (req, res) => {
     }
 
     if (updates.materials !== undefined && Array.isArray(updates.materials)) {
-      transaction.materials = updates.materials.map(m => ({
-        name: String(m.name || m.materialName || '').trim(),
-        description: m.description || '',
-        quantity: Number(m.quantity ?? m.qty),
-        unit: m.unit || 'pcs',
-        price: Number(m.price || m.rate) || 0,
-        barcodes: m.barcodes || []
-      }));
+      transaction.materials = updates.materials.map(m => {
+        const qty = Number(m.quantity ?? m.qty) || 1;
+        const normalizedUnits = Array.isArray(m.units)
+          ? m.units.slice(0, qty).map((u) => ({
+              customerName: String(u?.customerName || '').trim(),
+              printerInfo: {
+                printerType: String(u?.printerInfo?.printerType || u?.printerType || '').trim(),
+                serialNumber: String(u?.printerInfo?.serialNumber || u?.serialNumber || '').trim(),
+                barcode: String(u?.printerInfo?.barcode || u?.barcode || '').trim(),
+              },
+            }))
+          : [];
+        return {
+          name: String(m.name || m.materialName || '').trim(),
+          description: m.description || '',
+          quantity: qty,
+          unit: m.unit || 'pcs',
+          price: Number(m.price || m.rate) || 0,
+          units: normalizedUnits,
+          barcodes: m.barcodes || []
+        };
+      });
       transaction.totalItems = transaction.materials.reduce((sum, m) => sum + (Number(m.quantity) || 1), 0);
       transaction.activeItems = transaction.materials.some(m => Array.isArray(m.barcodes) && m.barcodes.length > 0)
         ? transaction.totalItems

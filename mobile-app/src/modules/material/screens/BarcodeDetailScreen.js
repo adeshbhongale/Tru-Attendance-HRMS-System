@@ -1129,6 +1129,44 @@ const BarcodeDetailScreen = ({ route, navigation }) => {
                   </View>
                 ) : null}
 
+                {(() => {
+                  const pInfo = (bc.printerInfo && (bc.printerInfo.printerType || bc.printerInfo.serialNumber || bc.printerInfo.barcode))
+                    ? bc.printerInfo
+                    : (bc.transaction?.printerInfo || null);
+                  if (!pInfo || (!pInfo.printerType && !pInfo.serialNumber && !pInfo.barcode)) return null;
+                  return (
+                    <>
+                      {pInfo.printerType ? (
+                        <View style={styles.infoRow}>
+                          <FileText size={16} color="#64748b" />
+                          <Text style={styles.infoLabel}>Type of Printer:</Text>
+                          <Text style={[styles.infoValue, { color: '#0f172a', fontWeight: '700' }]}>
+                            {pInfo.printerType}
+                          </Text>
+                        </View>
+                      ) : null}
+                      {pInfo.serialNumber ? (
+                        <View style={styles.infoRow}>
+                          <FileText size={16} color="#64748b" />
+                          <Text style={styles.infoLabel}>Printer Serial No.:</Text>
+                          <Text style={[styles.infoValue, { color: '#0f172a', fontWeight: '700' }]}>
+                            {pInfo.serialNumber}
+                          </Text>
+                        </View>
+                      ) : null}
+                      {pInfo.barcode ? (
+                        <View style={styles.infoRow}>
+                          <QrCode size={16} color="#64748b" />
+                          <Text style={styles.infoLabel}>Printer Barcode:</Text>
+                          <Text style={[styles.infoValue, { color: '#0f172a', fontWeight: '700' }]}>
+                            {pInfo.barcode}
+                          </Text>
+                        </View>
+                      ) : null}
+                    </>
+                  );
+                })()}
+
                 {resolvedPurpose ? (
                   <View style={styles.infoRow}>
                     <FileText size={16} color="#64748b" />

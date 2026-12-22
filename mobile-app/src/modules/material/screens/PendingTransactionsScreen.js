@@ -4998,6 +4998,41 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
                       {mat.description ? (
                         <Text style={{ fontSize: 11, color: '#64748b' }}>{mat.description}</Text>
                       ) : null}
+                      {Array.isArray(mat.units) && mat.units.length > 0 ? (
+                        <View style={{ marginTop: 4, gap: 4 }}>
+                          <Text style={{ fontSize: 11, color: '#475569', fontWeight: '700' }}>Unit Customer & Printer Details:</Text>
+                          {mat.units.map((u, uIdx) => {
+                            const uCust = String(u?.customerName || '').trim();
+                            const uP = u?.printerInfo || {};
+                            const uType = String(uP.printerType || u?.printerType || '').trim();
+                            const uSn = String(uP.serialNumber || u?.serialNumber || '').trim();
+                            const uBc = String(uP.barcode || u?.barcode || '').trim();
+                            const assignedBc = Array.isArray(mat.barcodes) && mat.barcodes[uIdx]
+                              ? (typeof mat.barcodes[uIdx] === 'object' ? mat.barcodes[uIdx].barcode : mat.barcodes[uIdx])
+                              : '';
+                            if (!uCust && !uType && !uSn && !uBc) return null;
+                            return (
+                              <View key={uIdx} style={{ backgroundColor: '#ffffff', borderRadius: 6, padding: 7, borderWidth: 1, borderColor: '#e2e8f0', gap: 2 }}>
+                                <Text style={{ fontSize: 10.5, fontWeight: '800', color: '#4338ca' }}>
+                                  Unit #{uIdx + 1}{assignedBc ? ` • Barcode: ${assignedBc}` : ''}
+                                </Text>
+                                {uCust ? (
+                                  <Text style={{ fontSize: 11, color: '#0f172a', fontWeight: '700' }}>Customer: {uCust}</Text>
+                                ) : null}
+                                {uType ? (
+                                  <Text style={{ fontSize: 11, color: '#334155' }}>Printer Type: {uType}</Text>
+                                ) : null}
+                                {uSn ? (
+                                  <Text style={{ fontSize: 11, color: '#334155' }}>Serial No.: {uSn}</Text>
+                                ) : null}
+                                {uBc ? (
+                                  <Text style={{ fontSize: 11, color: '#334155' }}>Printer Barcode: {uBc}</Text>
+                                ) : null}
+                              </View>
+                            );
+                          })}
+                        </View>
+                      ) : null}
                       {mat.barcodes && mat.barcodes.length > 0 ? (
                         <View style={{ marginTop: 4 }}>
                           <Text style={{ fontSize: 11, color: '#64748b', fontWeight: '600', marginBottom: 4 }}>Assigned Barcode(s):</Text>

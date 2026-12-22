@@ -58,6 +58,11 @@ const barcodeSchema = new mongoose.Schema(
       default: '',
       trim: true,
     },
+    printerInfo: {
+      printerType: { type: String, default: '', trim: true },
+      serialNumber: { type: String, default: '', trim: true },
+      barcode: { type: String, default: '', trim: true },
+    },
     purpose: {
       type: String,
       default: '',

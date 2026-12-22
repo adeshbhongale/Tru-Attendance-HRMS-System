@@ -6311,7 +6311,7 @@ exports.getAllCloseRequests = async (req, res) => {
             ...(companyId ? { companyId } : {}),
             barcode: { $in: [...new Set(requestsRaw.map((r) => String(r.barcode || '').trim()).filter(Boolean))] },
           })
-            .select('barcode materialName unit price status customerName purpose jobCardPhoto jobCardPhotos previousJobCardPhoto previousJobCardPhotos warrantyFormPhoto warrantyFormPhotos closeRequest documents history')
+            .select('barcode materialName unit price status customerName printerInfo purpose jobCardPhoto jobCardPhotos previousJobCardPhoto previousJobCardPhotos warrantyFormPhoto warrantyFormPhotos closeRequest documents history')
             .lean()
             .catch(() => [])
         : [],
@@ -6350,7 +6350,9 @@ exports.getAllCloseRequests = async (req, res) => {
       rObj.barcodeStatus = bInfo?.status || '';
       rObj.purpose = tInfo?.purpose || bInfo?.purpose || '';
       rObj.dueDate = tInfo?.dueDate || tInfo?.expectedReturnDate || null;
-      rObj.printerInfo = tInfo?.printerInfo || null;
+      if (!rObj.customerName && bInfo?.customerName) rObj.customerName = bInfo.customerName;
+      const hasBcPrinter = Boolean(bInfo?.printerInfo && (bInfo.printerInfo.printerType || bInfo.printerInfo.serialNumber || bInfo.printerInfo.barcode));
+      rObj.printerInfo = hasBcPrinter ? bInfo.printerInfo : (tInfo?.printerInfo || null);
       rObj.store = tInfo?.store || null;
       if (!rObj.teamLead && tInfo?.teamLead) rObj.teamLead = tInfo.teamLead;
       if (!rObj.managementApprover && tInfo?.managementApprover) rObj.managementApprover = tInfo.managementApprover;

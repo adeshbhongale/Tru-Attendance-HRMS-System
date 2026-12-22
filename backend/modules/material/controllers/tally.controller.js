@@ -555,7 +555,7 @@ exports.createTallyStockJournal = async (transactionId, destinationGodown, mater
  * @param {Array} materials - Array of { name, quantity, unit, price, barcodes }
  * @returns {string|undefined} - The Tally voucher number if successfully created
  */
-exports.createTallyGodownTransfer = async (narrationId, flowType, sourceGodown, destinationGodown, materials, voucherDate, companyId = null) => {
+exports.createTallyGodownTransfer = async (narrationId, flowType, sourceGodown, destinationGodown, materials, voucherDate, companyId = null, options = {}) => {
   try {
     const ctx = await resolveTallyContext(companyId, { requireCompany: true });
     const liveTallyUrl = ctx.tallyUrl;
@@ -567,6 +567,18 @@ exports.createTallyGodownTransfer = async (narrationId, flowType, sourceGodown, 
 
     // 3. Escape XML helper
     const esc = escapeXml;
+    const includeCustomerDescription = Boolean(options && options.isDispatch);
+    const buildUserDescXml = (descText) => {
+      const cleanLines = String(descText || '')
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean);
+      if (cleanLines.length === 0) return '';
+      return `
+        <BASICUSERDESCRIPTION.LIST TYPE="String">
+          ${cleanLines.map((l) => `<BASICUSERDESCRIPTION>${esc(l)}</BASICUSERDESCRIPTION>`).join('\n          ')}
+        </BASICUSERDESCRIPTION.LIST>`;
+    };
 
     // Fetch live godowns & stock items SEQUENTIALLY (backed by 5m cache; prevents concurrent Tally crashes & stays well under 25s limit)
     const godownsList = await fetchTallyGodowns(liveTallyUrl, companyName, 6000).catch(() => []);
@@ -604,9 +616,89 @@ exports.createTallyGodownTransfer = async (narrationId, flowType, sourceGodown, 
       const unit = esc(matUnit);
       const price = mat.price || 0;
       const amount = qty * price;
+      const matBarcodes = Array.isArray(mat.barcodes) ? mat.barcodes : [];
 
-      // Map barcodes to Batch Allocations
-      const matBarcodes = mat.barcodes || [];
+      // STRICTLY ONLY for Dispatch Gokul Shirgaon Godown Transfer: group same customer into separate inventory lines with <BASICUSERDESCRIPTION.LIST>
+      if (includeCustomerDescription && matBarcodes.length > 0) {
+        const custGroups = [];
+        const custGroupMap = new Map();
+        const matUnits = Array.isArray(mat.units) ? mat.units : [];
+
+        matBarcodes.forEach((bcObj, idx) => {
+          const bcStr = typeof bcObj === 'string' ? bcObj.trim() : String(bcObj?.barcode || '').trim();
+          if (!bcStr) return;
+          const rawCust = String(
+            (typeof bcObj === 'object' && bcObj?.customerName) ||
+            matUnits[idx]?.customerName ||
+            ''
+          ).trim();
+          const key = rawCust.toLowerCase();
+          if (!custGroupMap.has(key)) {
+            const grp = { customerName: rawCust, barcodes: [] };
+            custGroupMap.set(key, grp);
+            custGroups.push(grp);
+          }
+          custGroupMap.get(key).barcodes.push(bcStr);
+        });
+
+        for (const grp of custGroups) {
+          const grpQty = grp.barcodes.length;
+          const grpAmount = grpQty * price;
+          const userDescXml = buildUserDescXml(grp.customerName);
+          let batchOutLines = '';
+          let batchInLines = '';
+
+          grp.barcodes.forEach((bcStr) => {
+            const escapedBc = esc(bcStr);
+            batchOutLines += `
+            <BATCHALLOCATIONS.LIST>
+              <BATCHNAME>${escapedBc}</BATCHNAME>
+              <GODOWNNAME>${sourceGodownEsc}</GODOWNNAME>
+              <ISDEEMEDPOSITIVE>No</ISDEEMEDPOSITIVE>
+              <RATE>${price}</RATE>
+              <AMOUNT>${price}</AMOUNT>
+              <ACTUALQTY>1 ${unit}</ACTUALQTY>
+              <BILLEDQTY>1 ${unit}</BILLEDQTY>
+            </BATCHALLOCATIONS.LIST>`;
+
+            batchInLines += `
+            <BATCHALLOCATIONS.LIST>
+              <BATCHNAME>${escapedBc}</BATCHNAME>
+              <GODOWNNAME>${destinationGodownEsc}</GODOWNNAME>
+              <ISDEEMEDPOSITIVE>Yes</ISDEEMEDPOSITIVE>
+              <RATE>${price}</RATE>
+              <AMOUNT>-${price}</AMOUNT>
+              <ACTUALQTY>1 ${unit}</ACTUALQTY>
+              <BILLEDQTY>1 ${unit}</BILLEDQTY>
+            </BATCHALLOCATIONS.LIST>`;
+          });
+
+          consumptionLines += `
+      <INVENTORYENTRIESOUT.LIST>
+        <STOCKITEMNAME>${name}</STOCKITEMNAME>${userDescXml}
+        <ISDEEMEDPOSITIVE>No</ISDEEMEDPOSITIVE>
+        <RATE>${price}</RATE>
+        <AMOUNT>${grpAmount}</AMOUNT>
+        <ACTUALQTY>${grpQty} ${unit}</ACTUALQTY>
+        <BILLEDQTY>${grpQty} ${unit}</BILLEDQTY>
+        ${batchOutLines}
+      </INVENTORYENTRIESOUT.LIST>`;
+
+          productionLines += `
+      <INVENTORYENTRIESIN.LIST>
+        <STOCKITEMNAME>${name}</STOCKITEMNAME>${userDescXml}
+        <ISDEEMEDPOSITIVE>Yes</ISDEEMEDPOSITIVE>
+        <RATE>${price}</RATE>
+        <AMOUNT>-${grpAmount}</AMOUNT>
+        <ACTUALQTY>${grpQty} ${unit}</ACTUALQTY>
+        <BILLEDQTY>${grpQty} ${unit}</BILLEDQTY>
+        ${batchInLines}
+      </INVENTORYENTRIESIN.LIST>`;
+        }
+        continue;
+      }
+
+      // Default (Return / Barcode Transfer / DC Internal / non-dispatch): untouched single-entry XML with NO <BASICUSERDESCRIPTION.LIST>
       let batchOutLines = '';
       let batchInLines = '';
 

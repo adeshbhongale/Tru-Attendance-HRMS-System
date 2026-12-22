@@ -4599,6 +4599,37 @@ const PendingApprovals = () => {
                                   </span>
                                 </div>
 
+                                {/* Per-Unit Customer & Printer Details */}
+                                {Array.isArray(mat.units) && mat.units.length > 0 && (
+                                  <div className="pt-2 border-t border-slate-200/60 space-y-1.5">
+                                    <span className="text-[10px] font-bold text-slate-500 block">Unit Customer & Printer Details:</span>
+                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                      {mat.units.map((u, uIdx) => {
+                                        const uCust = String(u?.customerName || '').trim();
+                                        const uP = u?.printerInfo || {};
+                                        const uType = String(uP.printerType || u?.printerType || '').trim();
+                                        const uSn = String(uP.serialNumber || u?.serialNumber || '').trim();
+                                        const uBc = String(uP.barcode || u?.barcode || '').trim();
+                                        const assignedBc = Array.isArray(mat.barcodes) && mat.barcodes[uIdx]
+                                          ? (typeof mat.barcodes[uIdx] === 'object' ? mat.barcodes[uIdx].barcode : mat.barcodes[uIdx])
+                                          : '';
+                                        if (!uCust && !uType && !uSn && !uBc) return null;
+                                        return (
+                                          <div key={uIdx} className="p-2.5 bg-white rounded-xl border border-slate-200 text-[11px] space-y-0.5">
+                                            <div className="font-extrabold text-indigo-700">
+                                              Unit #{uIdx + 1}{assignedBc ? ` • Barcode: ${assignedBc}` : ''}
+                                            </div>
+                                            {uCust && <div className="text-slate-800 font-bold">Customer: <span className="text-indigo-800">{uCust}</span></div>}
+                                            {uType && <div className="text-slate-600">Printer Type: <span className="font-bold text-slate-800">{uType}</span></div>}
+                                            {uSn && <div className="text-slate-600">Serial No.: <span className="font-mono font-bold text-slate-800">{uSn}</span></div>}
+                                            {uBc && <div className="text-slate-600">Printer Barcode: <span className="font-mono font-bold text-slate-800">{uBc}</span></div>}
+                                          </div>
+                                        );
+                                      })}
+                                    </div>
+                                  </div>
+                                )}
+
                                 {/* Barcodes Breakdown if Assigned */}
                                 {mat.barcodes && mat.barcodes.length > 0 && (
                                   <div className="pt-2 border-t border-slate-200/60">
@@ -5225,7 +5256,7 @@ const PendingApprovals = () => {
                             </span>
                             <p className="text-slate-700 font-bold m-0">
                               Invoice / Ref No:{' '}
-                              <span className={r.invoiceNumber ? 'text-emerald-900 font-extrabold' : 'text-slate-500 font-semibold italic'}>
+                              <span className={r.invoiceNumber ? 'text-emerald-900 font-extrabold' : 'text-slate-500 font-semibold'}>
                                 {r.invoiceNumber || 'Not entered'}
                               </span>
                             </p>
@@ -5273,7 +5304,7 @@ const PendingApprovals = () => {
                                 })}
                               </div>
                             ) : (
-                              <p className="text-[11px] text-slate-500 italic m-0">
+                              <p className="text-[11px] text-slate-500 m-0">
                                 No invoice PDF or image was uploaded for this request.
                               </p>
                             )}
@@ -5367,7 +5398,7 @@ const PendingApprovals = () => {
                           )}
 
                           {!(r.photos?.length || r.documents?.length || jobCards.length || prevJobCards.length || warrantyForms.length || invDocs.length) && (
-                            <p className="text-slate-400 italic text-[11px] m-0">No photos or documents attached for this request.</p>
+                            <p className="text-slate-400 text-[11px] m-0">No photos or documents attached for this request.</p>
                           )}
                         </div>
                       </div>

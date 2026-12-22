@@ -495,14 +495,6 @@ const TransactionDetailPage = () => {
               {txn.requester?.fullName || txn.requester?.name || txn.requester?.email || (typeof txn.requester === 'string' ? txn.requester : 'N/A')}
             </span>
           </div>
-          {txn.customerName && (
-            <div>
-              <span className="text-xs font-semibold text-slate-500 block mb-1">Customer Name</span>
-              <span className="font-extrabold text-indigo-700 text-sm block">
-                {txn.customerName}
-              </span>
-            </div>
-          )}
           {txn.purpose && (
             <div>
               <span className="text-xs font-semibold text-slate-500 block mb-1">Purpose</span>

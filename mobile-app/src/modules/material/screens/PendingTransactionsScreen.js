@@ -54,7 +54,7 @@ import MaterialHeader from '../components/MaterialHeader';
 import MaterialImageZoomModal, { isImageAttachment } from '../components/MaterialImageZoomModal';
 import MaterialModuleFooter from '../components/MaterialModuleFooter';
 import StatusBadge from '../components/StatusBadge';
-import { formatIndianDateTime } from '../utils/dateFormat';
+import { formatIndianDate, formatIndianDateTime } from '../utils/dateFormat';
 
 const extractAttachmentUrl = (entry) => {
   if (!entry) return '';
@@ -208,6 +208,7 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
   const [actionRate, setActionRate] = useState('');
   const [actionGodown, setActionGodown] = useState('Main Store');
   const [actionSelectedHandlerId, setActionSelectedHandlerId] = useState('');
+  const [actionOtherHandlerName, setActionOtherHandlerName] = useState('');
   const [handlerPickerDropdownOpen, setHandlerPickerDropdownOpen] = useState(false);
   const [handlerSearchQuery, setHandlerSearchQuery] = useState('');
 
@@ -348,7 +349,7 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
         materialApi.getAllTransfers().catch(() => ({ data: [] })),
         materialApi.getAllSplits().catch(() => ({ data: [] })),
         materialApi.getAllReturns().catch(() => ({ data: [] })),
-        materialApi.getPendingCloseRequests().catch(() => ({ data: [] })),
+        materialApi.getAllCloseRequests().catch(() => ({ data: [] })),
         materialApi.getAllExchanges().catch(() => ({ data: [] })),
         materialApi.getAllMerges().catch(() => ({ data: [] })),
         materialApi.getStoreEmployees().catch(() => []),
@@ -543,6 +544,233 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
     return formatIndianDateTime(timestamp, String(timestamp));
   };
 
+  const resolveUserLabel = (userProp) => {
+    if (!userProp) return '';
+    const isHexId = (val) => typeof val === 'string' && /^[0-9a-fA-F]{24}$/.test(val.trim());
+    if (typeof userProp === 'object') {
+      const name = userProp.fullName || userProp.name;
+      if (name && !isHexId(String(name))) return String(name).trim();
+    }
+    const strId = String(typeof userProp === 'object' ? (userProp._id || userProp.id || userProp.employeeId || '') : userProp).trim();
+    if (!strId) return '';
+    const pool = [...(allCompanyUsers || []), ...(usersList || [])];
+    const found = pool.find((u) => {
+      const uId = String(u?._id || u?.id || '');
+      const empId = String(u?.employeeId || '');
+      return (uId && uId === strId) || (empId && empId === strId);
+    });
+    if (found && (found.fullName || found.name)) {
+      return String(found.fullName || found.name).trim();
+    }
+    if (currentUser) {
+      const cId = String(currentUser?._id || currentUser?.id || currentUser?.user?._id || currentUser?.user?.id || '');
+      const cEmpId = String(currentUser?.employeeId || currentUser?.user?.employeeId || '');
+      if ((cId && cId === strId) || (cEmpId && cEmpId === strId)) {
+        return String(currentUser?.fullName || currentUser?.name || currentUser?.user?.fullName || currentUser?.user?.name || '').trim();
+      }
+    }
+    return isHexId(strId) ? '' : strId;
+  };
+
+  const buildActivityHistory = (item) => {
+    if (!item || typeof item !== 'object') return [];
+    const entries = [];
+
+    const normalizeActionLabel = (rawAction, rawRole) => {
+      const a = String(rawAction || '').trim();
+      const r = String(rawRole || '').replace(/_/g, ' ').trim();
+      if (!a) return r ? `${r} Action` : 'Activity';
+      const lower = a.toLowerCase();
+      if (lower === 'approved') return r ? `${r} Approved` : 'Approved';
+      if (lower === 'rejected') return r ? `${r} Rejected` : 'Rejected';
+      if (lower === 'submitted') return 'Request Submitted';
+      return a.replace(/_/g, ' ').replace(/\b\w/g, (ch) => ch.toUpperCase());
+    };
+
+    const resolveRoleText = (rawRole, userObj) => {
+      const r = rawRole || (userObj && typeof userObj === 'object' ? (userObj.designation || userObj.role) : '');
+      return r ? String(r).replace(/_/g, ' ').trim().toUpperCase() : '';
+    };
+
+    const pushEntry = ({ action, actor, role, remark, timestamp, tone }) => {
+      const cleanAction = String(action || '').trim();
+      const actorName = resolveUserLabel(actor) || (typeof actor === 'string' && !/^[0-9a-fA-F]{24}$/.test(actor.trim()) ? actor.trim() : '');
+      const cleanRemark = String(remark || '').trim();
+      const roleText = resolveRoleText(role, actor);
+      if (!cleanAction && !actorName && !cleanRemark) return;
+
+      const tsMs = timestamp ? new Date(timestamp).getTime() : 0;
+      const validTs = Number.isFinite(tsMs) && tsMs > 0 ? tsMs : 0;
+      const actionKey = cleanAction.toLowerCase().replace(/[^a-z0-9]/g, '');
+
+      // Merge near-identical entries from approvalChain + timeline (same actor/action within 2 mins)
+      const existing = entries.find((e) => {
+        const sameActor = (e.actorName || '').toLowerCase() === (actorName || '').toLowerCase();
+        const sameTime = validTs && e._tsMs && Math.abs(e._tsMs - validTs) <= 120000;
+        const eKey = e.action.toLowerCase().replace(/[^a-z0-9]/g, '');
+        const relatedAction = eKey === actionKey ||
+          (eKey.includes('approv') && actionKey.includes('approv')) ||
+          (eKey.includes('reject') && actionKey.includes('reject')) ||
+          (eKey.includes('submit') && actionKey.includes('submit')) ||
+          (eKey.includes('creat') && actionKey.includes('submit'));
+        return sameTime && relatedAction && (sameActor || !actorName || !e.actorName);
+      });
+
+      if (existing) {
+        if (!existing.actorName && actorName) existing.actorName = actorName;
+        if (!existing.roleText && roleText) existing.roleText = roleText;
+        if (cleanRemark && (!existing.remark || cleanRemark.length > existing.remark.length)) {
+          existing.remark = cleanRemark;
+        }
+        return;
+      }
+
+      const lowerAct = cleanAction.toLowerCase();
+      const resolvedTone = tone || (
+        lowerAct.includes('reject') || lowerAct.includes('declin') ? 'danger' :
+        lowerAct.includes('approv') || lowerAct.includes('accept') || lowerAct.includes('receiv') || lowerAct.includes('complet') ? 'success' :
+        lowerAct.includes('escalat') || lowerAct.includes('transfer') || lowerAct.includes('resubmit') ? 'warning' :
+        'info'
+      );
+
+      entries.push({
+        action: cleanAction || 'Update',
+        actorName: actorName || 'System',
+        roleText,
+        remark: cleanRemark,
+        timestamp: timestamp || null,
+        _tsMs: validTs,
+        tone: resolvedTone,
+      });
+    };
+
+    // 1. Approval chain records (TL, Management, Store, etc.)
+    if (Array.isArray(item.approvalChain)) {
+      item.approvalChain.forEach((step) => {
+        if (!step) return;
+        pushEntry({
+          action: normalizeActionLabel(step.action, step.role),
+          actor: step.user,
+          role: step.role,
+          remark: step.remarks || step.remark || step.reason || '',
+          timestamp: step.timestamp || step.date || step.createdAt,
+        });
+      });
+    }
+
+    // 2. Timeline records
+    if (Array.isArray(item.timeline)) {
+      item.timeline.forEach((ev) => {
+        if (!ev) return;
+        pushEntry({
+          action: normalizeActionLabel(ev.action, ''),
+          actor: ev.user,
+          role: ev.role,
+          remark: ev.remarks || ev.description || ev.note || '',
+          timestamp: ev.timestamp || ev.date || ev.createdAt,
+        });
+      });
+    }
+
+    // 3. History records (transfers, returns, splits, conversions, exchanges, merges)
+    if (Array.isArray(item.history)) {
+      item.history.forEach((h) => {
+        if (!h) return;
+        pushEntry({
+          action: normalizeActionLabel(h.action, h.role),
+          actor: h.user || h.by,
+          role: h.role,
+          remark: h.remarks || h.description || h.reason || '',
+          timestamp: h.timestamp || h.date || h.createdAt,
+        });
+      });
+    }
+
+    // 4. Explicit fallback fields when not already captured in arrays above
+    const hasSubmitted = entries.some((e) => /submit|creat|request/i.test(e.action));
+    if (!hasSubmitted && (item.requester || item.fromUser || item.createdAt || item.requestedAt)) {
+      pushEntry({
+        action: 'Request Created',
+        actor: item.requester || item.fromUser,
+        role: (item.requester && typeof item.requester === 'object' ? (item.requester.designation || item.requester.role) : '') || 'Requester',
+        remark: item.description || item.remarks || item.reason || item.warrantyReason || '',
+        timestamp: item.createdAt || item.requestedAt,
+        tone: 'info',
+      });
+    }
+
+    const hasApprovedEntry = entries.some((e) => /approv|accept/i.test(e.action));
+    if (!hasApprovedEntry && (item.approvedBy || item.approvedAt)) {
+      pushEntry({
+        action: 'Approved',
+        actor: item.approvedBy || item.store,
+        role: item.approvedBy && typeof item.approvedBy === 'object' ? (item.approvedBy.designation || item.approvedBy.role) : '',
+        remark: item.storeRemark || item.approvalRemarks || '',
+        timestamp: item.approvedAt,
+        tone: 'success',
+      });
+    } else if (item.storeRemark && !entries.some((e) => e.remark && e.remark.includes(String(item.storeRemark).trim()))) {
+      pushEntry({
+        action: 'Store Remark',
+        actor: item.store || item.approvedBy,
+        role: 'Store',
+        remark: item.storeRemark,
+        timestamp: item.approvedAt || item.updatedAt,
+        tone: 'info',
+      });
+    }
+
+    if (item.dispatchedBy || item.dispatchedAt) {
+      pushEntry({
+        action: 'Dispatched',
+        actor: item.dispatchedBy || item.store,
+        role: 'Store',
+        remark: '',
+        timestamp: item.dispatchedAt,
+        tone: 'info',
+      });
+    }
+
+    if (item.receivedAt) {
+      pushEntry({
+        action: 'Received',
+        actor: item.receivedBy || item.receiver || item.requester,
+        role: 'Requester',
+        remark: '',
+        timestamp: item.receivedAt,
+        tone: 'success',
+      });
+    }
+
+    const hasRejectedEntry = entries.some((e) => /reject|declin/i.test(e.action));
+    if (!hasRejectedEntry && (item.rejectedBy || item.rejectedAt || item.rejectionReason)) {
+      pushEntry({
+        action: 'Rejected',
+        actor: item.rejectedBy,
+        role: item.rejectedBy && typeof item.rejectedBy === 'object' ? (item.rejectedBy.designation || item.rejectedBy.role) : '',
+        remark: item.rejectionReason || '',
+        timestamp: item.rejectedAt,
+        tone: 'danger',
+      });
+    }
+
+    if (item.pendingHandlerTransfer && (item.pendingHandlerTransfer.fromHandler || item.pendingHandlerTransfer.remarks || item.pendingHandlerTransfer.rejectReason)) {
+      const pht = item.pendingHandlerTransfer;
+      pushEntry({
+        action: `Handler Transfer (${String(pht.status || 'pending').toUpperCase()})`,
+        actor: pht.fromHandler,
+        role: 'Handler',
+        remark: pht.rejectReason || pht.remarks || (pht.toHandler ? `Transfer to ${resolveUserLabel(pht.toHandler)}` : ''),
+        timestamp: pht.requestedAt || pht.updatedAt,
+        tone: pht.status === 'rejected' ? 'danger' : 'warning',
+      });
+    }
+
+    // Sort chronologically (oldest first so workflow progression reads top-to-bottom)
+    entries.sort((a, b) => (a._tsMs || 0) - (b._tsMs || 0));
+    return entries;
+  };
+
   const isHistoryFinalStatus = (status) => {
     if (!status) return false;
     const s = String(status).toLowerCase();
@@ -550,7 +778,7 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
     // awaiting handler delivery, physical receiving, or requester rejection. Never treat as history final status!
     if (s === 'store_accepted' || s === 'dispatched' || s === 'in_transit') return false;
     // Strictly accepted / approved / completed or rejected final outcomes (store_received stays in Pending until Store TL completes return)
-    const isAccepted = ['approved', 'accepted', 'completed', 'received', 'closed', 'active'].includes(s);
+    const isAccepted = ['approved', 'accepted', 'completed', 'closed', 'active'].includes(s);
     const isRejected = s.includes('reject');
     return isAccepted || isRejected;
   };
@@ -578,7 +806,8 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
       (item.materials && item.materials[0]?.name) ||
       ''
     ).toLowerCase().includes(q);
-    return idMatch || userMatch || matMatch;
+    const handlerMatch = (item.otherHandlerName || '').toLowerCase().includes(q);
+    return idMatch || userMatch || matMatch || handlerMatch;
   };
 
   const isTrueSuperOrCompanyAdmin = (user) => {
@@ -785,6 +1014,27 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
           if (isPastHandler) {
             return filterBySearch(t, 'transactionId');
           }
+
+          // Show approved requests in History immediately for the particular TL and MG who approved them
+          const hasMyApproval = Array.isArray(t.approvalChain) && t.approvalChain.some((a) => {
+            if (a.action !== 'approved') return false;
+            const aUserId = String(typeof a.user === 'object' ? (a.user?._id || a.user?.id || '') : (a.user || ''));
+            return Boolean(userId && aUserId && aUserId === userId);
+          });
+          const isPostTLStatus = [
+            'tl_approved', 'mgt_approved', 'ready_for_dispatch', 'ready_for_dispatch_checklist',
+            'ready_for_return_checklist', 'store_accepted', 'handler_assigned', 'dispatched',
+            'active', 'partially_returned', 'closed', 'completed'
+          ].includes(status);
+          const isPostMgtStatus = [
+            'mgt_approved', 'ready_for_dispatch', 'ready_for_dispatch_checklist',
+            'ready_for_return_checklist', 'store_accepted', 'handler_assigned', 'dispatched',
+            'active', 'partially_returned', 'closed', 'completed'
+          ].includes(status);
+          if (hasMyApproval || (isAssignedTL && isPostTLStatus) || (isAssignedMgt && isPostMgtStatus)) {
+            return filterBySearch(t, 'transactionId');
+          }
+
           const isHistory = isHistoryFinalStatus(status);
           if (!isHistory) return false;
           if (isSuperOrCompanyAdmin || isSender || isAssignedTL || isTL || isAssignedMgt || isAssignedStore || isStore || isHandler) {
@@ -801,17 +1051,18 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
     // 2. Barcode Transfers
     if (['all', 'transfer'].includes(typeOverride)) {
       const filteredTransfers = transfers.filter((tr) => {
-        const isPending = ['pending', 'approved'].includes(tr.status);
-        if (tabOverride === 'pending' ? !isPending : isPending) return false;
-
         const fromId = String(typeof tr.fromUser === 'object' ? (tr.fromUser?._id || tr.fromUser?.id || '') : (tr.fromUser || ''));
         const toId = String(typeof tr.toUser === 'object' ? (tr.toUser?._id || tr.toUser?.id || '') : (tr.toUser || ''));
         const mgmtId = String(typeof tr.managementApprover === 'object' ? (tr.managementApprover?._id || tr.managementApprover?.id || '') : (tr.managementApprover || ''));
+        const approvedById = String(typeof tr.approvedBy === 'object' ? (tr.approvedBy?._id || tr.approvedBy?.id || '') : (tr.approvedBy || ''));
         const isSender = userId && fromId && (userId === fromId);
         const isRecipient = userId && toId && (userId === toId);
         const isMgmtApprover = userId && mgmtId && (userId === mgmtId);
+        const isApprovedByMe = userId && approvedById && (userId === approvedById);
 
+        const isPending = ['pending', 'approved'].includes(tr.status);
         if (tabOverride === 'pending') {
+          if (!isPending) return false;
           // If cross-department / requires management approval and currently pending management approval (status === 'pending')
           if (tr.requiresApproval && tr.status === 'pending') {
             // ONLY the designated Management Approver sees it in Pending
@@ -831,9 +1082,12 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
           return false;
         }
 
-        // History tab: strictly accepted or rejected
-        if (!isHistoryFinalStatus(tr.status)) return false;
-        if (isSender || isRecipient || isMgmtApprover || role === 'super_admin' || isSuperOrCompanyAdmin) {
+        // History tab: show immediately to the particular MG who approved a cross-dept transfer (status === 'approved')
+        if (tr.requiresApproval && tr.status === 'approved' && (isMgmtApprover || isApprovedByMe) && !isRecipient) {
+          return filterBySearch(tr, 'barcode');
+        }
+        if (isPending || !isHistoryFinalStatus(tr.status)) return false;
+        if (isSender || isRecipient || isMgmtApprover || isApprovedByMe || role === 'super_admin' || isSuperOrCompanyAdmin) {
           return filterBySearch(tr, 'barcode');
         }
         return false;
@@ -909,9 +1163,11 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
           if (!isPending) return false;
           // Management users CAN see returns when they are the requester OR assigned/target Return Handler
           if (isPureMgt && !isRequester && !isReturnHandler && !isPendingReturnToHandler && !isPendingReturnFromHandler) return false;
-          // If return has a handler assigned (or is in handler_assigned/collected), Store TL MUST NOT see it until handler delivers to store (store_received / ready_for_return_checklist)
+          // If return has an internal handler assigned (or is in handler_assigned/collected), Store TL MUST NOT see it until handler delivers to store (store_received / ready_for_return_checklist).
+          // External ("Other") non-employee handlers skip handler flow and go straight to Store as 'pending'.
           if (isStoreApprover || isSuperOrCompanyAdmin) {
-            const isHandlerFlow = r.returnMethod === 'handler' || (r.returnMethod !== 'direct' && Boolean(returnHandlerId)) || ['handler_assigned', 'collected'].includes(r.status);
+            const isExternalReturnHandler = Boolean(r.otherHandlerName) && !returnHandlerId;
+            const isHandlerFlow = !isExternalReturnHandler && (r.returnMethod === 'handler' || (r.returnMethod !== 'direct' && Boolean(returnHandlerId)) || ['handler_assigned', 'collected'].includes(r.status));
             if (isHandlerFlow && !['store_received', 'ready_for_return_checklist'].includes(r.status) && !isReturnHandler && !isPendingReturnToHandler && !isPendingReturnFromHandler && !isRequester) {
               return false; // Hidden from Store TL until handler accepts & returns to store!
             }
@@ -951,10 +1207,11 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
         const fromId = String(typeof (r.fromUser || r.requester) === 'object' ? ((r.fromUser || r.requester)?._id || (r.fromUser || r.requester)?.id || '') : (r.fromUser || r.requester || ''));
         const returnHandlerId = String(typeof r.returnHandler === 'object' ? (r.returnHandler?._id || r.returnHandler?.id || '') : (r.returnHandler || ''));
 
-        // Group key uniquely identifies the return batch
+        // Group key uniquely identifies the return batch (separate external handler from direct returns)
+        const handlerGroupToken = returnHandlerId || (r.otherHandlerName ? `ext_${String(r.otherHandlerName).trim().toLowerCase()}` : 'direct');
         const groupKey = r.bulkReturnId
           ? `BULK_${r.bulkReturnId}_${r.status}`
-          : `RET_${fromId}_${returnHandlerId || 'direct'}_${r.transactionId || 'tx'}_${r.status}_${(r.createdAt || '').slice(0, 16)}`;
+          : `RET_${fromId}_${handlerGroupToken}_${r.transactionId || 'tx'}_${r.status}_${(r.createdAt || '').slice(0, 16)}`;
 
         if (!returnGroups[groupKey]) {
           returnGroups[groupKey] = {
@@ -979,6 +1236,7 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
           const grp = returnGroups[groupKey];
           grp.assignedStoreUser = grp.assignedStoreUser || r.assignedStoreUser || null;
           grp.assignedTo = grp.assignedTo || r.assignedTo || null;
+          grp.otherHandlerName = grp.otherHandlerName || r.otherHandlerName || '';
           const curId = r._id || r.id;
           if (curId && !grp.returnIds.includes(curId)) {
             grp.returnIds.push(curId);
@@ -1009,12 +1267,13 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
     if (['all', 'conversion'].includes(typeOverride)) {
       const filteredCloses = closeRequests.filter((c) => {
         const isPending = ['pending', 'pending_accounts_approval', 'pending_store_acceptance'].includes(c.status);
-        if (tabOverride === 'pending' ? !isPending : isPending) return false;
 
         const reqId = String(typeof (c.requester || c.requestedBy) === 'object' ? ((c.requester || c.requestedBy)?._id || (c.requester || c.requestedBy)?.id || '') : (c.requester || c.requestedBy || c.user?._id || c.user?.id || c.user || ''));
         const isRequester = userId && reqId && (userId === reqId);
         const mgtApproverId = String(typeof c.managementApprover === 'object' ? (c.managementApprover?._id || c.managementApprover?.id || '') : (c.managementApprover || ''));
         const isAssignedMgt = userId && mgtApproverId && (userId === mgtApproverId);
+        const closeApprovedById = String(typeof c.approvedBy === 'object' ? (c.approvedBy?._id || c.approvedBy?.id || '') : (c.approvedBy || ''));
+        const isApprovedByMe = userId && closeApprovedById && (userId === closeApprovedById);
 
         const tlObj = c.teamLead;
         const tlApproverId = String(typeof tlObj === 'object' ? (tlObj?._id || tlObj?.id || '') : (tlObj || ''));
@@ -1030,6 +1289,7 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
         const isStoreApprover = isAssignedStoreUser(currentUser, c);
 
         if (tabOverride === 'pending') {
+          if (!isPending) return false;
           // STAGE 1: 'pending' -> Only Team Lead (for DC Internal) or Assigned Management Approver (for DC FOC / Invoice)
           if (c.status === 'pending') {
             if (c.documentType === 'DC Internal') {
@@ -1059,9 +1319,19 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
           return false;
         }
 
-        // History Tab -> strictly accepted or rejected
-        if (!isHistoryFinalStatus(c.status)) return false;
-        if (isSuperOrCompanyAdmin || isRequester || isAssignedMgt || isMgt || isStoreApprover || isAcc) {
+        // History Tab -> show immediately to the particular TL or MG who approved this conversion once past 'pending'
+        const isPostStage1 = ['pending_accounts_approval', 'pending_store_acceptance', 'approved', 'closed'].includes(c.status);
+        if (
+          isPostStage1 && (
+            isApprovedByMe ||
+            (c.documentType === 'DC Internal' && isAssignedTL) ||
+            (['DC FOC', 'Invoice'].includes(c.documentType) && isAssignedMgt)
+          )
+        ) {
+          return filterBySearch(c, 'barcode');
+        }
+        if (isPending || !isHistoryFinalStatus(c.status)) return false;
+        if (isSuperOrCompanyAdmin || isRequester || isAssignedTL || isAssignedMgt || isApprovedByMe || isStoreApprover || isAcc) {
           return filterBySearch(c, 'barcode');
         }
         return false;
@@ -1397,6 +1667,7 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
     } else {
       setActionSelectedHandlerId('');
     }
+    setActionOtherHandlerName('');
     setHandlerSearchQuery('');
     setHandlerPickerDropdownOpen(false);
     setModalVisible(true);
@@ -1442,8 +1713,21 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
             Alert.alert('Validation Error', 'Please select a handler.');
             return;
           }
-          assertOk(await materialApi.assignHandler(itemId, { handlerId: actionSelectedHandlerId, remarks: actionRemarks }), 'Handler transfer request failed.');
-          Alert.alert('Success', 'Handler reassignment request sent to selected employee.');
+          if (actionSelectedHandlerId === 'OTHER' && !actionOtherHandlerName.trim()) {
+            Alert.alert('Validation Error', 'Please enter the external handler name.');
+            return;
+          }
+          assertOk(await materialApi.assignHandler(itemId, {
+            handlerId: actionSelectedHandlerId,
+            otherHandlerName: actionSelectedHandlerId === 'OTHER' ? actionOtherHandlerName.trim() : undefined,
+            remarks: actionRemarks,
+          }), 'Handler transfer request failed.');
+          Alert.alert(
+            'Success',
+            actionSelectedHandlerId === 'OTHER'
+              ? `Dispatched via external handler (${actionOtherHandlerName.trim()}) directly to requester.`
+              : 'Handler reassignment request sent to selected employee.'
+          );
         } else if (modalActionType === 'store-accept') {
           assertOk(await materialApi.storeAcceptTransaction(itemId), 'Store acceptance failed.');
           Alert.alert('Accepted', 'Store accepted transaction!');
@@ -1455,8 +1739,21 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
             Alert.alert('Validation Error', 'Please select a handler.');
             return;
           }
-          assertOk(await materialApi.assignHandler(itemId, { handlerId: actionSelectedHandlerId, remarks: actionRemarks || 'Assigned handler for delivery' }), 'Handler assignment failed.');
-          Alert.alert('Success', 'New handler assigned successfully. Request sent to handler.');
+          if (actionSelectedHandlerId === 'OTHER' && !actionOtherHandlerName.trim()) {
+            Alert.alert('Validation Error', 'Please enter the external handler name.');
+            return;
+          }
+          assertOk(await materialApi.assignHandler(itemId, {
+            handlerId: actionSelectedHandlerId,
+            otherHandlerName: actionSelectedHandlerId === 'OTHER' ? actionOtherHandlerName.trim() : undefined,
+            remarks: actionRemarks || 'Assigned handler for delivery',
+          }), 'Handler assignment failed.');
+          Alert.alert(
+            'Success',
+            actionSelectedHandlerId === 'OTHER'
+              ? `Dispatched via external handler (${actionOtherHandlerName.trim()}) directly to requester.`
+              : 'New handler assigned successfully. Request sent to handler.'
+          );
         } else if (modalActionType === 'reject_receipt') {
           assertOk(await materialApi.rejectReceipt(itemId, actionRemarks), 'Receipt rejection failed.');
           Alert.alert('Rejected', 'Material receipt rejected and sent back.');
@@ -1643,13 +1940,23 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
             Alert.alert('Validation Error', 'Please select a handler.');
             return;
           }
+          if (actionSelectedHandlerId === 'OTHER' && !actionOtherHandlerName.trim()) {
+            Alert.alert('Validation Error', 'Please enter the external handler name.');
+            return;
+          }
           for (const rId of returnIdsToProcess) {
             assertOk(await materialApi.assignReturnHandler(rId, {
               handlerId: actionSelectedHandlerId,
+              otherHandlerName: actionSelectedHandlerId === 'OTHER' ? actionOtherHandlerName.trim() : undefined,
               remarks: actionRemarks.trim(),
             }), 'Return handler assignment failed.');
           }
-          Alert.alert('Success', `Return handler reassignment request sent for ${returnIdsToProcess.length} item(s)!`);
+          Alert.alert(
+            'Success',
+            actionSelectedHandlerId === 'OTHER'
+              ? `Return sent directly to Store via external handler (${actionOtherHandlerName.trim()}) for ${returnIdsToProcess.length} item(s)!`
+              : `Return handler reassignment request sent for ${returnIdsToProcess.length} item(s)!`
+          );
         } else if (modalActionType === 'accept_return_handler_transfer') {
           for (const rId of returnIdsToProcess) {
             assertOk(await materialApi.returnHandlerAction(rId, {
@@ -2060,6 +2367,13 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
         const hName = hObj ? (typeof hObj === 'object' ? (hObj.fullName || hObj.name) : 'Handler') : 'Handler';
         return `Action Required: Awaiting Handler Acceptance (${hName})`;
       }
+      if (item.otherHandlerName && !item.returnHandler) {
+        const extName = String(item.otherHandlerName).trim();
+        if (isStoreTeamLeadUser || isAssignedStoreUser(currentUser, item)) {
+          return `Action Required: Returned via External Handler (${extName}) — Pending Store Acceptance`;
+        }
+        return `Tracking: Sent to Store via External Handler (${extName}) — Pending Store Acceptance`;
+      }
       if (item.returnMethod === 'direct' || !item.returnHandler) {
         return 'Tracking: Direct Store Return (Pending Store Acceptance)';
       }
@@ -2148,7 +2462,11 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
       if (item.status === 'ready_for_dispatch_checklist') return 'Tracking: Awaiting TL Final Checklist';
       if (item.status === 'ready_for_return_checklist') return 'Tracking: Awaiting Store TL Final Return Checklist';
       if (item.status === 'store_accepted') return 'Tracking: Sourcing Handler Assigned';
-      if (item.status === 'dispatched') return 'Action Required: Receive or Reject Materials';
+      if (item.status === 'dispatched') {
+        return item.otherHandlerName && !item.handler
+          ? `Action Required: Dispatched via External Handler (${item.otherHandlerName}) — Receive or Reject Materials`
+          : 'Action Required: Receive or Reject Materials';
+      }
       return `Tracking: ${(item.status || '').replace('_', ' ').toUpperCase()}`;
     }
 
@@ -2389,6 +2707,35 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
   );
 
   const renderActionButtons = (item) => {
+    // Allow requester to Edit & Resubmit a TL/Management-rejected material request even in History tab
+    if (
+      item._cardType === 'material' &&
+      item.status === 'rejected' &&
+      !item.requesterRejected &&
+      !item.rejectedDeliveryStatus
+    ) {
+      const curId = String(currentUser?._id || currentUser?.id || currentUser?.user?._id || currentUser?.user?.id || '');
+      const curEmpId = String(currentUser?.employeeId || currentUser?.user?.employeeId || '');
+      const reqId = String(item.requester?._id || item.requester?.id || item.requester || '');
+      const reqEmpId = String(item.requester?.employeeId || '');
+      const isOwner = (curId && reqId && curId === reqId) || (curEmpId && reqId && curEmpId === reqId) || (curEmpId && reqEmpId && curEmpId === reqEmpId);
+      if (isOwner) {
+        return (
+          <View style={styles.actionPairRow}>
+            <TouchableOpacity
+              style={[styles.miniBtn, styles.miniBtnBlue]}
+              activeOpacity={0.82}
+              onPress={() => navigation.navigate('MaterialRequestScreen', { editTransaction: item })}
+            >
+              <Edit3 size={15} color="#ffffff" />
+              <Text style={styles.miniBtnText}>Edit & Resubmit</Text>
+            </TouchableOpacity>
+          </View>
+        );
+      }
+      return null;
+    }
+
     // If in history tab or item is already accepted/rejected, no pending action buttons
     if (statusTab === 'history') {
       return null;
@@ -3131,7 +3478,9 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
   const renderCardItem = ({ item }) => {
     const cardType = item._cardType;
     const assignedHandlerObj = item.handler || item.returnHandler;
-    const assignedHandlerName = assignedHandlerObj ? (typeof assignedHandlerObj === 'object' ? (assignedHandlerObj.fullName || assignedHandlerObj.name) : null) : null;
+    const assignedHandlerName =
+      (assignedHandlerObj ? (typeof assignedHandlerObj === 'object' ? (assignedHandlerObj.fullName || assignedHandlerObj.name) : null) : null) ||
+      (item.otherHandlerName ? `${item.otherHandlerName} (External)` : null);
 
     return (
       <TouchableOpacity
@@ -3166,6 +3515,15 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
         <View style={styles.divider} />
 
         <View style={styles.cardBody}>
+          {(item.createdAt || item.requestedAt || item.updatedAt) ? (
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5, marginBottom: 4 }}>
+              <Clock size={12} color="#64748b" />
+              <Text style={{ fontSize: 11.5, fontWeight: '600', color: '#475569' }}>
+                {formatDateTime(item.createdAt || item.requestedAt || item.updatedAt)}
+              </Text>
+            </View>
+          ) : null}
+
           {cardType === 'return' && item.isBulkGroup && item.barcodes && item.barcodes.length > 1 ? (
             <View style={{ marginBottom: 4 }}>
               <Text style={styles.bodyTextMain}>
@@ -3221,6 +3579,14 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
             <Text style={[styles.bodyTextSub, { color: '#4338ca', fontWeight: '700' }]}>
               Tally Voucher: {item.tallyVoucherNumber}
             </Text>
+          ) : null}
+
+          {item.status === 'rejected' && item.rejectionReason ? (
+            <View style={{ backgroundColor: '#fef2f2', borderWidth: 1, borderColor: '#fecaca', borderRadius: 8, paddingHorizontal: 8, paddingVertical: 5, marginTop: 4 }}>
+              <Text style={{ fontSize: 11.5, color: '#b91c1c', fontWeight: '600' }} numberOfLines={2}>
+                Rejected: {item.rejectionReason}
+              </Text>
+            </View>
           ) : null}
 
           {item.reason || item.remarks || item.warrantyReason ? (
@@ -3999,7 +4365,9 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
                   onPress={() => setHandlerPickerDropdownOpen(!handlerPickerDropdownOpen)}
                 >
                   <Text style={{ fontSize: 13, color: '#0f172a', fontWeight: '600' }} numberOfLines={1}>
-                    {actionSelectedHandlerId
+                    {actionSelectedHandlerId === 'OTHER'
+                      ? (actionOtherHandlerName.trim() ? `Other: ${actionOtherHandlerName.trim()}` : 'Other (External Handler)')
+                      : actionSelectedHandlerId
                       ? (() => {
                         const pool = ['assign-return-handler', 'handler-transfer', 'store-assign-handler'].includes(modalActionType) ? allCompanyUsers : usersList;
                         const h = (pool || []).find((u) => (u._id || u.id) === actionSelectedHandlerId);
@@ -4039,6 +4407,21 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
                       )}
                     </View>
                     <ScrollView style={{ maxHeight: 170 }} nestedScrollEnabled keyboardShouldPersistTaps="handled">
+                      {(!handlerSearchQuery.trim() || 'other external non-employee'.includes(handlerSearchQuery.trim().toLowerCase())) && (
+                        <TouchableOpacity
+                          style={[styles.dropdownItem, actionSelectedHandlerId === 'OTHER' && styles.dropdownItemActive]}
+                          onPress={() => {
+                            setActionSelectedHandlerId('OTHER');
+                            setHandlerPickerDropdownOpen(false);
+                            setHandlerSearchQuery('');
+                          }}
+                        >
+                          <Text style={[styles.dropdownItemText, actionSelectedHandlerId === 'OTHER' && styles.dropdownItemTextActive]}>
+                            Other (External Handler)
+                          </Text>
+                          {actionSelectedHandlerId === 'OTHER' && <Check size={14} color="#2563eb" />}
+                        </TouchableOpacity>
+                      )}
                       {(() => {
                         const q = handlerSearchQuery.trim().toLowerCase();
                         const eligibleHandlers = filterEligibleHandlers(allCompanyUsers, {
@@ -4059,7 +4442,7 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
                           return (
                             <View style={{ padding: 12 }}>
                               <Text style={{ fontSize: 12, color: '#94a3b8', fontStyle: 'italic' }}>
-                                {q ? 'No matching handlers found' : 'No other handlers available'}
+                                {q ? 'No matching handlers found' : 'No other company handlers available'}
                               </Text>
                             </View>
                           );
@@ -4074,6 +4457,7 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
                               style={[styles.dropdownItem, isSelected && styles.dropdownItemActive]}
                               onPress={() => {
                                 setActionSelectedHandlerId(hid);
+                                setActionOtherHandlerName('');
                                 setHandlerPickerDropdownOpen(false);
                                 setHandlerSearchQuery('');
                               }}
@@ -4087,6 +4471,28 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
                         });
                       })()}
                     </ScrollView>
+                  </View>
+                )}
+
+                {actionSelectedHandlerId === 'OTHER' && (
+                  <View style={{ marginTop: 6 }}>
+                    <Text style={styles.fieldLabel}>External Handler Name *</Text>
+                    <TextInput
+                      style={{
+                        borderWidth: 1,
+                        borderColor: '#cbd5e1',
+                        borderRadius: 10,
+                        backgroundColor: '#f8fafc',
+                        paddingHorizontal: 12,
+                        paddingVertical: 10,
+                        fontSize: 13,
+                        color: '#0f172a',
+                      }}
+                      value={actionOtherHandlerName}
+                      onChangeText={setActionOtherHandlerName}
+                      placeholder={modalActionType === 'assign-return-handler' ? 'Enter name (goes directly to Store)...' : 'Enter name (goes directly to requester)...'}
+                      placeholderTextColor="#94a3b8"
+                    />
                   </View>
                 )}
               </View>
@@ -4203,44 +4609,66 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
 
           <ScrollView contentContainerStyle={{ padding: 16, gap: 14 }}>
             {/* Rejection Alert Banner if request was rejected */}
-            {Boolean(selectedReturnItem && String(selectedReturnItem.status || '').toLowerCase().includes('reject')) && (
-              <View style={styles.rejectionBanner}>
-                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
-                  <AlertTriangle size={18} color="#dc2626" />
-                  <Text style={styles.rejectionBannerTitle}>REQUEST REJECTED</Text>
+            {Boolean(selectedReturnItem && String(selectedReturnItem.status || '').toLowerCase().includes('reject')) && (() => {
+              const lastRejChain = Array.isArray(selectedReturnItem?.approvalChain)
+                ? [...selectedReturnItem.approvalChain].reverse().find((a) => a.action === 'rejected')
+                : null;
+              const lastRejTimeline = Array.isArray(selectedReturnItem?.timeline)
+                ? [...selectedReturnItem.timeline].reverse().find((t) => String(t.action || '').toLowerCase().includes('reject'))
+                : null;
+              const rejUserObj = selectedReturnItem?.rejectedBy || lastRejChain?.user || lastRejTimeline?.user;
+              const rejByLabel = rejUserObj
+                ? (typeof rejUserObj === 'object' ? (rejUserObj.fullName || rejUserObj.name) : rejUserObj)
+                : '';
+              const rejAtVal = selectedReturnItem?.rejectedAt || lastRejChain?.timestamp || lastRejTimeline?.timestamp;
+              return (
+                <View style={styles.rejectionBanner}>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                    <AlertTriangle size={18} color="#dc2626" />
+                    <Text style={styles.rejectionBannerTitle}>REQUEST REJECTED</Text>
+                  </View>
+                  <Text style={styles.rejectionBannerText}>
+                    Reason: {selectedReturnItem?.rejectionReason || lastRejChain?.remarks || selectedReturnItem?.reason || 'No specific rejection reason recorded.'}
+                  </Text>
+                  {Boolean(rejByLabel) && (
+                    <Text style={{ fontSize: 11, color: '#b91c1c', marginTop: 2 }}>
+                      Rejected By: {rejByLabel}
+                    </Text>
+                  )}
+                  {Boolean(rejAtVal) && (
+                    <Text style={{ fontSize: 11, color: '#b91c1c' }}>
+                      Rejected On: {formatDateTime(rejAtVal)}
+                    </Text>
+                  )}
                 </View>
-                <Text style={styles.rejectionBannerText}>
-                  Reason: {selectedReturnItem?.rejectionReason || selectedReturnItem?.reason || 'No specific rejection reason recorded.'}
-                </Text>
-                {selectedReturnItem?.rejectedBy && (
-                  <Text style={{ fontSize: 11, color: '#b91c1c', marginTop: 2 }}>
-                    Rejected By: {typeof selectedReturnItem.rejectedBy === 'object' ? (selectedReturnItem.rejectedBy.fullName || selectedReturnItem.rejectedBy.name) : selectedReturnItem.rejectedBy}
-                  </Text>
-                )}
-                {selectedReturnItem?.rejectedAt && (
-                  <Text style={{ fontSize: 11, color: '#b91c1c' }}>
-                    Rejected On: {formatDateTime(selectedReturnItem.rejectedAt)}
-                  </Text>
-                )}
-              </View>
-            )}
+              );
+            })()}
 
             {/* Section 1: From Who User Requests */}
             {(() => {
               const empInfo = getResolvedEmployee(selectedReturnItem);
               const resolvedApprovedAt = selectedReturnItem?.approvedAt || (selectedReturnItem?.approvalChain && selectedReturnItem?.approvalChain.find(a => a.action === 'approved')?.timestamp);
+              const tlName = resolveUserLabel(selectedReturnItem?.teamLead);
+              const mgtName = resolveUserLabel(selectedReturnItem?.managementApprover);
+              const storeName = resolveUserLabel(selectedReturnItem?.store || selectedReturnItem?.assignedStoreUser);
+              const handlerName = resolveUserLabel(selectedReturnItem?.handler || selectedReturnItem?.returnHandler) ||
+                (selectedReturnItem?.otherHandlerName ? `${selectedReturnItem.otherHandlerName} (External)` : '');
+              const rawDueDate = selectedReturnItem?.dueDate || selectedReturnItem?.expectedReturnDate;
+              const formattedDueDate = rawDueDate ? formatIndianDate(rawDueDate, String(rawDueDate)) : '';
 
               return (
                 <>
                   <View style={styles.modalSectionCard}>
                     <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, marginBottom: 4 }}>
                       <User size={16} color="#2563eb" />
-                      <Text style={styles.modalSectionTitle}>Requester / Applicant Information</Text>
+                      <Text style={styles.modalSectionTitle}>Requester & Approval Routing</Text>
                     </View>
 
                     <View style={styles.detailRow}>
                       <Text style={styles.detailLabel}>Initiated By:</Text>
-                      <Text style={styles.detailValueBold}>{empInfo.name}</Text>
+                      <Text style={styles.detailValueBold}>
+                        {empInfo.name}{empInfo.employeeId ? ` (${empInfo.employeeId})` : ''}
+                      </Text>
                     </View>
 
                     {empInfo.department ? (
@@ -4257,25 +4685,63 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
                       </View>
                     ) : null}
 
+                    {selectedReturnItem?.customerName ? (
+                      <View style={styles.detailRow}>
+                        <Text style={styles.detailLabel}>Customer Name:</Text>
+                        <Text style={[styles.detailValueBold, { color: '#0f172a' }]}>{selectedReturnItem.customerName}</Text>
+                      </View>
+                    ) : null}
+
+                    {selectedReturnItem?.documentType ? (
+                      <View style={styles.detailRow}>
+                        <Text style={styles.detailLabel}>Document Type:</Text>
+                        <Text style={styles.detailValueBold}>{selectedReturnItem.documentType}</Text>
+                      </View>
+                    ) : null}
+
+                    {/* Approval Routing (Step 1 TL, Step 2 Management, Store) */}
+                    {(selectedReturnItem?._cardType === 'material' || tlName || mgtName || storeName) ? (
+                      <View style={{ marginTop: 6, paddingTop: 6, borderTopWidth: 1, borderTopColor: '#f1f5f9', gap: 4 }}>
+                        {(selectedReturnItem?._cardType === 'material' || tlName) ? (
+                          <View style={styles.detailRow}>
+                            <Text style={styles.detailLabel}>Step 1 (Team Lead):</Text>
+                            <Text style={[styles.detailValueBold, { color: tlName ? '#0f172a' : '#64748b' }]}>
+                              {tlName || 'Bypassed (TL Requester)'}
+                            </Text>
+                          </View>
+                        ) : null}
+
+                        {mgtName ? (
+                          <View style={styles.detailRow}>
+                            <Text style={styles.detailLabel}>Step 2 (Management):</Text>
+                            <Text style={[styles.detailValueBold, { color: '#0f172a' }]}>{mgtName}</Text>
+                          </View>
+                        ) : null}
+
+                        {storeName ? (
+                          <View style={styles.detailRow}>
+                            <Text style={styles.detailLabel}>Store Incharge:</Text>
+                            <Text style={[styles.detailValueBold, { color: '#0f172a' }]}>{storeName}</Text>
+                          </View>
+                        ) : null}
+                      </View>
+                    ) : null}
+
                     {/* If Transfer: Target Recipient Employee */}
                     {selectedReturnItem?._cardType === 'transfer' && selectedReturnItem?.toUser && (
                       <View style={{ marginTop: 6, paddingTop: 6, borderTopWidth: 1, borderTopColor: '#f1f5f9' }}>
                         <Text style={[styles.detailLabel, { color: '#4f46e5', fontWeight: '700', marginBottom: 4 }]}>Target Recipient Employee:</Text>
                         <Text style={styles.detailValueBold}>
-                          {typeof selectedReturnItem.toUser === 'object' ? (selectedReturnItem.toUser.fullName || selectedReturnItem.toUser.name) : selectedReturnItem.toUser}
+                          {resolveUserLabel(selectedReturnItem.toUser) || (typeof selectedReturnItem.toUser === 'object' ? (selectedReturnItem.toUser.fullName || selectedReturnItem.toUser.name) : selectedReturnItem.toUser)}
                         </Text>
                       </View>
                     )}
 
-                    {/* If Handler assigned */}
-                    {((selectedReturnItem?.handler || selectedReturnItem?.returnHandler) && selectedReturnItem?.returnMethod !== 'direct') ? (
+                    {/* If Handler assigned (internal employee or external "Other" name) */}
+                    {(handlerName && (selectedReturnItem?.returnMethod !== 'direct' || Boolean(selectedReturnItem?.otherHandlerName))) ? (
                       <View style={{ marginTop: 6, paddingTop: 6, borderTopWidth: 1, borderTopColor: '#f1f5f9' }}>
                         <Text style={[styles.detailLabel, { color: '#2563eb', fontWeight: '700', marginBottom: 4 }]}>Logistics Transporter Handler:</Text>
-                        <Text style={styles.detailValueBold}>
-                          {typeof (selectedReturnItem.handler || selectedReturnItem.returnHandler) === 'object'
-                            ? ((selectedReturnItem.handler || selectedReturnItem.returnHandler).fullName || (selectedReturnItem.handler || selectedReturnItem.returnHandler).name)
-                            : (selectedReturnItem.handler || selectedReturnItem.returnHandler)}
-                        </Text>
+                        <Text style={styles.detailValueBold}>{handlerName}</Text>
                       </View>
                     ) : null}
                   </View>
@@ -4289,13 +4755,36 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
 
                     <View style={styles.detailRow}>
                       <Text style={styles.detailLabel}>Actual Request Date & Time:</Text>
-                      <Text style={[styles.detailValueBold, { color: '#0f172a' }]}>{formatDateTime(selectedReturnItem?.createdAt)}</Text>
+                      <Text style={[styles.detailValueBold, { color: '#0f172a' }]}>
+                        {formatDateTime(selectedReturnItem?.createdAt || selectedReturnItem?.requestedAt)}
+                      </Text>
                     </View>
+
+                    {formattedDueDate ? (
+                      <View style={styles.detailRow}>
+                        <Text style={styles.detailLabel}>Expected Return Due Date:</Text>
+                        <Text style={[styles.detailValueBold, { color: '#d97706' }]}>{formattedDueDate}</Text>
+                      </View>
+                    ) : null}
 
                     {resolvedApprovedAt ? (
                       <View style={styles.detailRow}>
                         <Text style={styles.detailLabel}>Approved Date & Time:</Text>
                         <Text style={[styles.detailValueBold, { color: '#16a34a' }]}>{formatDateTime(resolvedApprovedAt)}</Text>
+                      </View>
+                    ) : null}
+
+                    {selectedReturnItem?.dispatchedAt ? (
+                      <View style={styles.detailRow}>
+                        <Text style={styles.detailLabel}>Dispatched Date & Time:</Text>
+                        <Text style={[styles.detailValueBold, { color: '#2563eb' }]}>{formatDateTime(selectedReturnItem.dispatchedAt)}</Text>
+                      </View>
+                    ) : null}
+
+                    {selectedReturnItem?.receivedAt ? (
+                      <View style={styles.detailRow}>
+                        <Text style={styles.detailLabel}>Received Date & Time:</Text>
+                        <Text style={[styles.detailValueBold, { color: '#059669' }]}>{formatDateTime(selectedReturnItem.receivedAt)}</Text>
                       </View>
                     ) : null}
 
@@ -4305,23 +4794,16 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
                         <Text style={[styles.detailValueBold, { color: '#dc2626' }]}>{formatDateTime(selectedReturnItem?.rejectedAt)}</Text>
                       </View>
                     ) : null}
-
-                    {(selectedReturnItem?.dueDate || selectedReturnItem?.expectedReturnDate) ? (
-                      <View style={styles.detailRow}>
-                        <Text style={styles.detailLabel}>Expected Return Due Date:</Text>
-                        <Text style={[styles.detailValueBold, { color: '#d97706' }]}>{selectedReturnItem.dueDate || selectedReturnItem.expectedReturnDate}</Text>
-                      </View>
-                    ) : null}
                   </View>
                 </>
               );
             })()}
 
-            {/* Section 3: Reason & Remarks */}
+            {/* Section 3: Reason, Printer Info & Remarks */}
             <View style={styles.modalSectionCard}>
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, marginBottom: 4 }}>
                 <FileText size={16} color="#475569" />
-                <Text style={styles.modalSectionTitle}>Purpose & Remarks</Text>
+                <Text style={styles.modalSectionTitle}>Purpose, Printer Info & Remarks</Text>
               </View>
 
               {selectedReturnItem?.purpose ? (
@@ -4334,6 +4816,40 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
                   </View>
                 </View>
               ) : null}
+
+              {/* Printer Information (from Create Material Request) */}
+              {(() => {
+                const pInfo = selectedReturnItem?.printerInfo || {};
+                const pType = String(pInfo.printerType || selectedReturnItem?.printerType || '').trim();
+                const pSerial = String(pInfo.serialNumber || selectedReturnItem?.printerSerialNumber || '').trim();
+                const pBarcode = String(pInfo.barcode || selectedReturnItem?.printerBarcode || '').trim();
+                if (!pType && !pSerial && !pBarcode) return null;
+                return (
+                  <View style={{ backgroundColor: '#f8fafc', borderRadius: 8, padding: 10, borderWidth: 1, borderColor: '#e2e8f0', marginBottom: 8, gap: 4 }}>
+                    <Text style={{ fontSize: 11.5, fontWeight: '800', color: '#334155', marginBottom: 2 }}>
+                      Printer Details
+                    </Text>
+                    {pType ? (
+                      <View style={styles.detailRow}>
+                        <Text style={styles.detailLabel}>Type of Printer:</Text>
+                        <Text style={styles.detailValueBold}>{pType}</Text>
+                      </View>
+                    ) : null}
+                    {pSerial ? (
+                      <View style={styles.detailRow}>
+                        <Text style={styles.detailLabel}>Serial Number:</Text>
+                        <Text style={styles.detailValueBold}>{pSerial}</Text>
+                      </View>
+                    ) : null}
+                    {pBarcode ? (
+                      <View style={styles.detailRow}>
+                        <Text style={styles.detailLabel}>Printer Barcode:</Text>
+                        <Text style={[styles.detailValueBold, { color: '#2563eb' }]}>{pBarcode}</Text>
+                      </View>
+                    ) : null}
+                  </View>
+                );
+              })()}
 
               {((selectedReturnItem?.jobCardPhotos && selectedReturnItem.jobCardPhotos.length > 0) || selectedReturnItem?.jobCardPhoto ||
                 (selectedReturnItem?.previousJobCardPhotos && selectedReturnItem.previousJobCardPhotos.length > 0) || selectedReturnItem?.previousJobCardPhoto ||
@@ -4434,6 +4950,22 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
               <Text style={{ fontSize: 13, color: '#1e293b', fontStyle: 'italic', backgroundColor: '#f8fafc', padding: 10, borderRadius: 8, borderWidth: 1, borderColor: '#e2e8f0', marginTop: 2 }}>
                 "{selectedReturnItem?.reason || selectedReturnItem?.description || selectedReturnItem?.remarks || selectedReturnItem?.warrantyReason || 'Standard Material Movement Request'}"
               </Text>
+              {selectedReturnItem?.description && selectedReturnItem?.remarks && String(selectedReturnItem.description).trim() !== String(selectedReturnItem.remarks).trim() ? (
+                <View style={{ marginTop: 6 }}>
+                  <Text style={styles.detailLabel}>Additional Remarks:</Text>
+                  <Text style={{ fontSize: 12.5, color: '#334155', backgroundColor: '#f8fafc', padding: 8, borderRadius: 8, borderWidth: 1, borderColor: '#e2e8f0', marginTop: 2 }}>
+                    {selectedReturnItem.remarks}
+                  </Text>
+                </View>
+              ) : null}
+              {selectedReturnItem?.storeRemark ? (
+                <View style={{ marginTop: 6 }}>
+                  <Text style={styles.detailLabel}>Store Remark:</Text>
+                  <Text style={{ fontSize: 12.5, color: '#1e40af', backgroundColor: '#eff6ff', padding: 8, borderRadius: 8, borderWidth: 1, borderColor: '#bfdbfe', marginTop: 2 }}>
+                    {selectedReturnItem.storeRemark}
+                  </Text>
+                </View>
+              ) : null}
             </View>
 
             {/* Section 4: Barcode Information */}
@@ -4452,6 +4984,19 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
                         <Text style={{ fontSize: 13, fontWeight: '700', color: '#0f172a', flex: 1 }}>{mat.name || mat.materialName || `Item #${mIdx + 1}`}</Text>
                         <Text style={{ fontSize: 12, fontWeight: '700', color: '#2563eb' }}>{mat.quantity || mat.qty || 1} {mat.unit || 'Nos'}</Text>
                       </View>
+                      {(mat.partNo || mat.hsnCode) ? (
+                        <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
+                          {mat.partNo ? (
+                            <Text style={{ fontSize: 11, color: '#475569', fontWeight: '600' }}>Part No: {mat.partNo}</Text>
+                          ) : null}
+                          {mat.hsnCode ? (
+                            <Text style={{ fontSize: 11, color: '#475569', fontWeight: '600' }}>HSN: {mat.hsnCode}</Text>
+                          ) : null}
+                        </View>
+                      ) : null}
+                      {mat.description ? (
+                        <Text style={{ fontSize: 11, color: '#64748b' }}>{mat.description}</Text>
+                      ) : null}
                       {mat.barcodes && mat.barcodes.length > 0 ? (
                         <View style={{ marginTop: 4 }}>
                           <Text style={{ fontSize: 11, color: '#64748b', fontWeight: '600', marginBottom: 4 }}>Assigned Barcode(s):</Text>
@@ -4587,18 +5132,85 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
               )}
 
               {/* Conversion Barcode */}
-              {selectedReturnItem?._cardType === 'conversion' && (
-                <View style={{ gap: 6 }}>
-                  <View style={styles.detailRow}>
-                    <Text style={styles.detailLabel}>Barcode Number:</Text>
-                    <Text style={[styles.detailValueBold, { color: '#059669' }]}>{selectedReturnItem.barcode}</Text>
+              {selectedReturnItem?._cardType === 'conversion' && (() => {
+                const curUid = String(currentUser?._id || currentUser?.id || currentUser?.user?._id || currentUser?.user?.id || '');
+                const uRole = String(currentUser?.role || currentUser?.user?.role || '').toLowerCase().trim();
+                const uRoleNorm = uRole.replace(/[-_ ]/g, '');
+                const uRoleCode = String(currentUser?.roleCode || currentUser?.user?.roleCode || '').toUpperCase().trim().replace(/[-\s]/g, '_');
+                const uAdminType = String(currentUser?.adminType || currentUser?.departmentAdminType || currentUser?.user?.adminType || currentUser?.user?.departmentAdminType || '').toLowerCase().trim();
+                const tlCfgId = storeTeamLead ? String(typeof storeTeamLead === 'object' ? (storeTeamLead._id || storeTeamLead.id || '') : storeTeamLead) : '';
+                const isStoreTLOrAdminViewer =
+                  Boolean(curUid && tlCfgId && curUid === tlCfgId) ||
+                  ['store', 'store_admin', 'store_manager', 'store_team_lead', 'tcstr1'].includes(uRole) ||
+                  ['storeadmin', 'storemanager', 'storeteamlead'].includes(uRoleNorm) ||
+                  ['STORE_ADMIN', 'TCSTR1', 'TCST7A'].includes(uRoleCode) ||
+                  (uRole === 'department_admin' && ['store', 'warehouse'].includes(uAdminType));
+                const isAccountsViewer =
+                  ['accounts', 'account_admin', 'accounts_admin', 'account', 'finance', 'tcacc1', 'tcacc2'].includes(uRole) ||
+                  ['accountadmin', 'accountsadmin'].includes(uRoleNorm) ||
+                  ['ACCOUNT_ADMIN', 'ACCOUNTS_ADMIN', 'TCACC1', 'TCACC2', 'FINANCE'].includes(uRoleCode) ||
+                  (uRole === 'department_admin' && ['accounts', 'account', 'finance'].includes(uAdminType));
+                const canSeeInvoiceBox = isStoreTLOrAdminViewer || isAccountsViewer;
+                const invFilesList = canSeeInvoiceBox
+                  ? (Array.isArray(selectedReturnItem?.invoiceFiles) && selectedReturnItem.invoiceFiles.length > 0
+                      ? selectedReturnItem.invoiceFiles.filter((f) => f && extractAttachmentUrl(f))
+                      : (selectedReturnItem?.invoiceUrl ? [{ name: selectedReturnItem?.invoiceNumber ? `Invoice-${selectedReturnItem.invoiceNumber}.pdf` : 'Tax_Invoice.pdf', url: selectedReturnItem.invoiceUrl }] : []))
+                  : [];
+
+                return (
+                  <View style={{ gap: 6 }}>
+                    <View style={styles.detailRow}>
+                      <Text style={styles.detailLabel}>Barcode Number:</Text>
+                      <Text style={[styles.detailValueBold, { color: '#059669' }]}>{selectedReturnItem.barcode}</Text>
+                    </View>
+                    <View style={styles.detailRow}>
+                      <Text style={styles.detailLabel}>Document Type:</Text>
+                      <Text style={styles.detailValueBold}>{selectedReturnItem.documentType || 'Conversion'}</Text>
+                    </View>
+                    {canSeeInvoiceBox && (selectedReturnItem.invoiceNumber || invFilesList.length > 0) && (
+                      <View style={{ marginTop: 6, backgroundColor: '#ecfdf5', borderWidth: 1, borderColor: '#a7f3d0', borderRadius: 10, padding: 10, gap: 6 }}>
+                        <Text style={{ fontSize: 11.5, fontWeight: '800', color: '#065f46' }}>
+                          Accounts Invoice Documentation
+                        </Text>
+                        {Boolean(selectedReturnItem.invoiceNumber) && (
+                          <View style={styles.detailRow}>
+                            <Text style={styles.detailLabel}>Invoice No.:</Text>
+                            <Text style={[styles.detailValueBold, { color: '#065f46' }]}>{selectedReturnItem.invoiceNumber}</Text>
+                          </View>
+                        )}
+                        {invFilesList.length > 0 && (
+                          <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 2 }}>
+                            {invFilesList.map((doc, idx) => {
+                              const url = extractAttachmentUrl(doc);
+                              const name = extractAttachmentName(doc, `Tax_Invoice_${idx + 1}.pdf`);
+                              const isPdf = isPdfAttachment(doc);
+                              return (
+                                <TouchableOpacity
+                                  key={`inv-doc-${idx}`}
+                                  style={{ flexDirection: 'row', alignItems: 'center', gap: 5, backgroundColor: '#ffffff', borderWidth: 1, borderColor: '#6ee7b7', borderRadius: 8, paddingHorizontal: 10, paddingVertical: 6 }}
+                                  onPress={() => {
+                                    if (isPdf) {
+                                      setPreviewPdfFile({ url, name });
+                                    } else {
+                                      setPreviewPhotoTitle(name);
+                                      setPreviewPhotoUrl(url);
+                                    }
+                                  }}
+                                >
+                                  <FileText size={13} color="#059669" />
+                                  <Text style={{ fontSize: 11.5, fontWeight: '700', color: '#047857' }} numberOfLines={1}>
+                                    {name}
+                                  </Text>
+                                </TouchableOpacity>
+                              );
+                            })}
+                          </View>
+                        )}
+                      </View>
+                    )}
                   </View>
-                  <View style={styles.detailRow}>
-                    <Text style={styles.detailLabel}>Document Type:</Text>
-                    <Text style={styles.detailValueBold}>{selectedReturnItem.documentType || 'Conversion'}</Text>
-                  </View>
-                </View>
-              )}
+                );
+              })()}
             </View>
 
             {/* Section 5: Photo Evidence & PDF Documents Gallery */}
@@ -4734,9 +5346,91 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
               );
             })()}
 
+            {/* Section 6: Previous Users & Activity History (Remarks & Timestamps) */}
+            {(() => {
+              const historyEntries = buildActivityHistory(selectedReturnItem);
+              if (historyEntries.length === 0) return null;
+              const toneColors = {
+                success: { bg: '#ecfdf5', border: '#a7f3d0', dot: '#16a34a', text: '#15803d' },
+                danger: { bg: '#fef2f2', border: '#fecaca', dot: '#dc2626', text: '#b91c1c' },
+                warning: { bg: '#fffbeb', border: '#fde68a', dot: '#d97706', text: '#b45309' },
+                info: { bg: '#eff6ff', border: '#bfdbfe', dot: '#2563eb', text: '#1d4ed8' },
+              };
+
+              return (
+                <View style={styles.modalSectionCard}>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, marginBottom: 6 }}>
+                    <Clock size={16} color="#4f46e5" />
+                    <Text style={styles.modalSectionTitle}>
+                      Previous Users & Activity History ({historyEntries.length})
+                    </Text>
+                  </View>
+
+                  <View style={{ gap: 10 }}>
+                    {historyEntries.map((entry, idx) => {
+                      const palette = toneColors[entry.tone] || toneColors.info;
+                      return (
+                        <View
+                          key={`hist-${idx}`}
+                          style={{
+                            backgroundColor: '#f8fafc',
+                            borderRadius: 10,
+                            padding: 10,
+                            borderWidth: 1,
+                            borderColor: '#e2e8f0',
+                            borderLeftWidth: 3.5,
+                            borderLeftColor: palette.dot,
+                            gap: 4,
+                          }}
+                        >
+                          <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                            <View style={{ backgroundColor: palette.bg, borderColor: palette.border, borderWidth: 1, borderRadius: 6, paddingHorizontal: 7, paddingVertical: 2 }}>
+                              <Text style={{ fontSize: 10.5, fontWeight: '800', color: palette.text }}>
+                                {entry.action}
+                              </Text>
+                            </View>
+                            {entry.timestamp ? (
+                              <Text style={{ fontSize: 10.5, fontWeight: '600', color: '#64748b' }}>
+                                {formatDateTime(entry.timestamp)}
+                              </Text>
+                            ) : null}
+                          </View>
+
+                          <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', gap: 6, marginTop: 2 }}>
+                            <Text style={{ fontSize: 12.5, fontWeight: '700', color: '#0f172a' }}>
+                              {entry.actorName}
+                            </Text>
+                            {entry.roleText ? (
+                              <View style={{ backgroundColor: '#e2e8f0', borderRadius: 4, paddingHorizontal: 6, paddingVertical: 1 }}>
+                                <Text style={{ fontSize: 9.5, fontWeight: '700', color: '#334155' }}>
+                                  {entry.roleText}
+                                </Text>
+                              </View>
+                            ) : null}
+                          </View>
+
+                          {entry.remark ? (
+                            <Text style={{ fontSize: 12, color: '#334155', fontStyle: 'italic', marginTop: 2 }}>
+                              Remark: "{entry.remark}"
+                            </Text>
+                          ) : (
+                            <Text style={{ fontSize: 11, color: '#94a3b8', fontStyle: 'italic' }}>
+                              No remark recorded
+                            </Text>
+                          )}
+                        </View>
+                      );
+                    })}
+                  </View>
+                </View>
+              );
+            })()}
+
             {/* Modal Navigation Actions */}
             <View style={{ gap: 10, marginTop: 10 }}>
-              {selectedReturnItem?._cardType === 'material' && selectedReturnItem?.status === 'submitted' && (() => {
+              {selectedReturnItem?._cardType === 'material' &&
+                (selectedReturnItem?.status === 'submitted' ||
+                  (selectedReturnItem?.status === 'rejected' && !selectedReturnItem?.requesterRejected && !selectedReturnItem?.rejectedDeliveryStatus)) && (() => {
                 const curId = String(currentUser?._id || currentUser?.id || '');
                 const curEmpId = String(currentUser?.employeeId || '');
                 const reqId = String(selectedReturnItem.requester?._id || selectedReturnItem.requester?.id || selectedReturnItem.requester || '');
@@ -4744,6 +5438,7 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
                 const isOwner = (curId && reqId && curId === reqId) || (curEmpId && reqId && curEmpId === reqId) || (curEmpId && reqEmpId && curEmpId === reqEmpId);
                 const isSuper = isTrueSuperOrCompanyAdmin(currentUser);
                 if (!isOwner && !isSuper) return null;
+                const isRejectedEdit = selectedReturnItem?.status === 'rejected';
 
                 return (
                   <View style={{ flexDirection: 'row', gap: 10, marginTop: 4 }}>
@@ -4755,7 +5450,9 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
                       }}
                     >
                       <Edit3 size={15} color="#ffffff" />
-                      <Text style={{ color: '#ffffff', fontWeight: '700', fontSize: 13 }}>Edit Request</Text>
+                      <Text style={{ color: '#ffffff', fontWeight: '700', fontSize: 13 }}>
+                        {isRejectedEdit ? 'Edit & Resubmit' : 'Edit Request'}
+                      </Text>
                     </TouchableOpacity>
 
                     <TouchableOpacity

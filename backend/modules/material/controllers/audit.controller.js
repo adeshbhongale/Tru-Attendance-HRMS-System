@@ -168,7 +168,7 @@ exports.getMaterialMovementActivities = async (req, res) => {
       }
 
       // Team Lead Approval
-      if (['tl_approved', 'mgt_approved', 'store_accepted', 'dispatched', 'received', 'active', 'closed'].includes(txn.status)) {
+      if (['tl_approved', 'mgt_approved', 'store_accepted', 'dispatched', 'active', 'closed'].includes(txn.status)) {
         const key = `TL_APPROVAL_${txn.transactionId}`;
         if (!seenLogKeys.has(key)) {
           seenLogKeys.add(key);
@@ -186,7 +186,7 @@ exports.getMaterialMovementActivities = async (req, res) => {
       }
 
       // Store Dispatch
-      if (txn.dispatchedAt || ['dispatched', 'received', 'active', 'closed'].includes(txn.status)) {
+      if (txn.dispatchedAt || ['dispatched', 'active', 'closed'].includes(txn.status)) {
         const key = `STORE_DISPATCH_${txn.transactionId}`;
         if (!seenLogKeys.has(key)) {
           seenLogKeys.add(key);
@@ -235,7 +235,7 @@ exports.getMaterialMovementActivities = async (req, res) => {
       }
 
       // Physical Receipt
-      if (txn.receivedAt || ['received', 'active', 'closed'].includes(txn.status)) {
+      if (txn.receivedAt || ['active', 'closed'].includes(txn.status)) {
         const key = `RECEIVE_${txn.transactionId}`;
         if (!seenLogKeys.has(key)) {
           seenLogKeys.add(key);
@@ -344,8 +344,8 @@ exports.getMaterialMovementActivities = async (req, res) => {
 
     // Metrics Calculation
     const totalTransactions = await Transaction.countDocuments(req.tenant.companyId ? { companyId: req.tenant.companyId } : {});
-    const totalDispatches = await Transaction.countDocuments({ status: { $in: ['store_accepted', 'dispatched', 'received', 'active', 'closed'] }, ...(req.tenant.companyId ? { companyId: req.tenant.companyId } : {}) });
-    const totalReceives = await Transaction.countDocuments({ status: { $in: ['received', 'active', 'closed'] }, ...(req.tenant.companyId ? { companyId: req.tenant.companyId } : {}) });
+    const totalDispatches = await Transaction.countDocuments({ status: { $in: ['store_accepted', 'dispatched', 'active', 'closed'] }, ...(req.tenant.companyId ? { companyId: req.tenant.companyId } : {}) });
+    const totalReceives = await Transaction.countDocuments({ status: { $in: ['active', 'closed'] }, ...(req.tenant.companyId ? { companyId: req.tenant.companyId } : {}) });
     const totalTransfers = await Transfer.countDocuments(req.tenant.companyId ? { companyId: req.tenant.companyId } : {});
     const totalReturns = await Return.countDocuments(req.tenant.companyId ? { companyId: req.tenant.companyId } : {});
     const tallySyncedCount = await Transaction.countDocuments({ documentNumber: { $exists: true, $ne: null, $ne: '' }, ...(req.tenant.companyId ? { companyId: req.tenant.companyId } : {}) });

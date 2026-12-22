@@ -13,6 +13,7 @@ const returnSchema = new mongoose.Schema(
     barcode: { type: String, required: true, index: true },
     fromUser: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
     returnHandler: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+    otherHandlerName: { type: String, default: '', trim: true },
     previousHandler: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
     handlerHistory: [{ type: mongoose.Schema.Types.ObjectId, ref: 'User' }],
     store: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },

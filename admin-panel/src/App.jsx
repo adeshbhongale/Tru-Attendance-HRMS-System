@@ -88,7 +88,7 @@ const AppContent = () => {
   const canAccessTallyConfig = isSuperAdmin || isCompanyAdmin || isStoreAdmin || isAccountAdmin;
 
   // Master Data & Material Movement routes (Blocked for HR Admin)
-  const canAccessCustomers = isSuperAdmin || isCompanyAdmin || isAccountAdmin;
+  const canAccessCustomers = isSuperAdmin || isCompanyAdmin || isStoreAdmin || isAccountAdmin;
   const canAccessVendors = isSuperAdmin || isCompanyAdmin || isStoreAdmin || isAccountAdmin;
   const canAccessProducts = isSuperAdmin || isCompanyAdmin || isStoreAdmin || isAccountAdmin;
   const canAccessMMActivityLog = isSuperAdmin || isCompanyAdmin || isStoreAdmin;
@@ -197,7 +197,7 @@ const AppContent = () => {
             <Route path="/pending-approvals" element={isAuthenticated ? <PendingApprovals /> : <Navigate to="/login" />} />
             <Route path="/employees" element={isAuthenticated ? <Employees /> : <Navigate to="/login" />} />
             <Route path="/attendance" element={isAuthenticated ? <Attendance /> : <Navigate to="/login" />} />
-            <Route path="/reports" element={isAuthenticated ? <Reports /> : <Navigate to="/login" />} />
+            <Route path="/reports" element={isAuthenticated ? (!isStoreAdmin ? <Reports /> : <Navigate to="/" />) : <Navigate to="/login" />} />
             <Route path="/leaves" element={isAuthenticated ? <LeaveDashboard /> : <Navigate to="/login" />} />
             <Route path="/leaves/requests" element={isAuthenticated ? <Leaves /> : <Navigate to="/login" />} />
             <Route path="/shifts" element={isAuthenticated ? <Shifts /> : <Navigate to="/login" />} />
@@ -218,10 +218,10 @@ const AppContent = () => {
             <Route path="/org-chart" element={isAuthenticated ? <OrgChart /> : <Navigate to="/login" />} />
             <Route path="/profile" element={isAuthenticated ? <Profile /> : <Navigate to="/login" />} />
             <Route path="/ai-analytics" element={isAuthenticated ? <AiAnalytics /> : <Navigate to="/login" />} />
-            <Route path="/tracking-dashboard" element={isAuthenticated ? <TrackingDashboard /> : <Navigate to="/login" />} />
+            <Route path="/tracking-dashboard" element={isAuthenticated ? (!isStoreAdmin ? <TrackingDashboard /> : <Navigate to="/" />) : <Navigate to="/login" />} />
             <Route path="/employee/:userId" element={isAuthenticated ? <EmployeeDetails /> : <Navigate to="/login" />} />
-            <Route path="/track-route/:userId" element={isAuthenticated ? <EmployeeTrackRoute /> : <Navigate to="/login" />} />
-            <Route path="/track-data/:userId" element={isAuthenticated ? <EmployeeTrackData /> : <Navigate to="/login" />} />
+            <Route path="/track-route/:userId" element={isAuthenticated ? (!isStoreAdmin ? <EmployeeTrackRoute /> : <Navigate to="/" />) : <Navigate to="/login" />} />
+            <Route path="/track-data/:userId" element={isAuthenticated ? (!isStoreAdmin ? <EmployeeTrackData /> : <Navigate to="/" />) : <Navigate to="/login" />} />
 
             {/* Customer & Master routes */}
             <Route path="/customers" element={isAuthenticated ? (canAccessCustomers ? <Customers /> : <Navigate to="/" />) : <Navigate to="/login" />} />

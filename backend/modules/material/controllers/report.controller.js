@@ -276,11 +276,44 @@ exports.getTransactionReport = async (req, res) => {
         .populate('approvedBy', 'fullName employeeId')
         .sort({ approvedAt: -1 });
 
+      const repRole = String(req.user?.role || '').toLowerCase().trim();
+      const repRoleNorm = repRole.replace(/[-_ ]/g, '');
+      const repRoleCode = String(req.user?.roleCode || '').toUpperCase().trim().replace(/[-\s]/g, '_');
+      const repAdminType = String(req.user?.departmentAdminType || req.user?.adminType || '').toLowerCase().trim();
+      const repDesig = String(req.user?.designation || '').toLowerCase().trim();
+      const repIsExec =
+        !['TCCA1', 'TCSA1', 'COMPANY_ADMIN', 'SUPER_ADMIN'].includes(repRoleCode) && (
+          /^[A-Z]{2,5}[A-Z]{2}\d{1,2}[A-Z]$/i.test(repRoleCode) ||
+          (Number.isFinite(Number(req.user?.roleLevel)) && Number(req.user?.roleLevel) >= 1) ||
+          repDesig === 'management'
+        );
+      let allowRepInvoice =
+        req.user?.isSuperAdmin === true ||
+        req.user?.scope === 'GLOBAL' ||
+        ['super_admin', 'superadmin', 'company_admin', 'companyadmin', 'store', 'store_admin', 'store_manager', 'store_team_lead', 'tcstr1', 'accounts', 'account_admin', 'accounts_admin', 'account', 'finance', 'tcacc1', 'tcacc2'].includes(repRole) ||
+        ['superadmin', 'companyadmin', 'storeadmin', 'storemanager', 'storeteamlead', 'accountadmin', 'accountsadmin'].includes(repRoleNorm) ||
+        ['TCSA1', 'TCCA1', 'SUPER_ADMIN', 'COMPANY_ADMIN', 'STORE_ADMIN', 'TCSTR1', 'TCST7A', 'ACCOUNT_ADMIN', 'ACCOUNTS_ADMIN', 'TCACC1', 'TCACC2', 'FINANCE'].includes(repRoleCode) ||
+        (repRole === 'admin' && !repIsExec) ||
+        (repRole === 'department_admin' && ['store', 'warehouse', 'accounts', 'account', 'finance'].includes(repAdminType));
+      if (!allowRepInvoice && req.tenant?.companyId) {
+        try {
+          const StoreConfiguration = require('../../../models/StoreConfiguration');
+          const sc = await StoreConfiguration.findOne({ companyId: req.tenant.companyId }).select('teamLead').lean();
+          if (sc?.teamLead && String(sc.teamLead) === String(req.user._id)) allowRepInvoice = true;
+        } catch (_) { }
+      }
+
       const enrichedConversions = [];
       for (const conv of conversions) {
         const bc = await Barcode.findOne({ barcode: conv.barcode, companyId: req.tenant.companyId });
+        const convObj = conv.toObject();
+        if (!allowRepInvoice) {
+          delete convObj.invoiceNumber;
+          delete convObj.invoiceUrl;
+          delete convObj.invoiceFiles;
+        }
         enrichedConversions.push({
-          ...conv.toObject(),
+          ...convObj,
           materialName: bc ? bc.materialName : 'N/A'
         });
       }
@@ -397,8 +430,8 @@ exports.getTransactionReport = async (req, res) => {
         report: transactions,
         summary: {
           totalTransactions: transactions.length,
-          totalValue: transactions.filter(t => ['received', 'completed', 'closed'].includes(t.status)).length,
-          avgValue: transactions.filter(t => !['received', 'completed', 'closed', 'rejected'].includes(t.status)).length
+          totalValue: transactions.filter(t => ['active', 'completed', 'closed'].includes(t.status)).length,
+          avgValue: transactions.filter(t => !['active', 'completed', 'closed', 'rejected'].includes(t.status)).length
         },
         total: transactions.length
       });
@@ -750,33 +783,19 @@ exports.exportTransactionReport = async (req, res) => {
         { header: 'Requester', key: 'requester', width: 25 },
         { header: 'Date', key: 'date', width: 15 },
         { header: 'Expected Return Date', key: 'expectedReturnDate', width: 22 },
-        { header: 'Status', key: 'status', width: 18 },
-        { header: 'Progress', key: 'progress', width: 15 }
+        { header: 'Status', key: 'status', width: 18 }
       ];
 
       transactions.forEach(t => {
         const dateStr = (t.createdAt && typeof t.createdAt.toLocaleDateString === 'function') ? t.createdAt.toLocaleDateString('en-IN') : 'N/A';
         const expectedReturnDateStr = (t.dueDate && typeof t.dueDate.toLocaleDateString === 'function') ? t.dueDate.toLocaleDateString('en-IN') : 'N/A';
-        
-        let progress = 10;
-        if (t.status === 'tl_approved') progress = 30;
-        else if (t.status === 'mgt_approved' || t.status === 'ready_for_dispatch') progress = 45;
-        else if (t.status === 'store_accepted') progress = 60;
-        else if (t.status === 'handler_assigned') progress = 70;
-        else if (t.status === 'dispatched') progress = 85;
-        else if (t.status === 'received') progress = 95;
-        else if (t.status === 'completed' || t.status === 'closed') progress = 100;
-        else if (t.status === 'rejected') progress = 100;
-        else if (t.status === 'partially_returned') progress = 90;
-        else if (t.status === 'active') progress = 95;
 
         sheet.addRow({
           transactionId: t.transactionId,
           requester: t.requester?.fullName || 'N/A',
           date: dateStr,
           expectedReturnDate: expectedReturnDateStr,
-          status: t.status ? t.status.replace('_', ' ').toUpperCase() : 'N/A',
-          progress: `${progress}%`
+          status: t.status ? t.status.replace('_', ' ').toUpperCase() : 'N/A'
         });
       });
       sheet.getRow(1).font = { bold: true };

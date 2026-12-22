@@ -146,6 +146,7 @@ const DashboardScreen = ({ navigation, route }) => {
 
   // Mobile access config — blocked screens from admin config
   const [blockedScreens, setBlockedScreens] = useState([]);
+  const [materialMovementAllowed, setMaterialMovementAllowed] = useState(false);
 
   // Reporting status for Leave Approvals shortcut
   const [hasSubordinates, setHasSubordinates] = useState(false);
@@ -177,12 +178,22 @@ const DashboardScreen = ({ navigation, route }) => {
       const configStr = await AsyncStorage.getItem('@mobileAccessConfig');
       if (configStr) {
         const config = JSON.parse(configStr);
-        setBlockedScreens(config.blockedScreens || []);
+        const cachedBlocked = config.blockedScreens || [];
+        setBlockedScreens(cachedBlocked);
+        if (config.materialMovementAllowed !== undefined) {
+          setMaterialMovementAllowed(Boolean(config.materialMovementAllowed));
+        }
       }
       const accessRes = await api.get('/mobile-config/my-access');
       if (accessRes.data?.success && accessRes.data?.data) {
         const liveConfig = accessRes.data.data;
-        setBlockedScreens(liveConfig.blockedScreens || []);
+        const liveBlocked = liveConfig.blockedScreens || [];
+        setBlockedScreens(liveBlocked);
+        setMaterialMovementAllowed(
+          liveConfig.materialMovementAllowed !== undefined
+            ? Boolean(liveConfig.materialMovementAllowed)
+            : !liveBlocked.includes('materialDashboard')
+        );
         await AsyncStorage.setItem('@mobileAccessConfig', JSON.stringify(liveConfig));
       }
     } catch (_) { }
@@ -253,7 +264,9 @@ const DashboardScreen = ({ navigation, route }) => {
       reports: 'reports',
       orgChart: 'orgChart',
       profile: 'profile',
-      otherApprovals: 'otherApprovals'
+      otherApprovals: 'otherApprovals',
+      materialDashboard: 'materialDashboard',
+      materialMovement: 'materialDashboard'
     };
     const configKey = keyMap[key] || key;
     return (blockedList || []).includes(configKey);
@@ -797,18 +810,20 @@ const DashboardScreen = ({ navigation, route }) => {
             </TouchableOpacity>
 
             {/* Material Movement Card */}
-            <TouchableOpacity
-              activeOpacity={0.9}
-              onPress={() => navigation.navigate("MaterialMovementHub")}
-              className="bg-white rounded-[28px] p-6 w-[47%] items-center justify-center shadow-lg shadow-slate-100/50"
-            >
-              <View className="w-14 h-14 rounded-full bg-[#ecfdf5] justify-center items-center mb-4">
-                <Package size={24} color="#059669" />
-              </View>
-              <Text className="text-slate-800 font-bold text-[14px] text-center tracking-wide">
-                Material Movement
-              </Text>
-            </TouchableOpacity>
+            {materialMovementAllowed && !isScreenBlocked('materialDashboard') && (
+              <TouchableOpacity
+                activeOpacity={0.9}
+                onPress={() => navigation.navigate("MaterialMovementHub")}
+                className="bg-white rounded-[28px] p-6 w-[47%] items-center justify-center shadow-lg shadow-slate-100/50"
+              >
+                <View className="w-14 h-14 rounded-full bg-[#ecfdf5] justify-center items-center mb-4">
+                  <Package size={24} color="#059669" />
+                </View>
+                <Text className="text-slate-800 font-bold text-[14px] text-center tracking-wide">
+                  Material Movement
+                </Text>
+              </TouchableOpacity>
+            )}
           </View>
 
           {/* Shortcuts Panel */}

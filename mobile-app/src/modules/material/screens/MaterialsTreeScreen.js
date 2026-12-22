@@ -39,235 +39,44 @@ const MaterialsTreeScreen = ({ navigation }) => {
   const [expandedMaterials, setExpandedMaterials] = useState({});
   const [currentUser, setCurrentUser] = useState(null);
 
-  const buildTreeFromTransactions = (txnsList, myBarcodesList, userObj) => {
-    const targetUserId = String(userObj?._id || userObj?.id || userObj?.user?._id || userObj?.user?.id || '');
-
-    // Map active barcodes for quick lookup
-    const barcodeMetaMap = new Map();
-    (myBarcodesList || []).forEach((b) => {
-      if (b && b.barcode) {
-        barcodeMetaMap.set(String(b.barcode).trim().toUpperCase(), b);
-      }
-    });
-
-    // Filter transactions to those created by or belonging to logged-in user
-    const userTxns = (txnsList || []).filter((t) => {
-      if (!t) return false;
-      const reqId = String(t.requester?._id || t.requester?.id || t.requester || '');
-      const createdById = String(t.createdBy?._id || t.createdBy?.id || t.createdBy || '');
-      const senderId = String(t.sender?._id || t.sender?.id || t.sender || '');
-      if (targetUserId) {
-        return reqId === targetUserId || createdById === targetUserId || senderId === targetUserId;
-      }
-      return true;
-    });
-
-    const effectiveTxns = userTxns.length > 0 ? userTxns : (txnsList || []);
-    const materialsMap = new Map();
-
-    effectiveTxns.forEach((txn) => {
-      const tId = txn.transactionId || '';
-      const rawDept = txn.department?.name || (typeof txn.department === 'string' ? txn.department : '');
-      const deptName = rawDept && !/^[0-9a-fA-F]{24}$/.test(String(rawDept).trim()) ? String(rawDept).trim() : '';
-      const reqName = txn.requester?.fullName || txn.requester?.name || userObj?.fullName || 'Active Requester';
-
-      if (Array.isArray(txn.materials)) {
-        txn.materials.forEach((m) => {
-          if (!m || !m.name) return;
-          const matName = String(m.name).trim();
-          const key = matName.toLowerCase();
-
-          if (!materialsMap.has(key)) {
-            materialsMap.set(key, {
-              materialName: matName,
-              category: m.category || txn.documentType || 'Requested Material',
-              unit: m.unit || 'Nos',
-              price: Number(m.price) || 0,
-              totalCount: 0,
-              activeCount: 0,
-              returnedCount: 0,
-              transferredCount: 0,
-              exchangedCount: 0,
-              splitCount: 0,
-              barcodesMap: new Map(),
-            });
-          }
-
-          const grp = materialsMap.get(key);
-          if (Number(m.price) > 0 && !grp.price) grp.price = Number(m.price);
-          if (m.unit && grp.unit === 'Nos') grp.unit = m.unit;
-
-          if (Array.isArray(m.barcodes)) {
-            m.barcodes.forEach((bEntry) => {
-              const bCode = typeof bEntry === 'string' ? bEntry.trim().toUpperCase() : (bEntry?.barcode || '').trim().toUpperCase();
-              if (!bCode) return;
-
-              const liveMeta = barcodeMetaMap.get(bCode);
-              const bStatus = liveMeta?.status || (typeof bEntry === 'object' ? bEntry.status : null) || 'Active';
-
-              if (!grp.barcodesMap.has(bCode)) {
-                grp.barcodesMap.set(bCode, {
-                  _id: liveMeta?._id || bCode,
-                  barcode: bCode,
-                  status: bStatus,
-                  unit: grp.unit,
-                  ownerName: liveMeta?.owner?.fullName || liveMeta?.owner?.name || reqName,
-                  ownerEmployeeId: liveMeta?.owner?.employeeId || '',
-                  departmentName: deptName,
-                  transactionId: tId,
-                  isSplit: Boolean(liveMeta?.isSplit || (m.description && m.description.toLowerCase().includes('split'))),
-                  splitFrom: liveMeta?.parentBarcode || liveMeta?.splitFrom || null,
-                  isExchangeChild: Boolean(liveMeta?.isExchangeChild),
-                  exchangeFrom: liveMeta?.exchangeFrom || null,
-                  createdAt: liveMeta?.createdAt || txn.createdAt,
-                  children: [],
-                });
-              }
-            });
-          }
-        });
-      }
-    });
-
-    // Also match any active barcodes held by the user into the tree
-    (myBarcodesList || []).forEach((b) => {
-      if (!b || !b.barcode) return;
-      const bCode = String(b.barcode).trim().toUpperCase();
-      const matName = (b.materialName || '').trim();
-      const key = matName.toLowerCase();
-
-      if (materialsMap.has(key)) {
-        const grp = materialsMap.get(key);
-        if (!grp.barcodesMap.has(bCode)) {
-          grp.barcodesMap.set(bCode, {
-            _id: b._id || bCode,
-            barcode: bCode,
-            status: b.status || 'Active',
-            unit: b.unit || grp.unit,
-            ownerName: b.owner?.fullName || b.owner?.name || userObj?.fullName || 'Active Requester',
-            ownerEmployeeId: b.owner?.employeeId || '',
-            departmentName: (() => {
-              const raw = b.ownerDepartment?.name || (typeof b.ownerDepartment === 'string' ? b.ownerDepartment : '');
-              return raw && !/^[0-9a-fA-F]{24}$/.test(String(raw).trim()) ? String(raw).trim() : '';
-            })(),
-            transactionId: b.transactionId || '',
-            isSplit: Boolean(b.isSplit),
-            splitFrom: b.parentBarcode || b.splitFrom || null,
-            isExchangeChild: Boolean(b.isExchangeChild),
-            exchangeFrom: b.exchangeFrom || null,
-            createdAt: b.createdAt,
-            children: [],
-          });
-        }
-      }
-    });
-
-    const treeResult = Array.from(materialsMap.values()).map((grp) => {
-      const barcodesArray = Array.from(grp.barcodesMap.values());
-      let activeCount = 0;
-      let returnedCount = 0;
-      let transferredCount = 0;
-      let exchangedCount = 0;
-      let splitCount = 0;
-
-      barcodesArray.forEach((b) => {
-        const st = (b.status || '').toLowerCase();
-        if (st === 'active') activeCount++;
-        else if (st === 'returned') returnedCount++;
-        else if (st === 'transferred') transferredCount++;
-        else if (st === 'exchanged') exchangedCount++;
-        else if (st.includes('split')) splitCount++;
-      });
-
-      const nodeMap = new Map(barcodesArray.map((b) => [b.barcode, { ...b, children: [] }]));
-      const roots = [];
-
-      barcodesArray.forEach((b) => {
-        const node = nodeMap.get(b.barcode);
-        const parentCode = b.splitFrom || b.exchangeFrom;
-        if (parentCode && nodeMap.has(parentCode) && parentCode !== b.barcode) {
-          nodeMap.get(parentCode).children.push(node);
-        } else {
-          roots.push(node);
-        }
-      });
-
-      return {
-        materialName: grp.materialName,
-        category: grp.category,
-        unit: grp.unit,
-        price: grp.price,
-        totalCount: barcodesArray.length,
-        activeCount,
-        returnedCount,
-        transferredCount,
-        exchangedCount,
-        splitCount,
-        barcodes: barcodesArray,
-        tree: roots,
-      };
-    });
-
-    treeResult.sort((a, b) => b.totalCount - a.totalCount || a.materialName.localeCompare(b.materialName));
-    return treeResult;
-  };
-
   const fetchTreeData = async () => {
     try {
       setLoading(true);
 
-      // Load logged-in user details from AsyncStorage
       let userObj = null;
       try {
         const uStr = await AsyncStorage.getItem('user');
-        if (uStr) userObj = JSON.parse(uStr);
+        if (uStr) {
+          const parsed = JSON.parse(uStr);
+          userObj = parsed?.user || parsed?.data || parsed;
+        }
       } catch (_) {}
 
       const cachedUserId = await AsyncStorage.getItem('userId');
-      const targetUserId = userObj?._id || userObj?.id || cachedUserId;
+      const targetUserId = userObj?._id || userObj?.id || cachedUserId || '';
       setCurrentUser(userObj);
 
-      // Fetch user's transactions and active barcodes to display ONLY user-created materials and their barcodes
-      const [txnsRes, myBarcodesRes] = await Promise.all([
-        materialApi.getTransactions({ tab: 'all', status: 'all' }).catch(() => ({ data: [] })),
-        materialApi.getMyActiveBarcodes().catch(() => ({ data: [] })),
-      ]);
+      // Fetch authoritative live Barcode tree from backend (reflects real barcode statuses & active owners)
+      const treeRes = await materialApi.getMaterialsTree({
+        userOnly: true,
+        userId: targetUserId,
+      });
 
-      const txnsList = Array.isArray(txnsRes?.data?.data)
-        ? txnsRes.data.data
-        : (Array.isArray(txnsRes?.data) ? txnsRes.data : (Array.isArray(txnsRes) ? txnsRes : []));
-
-      const myBarcodesList = Array.isArray(myBarcodesRes?.data)
-        ? myBarcodesRes.data
-        : (Array.isArray(myBarcodesRes?.barcodes) ? myBarcodesRes.barcodes : []);
-
-      let treeData = buildTreeFromTransactions(txnsList, myBarcodesList, userObj);
-
-      // If no local transaction tree formed, attempt getMaterialsTree as graceful fallback
-      if (treeData.length === 0) {
-        try {
-          const treeRes = await materialApi.getMaterialsTree({
-            userOnly: true,
-            userId: targetUserId,
-          });
-          const rawData = Array.isArray(treeRes?.data)
-            ? treeRes.data
-            : (Array.isArray(treeRes?.materials) ? treeRes.materials : []);
-          if (rawData.length > 0) {
-            treeData = rawData;
-          }
-        } catch (_) {}
-      }
+      const treeData = Array.isArray(treeRes?.data)
+        ? treeRes.data
+        : (Array.isArray(treeRes?.materials) ? treeRes.materials : []);
 
       setMaterialsTree(treeData);
 
-      // Auto-expand first 3 materials by default
-      const initialExpanded = {};
-      treeData.slice(0, 3).forEach((m, idx) => {
-        const key = m.materialName || String(idx);
-        initialExpanded[key] = true;
+      // Preserve user's expanded state on refresh, or auto-expand first 3 on initial load
+      setExpandedMaterials((prev) => {
+        if (Object.keys(prev).length > 0) return prev;
+        const initialExpanded = {};
+        treeData.slice(0, 3).forEach((m, idx) => {
+          initialExpanded[m.materialName || String(idx)] = true;
+        });
+        return initialExpanded;
       });
-      setExpandedMaterials(initialExpanded);
     } catch (e) {
       console.warn('Materials tree fetch error:', e);
       setMaterialsTree([]);
@@ -279,7 +88,11 @@ const MaterialsTreeScreen = ({ navigation }) => {
 
   useEffect(() => {
     fetchTreeData();
-  }, []);
+    const unsub = navigation?.addListener ? navigation.addListener('focus', fetchTreeData) : null;
+    return () => {
+      if (unsub) unsub();
+    };
+  }, [navigation]);
 
   const toggleExpand = (materialName) => {
     setExpandedMaterials((prev) => ({
@@ -307,15 +120,21 @@ const MaterialsTreeScreen = ({ navigation }) => {
     let activeBc = 0;
     let returnedBc = 0;
     let transferredBc = 0;
+    let exchangedBc = 0;
+    let mergedBc = 0;
+    let closedBc = 0;
 
     materialsTree.forEach((m) => {
       totalBc += Number(m.totalCount || 0);
       activeBc += Number(m.activeCount || 0);
       returnedBc += Number(m.returnedCount || 0);
       transferredBc += Number(m.transferredCount || 0);
+      exchangedBc += Number(m.exchangedCount || 0);
+      mergedBc += Number(m.mergedCount || 0);
+      closedBc += Number(m.closedCount || 0);
     });
 
-    return { totalMats, totalBc, activeBc, returnedBc, transferredBc };
+    return { totalMats, totalBc, activeBc, returnedBc, transferredBc, exchangedBc, mergedBc, closedBc };
   }, [materialsTree]);
 
   // Filtered Materials
@@ -328,7 +147,16 @@ const MaterialsTreeScreen = ({ navigation }) => {
       const catMatch = (m.category || '').toLowerCase().includes(q);
       const barcodeMatch =
         Array.isArray(m.barcodes) &&
-        m.barcodes.some((b) => (b.barcode || '').toLowerCase().includes(q));
+        m.barcodes.some((b) =>
+          (b.barcode || '').toLowerCase().includes(q) ||
+          (b.ownerName || '').toLowerCase().includes(q) ||
+          (b.status || '').toLowerCase().includes(q) ||
+          (b.transactionId || '').toLowerCase().includes(q) ||
+          (b.mergedInto || '').toLowerCase().includes(q) ||
+          (b.exchangeFrom || '').toLowerCase().includes(q) ||
+          (b.exchangedTo || '').toLowerCase().includes(q) ||
+          (Array.isArray(b.mergeChildren) && b.mergeChildren.join(' ').toLowerCase().includes(q))
+        );
       return nameMatch || catMatch || barcodeMatch;
     });
   }, [materialsTree, searchQuery]);
@@ -359,7 +187,33 @@ const MaterialsTreeScreen = ({ navigation }) => {
               )}
               {node.isExchangeChild && (
                 <View style={[styles.miniTag, { backgroundColor: '#fdf4ff', borderColor: '#d8b4fe' }]}>
-                  <Text style={[styles.miniTagText, { color: '#9333ea' }]}>Exchanged</Text>
+                  <Text style={[styles.miniTagText, { color: '#9333ea' }]}>
+                    {node.exchangeFrom ? `Exchanged ← ${node.exchangeFrom}` : 'Exchanged Replacement'}
+                  </Text>
+                </View>
+              )}
+              {node.isExchangedOld && (
+                <View style={[styles.miniTag, { backgroundColor: '#f5f3ff', borderColor: '#c4b5fd' }]}>
+                  <Text style={[styles.miniTagText, { color: '#6d28d9' }]}>
+                    {node.exchangedTo ? `Exchanged → ${node.exchangedTo}` : 'Exchanged'}
+                  </Text>
+                </View>
+              )}
+              {(node.isMergeParent || node.isMerged) && (
+                <View style={[styles.miniTag, { backgroundColor: '#f3e8ff', borderColor: '#d8b4fe' }]}>
+                  <Text style={[styles.miniTagText, { color: '#7e22ce' }]}>Merged Parent</Text>
+                </View>
+              )}
+              {Boolean(node.mergedInto) && (
+                <View style={[styles.miniTag, { backgroundColor: '#faf5ff', borderColor: '#e9d5ff' }]}>
+                  <Text style={[styles.miniTagText, { color: '#7e22ce' }]}>
+                    Merged → {node.mergedInto}
+                  </Text>
+                </View>
+              )}
+              {node.isTransferredOut && (
+                <View style={[styles.miniTag, { backgroundColor: '#fff7ed', borderColor: '#fed7aa' }]}>
+                  <Text style={[styles.miniTagText, { color: '#c2410c' }]}>Transferred</Text>
                 </View>
               )}
             </View>
@@ -370,7 +224,9 @@ const MaterialsTreeScreen = ({ navigation }) => {
             <View style={styles.metaItem}>
               <User size={12} color="#64748b" />
               <Text style={styles.metaText} numberOfLines={1}>
-                {node.ownerName || currentUser?.fullName || 'My Custody'}
+                {node.ownerName && !/^[0-9a-fA-F]{24}$/.test(String(node.ownerName).trim())
+                  ? `${node.ownerName}${node.ownerEmployeeId ? ` (${node.ownerEmployeeId})` : ''}`
+                  : (currentUser?.name || currentUser?.fullName || 'Store Warehouse')}
               </Text>
             </View>
 
@@ -388,6 +244,14 @@ const MaterialsTreeScreen = ({ navigation }) => {
                 <Tag size={12} color="#64748b" />
                 <Text style={styles.metaText} numberOfLines={1}>
                   {node.transactionId}
+                </Text>
+              </View>
+            )}
+
+            {Array.isArray(node.mergeChildren) && node.mergeChildren.length > 0 && (
+              <View style={styles.metaItem}>
+                <Text style={[styles.metaText, { color: '#7e22ce' }]} numberOfLines={1}>
+                  Merged from: {node.mergeChildren.join(', ')}
                 </Text>
               </View>
             )}
@@ -468,6 +332,46 @@ const MaterialsTreeScreen = ({ navigation }) => {
               Transferred: {item.transferredCount || 0}
             </Text>
           </View>
+
+          {Number(item.closedCount || 0) > 0 && (
+            <View style={[styles.statChip, { backgroundColor: '#f1f5f9' }]}>
+              <Text style={[styles.statChipText, { color: '#475569' }]}>
+                Closed: {item.closedCount}
+              </Text>
+            </View>
+          )}
+
+          {Number(item.exchangedCount || 0) > 0 && (
+            <View style={[styles.statChip, { backgroundColor: '#f5f3ff' }]}>
+              <Text style={[styles.statChipText, { color: '#7c3aed' }]}>
+                Exchanged: {item.exchangedCount}
+              </Text>
+            </View>
+          )}
+
+          {Number(item.mergedCount || 0) > 0 && (
+            <View style={[styles.statChip, { backgroundColor: '#faf5ff' }]}>
+              <Text style={[styles.statChipText, { color: '#7e22ce' }]}>
+                Merged: {item.mergedCount}
+              </Text>
+            </View>
+          )}
+
+          {Number(item.splitCount || 0) > 0 && (
+            <View style={[styles.statChip, { backgroundColor: '#e0f2fe' }]}>
+              <Text style={[styles.statChipText, { color: '#0284c7' }]}>
+                Split: {item.splitCount}
+              </Text>
+            </View>
+          )}
+
+          {Number(item.pendingCount || 0) > 0 && (
+            <View style={[styles.statChip, { backgroundColor: '#fef3c7' }]}>
+              <Text style={[styles.statChipText, { color: '#b45309' }]}>
+                Pending: {item.pendingCount}
+              </Text>
+            </View>
+          )}
         </View>
 
         {/* Expanded Tree View */}
@@ -475,7 +379,7 @@ const MaterialsTreeScreen = ({ navigation }) => {
           <View style={styles.expandedContent}>
             <View style={styles.treeSectionHeader}>
               <Text style={styles.treeSectionTitle}>
-                REQUESTED BARCODES & STOCK LINEAGE ({barcodesList.length})
+                REQUESTED BARCODES & STOCK LINEAGE ({item.totalCount || barcodesList.length})
               </Text>
             </View>
 
@@ -506,26 +410,46 @@ const MaterialsTreeScreen = ({ navigation }) => {
       />
 
       {/* Metrics Banner */}
-      <View style={styles.metricsBanner}>
-        <View style={styles.metricCol}>
-          <Text style={styles.metricVal}>{metrics.totalMats}</Text>
-          <Text style={styles.metricLabel}>Materials</Text>
+      <View style={styles.metricsBannerWrap}>
+        <View style={styles.metricsBannerRow}>
+          <View style={styles.metricCol}>
+            <Text style={styles.metricVal}>{metrics.totalMats}</Text>
+            <Text style={styles.metricLabel}>Materials</Text>
+          </View>
+          <View style={styles.metricDivider} />
+          <View style={styles.metricCol}>
+            <Text style={styles.metricVal}>{metrics.totalBc}</Text>
+            <Text style={styles.metricLabel}>Barcodes</Text>
+          </View>
+          <View style={styles.metricDivider} />
+          <View style={styles.metricCol}>
+            <Text style={[styles.metricVal, { color: '#16a34a' }]}>{metrics.activeBc}</Text>
+            <Text style={styles.metricLabel}>Active Stock</Text>
+          </View>
+          <View style={styles.metricDivider} />
+          <View style={styles.metricCol}>
+            <Text style={[styles.metricVal, { color: '#dc2626' }]}>{metrics.returnedBc}</Text>
+            <Text style={styles.metricLabel}>Returned</Text>
+          </View>
         </View>
-        <View style={styles.metricDivider} />
-        <View style={styles.metricCol}>
-          <Text style={styles.metricVal}>{metrics.totalBc}</Text>
-          <Text style={styles.metricLabel}>Barcodes</Text>
-        </View>
-        <View style={styles.metricDivider} />
-        <View style={styles.metricCol}>
-          <Text style={[styles.metricVal, { color: '#16a34a' }]}>{metrics.activeBc}</Text>
-          <Text style={styles.metricLabel}>Active Stock</Text>
-        </View>
-        <View style={styles.metricDivider} />
-        <View style={styles.metricCol}>
-          <Text style={[styles.metricVal, { color: '#dc2626' }]}>{metrics.returnedBc}</Text>
-          <Text style={styles.metricLabel}>Returned</Text>
-        </View>
+        {(metrics.exchangedBc > 0 || metrics.mergedBc > 0 || metrics.closedBc > 0) && (
+          <View style={styles.metricsSubRow}>
+            <View style={styles.metricCol}>
+              <Text style={[styles.metricSubVal, { color: '#7c3aed' }]}>{metrics.exchangedBc}</Text>
+              <Text style={styles.metricLabel}>Exchanged</Text>
+            </View>
+            <View style={styles.metricDivider} />
+            <View style={styles.metricCol}>
+              <Text style={[styles.metricSubVal, { color: '#7e22ce' }]}>{metrics.mergedBc}</Text>
+              <Text style={styles.metricLabel}>Merged</Text>
+            </View>
+            <View style={styles.metricDivider} />
+            <View style={styles.metricCol}>
+              <Text style={[styles.metricSubVal, { color: '#475569' }]}>{metrics.closedBc}</Text>
+              <Text style={styles.metricLabel}>Closed</Text>
+            </View>
+          </View>
+        )}
       </View>
 
       {/* Search Bar & Quick Expand/Collapse */}
@@ -612,16 +536,13 @@ const styles = StyleSheet.create({
     color: '#64748b',
     fontWeight: '600',
   },
-  metricsBanner: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
+  metricsBannerWrap: {
     backgroundColor: '#ffffff',
     marginHorizontal: 16,
     marginTop: 10,
     marginBottom: 6,
     borderRadius: 12,
-    paddingVertical: 12,
+    paddingVertical: 10,
     paddingHorizontal: 14,
     borderWidth: 1,
     borderColor: '#e2e8f0',
@@ -630,6 +551,25 @@ const styles = StyleSheet.create({
     shadowOpacity: 0.04,
     shadowOffset: { width: 0, height: 1 },
     shadowRadius: 3,
+  },
+  metricsBannerRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  metricsSubRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginTop: 8,
+    paddingTop: 8,
+    borderTopWidth: 1,
+    borderTopColor: '#f1f5f9',
+  },
+  metricSubVal: {
+    fontSize: 14,
+    fontWeight: '800',
+    color: '#1e293b',
   },
   metricCol: {
     flex: 1,
@@ -836,8 +776,10 @@ const styles = StyleSheet.create({
   barcodeTitleGroup: {
     flexDirection: 'row',
     alignItems: 'center',
+    flexWrap: 'wrap',
     gap: 6,
     flex: 1,
+    marginRight: 6,
   },
   branchSymbol: {
     fontSize: 16,

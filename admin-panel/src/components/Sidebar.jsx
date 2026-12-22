@@ -290,7 +290,7 @@ const Sidebar = ({ isOpen, toggleSidebar }) => {
       return navItems.filter(item => ['Dashboard', 'Pending Approvals', 'Employees', 'Org Chart', 'Attendance', 'Shifts', 'Leaves', 'Payroll', 'Reports', 'Tracking Dashboard', 'Customer Visit', 'Expense Dashboard', 'Petty Cash Wallet', 'Notifications'].includes(item.name));
     }
     if (isStoreAdmin) {
-      return navItems.filter(item => ['Dashboard', 'Pending Approvals', 'Material Movement', 'Tracking Dashboard', 'Reports'].includes(item.name));
+      return navItems.filter(item => ['Dashboard', 'Pending Approvals', 'Material Movement'].includes(item.name));
     }
     if (isAccountAdmin) {
       return navItems.filter(item => ['Dashboard', 'Pending Approvals', 'Customer Visit', 'Expense Dashboard', 'Petty Cash Wallet'].includes(item.name));
@@ -325,7 +325,7 @@ const Sidebar = ({ isOpen, toggleSidebar }) => {
       return settingsItems.filter(item => hrOfficeSetupPaths.includes(item.path));
     }
     if (isStoreAdmin) {
-      return settingsItems.filter(item => ['/products', '/material-activity-log', '/vendors', '/tally-configuration'].includes(item.path));
+      return settingsItems.filter(item => ['/customers', '/products', '/material-activity-log', '/vendors', '/tally-configuration'].includes(item.path));
     }
     if (isAccountAdmin) {
       return settingsItems.filter(item => ['/customers', '/vendors', '/products', '/tally-configuration'].includes(item.path));

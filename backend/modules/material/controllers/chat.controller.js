@@ -18,7 +18,7 @@ exports.getMessages = async (req, res) => {
     // Lock chat dynamically for any employee user if they have no active materials/assignments left, except team lead
     const isTeamLead = (txn.teamLead?._id || txn.teamLead)?.toString() === req.user._id.toString();
     if (req.user.role === 'employee' && !isTeamLead) {
-      const activePostDispatch = ['dispatched', 'received', 'active', 'partially_returned', 'closed', 'completed'];
+      const activePostDispatch = ['dispatched', 'active', 'partially_returned', 'closed', 'completed'];
       if (activePostDispatch.includes(txn.status)) {
         const Barcode = require('../models/Barcode');
         const Return = require('../models/Return');
@@ -98,7 +98,7 @@ exports.sendMessage = async (req, res) => {
     // Lock chat dynamically for any employee user if they have no active materials/assignments left, except team lead
     const isTeamLead = (txn.teamLead?._id || txn.teamLead)?.toString() === req.user._id.toString();
     if (req.user.role === 'employee' && !isTeamLead) {
-      const activePostDispatch = ['dispatched', 'received', 'active', 'partially_returned', 'closed', 'completed'];
+      const activePostDispatch = ['dispatched', 'active', 'partially_returned', 'closed', 'completed'];
       if (activePostDispatch.includes(txn.status)) {
         const Barcode = require('../models/Barcode');
         const Return = require('../models/Return');

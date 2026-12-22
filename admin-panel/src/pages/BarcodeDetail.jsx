@@ -1,9 +1,12 @@
 import { useQuery } from '@tanstack/react-query';
 import {
   AlertCircle,
+  AlertTriangle,
   ArrowLeft,
   ChevronDown,
-  ChevronRight
+  ChevronRight,
+  FileText,
+  RefreshCw
 } from 'lucide-react';
 import { useState } from 'react';
 import { useSelector } from 'react-redux';
@@ -11,6 +14,7 @@ import { useNavigate, useParams } from 'react-router-dom';
 import api from '../api/axios';
 import Badge from '../components/ui/Badge';
 import Button from '../components/ui/Button';
+import { getViewableProofUrl, isPdfProof, openProofDocument, resolveProofUrl } from '../utils/proofUrl';
 
 const getCleanUserRemarks = (str) => {
   if (!str) return 'N/A';
@@ -104,7 +108,10 @@ export default function BarcodeDetail() {
     }
   };
 
-  const { data, isLoading, error } = useQuery({
+  const [syncingVoucherId, setSyncingVoucherId] = useState(null);
+  const [syncFeedback, setSyncFeedback] = useState(null);
+
+  const { data, isLoading, error, refetch } = useQuery({
     queryKey: ['barcodeDetail', barcode],
     queryFn: async () => {
       const { data } = await api.get(`/barcodes/${barcode}`);
@@ -114,6 +121,36 @@ export default function BarcodeDetail() {
 
   const bc = data?.barcode;
   const exchanges = data?.exchanges || [];
+  const pendingTallyVouchers = Array.isArray(data?.pendingTallyVouchers) ? data.pendingTallyVouchers : [];
+
+  const handleSyncPendingVoucher = async (pv) => {
+    if (!pv?._id || syncingVoucherId) return;
+    setSyncingVoucherId(pv._id);
+    setSyncFeedback(null);
+    try {
+      const res = await api.post(`/tally/pending-sync/${pv._id}/retry`);
+      const syncedDoc = res.data?.data;
+      if (syncedDoc && syncedDoc.status === 'Synced') {
+        setSyncFeedback({
+          type: 'success',
+          text: `${pv.voucherTypeLabel || 'Tally Voucher'} synced successfully (Voucher #${syncedDoc.tallyVoucherNumber || 'Synced'}).`,
+        });
+      } else {
+        setSyncFeedback({
+          type: 'warning',
+          text: res.data?.message || syncedDoc?.lastError || 'Tally is still offline or unreachable. Voucher remains in Pending Sync.',
+        });
+      }
+      await refetch();
+    } catch (err) {
+      setSyncFeedback({
+        type: 'error',
+        text: err.response?.data?.message || err.message || 'Failed to sync Tally voucher.',
+      });
+    } finally {
+      setSyncingVoucherId(null);
+    }
+  };
 
   const filteredHistory = bc?.history?.filter(log => {
     const actionLower = (log.action || '').toLowerCase();
@@ -246,6 +283,59 @@ export default function BarcodeDetail() {
         </div>
       ) : (
         <div className="space-y-6">
+          {/* Offline Tally Voucher Pending Sync Banner (ONLY shown when offline voucher not yet created) */}
+          {pendingTallyVouchers.length > 0 && (() => {
+            const uRole = String(userData?.role || '').toLowerCase();
+            const uCode = String(userData?.roleCode || '').toUpperCase();
+            const uDesig = String(userData?.designation || '').toLowerCase();
+            const isExecUser = !['TCCA1', 'TCSA1', 'COMPANY_ADMIN', 'SUPER_ADMIN'].includes(uCode) && uDesig === 'management';
+            const canSyncTally =
+              userData?.scope === 'GLOBAL' ||
+              ['super_admin', 'superadmin', 'company_admin', 'store', 'store_admin', 'store_manager', 'store_team_lead'].includes(uRole) ||
+              (uRole === 'admin' && !isExecUser) ||
+              ['TCSA1', 'TCCA1', 'TCSTR1', 'TCST7A', 'STORE_ADMIN'].includes(uCode) ||
+              (uRole === 'department_admin' && String(userData?.departmentAdminType || '').toLowerCase() === 'store');
+            return (
+              <div className="bg-amber-50 border border-amber-300 rounded-xl px-3 py-2 space-y-1.5">
+                {syncFeedback && (
+                  <div className={`text-[11px] font-bold px-2 py-1 rounded-lg border ${syncFeedback.type === 'success' ? 'bg-emerald-50 border-emerald-200 text-emerald-800' : syncFeedback.type === 'error' ? 'bg-rose-50 border-rose-200 text-rose-700' : 'bg-white border-amber-200 text-amber-800'}`}>
+                    {syncFeedback.text}
+                  </div>
+                )}
+                {pendingTallyVouchers.map((pv) => {
+                  const isSyncingThis = syncingVoucherId === pv._id;
+                  return (
+                    <div key={pv._id} className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                      <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                        <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                        <span className="font-extrabold text-amber-900">Tally Pending Sync</span>
+                        <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 font-bold text-[10px]">
+                          {pv.voucherTypeLabel || pv.voucherType}
+                        </span>
+                        {!canSyncTally && (
+                          <span className="text-amber-800 font-medium">
+                            — Voucher not created, ask Store to sync.
+                          </span>
+                        )}
+                      </div>
+                      {canSyncTally && (
+                        <button
+                          type="button"
+                          disabled={Boolean(syncingVoucherId)}
+                          onClick={() => handleSyncPendingVoucher(pv)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 disabled:opacity-60 text-white text-[11px] font-extrabold cursor-pointer shrink-0"
+                        >
+                          <RefreshCw className={`w-3 h-3 ${isSyncingThis ? 'animate-spin' : ''}`} />
+                          <span>{isSyncingThis ? 'Syncing' : 'Sync Now'}</span>
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            );
+          })()}
+
           {/* Main Info Box */}
           <div className="bg-white border border-slate-200 rounded-3xl p-6 shadow-xs grid grid-cols-2 md:grid-cols-4 gap-6">
             <div>
@@ -276,77 +366,134 @@ export default function BarcodeDetail() {
             )}
             <div>
               <span className="text-[10px] text-slate-400 font-extrabold tracking-wider block mb-1">Status</span>
-              <Badge variant={bc.status === 'Active' ? 'success' : 'primary'}>{String(bc.status || 'Active')}</Badge>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <Badge variant={bc.status === 'Active' ? 'success' : 'primary'}>{String(bc.status || 'Active')}</Badge>
+                {pendingTallyVouchers.length > 0 && (
+                  <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-amber-100 text-amber-800 border border-amber-300">
+                    Tally Pending Sync
+                  </span>
+                )}
+              </div>
             </div>
           </div>
 
           {/* Attached Documents & Job Cards */}
-          {((bc.jobCardPhotos && bc.jobCardPhotos.length > 0) || bc.jobCardPhoto || (bc.transaction?.jobCardPhotos && bc.transaction.jobCardPhotos.length > 0) || bc.transaction?.jobCardPhoto ||
-            (bc.previousJobCardPhotos && bc.previousJobCardPhotos.length > 0) || bc.previousJobCardPhoto || (bc.transaction?.previousJobCardPhotos && bc.transaction.previousJobCardPhotos.length > 0) || bc.transaction?.previousJobCardPhoto ||
-            (bc.warrantyFormPhotos && bc.warrantyFormPhotos.length > 0) || bc.warrantyFormPhoto || (bc.transaction?.warrantyFormPhotos && bc.transaction.warrantyFormPhotos.length > 0) || bc.transaction?.warrantyFormPhoto) && (
+          {(() => {
+            const seenUrls = new Set();
+            const collectBcDocs = (list, category, titleBase, accent = 'indigo') => {
+              const out = [];
+              (list || []).forEach((entry, idx, arr) => {
+                if (!entry) return;
+                const rawUrl = typeof entry === 'string'
+                  ? entry
+                  : (entry.url || entry.uri || entry.secure_url || entry.fileUrl || entry.path || '');
+                const trimmed = String(rawUrl || '').trim();
+                if (!trimmed || trimmed === 'null' || trimmed === 'undefined' || trimmed.toUpperCase() === 'N/A' || trimmed === '[object Object]') return;
+                if (!/^(https?:\/\/|\/|uploads\/|data:)/i.test(trimmed)) return;
+                const resolved = resolveProofUrl(trimmed);
+                if (!resolved || seenUrls.has(resolved)) return;
+                seenUrls.add(resolved);
+                const label = `${titleBase}${arr.length > 1 ? ` #${idx + 1}` : ''}`;
+                const docName = (typeof entry === 'object' && entry.name) ? String(entry.name).trim() : label;
+                const isPdf = isPdfProof({ url: resolved, name: docName, type: typeof entry === 'object' ? entry.type : '' }) || /\/raw\/upload\//i.test(resolved);
+                out.push({ url: resolved, name: docName, label, category, accent, isPdf });
+              });
+              return out;
+            };
+
+            const jcDocs = collectBcDocs(
+              (bc.jobCardPhotos?.length ? bc.jobCardPhotos : bc.transaction?.jobCardPhotos?.length ? bc.transaction.jobCardPhotos : [bc.jobCardPhoto || bc.transaction?.jobCardPhoto]),
+              'Document',
+              'Job Card',
+              'indigo'
+            );
+            const pjcDocs = collectBcDocs(
+              (bc.previousJobCardPhotos?.length ? bc.previousJobCardPhotos : bc.transaction?.previousJobCardPhotos?.length ? bc.transaction.previousJobCardPhotos : [bc.previousJobCardPhoto || bc.transaction?.previousJobCardPhoto]),
+              'Warranty Document',
+              'Prev. Job Card',
+              'indigo'
+            );
+            const wfDocs = collectBcDocs(
+              (bc.warrantyFormPhotos?.length ? bc.warrantyFormPhotos : bc.transaction?.warrantyFormPhotos?.length ? bc.transaction.warrantyFormPhotos : [bc.warrantyFormPhoto || bc.transaction?.warrantyFormPhoto]),
+              'Warranty Document',
+              'Warranty Form',
+              'amber'
+            );
+            const otherDocs = collectBcDocs(
+              Array.isArray(bc.documents) ? bc.documents : [],
+              'Attachment',
+              'Document',
+              'slate'
+            );
+            const allBcDocs = [...jcDocs, ...pjcDocs, ...wfDocs, ...otherDocs];
+            if (allBcDocs.length === 0) return null;
+
+            return (
               <div className="bg-white border border-slate-200 rounded-3xl p-6 shadow-xs space-y-4">
                 <h3 className="text-sm font-bold text-slate-900">Attached Documents & Job Cards</h3>
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-                  {((bc.jobCardPhotos && bc.jobCardPhotos.length > 0)
-                    ? bc.jobCardPhotos
-                    : (bc.transaction?.jobCardPhotos && bc.transaction.jobCardPhotos.length > 0)
-                      ? bc.transaction.jobCardPhotos
-                      : (bc.jobCardPhoto || bc.transaction?.jobCardPhoto ? [bc.jobCardPhoto || bc.transaction?.jobCardPhoto] : [])
-                  ).map((photoUrl, idx, arr) => (
-                    <div key={`jc-${idx}`} className="p-3 bg-slate-50 rounded-2xl border border-slate-200 flex items-center gap-3">
-                      <a href={photoUrl} target="_blank" rel="noopener noreferrer">
-                        <img src={photoUrl} alt="Job Card" className="w-14 h-14 rounded-xl object-cover border border-slate-200 shadow-sm" />
-                      </a>
-                      <div className="flex-1 min-w-0">
-                        <span className="text-[10px] font-bold text-indigo-600 block">Document</span>
-                        <p className="text-xs font-extrabold text-slate-800 truncate m-0">Job Card {arr.length > 1 ? `#${idx + 1}` : ''}</p>
-                        <a href={photoUrl} target="_blank" rel="noopener noreferrer" className="text-[10px] font-extrabold text-indigo-600 hover:underline">
-                          View Full Photo ↗
+                  {allBcDocs.map((doc, idx) => (
+                    <div
+                      key={`bcdoc-${idx}`}
+                      className={`p-3 rounded-2xl border flex items-center gap-3 ${doc.accent === 'amber' ? 'bg-amber-50/50 border-amber-200' : 'bg-slate-50 border-slate-200'}`}
+                    >
+                      {doc.isPdf ? (
+                        <a
+                          href={getViewableProofUrl(doc.url, doc.name)}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          onClick={(e) => openProofDocument(doc.url, doc.name, e)}
+                          className="w-14 h-14 rounded-xl border border-rose-200 bg-rose-50 flex flex-col items-center justify-center shrink-0 shadow-xs"
+                        >
+                          <FileText className="w-5 h-5 text-rose-600" />
+                          <span className="text-[9px] font-extrabold text-rose-700 mt-0.5">PDF</span>
                         </a>
-                      </div>
-                    </div>
-                  ))}
-                  {((bc.previousJobCardPhotos && bc.previousJobCardPhotos.length > 0)
-                    ? bc.previousJobCardPhotos
-                    : (bc.transaction?.previousJobCardPhotos && bc.transaction.previousJobCardPhotos.length > 0)
-                      ? bc.transaction.previousJobCardPhotos
-                      : (bc.previousJobCardPhoto || bc.transaction?.previousJobCardPhoto ? [bc.previousJobCardPhoto || bc.transaction?.previousJobCardPhoto] : [])
-                  ).map((photoUrl, idx, arr) => (
-                    <div key={`pjc-${idx}`} className="p-3 bg-slate-50 rounded-2xl border border-slate-200 flex items-center gap-3">
-                      <a href={photoUrl} target="_blank" rel="noopener noreferrer">
-                        <img src={photoUrl} alt="Job Card" className="w-14 h-14 rounded-xl object-cover border border-slate-200 shadow-sm" />
-                      </a>
-                      <div className="flex-1 min-w-0">
-                        <span className="text-[10px] font-bold text-indigo-600 block">Warranty Document</span>
-                        <p className="text-xs font-extrabold text-slate-800 truncate m-0">Job Card {arr.length > 1 ? `#${idx + 1}` : ''}</p>
-                        <a href={photoUrl} target="_blank" rel="noopener noreferrer" className="text-[10px] font-extrabold text-indigo-600 hover:underline">
-                          View Full Photo ↗
+                      ) : (
+                        <a
+                          href={getViewableProofUrl(doc.url, doc.name)}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          onClick={(e) => openProofDocument(doc.url, doc.name, e)}
+                          className="shrink-0"
+                        >
+                          <img
+                            src={doc.url}
+                            alt={doc.name}
+                            className="w-14 h-14 rounded-xl object-cover border border-slate-200 shadow-sm"
+                            onError={(e) => {
+                              e.currentTarget.style.display = 'none';
+                              const fallbackEl = e.currentTarget.nextElementSibling;
+                              if (fallbackEl) fallbackEl.style.display = 'flex';
+                            }}
+                          />
+                          <div style={{ display: 'none' }} className="w-14 h-14 rounded-xl border border-slate-200 bg-slate-100 flex-col items-center justify-center">
+                            <FileText className="w-5 h-5 text-indigo-600" />
+                          </div>
                         </a>
-                      </div>
-                    </div>
-                  ))}
-                  {((bc.warrantyFormPhotos && bc.warrantyFormPhotos.length > 0)
-                    ? bc.warrantyFormPhotos
-                    : (bc.transaction?.warrantyFormPhotos && bc.transaction.warrantyFormPhotos.length > 0)
-                      ? bc.transaction.warrantyFormPhotos
-                      : (bc.warrantyFormPhoto || bc.transaction?.warrantyFormPhoto ? [bc.warrantyFormPhoto || bc.transaction?.warrantyFormPhoto] : [])
-                  ).map((photoUrl, idx, arr) => (
-                    <div key={`wf-${idx}`} className="p-3 bg-amber-50/50 rounded-2xl border border-amber-200 flex items-center gap-3">
-                      <a href={photoUrl} target="_blank" rel="noopener noreferrer">
-                        <img src={photoUrl} alt="Warranty Form" className="w-14 h-14 rounded-xl object-cover border border-amber-200 shadow-sm" />
-                      </a>
+                      )}
                       <div className="flex-1 min-w-0">
-                        <span className="text-[10px] font-bold text-amber-600 block">Warranty Document</span>
-                        <p className="text-xs font-extrabold text-slate-800 truncate m-0">Warranty Form {arr.length > 1 ? `#${idx + 1}` : ''}</p>
-                        <a href={photoUrl} target="_blank" rel="noopener noreferrer" className="text-[10px] font-extrabold text-amber-600 hover:underline">
-                          View Full Photo ↗
+                        <span className={`text-[10px] font-bold block ${doc.accent === 'amber' ? 'text-amber-600' : 'text-indigo-600'}`}>
+                          {doc.category}
+                        </span>
+                        <p className="text-xs font-extrabold text-slate-800 truncate m-0" title={doc.name}>
+                          {doc.category === 'Attachment' ? doc.name : doc.label}
+                        </p>
+                        <a
+                          href={getViewableProofUrl(doc.url, doc.name)}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          onClick={(e) => openProofDocument(doc.url, doc.name, e)}
+                          className={`text-[10px] font-extrabold hover:underline ${doc.accent === 'amber' ? 'text-amber-600' : 'text-indigo-600'}`}
+                        >
+                          {doc.isPdf ? 'Open PDF ↗' : 'View Full Photo ↗'}
                         </a>
                       </div>
                     </div>
                   ))}
                 </div>
               </div>
-            )}
+            );
+          })()}
 
           {/* Audit History Timeline */}
           <div className="bg-white border border-slate-200 rounded-3xl p-6 shadow-xs">

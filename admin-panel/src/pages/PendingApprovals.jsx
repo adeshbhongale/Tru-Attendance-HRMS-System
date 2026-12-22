@@ -372,8 +372,8 @@ const getClaimProofs = (raw) => {
 const PendingApprovals = () => {
   const { user } = useSelector((state) => state.auth);
 
-  const userRole = (user?.role || '').toLowerCase();
-  const userRoleCode = (user?.roleCode || '').toUpperCase();
+  const userRole = (user?.role || '').trim().toLowerCase().replace(/[-\s]/g, '_');
+  const userRoleCode = (user?.roleCode || '').trim().toUpperCase().replace(/[-\s]/g, '_');
   const userDesig = (user?.designation || '').trim().toLowerCase();
   const isExecutiveHierarchyUser =
     !['TCCA1', 'TCSA1', 'COMPANY_ADMIN', 'SUPER_ADMIN'].includes(userRoleCode) && (
@@ -385,11 +385,16 @@ const PendingApprovals = () => {
   const isSuperAdmin = userRole === 'superadmin' || userRole === 'super_admin' || userRoleCode === 'TCSA1' || user?.scope === 'GLOBAL';
   const isCompanyAdmin = userRole === 'company_admin' || userRole === 'companyadmin' || userRoleCode === 'TCCA1' || (userRole === 'admin' && !isExecutiveHierarchyUser);
   const isHRAdmin = userRole === 'hr' || userRole === 'hr_admin' || userRoleCode === 'TCSF2A' || userRoleCode === 'TCSFA' || userRoleCode === 'HR_ADMIN';
-  const isStoreAdmin = userRole === 'store' || userRole === 'store_admin' || userRole === 'store_manager' || userRoleCode === 'TCST7A';
-  const isAccountAdmin = userRole === 'accounts' || userRole === 'account_admin' || userRole === 'finance' || userRoleCode === 'TCACC1' || userRoleCode === 'TCACC2' || userRoleCode === 'ACCOUNT_ADMIN';
+  const isStoreAdmin = userRole === 'store' || userRole === 'store_admin' || userRole === 'store_manager' || userRoleCode === 'STORE_ADMIN' || userRoleCode === 'TCSTR1' || userRoleCode === 'TCST7A';
+  const isAccountAdmin = userRole === 'accounts' || userRole === 'account_admin' || userRole === 'accounts_admin' || userRole === 'finance' || userRoleCode === 'TCACC1' || userRoleCode === 'TCACC2' || userRoleCode === 'ACCOUNT_ADMIN' || userRoleCode === 'ACCOUNTS_ADMIN';
+
+  const isSuperOrCompanyAdmin = isSuperAdmin || isCompanyAdmin;
+  const isStoreOnlyAdmin = isStoreAdmin && !isSuperOrCompanyAdmin;
 
   // Active Category Tab - Store & Material tab is visible to Super Admin, Company Admin, and Store Admin
   const canViewStoreTab = isSuperAdmin || isCompanyAdmin || isStoreAdmin;
+  const canViewAccountMaterialsTab = isSuperAdmin || isCompanyAdmin || isAccountAdmin;
+  const canViewAccountMaterialHistoryTab = isSuperAdmin || isCompanyAdmin || isAccountAdmin;
   const canViewExpenseTab = isSuperAdmin || isCompanyAdmin || isAccountAdmin;
   const canViewRmPendingTab = isSuperAdmin || isCompanyAdmin;
   const canViewOtherApprovalsTab = isSuperAdmin || isCompanyAdmin || isHRAdmin;
@@ -409,6 +414,7 @@ const PendingApprovals = () => {
   const queryTab = searchParams.get('tab') || locationTab;
 
   const normalizeTab = (t) => {
+    if (isStoreOnlyAdmin) return 'store';
     if (!t) return defaultTab;
     if (['rm_pending_claims', 'reporting_manager_pending', 'rm_pending'].includes(t)) {
       return canViewRmPendingTab ? 'rm_pending_claims' : defaultTab;
@@ -424,6 +430,9 @@ const PendingApprovals = () => {
     }
     if (['expense_history', 'history'].includes(t)) {
       return canViewExpenseHistoryTab ? 'expense_history' : 'all';
+    }
+    if (['account_materials_history', 'material_history'].includes(t)) {
+      return canViewAccountMaterialHistoryTab ? 'account_materials_history' : defaultTab;
     }
     if (['all', 'store', 'account_materials'].includes(t)) {
       return t;
@@ -516,6 +525,7 @@ const PendingApprovals = () => {
     rm_pending_claims: PAGE_SIZE,
     store: PAGE_SIZE,
     account_materials: PAGE_SIZE,
+    account_materials_history: PAGE_SIZE,
     expense_history: PAGE_SIZE,
   });
 
@@ -566,11 +576,17 @@ const PendingApprovals = () => {
         const reqCfg = selectedCompanyId && selectedCompanyId !== 'ALL'
           ? { headers: { 'x-company-id': selectedCompanyId }, params: { companyId: selectedCompanyId } }
           : { headers: { 'x-company-id': 'ALL' }, params: { companyId: 'ALL' } };
-        const [empRes, cityRes, reportOptsRes] = await Promise.all([
-          api.get('/expense/employees', reqCfg).catch(() => api.get('/employees?limit=1000', reqCfg).catch(() => null)),
-          api.get('/expense/cities', reqCfg).catch(() => null),
-          api.get('/expense/reports/filter-options', reqCfg).catch(() => null),
-        ]);
+        const [empRes, cityRes, reportOptsRes] = isStoreOnlyAdmin
+          ? await Promise.all([
+              api.get('/employees?limit=1000', reqCfg).catch(() => null),
+              Promise.resolve(null),
+              Promise.resolve(null),
+            ])
+          : await Promise.all([
+              api.get('/expense/employees', reqCfg).catch(() => api.get('/employees?limit=1000', reqCfg).catch(() => null)),
+              api.get('/expense/cities', reqCfg).catch(() => null),
+              api.get('/expense/reports/filter-options', reqCfg).catch(() => null),
+            ]);
 
         const empList = [];
         if (empRes?.data) {
@@ -618,6 +634,13 @@ const PendingApprovals = () => {
     loadMasterFilters();
   }, [selectedCompanyId]);
 
+  const isTwoApprovalEnabled =
+    expenseMeta.accountsApprovalRequired !== false &&
+    !(
+      expenseClaims.length > 0 &&
+      expenseClaims.every((c) => c?.permissions?.accountsApprovalRequired === false)
+    );
+
   // Reset status filter if switching to a tab where the current status filter is not applicable
   useEffect(() => {
     if (filterStatus === 'ALL') return;
@@ -625,16 +648,21 @@ const PendingApprovals = () => {
       activeTab === 'expense_history'
         ? ['PAID', 'REJECTED']
         : activeTab === 'approved_claims'
-          ? ['ACCOUNTS_APPROVED']
+          ? [...(isTwoApprovalEnabled ? ['ACCOUNTS_APPROVED'] : []), 'CONFIRMED']
           : activeTab === 'rm_pending_claims'
             ? ['RM_PENDING']
             : activeTab === 'expense_claims'
-              ? ['PENDING_APPROVAL']
-              : ['PENDING_APPROVAL', 'ACCOUNTS_APPROVED', 'PAID'];
+              ? ['PENDING_APPROVAL', 'CONFIRMED']
+              : [
+                  'PENDING_APPROVAL',
+                  'CONFIRMED',
+                  ...(isTwoApprovalEnabled ? ['ACCOUNTS_APPROVED'] : []),
+                  'PAID',
+                ];
     if (!validForTab.includes(filterStatus)) {
       setFilterStatus('ALL');
     }
-  }, [activeTab, filterStatus]);
+  }, [activeTab, filterStatus, isTwoApprovalEnabled]);
 
   // Detail Modal State
   const [detailItem, setDetailItem] = useState(null);
@@ -683,8 +711,299 @@ const PendingApprovals = () => {
   const [paymentProofs, setPaymentProofs] = useState([]);
   const [uploadingPaymentProof, setUploadingPaymentProof] = useState(false);
   const [newSplitBarcode, setNewSplitBarcode] = useState('');
+  const [splitChildBarcodes, setSplitChildBarcodes] = useState({});
   const [splitPhase, setSplitPhase] = useState(1); // 1 = Accept & Tally Stock Journal, 2 = Scan Barcode & Split Remark
+  const [returnCondition, setReturnCondition] = useState('good');
+  const [storeDispatchModal, setStoreDispatchModal] = useState(null);
+  const [finalChecklistModal, setFinalChecklistModal] = useState(null);
+  const [handlerActionModal, setHandlerActionModal] = useState(null);
   const [processing, setProcessing] = useState(false);
+
+  const getSplitChildren = (raw) => {
+    if (!raw) return [];
+    if (Array.isArray(raw.childItems) && raw.childItems.length > 0) {
+      return raw.childItems.map((c, i) => ({
+        materialName: typeof c === 'string' ? c : (c.materialName || c.name || `Child #${i + 1}`),
+        quantity: typeof c === 'object' && c.quantity ? Number(c.quantity) : 1,
+        unit: (typeof c === 'object' && c.unit) || raw.unit || 'Nos',
+        price: typeof c === 'object' && c.price !== undefined ? Number(c.price) : (raw.price || 0),
+        barcode: (typeof c === 'object' && c.barcode) || '',
+      }));
+    }
+    if (raw.requestedMaterialName) {
+      const parts = String(raw.requestedMaterialName).split(/[+,]/).map((s) => s.trim()).filter(Boolean);
+      if (parts.length > 1) {
+        return parts.map((name) => ({ materialName: name, quantity: 1, unit: raw.unit || 'Nos', price: raw.price || 0, barcode: '' }));
+      }
+    }
+    return [{ materialName: raw.requestedMaterialName || raw.materialName || 'Split Child', quantity: Number(raw.newQuantity || 1), unit: raw.unit || 'Nos', price: raw.price || 0, barcode: raw.newBarcode || '' }];
+  };
+
+  const openStoreDispatchModal = (item) => {
+    const raw = item?.raw || {};
+    const mats = (Array.isArray(raw.materials) && raw.materials.length > 0 ? raw.materials : [{ name: raw.materialName || 'Material', quantity: 1, unit: 'Nos', price: 0 }]).map((m) => {
+      const qty = Math.max(1, Number(m.quantity || m.qty || 1));
+      const existingBcs = Array.isArray(m.barcodes) ? m.barcodes.map((b) => (typeof b === 'string' ? b : (b?.barcode || b?.code || ''))) : [];
+      const barcodes = Array.from({ length: qty }, (_, idx) => existingBcs[idx] || '');
+      return { name: m.name || m.materialName || 'Material', quantity: qty, unit: m.unit || 'Nos', price: Number(m.price || m.rate || 0), barcodes };
+    });
+    const rawDue = raw.dueDate || raw.expectedReturnDate || '';
+    setStoreDispatchModal({
+      item,
+      materials: mats,
+      expectedReturnDate: rawDue ? String(rawDue).split('T')[0] : '',
+      dispatchMethod: 'direct',
+      handlerId: '',
+      otherHandlerName: '',
+      remarks: '',
+    });
+  };
+
+  const openFinalChecklistModal = async (item, taskType = 'DISPATCH', explicitTaskId = null) => {
+    const raw = item?.raw || {};
+    const txnKey = raw.transactionId || raw._id || item?._id;
+    const reqCfg = getReqConfig(selectedCompanyId);
+    setFinalChecklistModal({
+      item,
+      taskType,
+      taskId: explicitTaskId || raw.storeTaskId || null,
+      task: null,
+      checklist: [],
+      loading: true,
+      sendBackMode: false,
+      sendBackReason: '',
+    });
+    try {
+      const [confRes, taskRes] = await Promise.all([
+        api.get('/store-config', reqCfg).catch(() => null),
+        explicitTaskId
+          ? api.get(`/material/store-tasks/${explicitTaskId}`, reqCfg).catch(() => null)
+          : api.get(`/material/store-tasks/transaction/${txnKey}?taskType=${taskType}`, reqCfg).catch(() => null),
+      ]);
+      const confData = confRes?.data?.data || confRes?.data || {};
+      const taskData = taskRes?.data?.data || taskRes?.data || null;
+      const defaultDispatch = [
+        'Correct material & quantity verified',
+        'Physical condition of material checked',
+        'Requester & department details verified',
+        'Store entry & serial barcodes confirmed',
+        'Packaging & purpose checked',
+      ];
+      const defaultReturn = [
+        'Documents & testing report checked',
+        'Material condition verified',
+        'Purpose & quantity verified',
+        'Material and barcode verified',
+      ];
+      const resolvedType = (taskData?.taskType || taskType || 'DISPATCH').toUpperCase();
+      const template = resolvedType === 'DISPATCH'
+        ? (confData?.dispatchChecklist?.length > 0 ? confData.dispatchChecklist : defaultDispatch)
+        : (confData?.returnChecklist?.length > 0 ? confData.returnChecklist : defaultReturn);
+
+      setFinalChecklistModal((prev) => prev ? {
+        ...prev,
+        taskType: resolvedType,
+        taskId: taskData?._id || prev.taskId,
+        task: taskData,
+        checklist: template.map((label) => ({ label, checked: false })),
+        loading: false,
+      } : null);
+      if (!taskData?._id && !explicitTaskId) {
+        toast.error('Store task not found for this request.');
+      }
+    } catch (err) {
+      toast.error(err.response?.data?.message || 'Failed to load Final Checklist.');
+      setFinalChecklistModal(null);
+    }
+  };
+
+  const handleSubmitStoreDispatch = async () => {
+    if (!storeDispatchModal || processing) return;
+    const { item, materials: dispMats, expectedReturnDate, dispatchMethod, handlerId, otherHandlerName, remarks } = storeDispatchModal;
+    const raw = item?.raw || {};
+    if (dispatchMethod === 'handler') {
+      if (!handlerId) {
+        toast.error('Please select a handler or choose "Other (External Handler)".');
+        return;
+      }
+      if (handlerId === 'OTHER' && !otherHandlerName.trim()) {
+        toast.error('Please enter the external handler name.');
+        return;
+      }
+    }
+    const seen = new Set();
+    for (const m of dispMats) {
+      for (const bc of m.barcodes) {
+        const val = String(bc || '').trim();
+        if (!val) {
+          toast.error(`Please enter all barcodes for "${m.name}".`);
+          return;
+        }
+        if (!/^\d+$/.test(val)) {
+          toast.error(`Barcode "${val}" must be numeric only.`);
+          return;
+        }
+        if (seen.has(val)) {
+          toast.error(`Duplicate barcode "${val}" found.`);
+          return;
+        }
+        seen.add(val);
+      }
+    }
+    try {
+      setProcessing(true);
+      const reqCfg = getReqConfig(selectedCompanyId);
+      const txnId = raw._id || item._id;
+      const curUid = String(user?._id || user?.id || '');
+      let taskId = null;
+      const existingTaskRes = await api.get(`/material/store-tasks/transaction/${raw.transactionId || txnId}?taskType=DISPATCH`, reqCfg).catch(() => null);
+      taskId = existingTaskRes?.data?.data?._id || null;
+      if (!taskId) {
+        const escRes = await api.post('/material/store-tasks/escalate', {
+          transactionId: txnId,
+          taskType: 'DISPATCH',
+          assignedTo: curUid,
+        }, reqCfg);
+        taskId = escRes?.data?.data?._id || null;
+      }
+      if (!taskId) {
+        toast.error('Could not initialize store dispatch task.');
+        return;
+      }
+      const receiverId = raw.receiver?._id || raw.receiver || raw.requester?._id || raw.requester;
+      await api.post(`/material/store-tasks/${taskId}/submit`, {
+        checklistData: {
+          receiver: receiverId,
+          expectedReturnDate: expectedReturnDate || undefined,
+          dispatchMethod,
+          handlerId: dispatchMethod === 'handler' ? handlerId : undefined,
+          otherHandlerName: (dispatchMethod === 'handler' && handlerId === 'OTHER') ? otherHandlerName.trim() : undefined,
+          remarks: remarks.trim(),
+          materials: dispMats.map((m) => ({
+            name: m.name,
+            quantity: m.quantity,
+            unit: m.unit,
+            price: m.price,
+            barcodes: m.barcodes.map((b) => String(b).trim()),
+            photos: [],
+          })),
+          photos: [],
+        },
+      }, reqCfg);
+
+      setMaterials((prev) => prev.map((m) => (m._id === item._id ? { ...m, status: 'ready_for_dispatch_checklist' } : m)));
+      setStoreDispatchModal(null);
+      toast.success('Dispatch barcodes submitted! Complete Final Checklist to post Tally voucher & dispatch.');
+      openFinalChecklistModal(item, 'DISPATCH', taskId);
+    } catch (err) {
+      toast.error(err.response?.data?.message || 'Failed to submit dispatch.');
+    } finally {
+      setProcessing(false);
+    }
+  };
+
+  const handleApproveFinalChecklist = async () => {
+    if (!finalChecklistModal?.taskId || processing) return;
+    const { taskId, checklist, item, taskType } = finalChecklistModal;
+    if (checklist.length > 0 && !checklist.every((c) => c.checked)) {
+      toast.error('Please tick all verification checklist items before approving.');
+      return;
+    }
+    try {
+      setProcessing(true);
+      const reqCfg = getReqConfig(selectedCompanyId);
+      const res = await api.post(`/material/store-tasks/${taskId}/approve`, { checklistResponses: checklist }, reqCfg);
+      const vNum = res.data?.voucherNumber || res.data?.tallyVoucherNumber || res.data?.data?.tallyVoucherNumber || '';
+      const isPendingSync = Boolean(res.data?.pendingSync || String(vNum).toUpperCase() === 'PENDING-SYNC' || String(res.data?.tallySyncStatus || '').toLowerCase() === 'pending sync');
+      if (isPendingSync) {
+        toast('Tally is offline — voucher not created (queued in Pending Sync). Process moved forward!', { icon: '⚠️', duration: 5000 });
+      } else {
+        toast.success(vNum ? `Final Checklist approved! Tally Voucher: ${vNum}` : 'Final Checklist approved & completed!');
+      }
+      setFinalChecklistModal(null);
+      if (taskType === 'RETURN') {
+        setReturns((prev) => prev.filter((r) => r._id !== item._id && (!item.raw?.bulkReturnId || r.bulkReturnId !== item.raw.bulkReturnId)));
+      } else {
+        setMaterials((prev) => prev.filter((m) => m._id !== item._id));
+      }
+      fetchStoreData(reqCfg);
+    } catch (err) {
+      toast.error(err.response?.data?.message || 'Failed to approve Final Checklist.');
+    } finally {
+      setProcessing(false);
+    }
+  };
+
+  const handleSendBackFinalChecklist = async () => {
+    if (!finalChecklistModal?.taskId || processing) return;
+    const reason = String(finalChecklistModal.sendBackReason || '').trim();
+    if (!reason) {
+      toast.error('Please enter a reason to send back.');
+      return;
+    }
+    try {
+      setProcessing(true);
+      const reqCfg = getReqConfig(selectedCompanyId);
+      await api.post(`/material/store-tasks/${finalChecklistModal.taskId}/send-back`, { reason }, reqCfg);
+      toast.success('Task sent back for correction.');
+      setFinalChecklistModal(null);
+      fetchStoreData(reqCfg);
+    } catch (err) {
+      toast.error(err.response?.data?.message || 'Failed to send back task.');
+    } finally {
+      setProcessing(false);
+    }
+  };
+
+  const handleSubmitHandlerAction = async () => {
+    if (!handlerActionModal || processing) return;
+    const { item, mode, handlerId, otherHandlerName, remarks } = handlerActionModal;
+    try {
+      setProcessing(true);
+      const reqCfg = getReqConfig(selectedCompanyId);
+      if (mode === 'direct_dispatch') {
+        await api.patch(`/material/transactions/${item._id}/handler-action`, {
+          actionType: 'direct_dispatch',
+          remarks: remarks.trim() || 'Dispatched direct to requester by Store Admin',
+        }, reqCfg).catch(() => api.patch(`/transactions/${item._id}/handler-action`, {
+          actionType: 'direct_dispatch',
+          remarks: remarks.trim() || 'Dispatched direct to requester by Store Admin',
+        }, reqCfg));
+        toast.success('Material dispatched directly to requester!');
+      } else {
+        if (!handlerId) {
+          toast.error('Please select a handler.');
+          setProcessing(false);
+          return;
+        }
+        if (handlerId === 'OTHER' && !otherHandlerName.trim()) {
+          toast.error('Please enter the external handler name.');
+          setProcessing(false);
+          return;
+        }
+        await api.put(`/material/transactions/${item._id}/assign-handler`, {
+          handlerId,
+          otherHandlerName: handlerId === 'OTHER' ? otherHandlerName.trim() : undefined,
+          remarks: remarks.trim() || 'Assigned handler by Store Admin',
+        }, reqCfg).catch(() => api.put(`/transactions/${item._id}/assign-handler`, {
+          handlerId,
+          otherHandlerName: handlerId === 'OTHER' ? otherHandlerName.trim() : undefined,
+          remarks: remarks.trim() || 'Assigned handler by Store Admin',
+        }, reqCfg));
+        toast.success(
+          handlerId === 'OTHER'
+            ? `Dispatched via external handler (${otherHandlerName.trim()}) directly to requester!`
+            : 'New handler assigned successfully!'
+        );
+      }
+      setMaterials((prev) => prev.filter((m) => m._id !== item._id));
+      setHandlerActionModal(null);
+    } catch (err) {
+      toast.error(err.response?.data?.message || 'Failed to complete dispatch action.');
+    } finally {
+      setProcessing(false);
+    }
+  };
 
   // Invoice Document Upload State (for close_request_accounts approval — supports multiple PDF/Image uploads)
   const [invoiceNumber, setInvoiceNumber] = useState('');
@@ -752,16 +1071,29 @@ const PendingApprovals = () => {
     setPaymentReference('');
     setPaymentProofs([]);
     setUploadingPaymentProof(false);
+    setReturnCondition(item?.raw?.condition || 'good');
     if (item?.type === 'split') {
       if (item.raw?.status === 'store_accepted') {
         setSplitPhase(2);
       } else {
         setSplitPhase(1);
       }
-      const existingChildBc = item.raw?.newBarcode || item.raw?.childItems?.[0]?.barcode || item.raw?.tallyChildBarcodes?.[0] || '';
-      setNewSplitBarcode(existingChildBc);
+      const children = getSplitChildren(item.raw);
+      const initMap = {};
+      children.forEach((c, idx) => {
+        initMap[idx] = (Array.isArray(item.raw?.childBarcodes) && item.raw.childBarcodes[idx]) ||
+          (Array.isArray(item.raw?.tallyChildBarcodes) && item.raw.tallyChildBarcodes[idx]) ||
+          c.barcode ||
+          (idx === 0 ? (item.raw?.newBarcode || '') : '') || '';
+      });
+      setSplitChildBarcodes(initMap);
+      setNewSplitBarcode(initMap[0] || '');
+    } else if (item?.type === 'merge') {
+      setSplitChildBarcodes({});
+      setNewSplitBarcode(item?.raw?.tallyGeneratedBarcode || item?.raw?.newBarcode || '');
     } else {
-      setNewSplitBarcode(item?.raw?.newBarcode || item?.raw?.childItems?.[0]?.barcode || '');
+      setSplitChildBarcodes({});
+      setNewSplitBarcode(item?.raw?.newBarcode || item?.raw?.tallyGeneratedBarcode || item?.raw?.childItems?.[0]?.barcode || '');
     }
     setInvoiceNumber(item?.raw?.invoiceNumber || '');
     const existingInvFiles = Array.isArray(item?.raw?.invoiceFiles) && item.raw.invoiceFiles.length > 0
@@ -1258,7 +1590,8 @@ const PendingApprovals = () => {
   const fetchAccountMaterialsData = async (reqConfig) => {
     if (!canViewStoreTab && !isAccountAdmin) return;
     try {
-      const res = await api.get('/barcodes/close-requests/pending', reqConfig);
+      const res = await api.get('/barcodes/list/close-requests', reqConfig)
+        .catch(() => api.get('/barcodes/close-requests/pending', reqConfig));
       const data = res.data.requests || res.data.data || res.data || [];
       setCloseRequests(Array.isArray(data) ? data : []);
     } catch (_) {
@@ -1354,9 +1687,16 @@ const PendingApprovals = () => {
       } else if (tabToFetch === 'rm_pending_claims') {
         await fetchRmPendingClaimsData(reqConfig, { page: 1, append: false, filters });
       } else if (tabToFetch === 'store') {
-        await fetchStoreData(reqConfig);
-      } else if (tabToFetch === 'account_materials') {
+        await Promise.all([
+          fetchStoreData(reqConfig),
+          fetchAccountMaterialsData(reqConfig).then(() => {
+            loadedTabsRef.current.add(`${targetCompId}_account_materials`);
+          }),
+        ]);
+      } else if (tabToFetch === 'account_materials' || tabToFetch === 'account_materials_history') {
         await fetchAccountMaterialsData(reqConfig);
+        loadedTabsRef.current.add(`${targetCompId}_account_materials`);
+        loadedTabsRef.current.add(`${targetCompId}_account_materials_history`);
       } else if (tabToFetch === 'expense_history') {
         await fetchExpenseHistoryData(reqConfig, {
           page: 1,
@@ -1409,6 +1749,7 @@ const PendingApprovals = () => {
       rm_pending_claims: PAGE_SIZE,
       store: PAGE_SIZE,
       account_materials: PAGE_SIZE,
+      account_materials_history: PAGE_SIZE,
       expense_history: PAGE_SIZE,
     });
   }, [selectedCompanyId]);
@@ -1416,7 +1757,7 @@ const PendingApprovals = () => {
   // Unified loader for initial mount, tab switch, and server-side filters (always 15 matching items per page)
   useEffect(() => {
     const tabKey = `${selectedCompanyId}_${activeTab}`;
-    const isClientOnlyTab = activeTab === 'store' || activeTab === 'account_materials';
+    const isClientOnlyTab = activeTab === 'store' || activeTab === 'account_materials' || activeTab === 'account_materials_history';
     if (isClientOnlyTab) {
       setVisibleLimits((prev) => ({ ...prev, [activeTab]: PAGE_SIZE }));
       if (!loadedTabsRef.current.has(tabKey)) {
@@ -1450,16 +1791,13 @@ const PendingApprovals = () => {
     const expenseServerTotal = canViewExpenseTab
       ? (expenseMeta.pendingTotal + expenseMeta.approvedTotal)
       : 0;
+    const rmServerTotal = canViewRmPendingTab && rmMeta.loaded ? rmMeta.total : 0;
     const totalPendingCount =
       expenseServerTotal +
-      (materials?.length || 0) +
-      (transfers?.filter(t => ['pending', 'approved'].includes(t.status))?.length || 0) +
-      (returns?.filter(r => !['completed', 'accepted', 'rejected', 'cancelled'].includes(r.status))?.length || 0) +
-      (splits?.filter(s => ['pending', 'store_accepted'].includes(s.status))?.length || 0) +
-      (exchanges?.filter(e => e.status === 'pending')?.length || 0) +
-      (merges?.filter(m => m.status === 'pending')?.length || 0) +
+      rmServerTotal +
+      (allStoreItems?.length || 0) +
       (accountsData?.length || 0) +
-      (closeRequests?.length || 0);
+      (allAccountMaterialItems?.length || 0);
 
     window.dispatchEvent(
       new CustomEvent('pendingApprovalsCountUpdated', {
@@ -1478,8 +1816,11 @@ const PendingApprovals = () => {
     expenseMeta.loaded,
     expenseMeta.pendingTotal,
     expenseMeta.approvedTotal,
+    rmMeta.loaded,
+    rmMeta.total,
     selectedCompanyId,
     canViewExpenseTab,
+    canViewRmPendingTab,
     canViewStoreTab,
     isAccountAdmin,
   ]);
@@ -1499,15 +1840,45 @@ const PendingApprovals = () => {
         toast.success(`Leave request ${actionType === 'approve' ? 'approved' : 'rejected'} successfully!`);
       } else if (selectedItem.category === 'store' || selectedItem.isMaterialRequest) {
         if (selectedItem.type === 'close_request_store' || selectedItem.type === 'close_request_accounts') {
+          const isAccClose = selectedItem.type === 'close_request_accounts';
+          const primaryInvoiceUrl = invoiceFiles[0]?.url || '';
           const payload = {
             action: actionType === 'approve' ? 'approve' : 'reject',
-            rejectionReason: adminNote || (actionType === 'reject' ? 'Rejected by Store / Admin' : undefined),
-            remarks: adminNote || (actionType === 'approve' ? 'Approved by Store / Admin' : undefined),
+            rejectionReason: adminNote || (actionType === 'reject' ? (isAccClose ? 'Rejected by Accounts' : 'Rejected by Store / Admin') : undefined),
+            remarks: adminNote || (actionType === 'approve' ? (isAccClose ? 'Approved by Accounts Admin' : 'Approved by Store / Admin') : undefined),
+            storeRemark: !isAccClose ? (adminNote || undefined) : undefined,
+            ...(isAccClose && actionType === 'approve' ? {
+              invoiceNumber: invoiceNumber.trim() || undefined,
+              documentNumber: invoiceNumber.trim() || undefined,
+              invoiceUrl: primaryInvoiceUrl || undefined,
+              url: primaryInvoiceUrl || undefined,
+              invoiceFiles: invoiceFiles.length > 0 ? invoiceFiles : undefined,
+            } : {}),
           };
-          await api.post(`/barcodes/close-requests/${selectedItem._id}/respond`, payload)
+          const resp = await api.post(`/barcodes/close-requests/${selectedItem._id}/respond`, payload)
             .catch(() => api.post(`/material/barcodes/close-requests/${selectedItem._id}/respond`, payload));
-          toast.success(`Store material closure request ${actionType === 'approve' ? 'accepted' : 'rejected'}!`);
-          setCloseRequests(prev => prev.filter(c => c._id !== selectedItem._id));
+          toast.success(
+            isAccClose
+              ? (actionType === 'approve' ? 'Material conversion approved and forwarded to Store!' : 'Material conversion request rejected.')
+              : `Store material closure request ${actionType === 'approve' ? 'accepted' : 'rejected'}!`
+          );
+          const nextCloseStatus = actionType === 'approve'
+            ? (isAccClose ? 'pending_store_acceptance' : 'approved')
+            : 'rejected';
+          const returnedDoc = resp?.data?.data || {};
+          setCloseRequests(prev => prev.map(c => c._id === selectedItem._id ? {
+            ...c,
+            ...returnedDoc,
+            status: returnedDoc.status || nextCloseStatus,
+            ...(isAccClose && actionType === 'approve' ? {
+              invoiceNumber: invoiceNumber.trim() || returnedDoc.invoiceNumber || c.invoiceNumber,
+              invoiceUrl: primaryInvoiceUrl || returnedDoc.invoiceUrl || c.invoiceUrl,
+              invoiceFiles: invoiceFiles.length > 0 ? invoiceFiles : (returnedDoc.invoiceFiles || c.invoiceFiles),
+              approvedAt: returnedDoc.approvedAt || new Date().toISOString(),
+            } : {}),
+            ...(actionType === 'reject' ? { rejectionReason: adminNote || returnedDoc.rejectionReason || c.rejectionReason } : {}),
+            updatedAt: new Date().toISOString(),
+          } : c));
         } else if (selectedItem.type === 'transfer') {
           // Custody Transfer approval / rejection
           const payload = {
@@ -1533,11 +1904,22 @@ const PendingApprovals = () => {
               }));
               toast.success('Return handler transfer accepted successfully!');
             } else {
-              await api.put(`/barcodes/return/${selectedItem._id}/accept`, {
-                remarks: adminNote || 'Approved and accepted at store by Admin'
+              const acceptRes = await api.put(`/barcodes/return/${selectedItem._id}/accept`, {
+                condition: returnCondition || 'good',
+                remarks: adminNote || 'Approved and accepted at store by Store Admin'
               }).catch(() => api.put(`/material/barcodes/return/${selectedItem._id}/accept`, {
-                remarks: adminNote || 'Approved and accepted at store by Admin'
+                condition: returnCondition || 'good',
+                remarks: adminNote || 'Approved and accepted at store by Store Admin'
               }));
+              const retTaskId = acceptRes?.data?.storeTaskId || acceptRes?.data?.data?.storeTaskId || null;
+              if (retTaskId) {
+                const itmCopy = selectedItem;
+                setReturns(prev => prev.map(r => r._id === selectedItem._id ? { ...r, status: 'ready_for_return_checklist', storeTaskId: retTaskId } : r));
+                toast.success('Return accepted for inspection! Opening Final Checklist...');
+                resetActionModal();
+                openFinalChecklistModal(itmCopy, 'RETURN', retTaskId);
+                return;
+              }
               toast.success('Store return request accepted successfully!');
             }
           } else {
@@ -1622,9 +2004,12 @@ const PendingApprovals = () => {
             setProcessing(false);
             return; // Keep modal open for Phase 2!
           } else {
-            // Phase 2: Barcode Scan + Split Remarks
-            if (!newSplitBarcode || !newSplitBarcode.trim()) {
-              toast.error('Barcode is required! Please scan the printed barcode to complete split.');
+            // Phase 2: Barcode Scan (single or multi-child) + Split Remarks
+            const splitKids = getSplitChildren(selectedItem.raw);
+            const scannedList = splitKids.map((c, idx) => String(splitChildBarcodes[idx] ?? (idx === 0 ? newSplitBarcode : '')).trim());
+            const missingIdx = scannedList.findIndex((bc) => !bc);
+            if (missingIdx !== -1) {
+              toast.error(`Barcode is required for child #${missingIdx + 1} (${splitKids[missingIdx]?.materialName || 'Item'}).`);
               setProcessing(false);
               return;
             }
@@ -1633,13 +2018,15 @@ const PendingApprovals = () => {
               requestId: selectedItem._id,
               action: 'approve',
               phase: 2,
-              newBarcode: newSplitBarcode.trim(),
+              newBarcode: scannedList[0],
+              childBarcodes: scannedList,
+              childItems: splitKids.map((c, idx) => ({ ...c, barcode: scannedList[idx] })),
               storeRemark: adminNote || 'Split approved and barcode scanned by Store',
               reason: adminNote || 'Split approved and barcode scanned by Store'
             };
             await api.post('/barcodes/approve-split', payload)
               .catch(() => api.post('/material/barcodes/approve-split', payload));
-            toast.success(`Split completed successfully! New barcode ${newSplitBarcode.trim()} is now active for requester.`);
+            toast.success(`Split completed successfully! Barcode(s) ${scannedList.join(', ')} activated.`);
             setSplits(prev => prev.filter(s => s._id !== selectedItem._id));
             resetActionModal();
             return;
@@ -1654,7 +2041,12 @@ const PendingApprovals = () => {
             }).catch(() => api.post(`/material/barcodes/exchange-requests/${selectedItem._id}/accept`, {
               storeRemark: adminNote || 'Accepted by Store Admin',
             }));
-            const generatedBc = p1Res?.data?.tallyGeneratedBarcode || p1Res?.data?.data?.tallyGeneratedBarcode || '';
+            const generatedBc =
+              p1Res?.data?.tallyNewBarcode ||
+              p1Res?.data?.exchangeReq?.newBarcode ||
+              p1Res?.data?.exchangeReq?.tallyGeneratedBarcode ||
+              p1Res?.data?.tallyGeneratedBarcode ||
+              p1Res?.data?.data?.tallyGeneratedBarcode || '';
             setExchanges(prev => prev.map(e => e._id === selectedItem._id ? { ...e, status: 'store_accepted', tallyGeneratedBarcode: generatedBc } : e));
             setSelectedItem(prev => prev ? { ...prev, raw: { ...prev.raw, status: 'store_accepted', tallyGeneratedBarcode: generatedBc } } : prev);
             if (generatedBc) setNewSplitBarcode(generatedBc);
@@ -1677,10 +2069,36 @@ const PendingApprovals = () => {
           toast.success(`Warranty exchange request ${actionType === 'approve' ? 'completed' : 'rejected'} successfully!`);
           setExchanges(prev => prev.filter(e => e._id !== selectedItem._id));
         } else if (selectedItem.type === 'merge') {
-          // Merge request approval / rejection
+          // 2-Phase Merge: when parentBarcodeMode === 'new' & pending, Phase 1 posts Tally & transitions to Phase 2
+          const rawMerge = selectedItem.raw || {};
+          const needsMergePhase1 = actionType === 'approve' && rawMerge.status === 'pending' && rawMerge.parentBarcodeMode === 'new';
+          if (needsMergePhase1) {
+            const p1Res = await api.post(`/barcodes/merge-requests/${selectedItem._id}/accept`, {
+              storeRemark: adminNote || 'Merge Phase 1 accepted by Store',
+            }).catch(() => api.post('/barcodes/accept-merge', {
+              requestId: selectedItem._id,
+              storeRemark: adminNote || 'Merge Phase 1 accepted by Store',
+            }));
+            const generatedBc = p1Res?.data?.tallyNewBarcode || p1Res?.data?.mergeReq?.tallyGeneratedBarcode || '';
+            const vNum = p1Res?.data?.tallyVoucherNumber || p1Res?.data?.mergeReq?.tallyVoucherNumber || '';
+            setMerges(prev => prev.map(m => m._id === selectedItem._id ? { ...m, status: 'store_accepted', tallyGeneratedBarcode: generatedBc, tallyVoucherNumber: vNum } : m));
+            setSelectedItem(prev => prev ? { ...prev, raw: { ...prev.raw, status: 'store_accepted', tallyGeneratedBarcode: generatedBc, tallyVoucherNumber: vNum } } : prev);
+            if (generatedBc) setNewSplitBarcode(generatedBc);
+            toast.success('Phase 1 complete (Tally posted). Now scan/enter the new master barcode to complete Phase 2.');
+            return;
+          }
+          const isPhase2Merge = rawMerge.status === 'store_accepted';
+          const finalMergeBc = (newSplitBarcode || rawMerge.tallyGeneratedBarcode || '').trim();
+          if (isPhase2Merge && actionType === 'approve' && !finalMergeBc) {
+            toast.error('Please scan or enter the numeric master barcode to complete Phase 2.');
+            return;
+          }
           const payload = {
             requestId: selectedItem._id,
             action: actionType === 'approve' ? 'approve' : 'reject',
+            ...(isPhase2Merge && actionType === 'approve'
+              ? { phase: 2, newBarcode: finalMergeBc }
+              : {}),
             storeRemark: adminNote || (actionType === 'approve' ? 'Approved by Admin' : 'Rejected by Admin'),
             reason: adminNote || (actionType === 'approve' ? 'Approved by Admin' : 'Rejected by Admin')
           };
@@ -2053,9 +2471,33 @@ const PendingApprovals = () => {
   };
 
   // Combine & Filter Items
+  const allowedMaterialStatuses = isSuperOrCompanyAdmin
+    ? [
+        'submitted', 'tl_approved', 'mgt_approved', 'ready_for_dispatch',
+        'ready_for_dispatch_checklist', 'ready_for_return_checklist',
+        'store_accepted', 'handler_assigned', 'dispatched'
+      ]
+    : [
+        'mgt_approved', 'ready_for_dispatch', 'ready_for_dispatch_checklist',
+        'ready_for_return_checklist', 'store_accepted'
+      ];
+
+  const readyReturnChecklistTxnIds = new Set(
+    returns
+      .filter((r) => r.status === 'ready_for_return_checklist' && r.transactionId)
+      .map((r) => String(r.transactionId))
+  );
+
   const allStoreItems = !canViewStoreTab ? [] : [
-    // 1. Material Transactions (pending authorization or dispatch)
-    ...materials.filter(m => ['submitted', 'tl_approved', 'mgt_approved', 'ready_for_dispatch', 'store_accepted'].includes(m.status)).map(m => {
+    // 1. Material Transactions (Super/Company Admin: all pending/in-flight; Store Admin: Store TL actionable requests only)
+    ...materials.filter(m => {
+      if (!allowedMaterialStatuses.includes(m.status)) return false;
+      // Avoid duplicating a Return Final Checklist card when Returns list already displays it
+      if (m.status === 'ready_for_return_checklist' && m.transactionId && readyReturnChecklistTxnIds.has(String(m.transactionId))) {
+        return false;
+      }
+      return true;
+    }).map(m => {
       const matSummary = m.materials && m.materials.length > 0
         ? m.materials.map(x => `${x.name} (Qty: ${x.quantity || 1} ${x.unit || ''})`).join(', ')
         : (m.materialName || 'Material Items');
@@ -2078,8 +2520,16 @@ const PendingApprovals = () => {
       };
     }),
 
-    // 2. Custody Transfers (pending management approval or recipient acceptance)
-    ...transfers.filter(t => ['pending', 'approved'].includes(t.status)).map(t => {
+    // 2. Custody Transfers (Super/Company Admin: all pending/approved; Store Admin: exclude own sent transfers)
+    ...transfers.filter(t => {
+      if (!['pending', 'approved'].includes(t.status)) return false;
+      if (isStoreOnlyAdmin) {
+        const curUid = String(user?._id || user?.id || '');
+        const fromUid = String(t.fromUser?._id || t.fromUser || '');
+        if (curUid && fromUid && curUid === fromUid) return false;
+      }
+      return true;
+    }).map(t => {
       const fromName = t.fromUser?.fullName || t.fromUser?.name || 'Sender';
       const toName = t.toUser?.fullName || t.toUser?.name || 'Recipient';
       const statusLabel = t.status === 'approved' ? 'Pending Recipient Acceptance' : 'Pending Management Approval';
@@ -2099,28 +2549,35 @@ const PendingApprovals = () => {
       };
     }),
 
-    // 3. Store Returns (hide un-delivered handler returns from Store TL until handler accepts & delivers to store)
+    // 3. Store Returns (Super/Company Admin: all pending returns including in-transit handler returns; Store Admin: direct, external-handler, and delivered returns)
     ...returns.filter(r => {
       if (['completed', 'accepted', 'rejected', 'cancelled'].includes(r.status)) return false;
+      if (isSuperOrCompanyAdmin) return true;
       const curUid = String(user?._id || user?.id || '');
       const hId = String(r.returnHandler?._id || r.returnHandler || '');
       const reqId = String(r.fromUser?._id || r.fromUser || '');
       const isHandlerSelf = curUid && hId && curUid === hId;
       const isReqSelf = curUid && reqId && curUid === reqId;
-      const isHandlerUndelivered = (r.returnMethod === 'handler' || Boolean(hId) || ['handler_assigned', 'collected'].includes(r.status)) &&
-        !['store_received', 'ready_for_return_checklist'].includes(r.status);
+      const isExternalReturnHandler = Boolean(r.otherHandlerName) && !hId;
+      const isHandlerUndelivered = !isExternalReturnHandler &&
+        (r.returnMethod === 'handler' || Boolean(hId) || ['handler_assigned', 'collected'].includes(r.status)) &&
+        !['store_received', 'ready_for_return_checklist', 'submitted_for_check'].includes(r.status);
       if (isHandlerUndelivered && !isHandlerSelf && !isReqSelf) return false;
       return true;
     }).map(r => {
       const userName = r.fromUser?.fullName || r.fromUser?.name || 'Employee';
       const hasPendingTransfer = r.pendingHandlerTransfer?.status === 'pending';
       const targetHandlerName = r.pendingHandlerTransfer?.toHandler?.fullName || r.pendingHandlerTransfer?.toHandler?.name;
-      const handlerName = r.returnHandler?.fullName || r.returnHandler?.name || targetHandlerName || 'Unassigned Handler';
+      const externalHandlerName = String(r.otherHandlerName || '').trim();
+      const handlerName = r.returnHandler?.fullName || r.returnHandler?.name || targetHandlerName ||
+        (externalHandlerName ? `${externalHandlerName} (External)` : 'Direct Return');
       const statusLabel = hasPendingTransfer ? `Handler Transfer Pending (➔ ${targetHandlerName || 'New Handler'})`
         : r.status === 'collected' ? 'Collected by Handler'
           : r.status === 'store_received' ? 'Received at Store (Pending Acceptance)'
-            : r.status === 'handler_assigned' ? `Handler Assigned (${handlerName})`
-              : 'Pending Store / Handler Action';
+            : r.status === 'ready_for_return_checklist' ? 'Return Checklist Pending'
+              : r.status === 'handler_assigned' ? `Handler Assigned (${handlerName})`
+                : externalHandlerName ? `Returned via External Handler (${externalHandlerName}) — Pending Store Acceptance`
+                  : 'Direct Return — Pending Store Acceptance';
       return {
         _id: r._id,
         category: 'store',
@@ -2180,10 +2637,11 @@ const PendingApprovals = () => {
       };
     }),
 
-    // 6. Barcode Merge / Consolidation Requests
-    ...merges.filter(m => m.status === 'pending').map(m => {
+    // 6. Barcode Merge / Consolidation Requests (include Phase 2 store_accepted)
+    ...merges.filter(m => ['pending', 'store_accepted'].includes(m.status)).map(m => {
       const reqName = m.requester?.fullName || m.requester?.name || 'Requester';
       const bCount = (m.mergeBarcodes || []).length;
+      const isAccepted = m.status === 'store_accepted';
       return {
         _id: m._id,
         category: 'store',
@@ -2193,28 +2651,40 @@ const PendingApprovals = () => {
         applicant: reqName,
         empCode: m.selectedParentBarcode || 'MERGE',
         companyName: resolveItemCompany(m),
-        details: `Consolidating: ${(m.mergeBarcodes || []).join(', ')} • Target: ${m.requestedMaterialName || 'Consolidated Stock'}`,
+        details: isAccepted
+          ? `Phase 2: Barcode Scan Required • Tally Voucher: ${m.tallyVoucherNumber || 'Posted'}`
+          : `Consolidating: ${(m.mergeBarcodes || []).join(', ')} • Target: ${m.requestedMaterialName || 'Consolidated Stock'}`,
         reason: m.reason || 'Merge remnants / barcodes into consolidated stock',
         date: m.createdAt,
         raw: m
       };
     }),
 
-    // 7. Conversions & Closures (Store Physical Verification)
-    ...closeRequests.filter(c => c.status === 'pending_store_acceptance' || (c.status === 'pending' && c.documentType === 'DC Internal')).map(c => ({
-      _id: c._id,
-      category: 'store',
-      isMaterialRequest: true,
-      type: 'close_request_store',
-      title: `Material Movement — ${c.documentType || 'DC FOC'} Physical Acceptance (${c.barcode})`,
-      applicant: c.requester?.fullName || c.requester?.name || 'Requester Staff',
-      empCode: c.barcode || 'BARCODE',
-      companyName: resolveItemCompany(c),
-      details: `Material Movement: ${c.documentType} • Store Physical Verification`,
-      reason: `Customer: ${c.customerName || 'N/A'} • ${c.remarks || 'Awaiting physical verification and stock closure'}`,
-      date: c.updatedAt || c.createdAt,
-      raw: c
-    }))
+    // 7. Conversions & Closures (Super/Company Admin: Store Acceptance + Pending TL/Management Approval; Store Admin: Store Physical Acceptance only)
+    ...closeRequests.filter(c => (
+      c.status === 'pending_store_acceptance' ||
+      (isSuperOrCompanyAdmin && c.status === 'pending')
+    )).map(c => {
+      const stageLabel = c.status === 'pending_store_acceptance'
+        ? 'Store Physical Verification'
+        : c.documentType === 'DC Internal'
+          ? 'Pending Team Lead Approval'
+          : 'Pending Management Approval';
+      return {
+        _id: c._id,
+        category: 'store',
+        isMaterialRequest: true,
+        type: 'close_request_store',
+        title: `Material Movement — ${c.documentType || 'DC FOC'} ${c.status === 'pending_store_acceptance' ? 'Physical Acceptance' : 'Conversion'} (${c.barcode})`,
+        applicant: c.requester?.fullName || c.requester?.name || 'Requester Staff',
+        empCode: c.barcode || 'BARCODE',
+        companyName: resolveItemCompany(c),
+        details: `Material Movement: ${c.documentType} • ${stageLabel}`,
+        reason: `Customer: ${c.customerName || 'N/A'} • ${c.remarks || 'Awaiting authorization / physical verification'}`,
+        date: c.updatedAt || c.createdAt,
+        raw: c
+      };
+    })
   ];
 
   const allAccountClaimItems = accountsData.map(a => ({
@@ -2246,6 +2716,49 @@ const PendingApprovals = () => {
     date: c.updatedAt || c.createdAt,
     raw: c
   }));
+
+  const allAccountMaterialHistoryItems = !canViewAccountMaterialHistoryTab ? [] : closeRequests
+    .filter(c =>
+      ['DC FOC', 'Invoice'].includes(c.documentType) &&
+      ['pending_store_acceptance', 'approved', 'closed', 'rejected', 'cancelled'].includes(c.status)
+    )
+    .map(c => {
+      const st = String(c.status || '').toLowerCase();
+      const isRejected = st === 'rejected' || st === 'cancelled';
+      const isCompleted = st === 'approved' || st === 'closed';
+      const statusBadge = isRejected
+        ? (st === 'cancelled' ? 'Cancelled' : 'Rejected')
+        : isCompleted
+          ? `Completed (${c.documentType || 'Converted'})`
+          : 'Accounts Approved • Pending Store';
+      const statusColor = isRejected
+        ? 'bg-rose-50 text-rose-700 border-rose-200'
+        : isCompleted
+          ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+          : 'bg-indigo-50 text-indigo-700 border-indigo-200';
+      return {
+        _id: c._id,
+        category: 'account_materials_history',
+        isMaterialRequest: true,
+        type: 'close_request_accounts',
+        isHistory: true,
+        isApproved: !isRejected,
+        isRejected,
+        statusBadge,
+        statusColor,
+        title: `Material Movement — ${c.documentType || 'DC FOC'} (${c.barcode})`,
+        applicant: c.requester?.fullName || c.requester?.name || 'Requester Staff',
+        empCode: c.barcode || 'BARCODE',
+        companyName: resolveItemCompany(c),
+        details: `${c.materialName ? `${c.materialName} • ` : ''}Document: ${c.documentType || 'N/A'}${c.invoiceNumber ? ` • Inv: ${c.invoiceNumber}` : ''}${c.tallyVoucherNumber ? ` • Tally: ${c.tallyVoucherNumber}` : ''}`,
+        reason: isRejected
+          ? (c.rejectionReason || c.remarks || 'Conversion request rejected')
+          : `Customer: ${c.customerName || 'N/A'} • ${c.remarks || 'Material conversion processed'}`,
+        date: c.updatedAt || c.approvedAt || c.createdAt,
+        raw: c,
+      };
+    })
+    .sort((a, b) => new Date(b.date || 0).getTime() - new Date(a.date || 0).getTime());
 
   const allExpenseClaimItems = !canViewExpenseTab ? [] : [
     ...expenseClaims.map(c => {
@@ -2410,7 +2923,7 @@ const PendingApprovals = () => {
 
   let displayItems = [];
   if (activeTab === 'all') {
-    displayItems = [...allExpenseClaimItems, ...allStoreItems, ...allAccountMaterialItems];
+    displayItems = [...allExpenseClaimItems, ...allRmPendingItems, ...allStoreItems, ...allAccountMaterialItems];
   } else if (activeTab === 'expense_claims' || activeTab === 'account_claims') {
     displayItems = pendingApprovalClaimItems;
   } else if (activeTab === 'approved_claims') {
@@ -2421,6 +2934,8 @@ const PendingApprovals = () => {
     displayItems = allStoreItems;
   } else if (activeTab === 'account_materials') {
     displayItems = allAccountMaterialItems;
+  } else if (activeTab === 'account_materials_history') {
+    displayItems = allAccountMaterialHistoryItems;
   } else if (activeTab === 'expense_history') {
     displayItems = allExpenseHistoryItems;
   }
@@ -2591,6 +3106,12 @@ const PendingApprovals = () => {
   if (filterStatus && filterStatus !== 'ALL') {
     const qStatus = filterStatus.toUpperCase();
     displayItems = displayItems.filter(item => {
+      if (qStatus === 'CONFIRMED') {
+        return (
+          item.type === 'accounts_expense' &&
+          Boolean(item.raw?.accountsConfirmation?.confirmed || item.raw?.permissions?.isAccountsConfirmed)
+        );
+      }
       if (isServerFilteredClaim(item)) return true;
       const rawSt = String(item.raw?.status || '').toUpperCase().trim();
       const isAccApp = Boolean(item.isAccountsApproved || rawSt === 'ACCOUNTS_APPROVED' || String(item.raw?.paymentStatus || '').toUpperCase() === 'AWAITING_DISBURSEMENT');
@@ -2703,7 +3224,8 @@ const PendingApprovals = () => {
         return Math.max(displayItems.length, expenseMeta.allFilteredTotal + nonExpenseMatching);
       }
       const expTot = expenseMeta.loaded ? (expenseMeta.pendingTotal + expenseMeta.approvedTotal) : expenseClaims.length;
-      return expTot + allAccountClaimItems.length + allStoreItems.length + allAccountMaterialItems.length;
+      const rmTot = canViewRmPendingTab ? (rmMeta.loaded ? rmMeta.total : allRmPendingItems.length) : 0;
+      return expTot + rmTot + allAccountClaimItems.length + allStoreItems.length + allAccountMaterialItems.length;
     }
     return displayItems.length;
   })();
@@ -3027,7 +3549,9 @@ const PendingApprovals = () => {
               ? 'Super Admin Multi-Company Authorization Queue. Review, approve or reject across all companies.'
               : isCompanyAdmin
                 ? 'Company Admin Multi-Department Authorization Portal. Review and action HR, Store, and Accounts queues.'
-                : `Review and approve pending request queues for ${isHRAdmin ? 'HR Expense Reviews' : 'Accounts & Claims'}.`}
+                : isStoreOnlyAdmin
+                  ? 'Store Admin Authorization Queue. Review and action all Store Team Lead material requests, returns, splits, exchanges, merges, and physical closures.'
+                  : `Review and approve pending request queues for ${isHRAdmin ? 'HR Expense Reviews' : 'Accounts & Claims'}.`}
           </p>
         </div>
 
@@ -3061,7 +3585,7 @@ const PendingApprovals = () => {
               className={`px-5 py-2.5 rounded-2xl font-bold text-xs transition-all flex items-center gap-2 whitespace-nowrap cursor-pointer ${activeTab === 'all' ? 'bg-indigo-600 text-white shadow-lg shadow-indigo-100' : 'bg-slate-50 text-slate-600 hover:bg-slate-100'}`}
             >
               <Layers size={15} />
-              All Approvals ({(expenseMeta.loaded ? (expenseMeta.pendingTotal + expenseMeta.approvedTotal + allAccountClaimItems.length) : allExpenseClaimItems.length) + allStoreItems.length + allAccountMaterialItems.length})
+              All Approvals ({(expenseMeta.loaded ? (expenseMeta.pendingTotal + expenseMeta.approvedTotal + allAccountClaimItems.length) : allExpenseClaimItems.length) + (canViewRmPendingTab ? (rmMeta.loaded ? rmMeta.total : allRmPendingItems.length) : 0) + allStoreItems.length + allAccountMaterialItems.length})
             </button>
           )}
 
@@ -3115,13 +3639,23 @@ const PendingApprovals = () => {
             </button>
           )}
 
-          {(canViewStoreTab || isAccountAdmin) && (
+          {canViewAccountMaterialsTab && (
             <button
               onClick={() => setActiveTab('account_materials')}
               className={`px-5 py-2.5 rounded-2xl font-bold text-xs transition-all flex items-center gap-2 whitespace-nowrap cursor-pointer ${activeTab === 'account_materials' ? 'bg-indigo-600 text-white shadow-lg shadow-indigo-100' : 'bg-slate-50 text-slate-600 hover:bg-slate-100'}`}
             >
               <Package size={15} />
               Account Material ({allAccountMaterialItems.length})
+            </button>
+          )}
+
+          {canViewAccountMaterialHistoryTab && (
+            <button
+              onClick={() => setActiveTab('account_materials_history')}
+              className={`px-5 py-2.5 rounded-2xl font-bold text-xs transition-all flex items-center gap-2 whitespace-nowrap cursor-pointer ${activeTab === 'account_materials_history' ? 'bg-indigo-600 text-white shadow-lg shadow-indigo-100' : 'bg-slate-50 text-slate-600 hover:bg-slate-100'}`}
+            >
+              <History size={15} />
+              Material History ({allAccountMaterialHistoryItems.length})
             </button>
           )}
 
@@ -3261,7 +3795,10 @@ const PendingApprovals = () => {
                           ]
                         : activeTab === 'approved_claims'
                           ? [
-                              { value: 'ACCOUNTS_APPROVED', label: 'Approved • Payment Pending', icon: CheckCircle2, iconColor: 'text-teal-600' },
+                              ...(isTwoApprovalEnabled
+                                ? [{ value: 'ACCOUNTS_APPROVED', label: 'Approved • Payment Pending', icon: CheckCircle2, iconColor: 'text-teal-600' }]
+                                : []),
+                              { value: 'CONFIRMED', label: 'Confirm', icon: ShieldCheck, iconColor: 'text-emerald-600' },
                             ]
                           : activeTab === 'rm_pending_claims'
                             ? [
@@ -3270,10 +3807,14 @@ const PendingApprovals = () => {
                             : activeTab === 'expense_claims'
                             ? [
                                 { value: 'PENDING_APPROVAL', label: 'Pending', icon: Clock, iconColor: 'text-amber-600' },
+                                { value: 'CONFIRMED', label: 'Confirm', icon: ShieldCheck, iconColor: 'text-emerald-600' },
                               ]
                             : [
                                 { value: 'PENDING_APPROVAL', label: 'Pending', icon: Clock, iconColor: 'text-amber-600' },
-                                { value: 'ACCOUNTS_APPROVED', label: 'Approved • Payment Pending', icon: CheckCircle2, iconColor: 'text-teal-600' },
+                                { value: 'CONFIRMED', label: 'Confirm', icon: ShieldCheck, iconColor: 'text-emerald-600' },
+                                ...(isTwoApprovalEnabled
+                                  ? [{ value: 'ACCOUNTS_APPROVED', label: 'Approved • Payment Pending', icon: CheckCircle2, iconColor: 'text-teal-600' }]
+                                  : []),
                                 { value: 'PAID', label: 'Paid', icon: CheckCircle2, iconColor: 'text-emerald-600' },
                               ]
                     }
@@ -3722,22 +4263,91 @@ const PendingApprovals = () => {
                       isAccApprovedStep ||
                       (item.type === 'accounts_expense' &&
                         (item.isDirectPay || item.raw?.permissions?.accountsApprovalRequired === false));
-                    const showRejectBtn = !isAccApprovedStep || isSuperAdmin;
+                    const isFinalChecklistCard =
+                      (item.type === 'material' && ['ready_for_dispatch_checklist', 'ready_for_return_checklist'].includes(item.raw?.status)) ||
+                      (item.type === 'return' && item.raw?.status === 'ready_for_return_checklist');
+                    const isHandlerDeclinedMat =
+                      item.type === 'material' &&
+                      (item.raw?.handlerRejected === true ||
+                        ['declined', 'rejected'].includes(String(item.raw?.handlerStatus || '').toLowerCase()));
+                    const isStoreDirectDispatchMat =
+                      item.type === 'material' &&
+                      ['mgt_approved', 'ready_for_dispatch', 'store_accepted'].includes(item.raw?.status) &&
+                      !isHandlerDeclinedMat;
+                    const isPhase2StoreCard =
+                      ['split', 'exchange', 'merge'].includes(item.type) &&
+                      item.raw?.status === 'store_accepted';
+
+                    if (isFinalChecklistCard) {
+                      const fcType = (item.type === 'return' || item.raw?.status === 'ready_for_return_checklist') ? 'RETURN' : 'DISPATCH';
+                      return (
+                        <button
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            openFinalChecklistModal(item, fcType, item.raw?.storeTaskId || null);
+                          }}
+                          className="flex-1 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl font-bold text-xs shadow-md shadow-indigo-100 transition-all flex items-center justify-center gap-1.5 active:scale-95"
+                        >
+                          <ShieldCheck size={15} />
+                          Open Final Checklist
+                        </button>
+                      );
+                    }
+
+                    if (isHandlerDeclinedMat) {
+                      return (
+                        <>
+                          <button
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setHandlerActionModal({ item, mode: 'direct_dispatch', handlerId: '', otherHandlerName: '', remarks: '' });
+                            }}
+                            className="flex-1 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl font-bold text-xs shadow-md shadow-emerald-100 transition-all flex items-center justify-center gap-1.5 active:scale-95"
+                          >
+                            <CheckCircle2 size={15} />
+                            Direct Dispatch
+                          </button>
+                          <button
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setHandlerActionModal({ item, mode: 'assign_handler', handlerId: '', otherHandlerName: '', remarks: '' });
+                            }}
+                            className="flex-1 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl font-bold text-xs shadow-md shadow-indigo-100 transition-all flex items-center justify-center gap-1.5 active:scale-95"
+                          >
+                            <Users size={15} />
+                            New Handler
+                          </button>
+                        </>
+                      );
+                    }
+
+                    const showRejectBtn =
+                      (!isAccApprovedStep || isSuperAdmin) &&
+                      !isPhase2StoreCard &&
+                      !(isStoreDirectDispatchMat && item.raw?.status === 'ready_for_dispatch');
                     return (
                       <>
                         <button
                           onClick={(e) => {
                             e.stopPropagation();
-                            openActionModal(item, isExpensePaidStep ? 'pay' : 'approve');
+                            if (isStoreDirectDispatchMat) {
+                              openStoreDispatchModal(item);
+                            } else {
+                              openActionModal(item, isExpensePaidStep ? 'pay' : 'approve');
+                            }
                           }}
                           className="flex-1 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl font-bold text-xs shadow-md shadow-emerald-100 transition-all flex items-center justify-center gap-1.5 active:scale-95"
                         >
                           <CheckCircle2 size={15} />
-                          {item.type === 'split'
-                            ? (item.raw?.status === 'store_accepted' ? 'Scan Barcode (Phase 2)' : 'Approve')
-                            : item.type === 'accounts_expense'
-                              ? (isExpensePaidStep ? 'Mark Paid' : 'Approve')
-                              : 'Approve'}
+                          {isStoreDirectDispatchMat
+                            ? 'Process Dispatch'
+                            : isPhase2StoreCard
+                              ? 'Scan Barcode (Phase 2)'
+                              : item.type === 'return'
+                                ? 'Process Return'
+                                : item.type === 'accounts_expense'
+                                  ? (isExpensePaidStep ? 'Mark Paid' : 'Approve')
+                                  : 'Approve'}
                         </button>
 
                         {showRejectBtn && (
@@ -3855,7 +4465,11 @@ const PendingApprovals = () => {
                             : 'bg-emerald-400 text-emerald-950'
                       }`}>
                       {detailItem.isHistory
-                        ? (detailItem.isRejected ? '❌ Rejected Expense Claim' : '✅ Approved Expense Claim')
+                        ? ((detailItem.isMaterialRequest || detailItem.type?.startsWith('close_request'))
+                            ? (detailItem.statusBadge
+                                ? `${detailItem.isRejected ? '❌' : '✅'} ${detailItem.statusBadge}`
+                                : (detailItem.isRejected ? '❌ Rejected Material Conversion' : '✅ Approved Material Conversion'))
+                            : (detailItem.isRejected ? '❌ Rejected Expense Claim' : '✅ Approved Expense Claim'))
                         : detailItem.type === 'rm_pending_expense'
                           ? `👤 Pending Reporting Manager (${detailItem.reportingManagerName || 'Manager'})`
                           : detailItem.category === 'hr' ? '👥 HR Expense Review' :
@@ -4239,7 +4853,7 @@ const PendingApprovals = () => {
 
                       <div className="p-4 bg-slate-50 rounded-2xl border border-slate-200 grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
                         <p className="text-slate-500 font-bold m-0">Returning Employee: <span className="text-slate-800 font-extrabold">{safeText(detailItem.raw?.fromUser?.fullName || detailItem.raw?.fromUser?.name || detailItem.raw?.fromUser)}</span></p>
-                        <p className="text-slate-500 font-bold m-0">Assigned Handler: <span className="text-slate-800 font-extrabold">{safeText(detailItem.raw?.returnHandler?.fullName || detailItem.raw?.returnHandler?.name || detailItem.raw?.returnHandler) || 'Unassigned (Direct Return)'}</span></p>
+                        <p className="text-slate-500 font-bold m-0">Assigned Handler: <span className="text-slate-800 font-extrabold">{safeText(detailItem.raw?.returnHandler?.fullName || detailItem.raw?.returnHandler?.name || detailItem.raw?.returnHandler) || (detailItem.raw?.otherHandlerName ? `${detailItem.raw.otherHandlerName} (External)` : 'Unassigned (Direct Return)')}</span></p>
                         <p className="text-slate-500 font-bold m-0">Target Store: <span className="text-slate-800 font-extrabold">{safeText(detailItem.raw?.store?.fullName || detailItem.raw?.store?.name || detailItem.raw?.store) || 'Gokul Shirgaon Store'}</span></p>
                         <p className="text-slate-500 font-bold m-0">Transaction Ref: <span className="text-slate-800 font-mono">{detailItem.raw?.transactionId || 'N/A'}</span></p>
                       </div>
@@ -4443,81 +5057,322 @@ const PendingApprovals = () => {
                     </div>
                   )}
 
-                  {/* ── Category 5: Material Close / Conversion (DC FOC, Invoice, DC Internal) ── */}
-                  {(detailItem.type === 'close_request_accounts' || detailItem.type === 'close_request_store') && (
-                    <div className="space-y-4">
-                      <div className="grid grid-cols-2 gap-3">
-                        <div className="p-4 bg-indigo-50/60 rounded-2xl border border-indigo-200/60">
-                          <span className="text-[10px] font-extrabold text-indigo-700 block mb-1">Document Type</span>
-                          <span className="text-sm font-extrabold text-indigo-950">{detailItem.raw?.documentType || 'DC FOC'}</span>
-                        </div>
-                        <div className="p-4 bg-slate-50 rounded-2xl border border-slate-200">
-                          <span className="text-[10px] font-extrabold text-slate-500 block mb-1">Barcode Unit</span>
-                          <span className="text-sm font-extrabold text-slate-800">{detailItem.raw?.barcode}</span>
-                        </div>
-                      </div>
+                  {/* ── Category 5: Material Close / Conversion (DC FOC, Invoice, DC Internal) — Full Mobile-Parity Request Details ── */}
+                  {(detailItem.type === 'close_request_accounts' || detailItem.type === 'close_request_store') && (() => {
+                    const r = detailItem.raw || {};
+                    const reqObj = typeof r.requester === 'object' ? r.requester : null;
+                    const reqName = safeText(reqObj?.fullName || reqObj?.name || detailItem.applicant) || 'Requester Staff';
+                    const reqEmpId = reqObj?.employeeId || reqObj?.employeeIdCode || '';
+                    const reqDept = typeof reqObj?.department === 'object' ? (reqObj.department?.name || '') : (reqObj?.department && !/^[0-9a-fA-F]{24}$/.test(String(reqObj.department)) ? String(reqObj.department) : '');
+                    const reqRole = reqObj?.designation || (reqObj?.role ? String(reqObj.role).replace(/_/g, ' ').toUpperCase() : '');
+                    const tlName = safeText(r.teamLead?.fullName || r.teamLead?.name);
+                    const mgtName = safeText(r.managementApprover?.fullName || r.managementApprover?.name);
+                    const storeName = safeText(r.store?.fullName || r.store?.name);
+                    const approvedByName = safeText(r.approvedBy?.fullName || r.approvedBy?.name);
+                    const fmtDT = (d) => d ? new Date(d).toLocaleString('en-IN', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' }) : 'N/A';
+                    const fmtD = (d) => d ? new Date(d).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }) : '';
+                    const stageLabel =
+                      r.status === 'pending' ? (r.documentType === 'DC Internal' ? 'Pending Team Lead Approval' : 'Pending Management Approval')
+                      : r.status === 'pending_accounts_approval' ? 'Pending Accounts Audit & Approval'
+                      : r.status === 'pending_store_acceptance' ? 'Accounts Approved — Pending Store Physical Acceptance'
+                      : r.status === 'approved' || r.status === 'closed' ? `Completed (Converted to ${r.documentType || 'Document'})`
+                      : r.status === 'rejected' ? 'Rejected'
+                      : r.status === 'cancelled' ? 'Cancelled'
+                      : (r.status || 'Pending');
+                    // Super Admin, Company Admin, Store Admin, and Accounts Admin can see uploaded Invoice No. & PDF/Images
+                    const uAdminTypeInv = String(user?.departmentAdminType || user?.adminType || '').toLowerCase().trim();
+                    const isDeptStoreOrAccounts = userRole === 'department_admin' && ['store', 'warehouse', 'accounts', 'account', 'finance'].includes(uAdminTypeInv);
+                    const canSeeUploadedInvoice = isSuperAdmin || isCompanyAdmin || isStoreAdmin || isAccountAdmin || isDeptStoreOrAccounts;
+                    const invDocs = !canSeeUploadedInvoice
+                      ? []
+                      : (() => {
+                          const list = [];
+                          const seen = new Set();
+                          const pushDoc = (f, fallbackName) => {
+                            if (!f) return;
+                            const u = typeof f === 'string' ? f.trim() : String(f.url || f.fileUrl || '').trim();
+                            if (!u || u === 'N/A' || seen.has(u)) return;
+                            seen.add(u);
+                            list.push({
+                              name: (typeof f === 'object' && f.name) ? f.name : fallbackName,
+                              url: u,
+                              type: (typeof f === 'object' && f.type) ? f.type : '',
+                            });
+                          };
+                          if (Array.isArray(r.invoiceFiles)) {
+                            r.invoiceFiles.forEach((f, idx) => pushDoc(f, r.invoiceNumber ? `Invoice-${r.invoiceNumber}` : `Tax_Invoice_${idx + 1}.pdf`));
+                          }
+                          if (r.invoiceUrl) {
+                            pushDoc({ url: r.invoiceUrl, name: r.invoiceNumber ? `Invoice-${r.invoiceNumber}.pdf` : 'Tax_Invoice.pdf' }, 'Tax_Invoice.pdf');
+                          }
+                          if (list.length === 0 && Array.isArray(r.documents)) {
+                            r.documents.forEach((d, idx) => {
+                              const dType = String(d?.type || '').toLowerCase();
+                              const dName = String(d?.name || '').toLowerCase();
+                              if (dType === 'invoice' || dName.startsWith('invoice-') || dName.includes('tax-invoice') || dName.includes('tax invoice')) {
+                                pushDoc(d, `Tax_Invoice_${idx + 1}`);
+                              }
+                            });
+                          }
+                          return list;
+                        })();
+                    const isInvoiceConversion = String(r.documentType || '').toLowerCase() === 'invoice';
+                    const jobCards = Array.isArray(r.jobCardPhotos) ? r.jobCardPhotos.filter(Boolean) : [];
+                    const prevJobCards = Array.isArray(r.previousJobCardPhotos) ? r.previousJobCardPhotos.filter(Boolean) : [];
+                    const warrantyForms = Array.isArray(r.warrantyFormPhotos) ? r.warrantyFormPhotos.filter(Boolean) : [];
+                    const hasPrinterInfo = Boolean(r.printerInfo && (r.printerInfo.printerType || r.printerInfo.serialNumber || r.printerInfo.barcode));
 
-                      <div className="p-4 bg-slate-50 rounded-2xl border border-slate-200 space-y-2 text-xs">
-                        <p className="text-slate-500 font-bold m-0">Customer / Client: <span className="text-slate-800">{detailItem.raw?.customerName || 'N/A'}</span></p>
-                        <p className="text-slate-500 font-bold m-0">Transaction Ref: <span className="text-slate-800">{detailItem.raw?.transactionId || 'N/A'}</span></p>
-                        <p className="text-slate-500 font-bold m-0">Current Stage: <span className="text-indigo-600 font-extrabold">{detailItem.raw?.status === 'pending_accounts_approval' ? 'Accounts Audit (Pending)' : detailItem.raw?.status === 'pending_store_acceptance' ? 'Store Physical Acceptance (Pending)' : detailItem.raw?.status}</span></p>
-                        <p className="text-slate-500 font-bold m-0">Requester Remarks: <span className="text-slate-700">"{detailItem.raw?.remarks || 'No remarks provided'}"</span></p>
-                      </div>
+                    return (
+                      <div className="space-y-4">
+                        {/* Rejection Banner */}
+                        {(r.status === 'rejected' || r.status === 'cancelled') && (
+                          <div className="p-4 bg-rose-50 rounded-2xl border border-rose-200 space-y-1 text-xs">
+                            <span className="text-[11px] font-extrabold text-rose-700 tracking-wider block">
+                              REQUEST {String(r.status || '').toUpperCase()}
+                            </span>
+                            <p className="text-rose-900 font-bold m-0">
+                              Reason: {r.rejectionReason || r.remarks || 'No specific rejection reason recorded.'}
+                            </p>
+                            {approvedByName && <p className="text-rose-700 text-[11px] m-0">Actioned By: {approvedByName}</p>}
+                            {r.updatedAt && <p className="text-rose-700 text-[11px] m-0">Updated On: {fmtDT(r.updatedAt)}</p>}
+                          </div>
+                        )}
 
-                      {/* Attached Photos / Proofs */}
-                      {detailItem.raw?.photos && detailItem.raw.photos.length > 0 && (
-                        <div className="space-y-2">
-                          <span className="text-[11px] font-extrabold text-slate-500 block">Geo-Tagged Live Photos:</span>
-                          <div className="flex flex-wrap gap-2">
-                            {detailItem.raw.photos.map((p, pIdx) => (
-                              <a
-                                key={pIdx}
-                                href={p.url}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-white hover:bg-indigo-50 border border-slate-200 hover:border-indigo-300 rounded-xl text-[11px] font-extrabold text-indigo-600 transition-all shadow-sm"
-                              >
-                                <span>📷 Photo #{pIdx + 1} {p.capturedAt ? `(${new Date(p.capturedAt).toLocaleTimeString()})` : ''}</span>
-                              </a>
-                            ))}
+                        {/* Top Summary Highlights */}
+                        <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+                          <div className="p-3.5 bg-indigo-50/60 rounded-2xl border border-indigo-200/60">
+                            <span className="text-[10px] font-extrabold text-indigo-700 block mb-1">Document Type</span>
+                            <span className="text-sm font-extrabold text-indigo-950">{r.documentType || 'DC FOC'}</span>
+                          </div>
+                          <div className="p-3.5 bg-slate-50 rounded-2xl border border-slate-200">
+                            <span className="text-[10px] font-extrabold text-slate-500 block mb-1">Barcode Serial</span>
+                            <span className="text-sm font-extrabold text-slate-900 font-mono">{r.barcode || 'N/A'}</span>
+                          </div>
+                          <div className="p-3.5 bg-slate-50 rounded-2xl border border-slate-200 col-span-2 sm:col-span-1">
+                            <span className="text-[10px] font-extrabold text-slate-500 block mb-1">Transaction Ref</span>
+                            <span className="text-sm font-extrabold text-slate-900 font-mono">{r.transactionId || 'N/A'}</span>
                           </div>
                         </div>
-                      )}
 
-                      {/* Attached Invoice Details (if approved by Accounts) */}
-                      {(detailItem.raw?.invoiceNumber || detailItem.raw?.invoiceUrl || (Array.isArray(detailItem.raw?.invoiceFiles) && detailItem.raw.invoiceFiles.length > 0)) && (
-                        <div className="p-4 bg-emerald-50/60 rounded-2xl border border-emerald-200/60 space-y-2 text-xs">
-                          <span className="text-[10px] font-extrabold text-emerald-800 tracking-wider block">Accounts Invoice Documentation</span>
-                          {detailItem.raw?.invoiceNumber && (
-                            <p className="text-slate-700 font-bold m-0">Invoice / Ref No: <span className="text-emerald-900 font-extrabold">{detailItem.raw.invoiceNumber}</span></p>
+                        {/* Section 1: Requester & Approval Routing */}
+                        <div className="p-4 bg-slate-50 rounded-2xl border border-slate-200 space-y-2 text-xs">
+                          <span className="text-[11px] font-extrabold text-indigo-700 tracking-wider block">
+                            1. Requester & Approval Routing
+                          </span>
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                            <p className="text-slate-500 font-bold m-0">Initiated By: <span className="text-slate-900 font-extrabold">{reqName}{reqEmpId ? ` (${reqEmpId})` : ''}</span></p>
+                            {reqDept && <p className="text-slate-500 font-bold m-0">Department: <span className="text-slate-900 font-extrabold">{reqDept}</span></p>}
+                            {reqRole && <p className="text-slate-500 font-bold m-0">Designation / Role: <span className="text-slate-800">{reqRole}</span></p>}
+                            <p className="text-slate-500 font-bold m-0">Customer / Client: <span className="text-slate-900 font-extrabold">{r.customerName || 'N/A'}</span></p>
+                            {tlName && <p className="text-slate-500 font-bold m-0">Team Lead: <span className="text-slate-900 font-extrabold">{tlName}</span></p>}
+                            {mgtName && <p className="text-slate-500 font-bold m-0">Management Approver: <span className="text-slate-900 font-extrabold">{mgtName}</span></p>}
+                            {approvedByName && <p className="text-slate-500 font-bold m-0">Approved / Actioned By: <span className="text-emerald-700 font-extrabold">{approvedByName}</span></p>}
+                            {storeName && <p className="text-slate-500 font-bold m-0">Store Incharge: <span className="text-slate-900 font-extrabold">{storeName}</span></p>}
+                          </div>
+                        </div>
+
+                        {/* Section 2: Date & Timestamp Records */}
+                        <div className="p-4 bg-slate-50 rounded-2xl border border-slate-200 space-y-2 text-xs">
+                          <span className="text-[11px] font-extrabold text-emerald-700 tracking-wider block">
+                            2. Date & Timestamp Records
+                          </span>
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                            <p className="text-slate-500 font-bold m-0">Request Date & Time: <span className="text-slate-900 font-extrabold">{fmtDT(r.createdAt)}</span></p>
+                            {r.approvedAt && <p className="text-slate-500 font-bold m-0">Approved Date & Time: <span className="text-emerald-700 font-extrabold">{fmtDT(r.approvedAt)}</span></p>}
+                            {r.dueDate && <p className="text-slate-500 font-bold m-0">Expected Return Date: <span className="text-indigo-700 font-extrabold">{fmtD(r.dueDate)}</span></p>}
+                            {r.updatedAt && <p className="text-slate-500 font-bold m-0">Last Updated: <span className="text-slate-800">{fmtDT(r.updatedAt)}</span></p>}
+                          </div>
+                        </div>
+
+                        {/* Section 3: Material, Barcode, Stage & Tally Info */}
+                        <div className="p-4 bg-indigo-50/40 rounded-2xl border border-indigo-100/80 space-y-2 text-xs">
+                          <span className="text-[11px] font-extrabold text-indigo-700 tracking-wider block">
+                            3. Material, Conversion & Tally Details
+                          </span>
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                            {r.materialName && <p className="text-slate-500 font-bold m-0">Material Name: <span className="text-slate-900 font-extrabold">{r.materialName}{r.unit ? ` (${r.unit})` : ''}</span></p>}
+                            {r.price !== null && r.price !== undefined && Number(r.price) > 0 && (
+                              <p className="text-slate-500 font-bold m-0">Unit Rate / Value: <span className="text-slate-900 font-extrabold">₹{Number(r.price).toLocaleString('en-IN')}</span></p>
+                            )}
+                            {r.barcodeStatus && <p className="text-slate-500 font-bold m-0">Live Barcode Status: <span className="text-indigo-700 font-extrabold">{r.barcodeStatus}</span></p>}
+                            {r.purpose && <p className="text-slate-500 font-bold m-0">Purpose: <span className="text-indigo-700 font-extrabold">{r.purpose}</span></p>}
+                            <p className="text-slate-500 font-bold m-0 sm:col-span-2">Current Stage: <span className="text-indigo-700 font-extrabold">{stageLabel}</span></p>
+                            {r.tallyVoucherNumber && (
+                              <p className="text-slate-500 font-bold m-0 sm:col-span-2">Tally Voucher No: <span className="text-emerald-700 font-mono font-extrabold">{r.tallyVoucherNumber}</span></p>
+                            )}
+                            {hasPrinterInfo && (
+                              <p className="text-slate-500 font-bold m-0 sm:col-span-2">
+                                Printer Info: <span className="text-slate-900 font-extrabold">{[r.printerInfo.printerType, r.printerInfo.serialNumber && `SN: ${r.printerInfo.serialNumber}`, r.printerInfo.barcode && `BC: ${r.printerInfo.barcode}`].filter(Boolean).join(' • ')}</span>
+                              </p>
+                            )}
+                          </div>
+                          <div className="pt-1 border-t border-indigo-100 space-y-1">
+                            <p className="text-slate-600 font-bold m-0">Requester Remarks: <span className="text-slate-800 font-medium">"{r.remarks || 'No remarks provided'}"</span></p>
+                            {r.storeRemark && <p className="text-slate-600 font-bold m-0">Store Remark: <span className="text-slate-800 font-medium">"{r.storeRemark}"</span></p>}
+                            {r.gps && (r.gps.address || r.gps.lat) && (
+                              <p className="text-slate-600 font-bold m-0">
+                                GPS Location: <span className="text-sky-700 font-medium">{r.gps.address || `${r.gps.lat}, ${r.gps.lng}`}</span>
+                              </p>
+                            )}
+                          </div>
+                        </div>
+
+                        {/* Section 4: Accounts Invoice Documentation (Visible ONLY to Super Admin, Company Admin, Store Admin & Accounts Admin) */}
+                        {canSeeUploadedInvoice && (r.invoiceNumber || invDocs.length > 0 || isInvoiceConversion) && (
+                          <div className="p-4 bg-emerald-50/60 rounded-2xl border border-emerald-200/60 space-y-2.5 text-xs">
+                            <span className="text-[11px] font-extrabold text-emerald-800 tracking-wider block">
+                              4. Accounts Invoice Documentation
+                            </span>
+                            <p className="text-slate-700 font-bold m-0">
+                              Invoice / Ref No:{' '}
+                              <span className={r.invoiceNumber ? 'text-emerald-900 font-extrabold' : 'text-slate-500 font-semibold italic'}>
+                                {r.invoiceNumber || 'Not entered'}
+                              </span>
+                            </p>
+                            {invDocs.length > 0 ? (
+                              <div className="pt-1 flex flex-wrap gap-2.5">
+                                {invDocs.map((doc, idx) => {
+                                  const docName = doc.name || `Tax_Invoice_${idx + 1}`;
+                                  const isImageDoc =
+                                    String(doc.type || '').toLowerCase().startsWith('image/') ||
+                                    /\.(png|jpe?g|webp|gif|bmp)(\?|$)/i.test(`${doc.url || ''} ${docName}`);
+                                  if (isImageDoc) {
+                                    return (
+                                      <a
+                                        key={doc.url || idx}
+                                        href={doc.url}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        className="p-2 bg-white hover:bg-emerald-50 border border-emerald-300 rounded-xl flex items-center gap-2.5 shadow-sm transition-all"
+                                      >
+                                        <img
+                                          src={doc.url}
+                                          alt={docName}
+                                          className="w-12 h-12 rounded-lg object-cover border border-emerald-200 shrink-0"
+                                        />
+                                        <div className="min-w-0 pr-1">
+                                          <p className="text-[11px] font-extrabold text-emerald-800 truncate max-w-[180px] m-0">{docName}</p>
+                                          <p className="text-[10px] font-bold text-emerald-600 m-0">View Invoice Image ↗</p>
+                                        </div>
+                                      </a>
+                                    );
+                                  }
+                                  return (
+                                    <a
+                                      key={doc.url || idx}
+                                      href={getViewableProofUrl(doc.url, docName)}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      onClick={(e) => openProofDocument(doc.url, docName, e)}
+                                      className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-white hover:bg-emerald-100/50 border border-emerald-300 rounded-xl text-[11px] font-extrabold text-emerald-700 transition-all shadow-sm"
+                                    >
+                                      <FileText size={13} />
+                                      <span>{docName}</span>
+                                    </a>
+                                  );
+                                })}
+                              </div>
+                            ) : (
+                              <p className="text-[11px] text-slate-500 italic m-0">
+                                No invoice PDF or image was uploaded for this request.
+                              </p>
+                            )}
+                          </div>
+                        )}
+
+                        {/* Section 5: Geo-Tagged Photos, Uploaded Documents & Parent Job Cards */}
+                        <div className="p-4 bg-slate-50 rounded-2xl border border-slate-200 space-y-3 text-xs">
+                          <span className="text-[11px] font-extrabold text-slate-700 tracking-wider block">
+                            Attached Photos, Documents & Job Cards
+                          </span>
+
+                          {Array.isArray(r.photos) && r.photos.length > 0 && (
+                            <div className="space-y-1.5">
+                              <span className="text-[10.5px] font-bold text-slate-500 block">Geo-Tagged Live Photos ({r.photos.length})</span>
+                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                                {r.photos.map((p, pIdx) => {
+                                  const pUrl = typeof p === 'object' ? p.url : p;
+                                  if (!pUrl) return null;
+                                  return (
+                                    <a
+                                      key={`cp-${pIdx}`}
+                                      href={pUrl}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      className="p-2.5 bg-white hover:bg-indigo-50 border border-slate-200 rounded-xl flex items-center gap-2.5 shadow-2xs"
+                                    >
+                                      <img src={pUrl} alt={`Photo ${pIdx + 1}`} className="w-12 h-12 rounded-lg object-cover border border-slate-200 shrink-0" />
+                                      <div className="min-w-0">
+                                        <p className="text-[11px] font-extrabold text-indigo-700 m-0">Photo #{pIdx + 1} ↗</p>
+                                        {p.capturedAt && <p className="text-[10px] text-slate-500 m-0">{fmtDT(p.capturedAt)}</p>}
+                                        {p.gps?.address && <p className="text-[10px] text-slate-500 truncate m-0">{p.gps.address}</p>}
+                                      </div>
+                                    </a>
+                                  );
+                                })}
+                              </div>
+                            </div>
                           )}
-                          {(() => {
-                            const invDocs = Array.isArray(detailItem.raw?.invoiceFiles) && detailItem.raw.invoiceFiles.length > 0
-                              ? detailItem.raw.invoiceFiles.filter((f) => f && f.url)
-                              : (detailItem.raw?.invoiceUrl ? [{ name: 'Tax_Invoice.pdf', url: detailItem.raw.invoiceUrl }] : []);
-                            if (invDocs.length === 0) return null;
-                            return (
-                              <div className="pt-1 flex flex-wrap gap-2">
-                                {invDocs.map((doc, idx) => (
-                                  <a
-                                    key={doc.url || idx}
-                                    href={getViewableProofUrl(doc.url, doc.name || `Tax_Invoice_${idx + 1}.pdf`)}
-                                    target="_blank"
-                                    rel="noopener noreferrer"
-                                    onClick={(e) => openProofDocument(doc.url, doc.name || `Tax_Invoice_${idx + 1}.pdf`, e)}
-                                    className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-white hover:bg-emerald-100/50 border border-emerald-300 rounded-xl text-[11px] font-extrabold text-emerald-700 transition-all shadow-sm"
-                                  >
+
+                          {Array.isArray(r.documents) && r.documents.length > 0 && (
+                            <div className="space-y-1.5">
+                              <span className="text-[10.5px] font-bold text-slate-500 block">Uploaded Documents ({r.documents.length})</span>
+                              <div className="flex flex-wrap gap-2">
+                                {r.documents.map((d, dIdx) => {
+                                  const dUrl = typeof d === 'object' ? d.url : d;
+                                  const dName = (typeof d === 'object' && d.name) || `Document_${dIdx + 1}`;
+                                  if (!dUrl) return null;
+                                  return (
+                                    <a
+                                      key={`cd-${dIdx}`}
+                                      href={getViewableProofUrl(dUrl, dName)}
+                                      target="_blank"
+                                      rel="noopener noreferrer"
+                                      onClick={(e) => openProofDocument(dUrl, dName, e)}
+                                      className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-white hover:bg-slate-100 border border-slate-200 rounded-xl text-[11px] font-extrabold text-slate-700 shadow-2xs"
+                                    >
+                                      <FileText size={13} className="text-indigo-600" />
+                                      <span>{dName}</span>
+                                    </a>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          )}
+
+                          {(jobCards.length > 0 || prevJobCards.length > 0 || warrantyForms.length > 0) && (
+                            <div className="space-y-1.5">
+                              <span className="text-[10.5px] font-bold text-slate-500 block">Job Cards & Warranty Proofs</span>
+                              <div className="flex flex-wrap gap-2">
+                                {jobCards.map((u, i) => (
+                                  <a key={`cjc-${i}`} href={getViewableProofUrl(u, `Job_Card_${i + 1}`)} target="_blank" rel="noopener noreferrer" onClick={(e) => openProofDocument(u, `Job_Card_${i + 1}`, e)} className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-white hover:bg-indigo-50 border border-indigo-200 rounded-xl text-[11px] font-extrabold text-indigo-700 shadow-2xs">
                                     <FileText size={13} />
-                                    <span>{doc.name || `View Tax Invoice #${idx + 1}`}</span>
+                                    <span>Job Card {jobCards.length > 1 ? `#${i + 1}` : ''} ↗</span>
+                                  </a>
+                                ))}
+                                {prevJobCards.map((u, i) => (
+                                  <a key={`cpjc-${i}`} href={getViewableProofUrl(u, `Prev_Job_Card_${i + 1}`)} target="_blank" rel="noopener noreferrer" onClick={(e) => openProofDocument(u, `Prev_Job_Card_${i + 1}`, e)} className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-white hover:bg-amber-50 border border-amber-200 rounded-xl text-[11px] font-extrabold text-amber-700 shadow-2xs">
+                                    <FileText size={13} />
+                                    <span>Prev. Job Card {prevJobCards.length > 1 ? `#${i + 1}` : ''} ↗</span>
+                                  </a>
+                                ))}
+                                {warrantyForms.map((u, i) => (
+                                  <a key={`cwf-${i}`} href={getViewableProofUrl(u, `Warranty_Form_${i + 1}`)} target="_blank" rel="noopener noreferrer" onClick={(e) => openProofDocument(u, `Warranty_Form_${i + 1}`, e)} className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-white hover:bg-emerald-50 border border-emerald-200 rounded-xl text-[11px] font-extrabold text-emerald-700 shadow-2xs">
+                                    <FileText size={13} />
+                                    <span>Warranty Form {warrantyForms.length > 1 ? `#${i + 1}` : ''} ↗</span>
                                   </a>
                                 ))}
                               </div>
-                            );
-                          })()}
+                            </div>
+                          )}
+
+                          {!(r.photos?.length || r.documents?.length || jobCards.length || prevJobCards.length || warrantyForms.length || invDocs.length) && (
+                            <p className="text-slate-400 italic text-[11px] m-0">No photos or documents attached for this request.</p>
+                          )}
                         </div>
-                      )}
-                    </div>
-                  )}
+                      </div>
+                    );
+                  })()}
                 </div>
 
                 {/* Modal Footer Actions */}
@@ -4595,40 +5450,119 @@ const PendingApprovals = () => {
                                 </button>
                               ) : null
                             )}
-                            {showRejectBtn && (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  const itm = detailItem;
-                                  setDetailItem(null);
-                                  openActionModal(itm, 'reject');
-                                }}
-                                className="px-3.5 sm:px-4 py-2.5 rounded-xl font-bold text-xs text-rose-600 bg-rose-50 hover:bg-rose-100 border border-rose-200 transition-all flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
-                              >
-                                <XCircle size={15} />
-                                <span>Reject Request</span>
-                              </button>
-                            )}
-                            <button
-                              type="button"
-                              onClick={() => {
-                                const itm = detailItem;
-                                setDetailItem(null);
-                                openActionModal(itm, isDetailPaidStep ? 'pay' : 'approve');
-                              }}
-                              className="px-4 sm:px-5 py-2.5 rounded-xl font-bold text-xs text-white bg-emerald-600 hover:bg-emerald-700 shadow-md shadow-emerald-100 transition-all flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
-                            >
-                              <CheckCircle2 size={15} />
-                              <span>
-                                {detailItem.type === 'split'
-                                  ? (detailItem.raw?.status === 'store_accepted' ? 'Scan Barcode (Phase 2)' : 'Approve')
-                                  : detailItem.type === 'accounts_expense'
-                                    ? (isDetailPaidStep
-                                      ? `Mark Paid (₹${roundRupee(detailItem.raw?.payableAmount || detailItem.raw?.grandAllowed || detailItem.raw?.grandRequested || 0)})`
-                                      : `Approve Claim (₹${roundRupee(detailItem.raw?.payableAmount || detailItem.raw?.grandAllowed || detailItem.raw?.grandRequested || 0)})`)
-                                    : 'Approve Request'}
-                              </span>
-                            </button>
+                            {(() => {
+                              const isDetailFinalChecklist =
+                                (detailItem.type === 'material' && ['ready_for_dispatch_checklist', 'ready_for_return_checklist'].includes(detailItem.raw?.status)) ||
+                                (detailItem.type === 'return' && detailItem.raw?.status === 'ready_for_return_checklist');
+                              const isDetailHandlerDeclined =
+                                detailItem.type === 'material' &&
+                                (detailItem.raw?.handlerRejected === true ||
+                                  ['declined', 'rejected'].includes(String(detailItem.raw?.handlerStatus || '').toLowerCase()));
+                              const isDetailDirectDispatch =
+                                detailItem.type === 'material' &&
+                                ['mgt_approved', 'ready_for_dispatch', 'store_accepted'].includes(detailItem.raw?.status) &&
+                                !isDetailHandlerDeclined;
+                              const isDetailPhase2 =
+                                ['split', 'exchange', 'merge'].includes(detailItem.type) &&
+                                detailItem.raw?.status === 'store_accepted';
+
+                              if (isDetailFinalChecklist) {
+                                const fcType = (detailItem.type === 'return' || detailItem.raw?.status === 'ready_for_return_checklist') ? 'RETURN' : 'DISPATCH';
+                                return (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      const itm = detailItem;
+                                      setDetailItem(null);
+                                      openFinalChecklistModal(itm, fcType, itm.raw?.storeTaskId || null);
+                                    }}
+                                    className="px-4 sm:px-5 py-2.5 rounded-xl font-bold text-xs text-white bg-indigo-600 hover:bg-indigo-700 shadow-md shadow-indigo-100 transition-all flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                                  >
+                                    <ShieldCheck size={15} />
+                                    <span>Open Final Checklist</span>
+                                  </button>
+                                );
+                              }
+
+                              if (isDetailHandlerDeclined) {
+                                return (
+                                  <>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        const itm = detailItem;
+                                        setDetailItem(null);
+                                        setHandlerActionModal({ item: itm, mode: 'direct_dispatch', handlerId: '', otherHandlerName: '', remarks: '' });
+                                      }}
+                                      className="px-4 py-2.5 rounded-xl font-bold text-xs text-white bg-emerald-600 hover:bg-emerald-700 transition-all flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                                    >
+                                      <CheckCircle2 size={15} />
+                                      <span>Direct Dispatch</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        const itm = detailItem;
+                                        setDetailItem(null);
+                                        setHandlerActionModal({ item: itm, mode: 'assign_handler', handlerId: '', otherHandlerName: '', remarks: '' });
+                                      }}
+                                      className="px-4 py-2.5 rounded-xl font-bold text-xs text-white bg-indigo-600 hover:bg-indigo-700 transition-all flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                                    >
+                                      <Users size={15} />
+                                      <span>Assign New Handler</span>
+                                    </button>
+                                  </>
+                                );
+                              }
+
+                              const canShowDetailReject = showRejectBtn && !isDetailPhase2 && !(isDetailDirectDispatch && detailItem.raw?.status === 'ready_for_dispatch');
+                              return (
+                                <>
+                                  {canShowDetailReject && (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        const itm = detailItem;
+                                        setDetailItem(null);
+                                        openActionModal(itm, 'reject');
+                                      }}
+                                      className="px-3.5 sm:px-4 py-2.5 rounded-xl font-bold text-xs text-rose-600 bg-rose-50 hover:bg-rose-100 border border-rose-200 transition-all flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                                    >
+                                      <XCircle size={15} />
+                                      <span>Reject Request</span>
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      const itm = detailItem;
+                                      setDetailItem(null);
+                                      if (isDetailDirectDispatch) {
+                                        openStoreDispatchModal(itm);
+                                      } else {
+                                        openActionModal(itm, isDetailPaidStep ? 'pay' : 'approve');
+                                      }
+                                    }}
+                                    className="px-4 sm:px-5 py-2.5 rounded-xl font-bold text-xs text-white bg-emerald-600 hover:bg-emerald-700 shadow-md shadow-emerald-100 transition-all flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                                  >
+                                    <CheckCircle2 size={15} />
+                                    <span>
+                                      {isDetailDirectDispatch
+                                        ? 'Process Dispatch'
+                                        : isDetailPhase2
+                                          ? 'Scan Barcode (Phase 2)'
+                                          : detailItem.type === 'return'
+                                            ? 'Process Return'
+                                            : detailItem.type === 'accounts_expense'
+                                              ? (isDetailPaidStep
+                                                ? `Mark Paid (₹${roundRupee(detailItem.raw?.payableAmount || detailItem.raw?.grandAllowed || detailItem.raw?.grandRequested || 0)})`
+                                                : `Approve Claim (₹${roundRupee(detailItem.raw?.payableAmount || detailItem.raw?.grandAllowed || detailItem.raw?.grandRequested || 0)})`)
+                                              : 'Approve Request'}
+                                    </span>
+                                  </button>
+                                </>
+                              );
+                            })()}
                           </>
                         );
                       })()}
@@ -4778,38 +5712,57 @@ const PendingApprovals = () => {
                       </span>
                     </div>
 
-                    {/* FIELD 1: BARCODE SCAN ONLY */}
-                    <div className="space-y-1.5">
+                    {/* FIELD 1: BARCODE SCAN (Supports single or multi-child splits) */}
+                    <div className="space-y-2.5">
                       <div className="flex items-center justify-between">
                         <label className="text-xs font-extrabold text-slate-800 flex items-center gap-1.5">
                           <Barcode size={16} className="text-indigo-600" />
-                          1. Barcode (Scan Only) <span className="text-rose-500">*</span>
+                          1. Barcode(s) (Scan Only) <span className="text-rose-500">*</span>
                         </label>
                         <span className="text-[10px] font-bold text-indigo-600 bg-indigo-50 px-2 py-0.5 rounded-md border border-indigo-100">
                           Scanner Ready
                         </span>
                       </div>
-                      <div className="relative">
-                        <input
-                          type="text"
-                          autoFocus
-                          value={newSplitBarcode}
-                          onChange={(e) => setNewSplitBarcode(e.target.value.toUpperCase())}
-                          placeholder="Scan printed barcode sticker here..."
-                          className="w-full pl-3.5 pr-10 py-3 bg-white border-2 border-indigo-300 rounded-xl text-sm font-extrabold text-indigo-950 font-mono tracking-wider outline-none focus:border-indigo-600 shadow-sm"
-                        />
-                        {newSplitBarcode && (
-                          <button
-                            type="button"
-                            onClick={() => setNewSplitBarcode('')}
-                            className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 p-1"
-                          >
-                            <X size={14} />
-                          </button>
-                        )}
-                      </div>
+                      {getSplitChildren(selectedItem.raw).map((child, cIdx) => {
+                        const val = splitChildBarcodes[cIdx] ?? (cIdx === 0 ? newSplitBarcode : '');
+                        return (
+                          <div key={`split-child-${cIdx}`} className="space-y-1">
+                            {getSplitChildren(selectedItem.raw).length > 1 && (
+                              <span className="text-[11px] font-bold text-slate-600 block">
+                                Child #{cIdx + 1}: {child.materialName} ({child.quantity} {child.unit})
+                              </span>
+                            )}
+                            <div className="relative">
+                              <input
+                                type="text"
+                                autoFocus={cIdx === 0}
+                                value={val}
+                                onChange={(e) => {
+                                  const v = e.target.value.toUpperCase();
+                                  setSplitChildBarcodes((prev) => ({ ...prev, [cIdx]: v }));
+                                  if (cIdx === 0) setNewSplitBarcode(v);
+                                }}
+                                placeholder={`Scan printed barcode sticker${getSplitChildren(selectedItem.raw).length > 1 ? ` for child #${cIdx + 1}` : ''}...`}
+                                className="w-full pl-3.5 pr-10 py-3 bg-white border-2 border-indigo-300 rounded-xl text-sm font-extrabold text-indigo-950 font-mono tracking-wider outline-none focus:border-indigo-600 shadow-sm"
+                              />
+                              {val && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setSplitChildBarcodes((prev) => ({ ...prev, [cIdx]: '' }));
+                                    if (cIdx === 0) setNewSplitBarcode('');
+                                  }}
+                                  className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 p-1"
+                                >
+                                  <X size={14} />
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
                       <p className="text-[10px] text-slate-500 font-medium m-0">
-                        Scan the physical sticker created by Tally TDL. Submitting will activate this barcode for the requester.
+                        Scan the physical sticker(s) created by Tally TDL. Submitting will activate them for the requester.
                       </p>
                     </div>
 
@@ -4845,6 +5798,56 @@ const PendingApprovals = () => {
                     />
                     <p className="text-[10.5px] text-emerald-700 font-medium m-0">
                       Phase 2: Confirms the physical replacement barcode, marks old barcode Exchanged, and activates this replacement unit.
+                    </p>
+                  </div>
+                )}
+
+                {/* Merge Phase 2 Master Barcode Scan */}
+                {selectedItem.type === 'merge' && actionType === 'approve' && selectedItem.raw?.status === 'store_accepted' && (
+                  <div className="p-4 bg-indigo-50/70 rounded-2xl border border-indigo-200 space-y-2.5 text-xs">
+                    <label className="text-xs font-extrabold text-indigo-900 flex items-center gap-1.5">
+                      <Barcode size={15} className="text-indigo-600" />
+                      New Master Numeric Barcode (Phase 2) <span className="text-rose-500">*</span>
+                    </label>
+                    <input
+                      type="text"
+                      value={newSplitBarcode}
+                      onChange={(e) => setNewSplitBarcode(e.target.value.replace(/[^0-9]/g, ''))}
+                      placeholder="Scan or enter pure numeric master barcode..."
+                      className="w-full px-3.5 py-2.5 bg-white border-2 border-indigo-300 rounded-xl text-sm font-extrabold text-indigo-950 font-mono tracking-wider outline-none focus:border-indigo-600"
+                    />
+                    <p className="text-[10.5px] text-indigo-700 font-medium m-0">
+                      Phase 2: Confirms the new consolidated master barcode sticker and completes the merge.
+                    </p>
+                  </div>
+                )}
+
+                {/* Return Inspection Condition Selector */}
+                {selectedItem.type === 'return' && actionType === 'approve' && selectedItem.raw?.pendingHandlerTransfer?.status !== 'pending' && (
+                  <div className="p-4 bg-slate-50 rounded-2xl border border-slate-200 space-y-2 text-xs">
+                    <label className="text-[11px] font-extrabold text-slate-700 block">Inspected Material Condition</label>
+                    <div className="grid grid-cols-3 gap-2">
+                      {[
+                        { value: 'good', label: 'Good' },
+                        { value: 'damaged', label: 'Damaged' },
+                        { value: 'needs_repair', label: 'Needs Repair' },
+                      ].map((opt) => (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          onClick={() => setReturnCondition(opt.value)}
+                          className={`py-2 px-3 rounded-xl font-bold text-xs border transition-all ${
+                            returnCondition === opt.value
+                              ? 'bg-emerald-600 text-white border-emerald-600 shadow-xs'
+                              : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-100'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                    <p className="text-[10.5px] text-slate-500 m-0">
+                      Accepting will open the Final Return Checklist to complete verification & post Tally Return voucher.
                     </p>
                   </div>
                 )}
@@ -5149,7 +6152,8 @@ const PendingApprovals = () => {
                       processing ||
                       uploadingInvoice ||
                       uploadingPaymentProof ||
-                      (selectedItem.type === 'split' && actionType === 'approve' && splitPhase === 2 && !newSplitBarcode.trim()) ||
+                      (selectedItem.type === 'split' && actionType === 'approve' && splitPhase === 2 && getSplitChildren(selectedItem.raw).some((_, idx) => !String(splitChildBarcodes[idx] ?? (idx === 0 ? newSplitBarcode : '')).trim())) ||
+                      (selectedItem.type === 'merge' && actionType === 'approve' && selectedItem.raw?.status === 'store_accepted' && !newSplitBarcode.trim()) ||
                       (selectedItem.type === 'accounts_expense' && actionType === 'approve' && !adminNote.trim()) ||
                       (selectedItem.type === 'accounts_expense' && actionType === 'pay' && (!paymentDate || paymentProofs.length === 0 || !adminNote.trim())) ||
                       (selectedItem.type === 'accounts_expense' && actionType === 'reject' && !adminNote.trim()) ||
@@ -5287,6 +6291,333 @@ const PendingApprovals = () => {
               </div>
             );
           })()}
+        </AnimatePresence>,
+        document.body
+      )}
+
+      {/* Store Dispatch Modal (Direct Process — No Escalate option) */}
+      {typeof document !== 'undefined' && createPortal(
+        <AnimatePresence>
+          {storeDispatchModal && (
+            <div className="fixed inset-0 z-[9999] flex items-center justify-center bg-slate-900/40 backdrop-blur-md p-4">
+              <motion.div
+                initial={{ opacity: 0, scale: 0.96 }}
+                animate={{ opacity: 1, scale: 1 }}
+                exit={{ opacity: 0, scale: 0.96 }}
+                className="bg-white w-full max-w-xl max-h-[90vh] overflow-y-auto rounded-3xl shadow-2xl p-6 space-y-5"
+              >
+                <div className="flex items-start justify-between">
+                  <div>
+                    <h3 className="text-lg font-extrabold text-slate-900 m-0">Process Store Dispatch</h3>
+                    <p className="text-xs font-bold text-slate-500 mt-0.5">{storeDispatchModal.item?.title} • {storeDispatchModal.item?.applicant}</p>
+                  </div>
+                  <button type="button" onClick={() => !processing && setStoreDispatchModal(null)} className="p-2 bg-slate-100 rounded-xl text-slate-500 hover:text-slate-800">
+                    <X size={18} />
+                  </button>
+                </div>
+
+                {/* Delivery Method */}
+                <div className="space-y-2 text-xs">
+                  <label className="font-extrabold text-slate-700 block">Dispatch Method</label>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setStoreDispatchModal((p) => ({ ...p, dispatchMethod: 'direct', handlerId: '', otherHandlerName: '' }))}
+                      className={`py-2.5 px-3 rounded-xl font-bold border ${storeDispatchModal.dispatchMethod === 'direct' ? 'bg-indigo-600 text-white border-indigo-600' : 'bg-slate-50 text-slate-700 border-slate-200'}`}
+                    >
+                      Direct to Requester
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setStoreDispatchModal((p) => ({ ...p, dispatchMethod: 'handler' }))}
+                      className={`py-2.5 px-3 rounded-xl font-bold border ${storeDispatchModal.dispatchMethod === 'handler' ? 'bg-indigo-600 text-white border-indigo-600' : 'bg-slate-50 text-slate-700 border-slate-200'}`}
+                    >
+                      Via Handler
+                    </button>
+                  </div>
+                </div>
+
+                {storeDispatchModal.dispatchMethod === 'handler' && (
+                  <div className="space-y-2.5 text-xs">
+                    <div>
+                      <label className="font-extrabold text-slate-700 block mb-1">Select Handler *</label>
+                      <select
+                        value={storeDispatchModal.handlerId}
+                        onChange={(e) => setStoreDispatchModal((p) => ({ ...p, handlerId: e.target.value, otherHandlerName: e.target.value === 'OTHER' ? p.otherHandlerName : '' }))}
+                        className="w-full p-2.5 bg-slate-50 border border-slate-200 rounded-xl font-bold text-slate-800"
+                      >
+                        <option value="">Select Handler...</option>
+                        <option value="OTHER">Other (External Handler — Direct to Requester)</option>
+                        {allDbEmployees.map((emp) => {
+                          const eid = emp._id || emp.id;
+                          return <option key={eid} value={eid}>{emp.fullName || emp.name}</option>;
+                        })}
+                      </select>
+                    </div>
+                    {storeDispatchModal.handlerId === 'OTHER' && (
+                      <div>
+                        <label className="font-extrabold text-slate-700 block mb-1">External Handler Name *</label>
+                        <input
+                          type="text"
+                          value={storeDispatchModal.otherHandlerName}
+                          onChange={(e) => setStoreDispatchModal((p) => ({ ...p, otherHandlerName: e.target.value }))}
+                          placeholder="Enter external handler name..."
+                          className="w-full p-2.5 bg-white border border-indigo-300 rounded-xl font-bold text-slate-800"
+                        />
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Materials & Numeric Barcodes */}
+                <div className="space-y-3 text-xs">
+                  <label className="font-extrabold text-slate-700 block">Materials & Numeric Barcodes *</label>
+                  {storeDispatchModal.materials.map((mat, mIdx) => (
+                    <div key={`disp-mat-${mIdx}`} className="p-3.5 bg-slate-50 border border-slate-200 rounded-2xl space-y-2">
+                      <div className="flex justify-between font-extrabold text-slate-800">
+                        <span>{mat.name}</span>
+                        <span className="text-indigo-700">Qty: {mat.quantity} {mat.unit}</span>
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        {mat.barcodes.map((bc, bIdx) => (
+                          <input
+                            key={`bc-${mIdx}-${bIdx}`}
+                            type="text"
+                            value={bc}
+                            onChange={(e) => {
+                              const cleaned = e.target.value.replace(/[^0-9]/g, '');
+                              setStoreDispatchModal((prev) => {
+                                const nextMats = prev.materials.map((rm, idx) =>
+                                  idx !== mIdx ? rm : { ...rm, barcodes: rm.barcodes.map((rb, j) => (j === bIdx ? cleaned : rb)) }
+                                );
+                                return { ...prev, materials: nextMats };
+                              });
+                            }}
+                            placeholder={`Barcode #${bIdx + 1} (numeric)`}
+                            className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl font-mono font-bold text-slate-900"
+                          />
+                        ))}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+
+                <div className="space-y-1 text-xs">
+                  <label className="font-extrabold text-slate-700 block">Remarks (Optional)</label>
+                  <textarea
+                    rows={2}
+                    value={storeDispatchModal.remarks}
+                    onChange={(e) => setStoreDispatchModal((p) => ({ ...p, remarks: e.target.value }))}
+                    placeholder="Dispatch notes..."
+                    className="w-full p-3 bg-slate-50 border border-slate-200 rounded-xl font-semibold text-slate-800 resize-none"
+                  />
+                </div>
+
+                <div className="flex justify-end gap-2.5 pt-1">
+                  <button type="button" disabled={processing} onClick={() => setStoreDispatchModal(null)} className="px-4 py-2.5 rounded-xl font-bold text-xs bg-slate-100 text-slate-600">
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    disabled={processing}
+                    onClick={handleSubmitStoreDispatch}
+                    className="px-5 py-2.5 rounded-xl font-extrabold text-xs bg-emerald-600 hover:bg-emerald-700 text-white shadow-md disabled:opacity-50"
+                  >
+                    {processing ? 'Submitting...' : 'Submit & Open Final Checklist'}
+                  </button>
+                </div>
+              </motion.div>
+            </div>
+          )}
+        </AnimatePresence>,
+        document.body
+      )}
+
+      {/* Final Checklist Modal (Store TL / Store Admin Verification & Tally Posting) */}
+      {typeof document !== 'undefined' && createPortal(
+        <AnimatePresence>
+          {finalChecklistModal && (
+            <div className="fixed inset-0 z-[9999] flex items-center justify-center bg-slate-900/40 backdrop-blur-md p-4">
+              <motion.div
+                initial={{ opacity: 0, scale: 0.96 }}
+                animate={{ opacity: 1, scale: 1 }}
+                exit={{ opacity: 0, scale: 0.96 }}
+                className="bg-white w-full max-w-lg max-h-[90vh] overflow-y-auto rounded-3xl shadow-2xl p-6 space-y-5"
+              >
+                <div className="flex items-start justify-between">
+                  <div>
+                    <h3 className="text-lg font-extrabold text-slate-900 m-0">
+                      Final {finalChecklistModal.taskType === 'RETURN' ? 'Return' : 'Dispatch'} Checklist
+                    </h3>
+                    <p className="text-xs font-bold text-slate-500 mt-0.5">{finalChecklistModal.item?.title}</p>
+                  </div>
+                  <button type="button" onClick={() => !processing && setFinalChecklistModal(null)} className="p-2 bg-slate-100 rounded-xl text-slate-500 hover:text-slate-800">
+                    <X size={18} />
+                  </button>
+                </div>
+
+                {finalChecklistModal.loading ? (
+                  <div className="py-10 flex items-center justify-center gap-2 text-xs font-bold text-slate-500">
+                    <Loader2 size={18} className="animate-spin text-indigo-600" />
+                    Loading Final Checklist...
+                  </div>
+                ) : (
+                  <>
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="font-extrabold text-slate-700">Verification Checklist</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const allChecked = finalChecklistModal.checklist.every((c) => c.checked);
+                          setFinalChecklistModal((p) => ({ ...p, checklist: p.checklist.map((c) => ({ ...c, checked: !allChecked })) }));
+                        }}
+                        className="text-indigo-600 font-extrabold hover:underline"
+                      >
+                        {finalChecklistModal.checklist.every((c) => c.checked) ? 'Uncheck All' : 'Check All'}
+                      </button>
+                    </div>
+
+                    <div className="space-y-2">
+                      {finalChecklistModal.checklist.map((chk, idx) => (
+                        <label key={`chk-${idx}`} className={`flex items-center gap-3 p-3 rounded-xl border cursor-pointer text-xs font-bold ${chk.checked ? 'bg-emerald-50 border-emerald-200 text-emerald-900' : 'bg-slate-50 border-slate-200 text-slate-700'}`}>
+                          <input
+                            type="checkbox"
+                            checked={chk.checked}
+                            onChange={() => setFinalChecklistModal((p) => ({ ...p, checklist: p.checklist.map((c, i) => (i === idx ? { ...c, checked: !c.checked } : c)) }))}
+                            className="w-4 h-4 accent-emerald-600"
+                          />
+                          <span>{chk.label}</span>
+                        </label>
+                      ))}
+                    </div>
+
+                    {finalChecklistModal.sendBackMode && (
+                      <div className="space-y-1.5 text-xs">
+                        <label className="font-extrabold text-rose-700 block">Send Back Reason *</label>
+                        <textarea
+                          rows={2}
+                          value={finalChecklistModal.sendBackReason}
+                          onChange={(e) => setFinalChecklistModal((p) => ({ ...p, sendBackReason: e.target.value }))}
+                          placeholder="Reason for sending back for correction..."
+                          className="w-full p-3 bg-rose-50/40 border border-rose-200 rounded-xl font-semibold text-slate-800 resize-none"
+                        />
+                      </div>
+                    )}
+
+                    <div className="flex justify-end gap-2.5 pt-2">
+                      {!finalChecklistModal.sendBackMode ? (
+                        <>
+                          <button
+                            type="button"
+                            disabled={processing || !finalChecklistModal.taskId}
+                            onClick={() => setFinalChecklistModal((p) => ({ ...p, sendBackMode: true }))}
+                            className="px-4 py-2.5 rounded-xl font-bold text-xs bg-rose-50 text-rose-600 border border-rose-200"
+                          >
+                            Send Back
+                          </button>
+                          <button
+                            type="button"
+                            disabled={processing || !finalChecklistModal.taskId || !finalChecklistModal.checklist.every((c) => c.checked)}
+                            onClick={handleApproveFinalChecklist}
+                            className="px-5 py-2.5 rounded-xl font-extrabold text-xs bg-emerald-600 hover:bg-emerald-700 text-white shadow-md disabled:opacity-40"
+                          >
+                            {processing ? 'Posting to Tally...' : 'Approve & Complete'}
+                          </button>
+                        </>
+                      ) : (
+                        <>
+                          <button type="button" disabled={processing} onClick={() => setFinalChecklistModal((p) => ({ ...p, sendBackMode: false }))} className="px-4 py-2.5 rounded-xl font-bold text-xs bg-slate-100 text-slate-600">
+                            Back
+                          </button>
+                          <button type="button" disabled={processing} onClick={handleSendBackFinalChecklist} className="px-5 py-2.5 rounded-xl font-extrabold text-xs bg-rose-600 text-white">
+                            {processing ? 'Sending Back...' : 'Confirm Send Back'}
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  </>
+                )}
+              </motion.div>
+            </div>
+          )}
+        </AnimatePresence>,
+        document.body
+      )}
+
+      {/* Handler Declined Reassignment / Direct Dispatch Modal */}
+      {typeof document !== 'undefined' && createPortal(
+        <AnimatePresence>
+          {handlerActionModal && (
+            <div className="fixed inset-0 z-[9999] flex items-center justify-center bg-slate-900/40 backdrop-blur-md p-4">
+              <motion.div
+                initial={{ opacity: 0, scale: 0.96 }}
+                animate={{ opacity: 1, scale: 1 }}
+                exit={{ opacity: 0, scale: 0.96 }}
+                className="bg-white w-full max-w-md rounded-3xl shadow-2xl p-6 space-y-4 text-xs"
+              >
+                <div className="flex items-start justify-between">
+                  <h3 className="text-base font-extrabold text-slate-900 m-0">
+                    {handlerActionModal.mode === 'direct_dispatch' ? 'Dispatch Direct to Requester' : 'Assign New Handler'}
+                  </h3>
+                  <button type="button" onClick={() => !processing && setHandlerActionModal(null)} className="p-1.5 bg-slate-100 rounded-xl text-slate-500">
+                    <X size={16} />
+                  </button>
+                </div>
+
+                {handlerActionModal.mode === 'assign_handler' && (
+                  <div className="space-y-2.5">
+                    <div>
+                      <label className="font-extrabold text-slate-700 block mb-1">Select Handler *</label>
+                      <select
+                        value={handlerActionModal.handlerId}
+                        onChange={(e) => setHandlerActionModal((p) => ({ ...p, handlerId: e.target.value, otherHandlerName: e.target.value === 'OTHER' ? p.otherHandlerName : '' }))}
+                        className="w-full p-2.5 bg-slate-50 border border-slate-200 rounded-xl font-bold text-slate-800"
+                      >
+                        <option value="">Select Handler...</option>
+                        <option value="OTHER">Other (External Handler — Direct to Requester)</option>
+                        {allDbEmployees.map((emp) => {
+                          const eid = emp._id || emp.id;
+                          return <option key={eid} value={eid}>{emp.fullName || emp.name}</option>;
+                        })}
+                      </select>
+                    </div>
+                    {handlerActionModal.handlerId === 'OTHER' && (
+                      <div>
+                        <label className="font-extrabold text-slate-700 block mb-1">External Handler Name *</label>
+                        <input
+                          type="text"
+                          value={handlerActionModal.otherHandlerName}
+                          onChange={(e) => setHandlerActionModal((p) => ({ ...p, otherHandlerName: e.target.value }))}
+                          placeholder="Enter external handler name..."
+                          className="w-full p-2.5 bg-white border border-indigo-300 rounded-xl font-bold text-slate-800"
+                        />
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                <div>
+                  <label className="font-extrabold text-slate-700 block mb-1">Remarks</label>
+                  <textarea
+                    rows={2}
+                    value={handlerActionModal.remarks}
+                    onChange={(e) => setHandlerActionModal((p) => ({ ...p, remarks: e.target.value }))}
+                    placeholder="Optional notes..."
+                    className="w-full p-3 bg-slate-50 border border-slate-200 rounded-xl font-semibold text-slate-800 resize-none"
+                  />
+                </div>
+
+                <div className="flex justify-end gap-2">
+                  <button type="button" disabled={processing} onClick={() => setHandlerActionModal(null)} className="px-4 py-2 rounded-xl font-bold bg-slate-100 text-slate-600">
+                    Cancel
+                  </button>
+                  <button type="button" disabled={processing} onClick={handleSubmitHandlerAction} className="px-5 py-2 rounded-xl font-extrabold bg-emerald-600 text-white disabled:opacity-50">
+                    {processing ? 'Processing...' : 'Confirm'}
+                  </button>
+                </div>
+              </motion.div>
+            </div>
+          )}
         </AnimatePresence>,
         document.body
       )}

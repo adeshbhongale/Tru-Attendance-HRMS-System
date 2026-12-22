@@ -177,16 +177,17 @@ app.use('/api/store-config', require('./routes/storeConfig.routes'));
 app.use('/api/tally-config', require('./routes/tallyConfig.routes'));
 
 // Material Management Module Routes
+const { guardMaterialMovementAccess } = require('./controllers/mobileAppConfig');
 const materialModuleRoutes = require('./modules/material/routes');
-app.use('/api/material', materialModuleRoutes);
+app.use('/api/material', guardMaterialMovementAccess, materialModuleRoutes);
 
 // Material direct endpoints for backward compatibility
-app.use('/api/dashboard', require('./modules/material/routes/dashboard.routes'));
-app.use('/api/transactions', require('./modules/material/routes/transaction.routes'));
-app.use('/api/barcodes', require('./modules/material/routes/barcode.routes'));
+app.use('/api/dashboard', guardMaterialMovementAccess, require('./modules/material/routes/dashboard.routes'));
+app.use('/api/transactions', guardMaterialMovementAccess, require('./modules/material/routes/transaction.routes'));
+app.use('/api/barcodes', guardMaterialMovementAccess, require('./modules/material/routes/barcode.routes'));
 app.use('/api/chat', require('./modules/material/routes/chat.routes'));
-app.use('/api/receiving', require('./modules/material/routes/receiving.routes'));
-app.use('/api/tally', require('./modules/material/routes/tally.routes'));
+app.use('/api/receiving', guardMaterialMovementAccess, require('./modules/material/routes/receiving.routes'));
+app.use('/api/tally', guardMaterialMovementAccess, require('./modules/material/routes/tally.routes'));
 app.use('/api/audit-logs', require('./modules/material/routes/audit.routes'));
 app.use('/api/search', require('./modules/material/routes/search.routes'));
 app.use('/api/upload', require('./modules/material/routes/upload.routes'));

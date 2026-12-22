@@ -32,6 +32,7 @@ const HandlerAssignmentScreen = ({ route, navigation }) => {
   const transactionId = route.params?.id || route.params?.transactionId || '';
   const [handlers, setHandlers] = useState([]);
   const [selectedHandlerId, setSelectedHandlerId] = useState('');
+  const [otherHandlerName, setOtherHandlerName] = useState('');
   const [handlerModalVisible, setHandlerModalVisible] = useState(false);
   const [handlerSearchQuery, setHandlerSearchQuery] = useState('');
   const [remarks, setRemarks] = useState('');
@@ -84,6 +85,10 @@ const HandlerAssignmentScreen = ({ route, navigation }) => {
       Alert.alert('Validation Error', 'Please select a delivery handler.');
       return;
     }
+    if (selectedHandlerId === 'OTHER' && !otherHandlerName.trim()) {
+      Alert.alert('Validation Error', 'Please enter the external handler name.');
+      return;
+    }
     if (!expectedDeliveryDate.trim()) {
       Alert.alert('Validation Error', 'Please enter expected delivery date and time.');
       return;
@@ -93,13 +98,19 @@ const HandlerAssignmentScreen = ({ route, navigation }) => {
       setSubmitting(true);
       const payload = {
         handlerId: selectedHandlerId,
+        otherHandlerName: selectedHandlerId === 'OTHER' ? otherHandlerName.trim() : undefined,
         remarks: remarks.trim(),
         expectedDeliveryDate: expectedDeliveryDate.trim(),
       };
 
       const res = await materialApi.assignHandler(transactionId, payload);
       if (res && res.success !== false && (res.success || res.transaction || res._id || res.message)) {
-        Alert.alert('Success', 'Delivery handler assigned successfully!');
+        Alert.alert(
+          'Success',
+          selectedHandlerId === 'OTHER'
+            ? `Dispatched via external handler (${otherHandlerName.trim()}) directly to requester!`
+            : 'Delivery handler assigned successfully!'
+        );
         if (navigation.canGoBack()) {
           navigation.goBack();
         } else {
@@ -160,18 +171,24 @@ const HandlerAssignmentScreen = ({ route, navigation }) => {
                   <View style={{ flex: 1 }}>
                     <Text
                       style={
-                        handlers.find((u) => (u._id || u.id) === selectedHandlerId)
+                        selectedHandlerId === 'OTHER' || handlers.find((u) => (u._id || u.id) === selectedHandlerId)
                           ? formStyles.selectText
                           : formStyles.selectPlaceholder
                       }
                       numberOfLines={1}
                     >
-                      {(() => {
-                        const h = handlers.find((u) => (u._id || u.id) === selectedHandlerId);
-                        return h ? (h.fullName || h.name) : 'Select Handler...';
-                      })()}
+                      {selectedHandlerId === 'OTHER'
+                        ? (otherHandlerName.trim() ? `Other: ${otherHandlerName.trim()}` : 'Other (External Handler)')
+                        : (() => {
+                            const h = handlers.find((u) => (u._id || u.id) === selectedHandlerId);
+                            return h ? (h.fullName || h.name) : 'Select Handler...';
+                          })()}
                     </Text>
-                    {(() => {
+                    {selectedHandlerId === 'OTHER' ? (
+                      <Text style={{ fontSize: 11, color: '#64748b' }} numberOfLines={1}>
+                        External / Non-employee — goes directly to requester
+                      </Text>
+                    ) : (() => {
                       const h = handlers.find((u) => (u._id || u.id) === selectedHandlerId);
                       return h ? (
                         <Text style={{ fontSize: 11, color: '#64748b' }} numberOfLines={1}>
@@ -183,6 +200,18 @@ const HandlerAssignmentScreen = ({ route, navigation }) => {
                   <ChevronDown size={17} color="#64748b" />
                 </TouchableOpacity>
               </FormField>
+
+              {selectedHandlerId === 'OTHER' && (
+                <FormField label="External Handler Name" required hint="Non-employee name">
+                  <TextInput
+                    style={formStyles.input}
+                    value={otherHandlerName}
+                    onChangeText={setOtherHandlerName}
+                    placeholder="Enter external handler name..."
+                    placeholderTextColor="#94a3b8"
+                  />
+                </FormField>
+              )}
 
               <FormField label="Expected Delivery Date & Time" required hint="Auto +24h" last>
                 <View style={[formStyles.selectBtn, styles.readOnlyInputRow]}>
@@ -220,7 +249,7 @@ const HandlerAssignmentScreen = ({ route, navigation }) => {
             onCancel={() => navigation.goBack()}
             cancelLabel="Cancel"
             onSubmit={handleSubmit}
-            submitLabel="Assign & Notify Handler"
+            submitLabel={selectedHandlerId === 'OTHER' ? 'Send to Requester' : 'Assign & Notify Handler'}
             submitIcon={<Send size={16} color="#ffffff" />}
             submitTone="primary"
             submitting={submitting}
@@ -246,6 +275,22 @@ const HandlerAssignmentScreen = ({ route, navigation }) => {
             placeholderTextColor="#94a3b8"
           />
           <ScrollView contentContainerStyle={{ padding: 16 }}>
+            {(!handlerSearchQuery.trim() || 'other external non-employee'.includes(handlerSearchQuery.trim().toLowerCase())) && (
+              <TouchableOpacity
+                style={styles.empRow}
+                onPress={() => {
+                  setSelectedHandlerId('OTHER');
+                  setHandlerModalVisible(false);
+                }}
+              >
+                <User size={18} color="#d97706" />
+                <View style={{ flex: 1, marginLeft: 10 }}>
+                  <Text style={styles.empName}>Other (External Handler)</Text>
+                  <Text style={styles.empSub}>Type handler name — sent directly to requester</Text>
+                </View>
+                {selectedHandlerId === 'OTHER' && <ShieldCheck size={18} color="#16a34a" />}
+              </TouchableOpacity>
+            )}
             {handlers
               .filter((h) => {
                 if (!handlerSearchQuery.trim()) return true;
@@ -265,6 +310,7 @@ const HandlerAssignmentScreen = ({ route, navigation }) => {
                     style={styles.empRow}
                     onPress={() => {
                       setSelectedHandlerId(hid);
+                      setOtherHandlerName('');
                       setHandlerModalVisible(false);
                     }}
                   >

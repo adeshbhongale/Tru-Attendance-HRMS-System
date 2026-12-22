@@ -111,8 +111,44 @@ export const expenseApi = {
         ? (isPdf && !rawName.toLowerCase().endsWith(".pdf") ? `${rawName}.pdf` : rawName)
         : `proof_${Date.now()}.${isPdf ? "pdf" : "jpg"}`;
 
-      // Method 1: Direct JSON base64 upload for images & native PDFs (reliable on all mobile platforms, zero multipart boundary errors)
+      // Fast path for native images: send binary multipart FormData first (25-33% smaller than base64 JSON, skips backend JSON/XSS scan)
       const isImg = mimeType.startsWith("image/");
+      let triedNativeMultipart = false;
+      if (isImg && Platform.OS !== "web" && uri && !uri.startsWith("data:")) {
+        triedNativeMultipart = true;
+        const fastForm = new FormData();
+        fastForm.append("file", {
+          uri: Platform.OS === "android" ? uri : uri.replace("file://", ""),
+          name: fileName,
+          type: mimeType,
+        });
+        fastForm.append("purpose", purpose);
+        if (clientUploadId) fastForm.append("clientUploadId", String(clientUploadId));
+        if (relatedModule) fastForm.append("relatedModule", String(relatedModule));
+        if (relatedClaimId) fastForm.append("relatedClaimId", String(relatedClaimId));
+        if (geoTag) fastForm.append("geoTag", JSON.stringify(geoTag));
+
+        const fastRes = await call(() =>
+          api.post("/expense/uploads", fastForm, {
+            headers: { "Content-Type": "multipart/form-data" },
+            timeout: 120000,
+            onUploadProgress: (e) => {
+              if (onProgress && e.total) {
+                onProgress(Math.min(99, Math.round((e.loaded / e.total) * 100)));
+              }
+            },
+          })
+        );
+        if (fastRes.success && fastRes.data?.url) {
+          if (onProgress) onProgress(100);
+          return fastRes;
+        }
+        if (fastRes.status >= 400 && fastRes.status < 500) {
+          return fastRes;
+        }
+      }
+
+      // Method 1 (Primary for PDFs/data URIs, fallback for native images): JSON base64 upload
       const canUseBase64 = isImg || (isPdf && Platform.OS !== "web");
       let b64 = canUseBase64
         ? (base64 || (uri && uri.startsWith("data:") ? uri : null))
@@ -159,8 +195,8 @@ export const expenseApi = {
           if (onProgress) onProgress(100);
           return b64Res;
         }
-        // Do not retry validation/auth errors (4xx) with a second request
-        if (b64Res.status >= 400 && b64Res.status < 500) {
+        // Do not retry validation/auth errors (4xx), or repeat multipart if we already tried it first
+        if ((b64Res.status >= 400 && b64Res.status < 500) || triedNativeMultipart) {
           return b64Res;
         }
       }

@@ -75,6 +75,7 @@ const FinalChecklistScreen = () => {
   // Modals state
   const [showVoucherModal, setShowVoucherModal] = useState(false);
   const [voucherNumber, setVoucherNumber] = useState('');
+  const [isPendingSync, setIsPendingSync] = useState(false);
   const [showSendBackModal, setShowSendBackModal] = useState(false);
   const [sendBackReason, setSendBackReason] = useState('');
 
@@ -331,7 +332,13 @@ const FinalChecklistScreen = () => {
         displayVoucher ||
         '';
 
-      setVoucherNumber(vNum);
+      const pendingFlag = Boolean(
+        res.data?.pendingSync ||
+        String(vNum || '').trim().toUpperCase() === 'PENDING-SYNC' ||
+        String(res.data?.tallySyncStatus || '').toLowerCase() === 'pending sync'
+      );
+      setIsPendingSync(pendingFlag);
+      setVoucherNumber(pendingFlag ? 'PENDING-SYNC' : vNum);
       setShowVoucherModal(true);
     } catch (err) {
       console.warn('Task approval error:', err);
@@ -430,7 +437,10 @@ const FinalChecklistScreen = () => {
 
   const dispatchReceiver = getEmployeeName(checklistData.receiver || txn?.receiver || txn?.requester);
   const dispatchMethod = checklistData.dispatchMethod || txn?.dispatchMethod || 'direct';
-  const dispatchHandler = getEmployeeName(checklistData.handlerId || txn?.handler);
+  const externalDispatchHandler = String(checklistData.otherHandlerName || txn?.otherHandlerName || '').trim();
+  const dispatchHandler = externalDispatchHandler
+    ? `${externalDispatchHandler} (External)`
+    : getEmployeeName(checklistData.handlerId || txn?.handler);
   const expectedReturnDate = checklistData.expectedReturnDate || txn?.expectedReturnDate;
   const dispatchRemarks = checklistData.remarks || txn?.storeRemark || txn?.remarks;
 
@@ -731,6 +741,20 @@ const FinalChecklistScreen = () => {
                 <Text style={styles.detailValue}>{returningUser}</Text>
               </View>
 
+              {(() => {
+                const retObj = task?.returnId || (Array.isArray(task?.returnIds) && task.returnIds[0]) || null;
+                const retHandlerDisplay = retObj?.returnHandler
+                  ? getEmployeeName(retObj.returnHandler)
+                  : (retObj?.otherHandlerName ? `${String(retObj.otherHandlerName).trim()} (External)` : '');
+                if (!retHandlerDisplay) return null;
+                return (
+                  <View style={styles.detailRow}>
+                    <Text style={styles.detailLabel}>Return Handler:</Text>
+                    <Text style={[styles.detailValue, { color: '#7c3aed', fontWeight: '700' }]}>{retHandlerDisplay}</Text>
+                  </View>
+                );
+              })()}
+
               <View style={styles.detailRow}>
                 <Text style={styles.detailLabel}>Overall Inspected Condition:</Text>
                 {(() => {
@@ -961,38 +985,57 @@ const FinalChecklistScreen = () => {
       />
 
       {/* ============================================================== */}
-      {/* VOUCHER SUCCESS MODAL                                         */}
+      {/* VOUCHER SUCCESS / TALLY OFFLINE PENDING SYNC MODAL            */}
       {/* ============================================================== */}
       <Modal visible={showVoucherModal} transparent animationType="fade">
         <View style={styles.modalBg}>
           <View style={styles.modalCard}>
-            <View style={styles.iconCircle}>
-              <CheckCircle2 size={44} color="#16a34a" />
+            <View style={[styles.iconCircle, isPendingSync && { backgroundColor: '#fef3c7' }]}>
+              {isPendingSync ? (
+                <AlertCircle size={44} color="#d97706" />
+              ) : (
+                <CheckCircle2 size={44} color="#16a34a" />
+              )}
             </View>
             <Text style={styles.modalTitle}>
-              {isDispatch ? 'Dispatch Voucher Created!' : 'Return Voucher Created!'}
+              {isPendingSync
+                ? 'Tally Offline — Pending Sync'
+                : (isDispatch ? 'Dispatch Voucher Created!' : 'Return Voucher Created!')}
             </Text>
             <Text style={styles.modalSub}>
-              {isDispatch
-                ? 'Tally Stock Godown Transfer voucher successfully registered.'
-                : 'Material return voucher successfully created and verified. Inventory has been returned to store warehouse.'}
+              {isPendingSync
+                ? (isDispatch
+                  ? 'Tally is currently offline, so the voucher is not created yet and is saved in Pending Sync. The dispatch process has moved forward and the voucher will sync automatically once Tally is online.'
+                  : 'Tally is currently offline, so the return voucher is not created yet and is saved in Pending Sync. The return process has moved forward and the voucher will sync automatically once Tally is online.')
+                : (isDispatch
+                  ? 'Tally Stock Godown Transfer voucher successfully registered.'
+                  : 'Material return voucher successfully created and verified. Inventory has been returned to store warehouse.')}
             </Text>
 
-            <View style={styles.voucherBox}>
-              <Text style={styles.voucherLabel}>
-                {isDispatch ? 'Tally Voucher / Reference #' : 'Return Voucher Number'}
+            <View
+              style={[
+                styles.voucherBox,
+                isPendingSync && { backgroundColor: '#fffbeb', borderColor: '#fcd34d' },
+              ]}
+            >
+              <Text style={[styles.voucherLabel, isPendingSync && { color: '#b45309' }]}>
+                {isPendingSync
+                  ? 'Tally Sync Status'
+                  : (isDispatch ? 'Tally Voucher / Reference #' : 'Return Voucher Number')}
               </Text>
-              <Text style={styles.voucherText}>{voucherNumber}</Text>
+              <Text style={[styles.voucherText, isPendingSync && { color: '#92400e' }]}>
+                {isPendingSync ? 'PENDING SYNC' : voucherNumber}
+              </Text>
             </View>
 
             <TouchableOpacity
-              style={styles.modalBtn}
+              style={[styles.modalBtn, isPendingSync && { backgroundColor: '#d97706' }]}
               onPress={() => {
                 setShowVoucherModal(false);
                 navigation.goBack();
               }}
             >
-              <Text style={styles.btnText}>Done</Text>
+              <Text style={styles.btnText}>{isPendingSync ? 'Continue' : 'Done'}</Text>
             </TouchableOpacity>
           </View>
         </View>

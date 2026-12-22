@@ -125,7 +125,7 @@ const MaterialDashboardScreen = ({ navigation }) => {
       // Total Requests
       const activeRequests = userTxns.length;
 
-      // Active Barcodes in Hand (from dedicated backend endpoint or fallback)
+      // Active Barcodes in Hand (strictly from live backend active barcodes owned by user)
       let barcodesInHand = 0;
       if (typeof barcodesRes?.count === 'number') {
         barcodesInHand = barcodesRes.count;
@@ -135,29 +135,18 @@ const MaterialDashboardScreen = ({ navigation }) => {
         barcodesInHand = barcodesRes.barcodes.length;
       }
 
-      // Fallback: if backend returned 0 but user has active materials in their transactions
-      if (barcodesInHand === 0 && userTxns.length > 0) {
-        let countFromTxns = 0;
-        userTxns.forEach((t) => {
-          const st = String(t.status || '').toLowerCase();
-          if (['received', 'active', 'partially_returned', 'dispatched'].includes(st)) {
-            (t.materials || []).forEach((m) => {
-              (m.barcodes || []).forEach((b) => {
-                const bStatus = String(typeof b === 'object' ? b.status : '').toLowerCase();
-                if (!bStatus || bStatus === 'active') {
-                  countFromTxns++;
-                }
-              });
-            });
-          }
-        });
-        if (countFromTxns > 0) {
-          barcodesInHand = countFromTxns;
-        }
-      }
-
       // Pending Action (Requests awaiting team lead, management, or store action)
-      const pendingStatuses = ['submitted', 'tl_approved', 'mgt_approved', 'store_accepted', 'handler_assigned', 'pending'];
+      const pendingStatuses = [
+        'submitted',
+        'tl_approved',
+        'mgt_approved',
+        'store_accepted',
+        'ready_for_dispatch',
+        'ready_for_dispatch_checklist',
+        'ready_for_return_checklist',
+        'handler_assigned',
+        'pending',
+      ];
       const pendingApprovals = userTxns.filter((t) =>
         pendingStatuses.includes(String(t.status || '').toLowerCase())
       ).length;
@@ -204,7 +193,7 @@ const MaterialDashboardScreen = ({ navigation }) => {
     navigation.navigate('BarcodeDetailScreen', { barcode: code });
   };
 
-  const userDisplayName = currentUser?.fullName || currentUser?.name || currentUser?.user?.fullName || '';
+  const userDisplayName = currentUser?.name || currentUser?.fullName || currentUser?.user?.name || currentUser?.user?.fullName || '';
 
   return (
     <SafeAreaView style={styles.container}>
@@ -247,7 +236,7 @@ const MaterialDashboardScreen = ({ navigation }) => {
           <TouchableOpacity
             style={[styles.metricCard, { backgroundColor: '#e0f2fe' }]}
             activeOpacity={0.8}
-            onPress={() => navigation.navigate('BarcodeViewAllScreen')}
+            onPress={() => navigation.navigate('MaterialsTreeScreen')}
           >
             <View style={styles.metricIconRow}>
               <QrCode size={22} color="#0284c7" />
@@ -273,7 +262,7 @@ const MaterialDashboardScreen = ({ navigation }) => {
           <TouchableOpacity
             style={[styles.metricCard, { backgroundColor: '#f3e8ff' }]}
             activeOpacity={0.8}
-            onPress={() => navigation.navigate('MaterialListScreen', { tab: 'dispatched' })}
+            onPress={() => navigation.navigate('MaterialListScreen', { tab: 'in_progress' })}
           >
             <View style={styles.metricIconRow}>
               <Truck size={22} color="#9333ea" />

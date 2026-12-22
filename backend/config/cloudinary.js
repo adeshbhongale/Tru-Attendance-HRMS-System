@@ -120,7 +120,7 @@ const uploadToCloudinary = async (input, folder = 'hrms', options = {}) => {
         secure: true,
         quality: isRaw ? undefined : 'auto:good',
         fetch_format: isRaw ? undefined : 'auto',
-        transformation: isRaw ? undefined : [{ width: 1600, height: 1600, crop: 'limit' }, ...(options.extraTransformations || [])],
+        transformation: isRaw ? undefined : [{ width: 1280, height: 1280, crop: 'limit', quality: 'auto:good' }, ...(options.extraTransformations || [])],
         timeout: 45000,
       });
       return {
@@ -141,7 +141,7 @@ const uploadToCloudinary = async (input, folder = 'hrms', options = {}) => {
           secure: true,
           quality: isRaw ? undefined : 'auto:good',
           fetch_format: isRaw ? undefined : 'auto',
-          transformation: isRaw ? undefined : [{ width: 1600, height: 1600, crop: 'limit' }, ...(options.extraTransformations || [])],
+          transformation: isRaw ? undefined : [{ width: 1280, height: 1280, crop: 'limit', quality: 'auto:good' }, ...(options.extraTransformations || [])],
           timeout: 45000,
         };
         const stream = cloudinary.uploader.upload_stream(

@@ -17,6 +17,7 @@ import {
   RotateCcw,
 } from 'lucide-react-native';
 import MaterialModuleFooter from '../components/MaterialModuleFooter';
+import materialApi from '../api/materialApi';
 import {
   fetchLivePendingRequestsCount,
   getCachedPendingCount,
@@ -24,28 +25,12 @@ import {
 
 const HUB_ITEMS = [
   {
-    key: 'create_request',
-    label: 'Create Request',
-    icon: PlusCircle,
-    iconColor: '#059669',
-    bg: '#ecfdf5',
-    screen: 'MaterialRequestScreen',
-  },
-  {
     key: 'dashboard',
     label: 'Dashboard',
     icon: Home,
     iconColor: '#4f46e5',
     bg: '#eef2ff',
     screen: 'MaterialDashboard',
-  },
-  {
-    key: 'pending',
-    label: 'Pending Requests',
-    icon: Clock,
-    iconColor: '#d97706',
-    bg: '#fef3c7',
-    screen: 'PendingTransactionsScreen',
   },
   {
     key: 'transactions',
@@ -56,12 +41,20 @@ const HUB_ITEMS = [
     screen: 'MaterialListScreen',
   },
   {
-    key: 'tree',
-    label: 'Materials Tree',
-    icon: FolderTree,
-    iconColor: '#9333ea',
-    bg: '#f3e8ff',
-    screen: 'MaterialsTreeScreen',
+    key: 'create_request',
+    label: 'Create Request',
+    icon: PlusCircle,
+    iconColor: '#059669',
+    bg: '#ecfdf5',
+    screen: 'MaterialRequestScreen',
+  },
+  {
+    key: 'pending',
+    label: 'Pending Requests',
+    icon: Clock,
+    iconColor: '#d97706',
+    bg: '#fef3c7',
+    screen: 'PendingTransactionsScreen',
   },
   {
     key: 'transfers',
@@ -79,36 +72,71 @@ const HUB_ITEMS = [
     bg: '#fef2f2',
     screen: 'ReturnListScreen',
   },
+  {
+    key: 'tree',
+    label: 'Materials Tree',
+    icon: FolderTree,
+    iconColor: '#9333ea',
+    bg: '#f3e8ff',
+    screen: 'MaterialsTreeScreen',
+  }
 ];
 
 const MaterialMovementHubScreen = ({ navigation }) => {
   const [pendingCount, setPendingCount] = useState(0);
+  const [isStoreTL, setIsStoreTL] = useState(false);
 
-  const loadPendingCount = async () => {
+  const loadHubState = async () => {
     try {
       const userStr = await AsyncStorage.getItem('user');
       const u = userStr ? JSON.parse(userStr) : null;
       const uid = String(u?._id || u?.id || u?.user?._id || u?.user?.id || '').trim();
+      const role = String(u?.role || u?.user?.role || '').toLowerCase().trim();
+
       if (uid) {
-        const cached = await getCachedPendingCount(uid);
-        if (cached !== null) setPendingCount(cached);
+        const [cachedCount, cachedTl] = await Promise.all([
+          getCachedPendingCount(uid),
+          AsyncStorage.getItem(`@material_is_store_tl_${uid}`).catch(() => null),
+        ]);
+        if (cachedCount !== null) setPendingCount(cachedCount);
+        if (cachedTl !== null) setIsStoreTL(cachedTl === '1');
       }
-      const live = await fetchLivePendingRequestsCount();
+
+      const [live, storeEmpRes] = await Promise.all([
+        fetchLivePendingRequestsCount(),
+        materialApi.getStoreEmployees().catch(() => ({})),
+      ]);
+
       setPendingCount(live);
+
+      const storeData = (storeEmpRes && storeEmpRes.data) || storeEmpRes || {};
+      const storeTeamLead = !Array.isArray(storeData) ? (storeData.teamLead || null) : null;
+      const storeTlId = storeTeamLead
+        ? String(typeof storeTeamLead === 'object' ? (storeTeamLead._id || storeTeamLead.id || '') : storeTeamLead).trim()
+        : '';
+      const matchedStoreTL = Boolean((uid && storeTlId && storeTlId === uid) || role === 'store_team_lead');
+      setIsStoreTL(matchedStoreTL);
+      if (uid) {
+        AsyncStorage.setItem(`@material_is_store_tl_${uid}`, matchedStoreTL ? '1' : '0').catch(() => {});
+      }
     } catch (_) {}
   };
 
   useEffect(() => {
-    loadPendingCount();
+    loadHubState();
     const unsub = navigation?.addListener
       ? navigation.addListener('focus', () => {
-          loadPendingCount();
+          loadHubState();
         })
       : null;
     return () => {
       if (unsub) unsub();
     };
   }, [navigation]);
+
+  const visibleHubItems = isStoreTL
+    ? HUB_ITEMS.filter((item) => item.key !== 'create_request')
+    : HUB_ITEMS;
 
   return (
     <View className="flex-1 bg-[#f6f8fc]">
@@ -132,7 +160,7 @@ const MaterialMovementHubScreen = ({ navigation }) => {
         showsVerticalScrollIndicator={false}
       >
         <View className="flex-row flex-wrap justify-between">
-          {HUB_ITEMS.map((item) => {
+          {visibleHubItems.map((item) => {
             const Icon = item.icon;
             const badgeCount = item.key === 'pending' ? pendingCount : 0;
 

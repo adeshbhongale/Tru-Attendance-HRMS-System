@@ -64,6 +64,7 @@ const FILTER_TABS = [
   { id: 'incoming', label: 'Received by Me' },
   { id: 'pending', label: 'Pending' },
   { id: 'completed', label: 'Completed' },
+  { id: 'rejected', label: 'Rejected' },
 ];
 
 const cleanDisplayStr = (val) => {
@@ -136,8 +137,9 @@ const TransferListScreen = ({ navigation }) => {
       const userTransfers = list.filter((t) => {
         const fromId = String(t.fromUser?._id || t.fromUser?.id || (typeof t.fromUser === 'string' ? t.fromUser : '')).trim();
         const toId = String(t.toUser?._id || t.toUser?.id || (typeof t.toUser === 'string' ? t.toUser : '')).trim();
+        const mgtId = String(t.managementApprover?._id || t.managementApprover?.id || (typeof t.managementApprover === 'string' ? t.managementApprover : '')).trim();
         if (myId) {
-          return fromId === myId || toId === myId;
+          return fromId === myId || toId === myId || mgtId === myId;
         }
         if (myEmpId) {
           const fromEmp = String(t.fromUser?.employeeId || t.fromUser?.employeeIdCode || '').trim().toLowerCase();
@@ -178,8 +180,15 @@ const TransferListScreen = ({ navigation }) => {
       return Boolean(myEmpId) && fromEmp === myEmpId;
     };
 
+    const isIncoming = (t) => {
+      const toId = String(t.toUser?._id || t.toUser?.id || (typeof t.toUser === 'string' ? t.toUser : '')).trim();
+      if (myId) return toId === myId;
+      const toEmp = String(t.toUser?.employeeId || t.toUser?.employeeIdCode || '').trim().toLowerCase();
+      return Boolean(myEmpId) && toEmp === myEmpId;
+    };
+
     const sentByMe = transfers.filter(isOutgoing).length;
-    const receivedByMe = total - sentByMe;
+    const receivedByMe = transfers.filter(isIncoming).length;
     const pending = transfers.filter((t) =>
       ['pending', 'approved', 'pending_acceptance'].includes(String(t.status || '').toLowerCase())
     ).length;
@@ -204,6 +213,13 @@ const TransferListScreen = ({ navigation }) => {
       return Boolean(myEmpId) && fromEmp === myEmpId;
     };
 
+    const isIncoming = (t) => {
+      const toId = String(t.toUser?._id || t.toUser?.id || (typeof t.toUser === 'string' ? t.toUser : '')).trim();
+      if (myId) return toId === myId;
+      const toEmp = String(t.toUser?.employeeId || t.toUser?.employeeIdCode || '').trim().toLowerCase();
+      return Boolean(myEmpId) && toEmp === myEmpId;
+    };
+
     // Filter by tab
     if (selectedFilter !== 'all') {
       list = list.filter((t) => {
@@ -212,13 +228,16 @@ const TransferListScreen = ({ navigation }) => {
           return isOutgoing(t);
         }
         if (selectedFilter === 'incoming') {
-          return !isOutgoing(t);
+          return isIncoming(t);
         }
         if (selectedFilter === 'pending') {
           return ['pending', 'approved', 'pending_acceptance'].includes(s);
         }
         if (selectedFilter === 'completed') {
           return s === 'completed';
+        }
+        if (selectedFilter === 'rejected') {
+          return ['rejected', 'cancelled'].includes(s);
         }
         return s === selectedFilter;
       });
@@ -255,19 +274,26 @@ const TransferListScreen = ({ navigation }) => {
 
   const renderTransferCard = ({ item }) => {
     const fromUserName =
-      cleanDisplayStr(item.fromUser?.fullName || item.fromUser?.name) || 'Sender';
+      cleanDisplayStr(item.fromUser?.name || item.fromUser?.fullName) || 'Sender';
     const fromUserDept =
       cleanDisplayStr(item.fromDepartment) ||
       cleanDisplayStr(item.fromUser?.department);
 
     const toUserName =
-      cleanDisplayStr(item.toUser?.fullName || item.toUser?.name) || 'Recipient';
+      cleanDisplayStr(item.toUser?.name || item.toUser?.fullName) || 'Recipient';
     const toUserDept =
       cleanDisplayStr(item.toDepartment) ||
       cleanDisplayStr(item.toUser?.department);
 
     const approverName =
-      cleanDisplayStr(item.managementApprover?.fullName || item.managementApprover?.name || item.approvedBy?.fullName);
+      cleanDisplayStr(
+        item.managementApprover?.name ||
+        item.managementApprover?.fullName ||
+        item.approvedBy?.name ||
+        item.approvedBy?.fullName
+      );
+    const activeHolderName = cleanDisplayStr(item.currentOwnerName);
+    const liveBarcodeStatus = String(item.barcodeStatus || '').trim();
     const typeBadge = getTransferTypeBadge(item.type);
     const condStyle = getConditionStyle(item.materialCondition);
     const dateFormatted = safeDateTime(item.createdAt);
@@ -383,6 +409,23 @@ const TransferListScreen = ({ navigation }) => {
             <Text style={styles.approverValue} numberOfLines={1}>
               {approverName}
             </Text>
+          </View>
+        )}
+
+        {/* Live Barcode Status & Current Active Holder */}
+        {(Boolean(activeHolderName) || Boolean(liveBarcodeStatus)) && (
+          <View style={styles.liveBarcodeRow}>
+            {Boolean(activeHolderName) && (
+              <View style={styles.liveHolderWrap}>
+                <User size={12} color="#0f766e" />
+                <Text style={styles.liveHolderText} numberOfLines={1}>
+                  Active Holder: {activeHolderName}
+                </Text>
+              </View>
+            )}
+            {Boolean(liveBarcodeStatus) && (
+              <StatusBadge status={liveBarcodeStatus} />
+            )}
           </View>
         )}
 
@@ -828,6 +871,31 @@ const styles = StyleSheet.create({
     fontSize: 11,
     fontWeight: '600',
     color: '#1e293b',
+    flex: 1,
+  },
+  liveBarcodeRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    backgroundColor: '#f0fdfa',
+    paddingHorizontal: 8,
+    paddingVertical: 5,
+    borderRadius: 6,
+    marginBottom: 8,
+    borderWidth: 1,
+    borderColor: '#ccfbf1',
+  },
+  liveHolderWrap: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    flex: 1,
+  },
+  liveHolderText: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: '#0f766e',
     flex: 1,
   },
   metaRow: {

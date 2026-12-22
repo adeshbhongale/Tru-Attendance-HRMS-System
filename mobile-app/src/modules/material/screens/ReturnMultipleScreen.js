@@ -30,6 +30,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as DocumentPicker from 'expo-document-picker';
 import materialApi from '../api/materialApi';
 import { filterEligibleHandlers } from '../utils/handlerFilter';
+import { appendGeoTagIfImage } from '../utils/materialGeoPhoto';
 import GeoCameraModal from '../components/GeoCameraModal';
 import MaterialHeader from '../components/MaterialHeader';
 import MaterialImageZoomModal, { isImageAttachment } from '../components/MaterialImageZoomModal';
@@ -72,6 +73,7 @@ const ReturnMultipleScreen = ({ route, navigation }) => {
   const [returnMethod, setReturnMethod] = useState('direct'); // 'direct' | 'handler'
   const [handlers, setHandlers] = useState([]);
   const [selectedHandlerId, setSelectedHandlerId] = useState('');
+  const [otherHandlerName, setOtherHandlerName] = useState('');
   const [handlerSearchQuery, setHandlerSearchQuery] = useState('');
 
   // Modals
@@ -276,6 +278,7 @@ const ReturnMultipleScreen = ({ route, navigation }) => {
         name: fileName,
         type: mimeType,
       });
+      await appendGeoTagIfImage(formData, mimeType || fileName);
 
       const uploadRes = await materialApi.uploadFile(formData);
       if (uploadRes && uploadRes.success === false) {
@@ -324,6 +327,10 @@ const ReturnMultipleScreen = ({ route, navigation }) => {
       Alert.alert('Validation Error', 'Please select a sourcing handler to collect items from the field.');
       return;
     }
+    if (returnMethod === 'handler' && selectedHandlerId === 'OTHER' && !otherHandlerName.trim()) {
+      Alert.alert('Validation Error', 'Please enter the external handler name.');
+      return;
+    }
     if (photosList.length === 0) {
       Alert.alert('Validation Error', 'Please capture at least one live geo-tagged photo proof.');
       return;
@@ -340,6 +347,7 @@ const ReturnMultipleScreen = ({ route, navigation }) => {
         returnMethod,
         handlerId: returnMethod === 'handler' ? selectedHandlerId : undefined,
         returnHandler: returnMethod === 'handler' ? selectedHandlerId : undefined,
+        otherHandlerName: (returnMethod === 'handler' && selectedHandlerId === 'OTHER') ? otherHandlerName.trim() : undefined,
         photos: photosList,
         coordinates: photosList[0]?.coordinates || [73.8567, 18.5204],
         documents,
@@ -509,39 +517,59 @@ const ReturnMultipleScreen = ({ route, navigation }) => {
           </FormField>
 
           {returnMethod === 'handler' && (
-            <FormField label="Select Handler" required hint="Searchable list">
-              <TouchableOpacity
-                style={formStyles.selectBtn}
-                onPress={() => setHandlerPickerVisible(true)}
-                activeOpacity={0.8}
-              >
-                <User size={17} color={FORM_UI.primary} />
-                <View style={{ flex: 1 }}>
-                  <Text
-                    style={
-                      handlers.find((x) => (x._id || x.id) === selectedHandlerId)
-                        ? formStyles.selectText
-                        : formStyles.selectPlaceholder
-                    }
-                    numberOfLines={1}
-                  >
-                    {(() => {
-                      const h = handlers.find((x) => (x._id || x.id) === selectedHandlerId);
-                      return h ? (h.fullName || h.name) : 'Select Handler...';
-                    })()}
-                  </Text>
-                  {(() => {
-                    const h = handlers.find((x) => (x._id || x.id) === selectedHandlerId);
-                    return h ? (
+            <>
+              <FormField label="Select Handler" required hint="Searchable list">
+                <TouchableOpacity
+                  style={formStyles.selectBtn}
+                  onPress={() => setHandlerPickerVisible(true)}
+                  activeOpacity={0.8}
+                >
+                  <User size={17} color={FORM_UI.primary} />
+                  <View style={{ flex: 1 }}>
+                    <Text
+                      style={
+                        selectedHandlerId === 'OTHER' || handlers.find((x) => (x._id || x.id) === selectedHandlerId)
+                          ? formStyles.selectText
+                          : formStyles.selectPlaceholder
+                      }
+                      numberOfLines={1}
+                    >
+                      {selectedHandlerId === 'OTHER'
+                        ? (otherHandlerName.trim() ? `Other: ${otherHandlerName.trim()}` : 'Other (External Handler)')
+                        : (() => {
+                            const h = handlers.find((x) => (x._id || x.id) === selectedHandlerId);
+                            return h ? (h.fullName || h.name) : 'Select Handler...';
+                          })()}
+                    </Text>
+                    {selectedHandlerId === 'OTHER' ? (
                       <Text style={{ fontSize: 11, color: '#64748b' }} numberOfLines={1}>
-                        {h.department?.name || h.designation || 'Staff Member'}
+                        External / Non-employee — goes directly to Store
                       </Text>
-                    ) : null;
-                  })()}
-                </View>
-                <ChevronDown size={17} color="#64748b" />
-              </TouchableOpacity>
-            </FormField>
+                    ) : (() => {
+                      const h = handlers.find((x) => (x._id || x.id) === selectedHandlerId);
+                      return h ? (
+                        <Text style={{ fontSize: 11, color: '#64748b' }} numberOfLines={1}>
+                          {h.department?.name || h.designation || 'Staff Member'}
+                        </Text>
+                      ) : null;
+                    })()}
+                  </View>
+                  <ChevronDown size={17} color="#64748b" />
+                </TouchableOpacity>
+              </FormField>
+
+              {selectedHandlerId === 'OTHER' && (
+                <FormField label="External Handler Name" required hint="Non-employee name">
+                  <TextInput
+                    style={formStyles.input}
+                    value={otherHandlerName}
+                    onChangeText={setOtherHandlerName}
+                    placeholder="Enter external handler name..."
+                    placeholderTextColor="#94a3b8"
+                  />
+                </FormField>
+              )}
+            </>
           )}
 
           <FormField label="Remarks / Return Details" hint="Optional" last>
@@ -738,6 +766,22 @@ const ReturnMultipleScreen = ({ route, navigation }) => {
               placeholderTextColor="#94a3b8"
             />
             <ScrollView style={{ maxHeight: 340 }} nestedScrollEnabled>
+              {(!handlerSearchQuery.trim() || 'other external non-employee'.includes(handlerSearchQuery.trim().toLowerCase())) && (
+                <TouchableOpacity
+                  style={[styles.modalOption, selectedHandlerId === 'OTHER' && styles.modalOptionActive]}
+                  onPress={() => { setSelectedHandlerId('OTHER'); setHandlerPickerVisible(false); }}
+                >
+                  <View style={{ flex: 1 }}>
+                    <Text style={[styles.modalOptionText, selectedHandlerId === 'OTHER' && styles.modalOptionTextActive]} numberOfLines={1}>
+                      Other (External Handler)
+                    </Text>
+                    <Text style={{ fontSize: 11, color: '#64748b' }}>
+                      Type handler name — sent directly to Store
+                    </Text>
+                  </View>
+                  {selectedHandlerId === 'OTHER' && <Check size={16} color="#2563eb" />}
+                </TouchableOpacity>
+              )}
               {handlers
                 .filter((h) => {
                   if (!handlerSearchQuery.trim()) return true;
@@ -756,7 +800,7 @@ const ReturnMultipleScreen = ({ route, navigation }) => {
                     <TouchableOpacity
                       key={hid}
                       style={[styles.modalOption, isSelected && styles.modalOptionActive]}
-                      onPress={() => { setSelectedHandlerId(hid); setHandlerPickerVisible(false); }}
+                      onPress={() => { setSelectedHandlerId(hid); setOtherHandlerName(''); setHandlerPickerVisible(false); }}
                     >
                       <View style={{ flex: 1 }}>
                         <Text style={[styles.modalOptionText, isSelected && styles.modalOptionTextActive]} numberOfLines={1}>

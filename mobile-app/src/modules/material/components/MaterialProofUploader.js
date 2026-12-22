@@ -24,7 +24,7 @@ import {
   TouchableOpacity,
   View,
 } from 'react-native';
-import { getLivePhotoGeoTag } from '../../hr/expense/api/geoTag';
+import { getFastMaterialGeoTag, warmMaterialLocation } from '../utils/materialGeoPhoto';
 import PdfPreviewModal from '../../hr/expense/components/PdfPreviewModal';
 import { resolveProofImageUrl } from '../../../utils/imageUrl';
 import materialApi from '../api/materialApi';
@@ -83,10 +83,15 @@ export const materialUploadsBusy = (files = []) =>
 export const materialUploadsFailed = (files = []) =>
   files.some((f) => f.status === 'error');
 
-// Strictly return only verified Cloudinary URLs (never local file:// or non-Cloudinary URLs)
+// Return verified remote/server URLs (Cloudinary or existing persisted server URLs; never local file:// or content:// URIs)
+const isRemoteAttachmentUrl = (url) => {
+  const s = String(url || '').trim();
+  return isCloudinaryUrl(s) || /^https?:\/\//i.test(s) || s.startsWith('/uploads/');
+};
+
 export const materialFilesToUrls = (files = []) =>
   files
-    .filter((f) => f.status === 'done' && isCloudinaryUrl(f.url))
+    .filter((f) => f.status === 'done' && isRemoteAttachmentUrl(f.url))
     .map((f) => resolveProofImageUrl(f.url) || f.url);
 
 const DEFAULT_ALLOWED_TYPES = [
@@ -319,30 +324,34 @@ const MaterialProofUploader = ({
           );
           return;
         }
+        // Pre-warm GPS & address in background while camera is open
+        warmMaterialLocation();
         const r = await ImagePicker.launchCameraAsync({
           mediaTypes: ['images'],
-          quality: 0.6,
+          quality: 0.5,
           base64: true,
         });
         if (!r.canceled && r.assets?.length) {
-          const geoTag = await getLivePhotoGeoTag();
+          const geoTag = await getFastMaterialGeoTag({ requirePermissionAlert: true });
           if (!geoTag) return;
           addAssets(r.assets.map((a) => ({ ...a, geoTag })));
         }
       } else if (source === 'gallery') {
+        warmMaterialLocation();
         const r = await ImagePicker.launchImageLibraryAsync({
           mediaTypes: ['images'],
-          quality: 0.6,
+          quality: 0.5,
           allowsMultipleSelection: true,
           selectionLimit: remaining,
           base64: true,
         });
         if (!r.canceled && r.assets?.length) {
-          const geoTag = await getLivePhotoGeoTag();
+          const geoTag = await getFastMaterialGeoTag({ requirePermissionAlert: true });
           if (!geoTag) return;
           addAssets(r.assets.map((a) => ({ ...a, geoTag })));
         }
       } else if (source === 'pdf') {
+        warmMaterialLocation();
         const r = await DocumentPicker.getDocumentAsync({
           type: ['application/pdf', 'image/*'],
           multiple: true,
@@ -356,7 +365,7 @@ const MaterialProofUploader = ({
           });
           let geoTag = null;
           if (hasAnyImage) {
-            geoTag = await getLivePhotoGeoTag();
+            geoTag = await getFastMaterialGeoTag({ requirePermissionAlert: true });
             if (!geoTag) return;
           }
           addAssets(

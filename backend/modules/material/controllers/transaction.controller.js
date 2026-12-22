@@ -47,10 +47,17 @@ const IN_FLIGHT_BARCODE_STATUSES = [
 // Helper: verify user is authorized for Store operations
 const isUserAuthorizedForStore = async (user, companyId, transaction = null) => {
   const uRole = String(user?.role || '').toLowerCase().trim();
+  const uRoleNorm = uRole.replace(/[-_ ]/g, '');
+  const uRoleCode = String(user?.roleCode || '').toUpperCase().trim().replace(/[-\s]/g, '_');
   const uAdminType = String(user?.departmentAdminType || user?.adminType || '').toLowerCase().trim();
   const uId = String(user?._id || user?.id || '');
 
-  if (['super_admin', 'superadmin', 'company_admin', 'store', 'store_admin', 'tcstr1', 'store_manager'].includes(uRole) || user?.scope === 'GLOBAL') {
+  if (
+    ['super_admin', 'superadmin', 'company_admin', 'store', 'store_admin', 'tcstr1', 'store_manager'].includes(uRole) ||
+    ['storeadmin', 'storemanager'].includes(uRoleNorm) ||
+    ['STORE_ADMIN', 'TCSTR1', 'TCST7A'].includes(uRoleCode) ||
+    user?.scope === 'GLOBAL'
+  ) {
     return true;
   }
   if (uRole === 'department_admin' && uAdminType === 'store') {
@@ -105,7 +112,6 @@ exports.createTransaction = async (req, res) => {
     let {
       materials,
       description,
-      priority,
       dueDate,
       documentType,
       remarks,
@@ -400,7 +406,6 @@ exports.createTransaction = async (req, res) => {
       store: finalStoreId,
       status: initialStatus,
       documentType: documentType || 'RDC',
-      priority: priority || 'medium',
       dueDate,
       customerName: customerName ? String(customerName).trim() : (req.body.customerName ? String(req.body.customerName).trim() : ''),
       purpose: purpose ? String(purpose).trim() : (req.body.purpose ? String(req.body.purpose).trim() : ''),
@@ -631,7 +636,11 @@ exports.getTransactions = async (req, res) => {
       console.warn('StoreConfiguration lookup warning in getTransactions:', cfgErr.message);
     }
 
-    const isStoreUser = isStoreConfigTL || ['STORE_ADMIN', 'TCSTR1'].includes(uRoleCode);
+    const isStoreAdminOrTL = isStoreConfigTL ||
+      ['store', 'store_admin', 'store_manager'].includes(uRole) ||
+      ['STORE_ADMIN', 'TCSTR1', 'TCST7A'].includes(uRoleCode) ||
+      (uRole === 'department_admin' && ['store', 'warehouse'].includes(uAdminType));
+    const isStoreUser = isStoreAdminOrTL;
 
     const isCentral = ['super_admin', 'superadmin', 'admin', 'company_admin'].includes(uRole) ||
       req.user.scope === 'GLOBAL' ||
@@ -665,11 +674,11 @@ exports.getTransactions = async (req, res) => {
 
     // Dynamic Assignment-based & Role filtering
     if (!isCentral) {
-      if (isStoreConfigTL) {
+      if (isStoreAdminOrTL) {
         const storeVisibleStatuses = [
           'mgt_approved', 'ready_for_dispatch', 'ready_for_dispatch_checklist',
           'ready_for_return_checklist', 'store_accepted', 'handler_assigned',
-          'dispatched', 'received', 'active', 'partially_returned', 'closed', 'completed'
+          'dispatched', 'active', 'partially_returned', 'closed', 'completed'
         ];
         const storePostMgtStatuses = [...storeVisibleStatuses, 'rejected', 'cancelled'];
         filter.$or = [
@@ -702,7 +711,7 @@ exports.getTransactions = async (req, res) => {
         const storePostMgtStatuses = [
           'mgt_approved', 'ready_for_dispatch', 'ready_for_dispatch_checklist',
           'ready_for_return_checklist', 'store_accepted', 'handler_assigned',
-          'dispatched', 'received', 'active', 'partially_returned', 'closed', 'completed', 'rejected', 'cancelled'
+          'dispatched', 'active', 'partially_returned', 'closed', 'completed', 'rejected', 'cancelled'
         ];
         filter.$or = [
           { store: req.user._id, status: { $in: storePostMgtStatuses } },
@@ -791,7 +800,7 @@ exports.getTransactions = async (req, res) => {
 
     if (statusQuery && statusQuery !== 'all') {
       if (statusQuery === 'in_progress') {
-        filter.status = { $in: ['submitted', 'tl_approved', 'mgt_approved', 'ready_for_dispatch', 'ready_for_dispatch_checklist', 'ready_for_return_checklist', 'store_accepted', 'handler_assigned', 'dispatched', 'received', 'active', 'partially_returned'] };
+        filter.status = { $in: ['submitted', 'tl_approved', 'mgt_approved', 'ready_for_dispatch', 'ready_for_dispatch_checklist', 'ready_for_return_checklist', 'store_accepted', 'handler_assigned', 'dispatched', 'active', 'partially_returned'] };
       } else if (statusQuery === 'pending') {
         filter.status = { $in: ['submitted', 'tl_approved', 'mgt_approved', 'ready_for_dispatch', 'ready_for_dispatch_checklist', 'ready_for_return_checklist', 'store_accepted', 'handler_assigned', 'dispatched'] };
       } else if (statusQuery === 'completed') {
@@ -829,7 +838,7 @@ exports.getTransactions = async (req, res) => {
       .sort({ createdAt: -1 });
 
     // Auto-sync status for post-dispatch transactions: if all barcodes are merged/returned/closed, status is 'closed'
-    const activePostDispatch = ['received', 'active', 'partially_returned', 'completed'];
+    const activePostDispatch = ['active', 'partially_returned', 'completed'];
     const postDispatchTxns = allTransactions.filter(t => activePostDispatch.includes(t.status));
     if (postDispatchTxns.length > 0) {
       const postTxnIds = postDispatchTxns.map(t => t.transactionId);
@@ -951,6 +960,9 @@ exports.getTransactions = async (req, res) => {
 
         const isAssignedTL = tlId === uId;
         const isAssignedMgt = mgtId === uId;
+        const hasApprovedByMe = Array.isArray(txn.approvalChain) && txn.approvalChain.some(
+          a => a.action === 'approved' && String(a.user?._id || a.user || '') === uId
+        );
         const isAssignedStore = storeId === uId || assignedStoreUserId === uId || assignedToId === uId || isStoreConfigEmployee;
         const isAssignedHandler = handlerId === uId;
         const isPendingToHandler = toHandlerId === uId;
@@ -961,7 +973,12 @@ exports.getTransactions = async (req, res) => {
         const isMgtUser = uRole === 'management' || (uRole === 'department_admin' && (uAdminType === 'management' || !uAdminType));
         const hasAssignedMgt = Boolean(mgtId);
         const isMgtRole = hasAssignedMgt ? isAssignedMgt : (isMgtUser || isAssignedMgt);
-        const isStoreRole = ['store', 'store_admin'].includes(uRole) || (uRole === 'department_admin' && uAdminType === 'store') || isAssignedStore || isStoreConfigTL;
+        const isStoreRole =
+          ['store', 'store_admin', 'store_manager', 'tcstr1'].includes(uRole) ||
+          ['STORE_ADMIN', 'TCSTR1', 'TCST7A'].includes(uRoleCode) ||
+          (uRole === 'department_admin' && uAdminType === 'store') ||
+          isAssignedStore ||
+          isStoreConfigTL;
 
         const status = (txn.status || '').toLowerCase();
 
@@ -1011,18 +1028,18 @@ exports.getTransactions = async (req, res) => {
         }
 
         if (['mgt_approved', 'ready_for_dispatch', 'ready_for_dispatch_checklist', 'ready_for_return_checklist'].includes(status)) {
-          // Store fulfillment stage: Visible to Requester, TL, and Store. Hidden from Management.
-          return isTLRole || isStoreRole;
+          // Store fulfillment stage: Visible to Requester, TL, Store, and the particular MG/TL who approved it (for History)
+          return isTLRole || isStoreRole || isAssignedMgt || hasApprovedByMe;
         }
 
         if (['store_accepted', 'handler_assigned', 'dispatched'].includes(status)) {
-          // Store dispatch / transit stage: Visible to Requester, TL, Store, and Handlers. Hidden from Management.
-          return isTLRole || isStoreRole || isAssignedHandler || isPendingToHandler;
+          // Store dispatch / transit stage: Visible to Requester, TL, Store, Handlers, and the particular MG/TL who approved it (for History)
+          return isTLRole || isStoreRole || isAssignedHandler || isPendingToHandler || isAssignedMgt || hasApprovedByMe;
         }
 
-        if (['received', 'active', 'partially_returned', 'closed', 'completed'].includes(status)) {
+        if (['active', 'partially_returned', 'closed', 'completed'].includes(status)) {
           // Visible to all participants
-          return isTLRole || isMgtRole || isStoreRole || isAssignedHandler || isPendingToHandler;
+          return isTLRole || isMgtRole || isStoreRole || isAssignedHandler || isPendingToHandler || hasApprovedByMe;
         }
 
         return false;
@@ -1148,6 +1165,14 @@ exports.getTransaction = async (req, res) => {
             ],
             materialsCount: 1,
             department: retBarcode?.ownerDepartment || null,
+            jobCardPhoto: retBarcode?.jobCardPhoto || '',
+            jobCardPhotos: retBarcode?.jobCardPhotos || [],
+            previousJobCardPhoto: retBarcode?.previousJobCardPhoto || '',
+            previousJobCardPhotos: retBarcode?.previousJobCardPhotos || [],
+            warrantyFormPhoto: retBarcode?.warrantyFormPhoto || '',
+            warrantyFormPhotos: retBarcode?.warrantyFormPhotos || [],
+            photos: retDoc.photos || retBarcode?.photos || [],
+            documents: retDoc.documents || retBarcode?.documents || [],
           };
           return res.json({
             data: syntheticTxn,
@@ -1189,22 +1214,56 @@ exports.getTransaction = async (req, res) => {
     const TransferModel = require('../models/Transfer');
     const Department = require('../../../models/Department');
 
-    const [barcodesRaw, returns, internalReceipts, allDepts] = await Promise.all([
-      Barcode.find({ ...(companyId ? { companyId } : {}), transactionId: transaction.transactionId })
-        .populate('owner', 'fullName employeeId department')
-        .populate('history.user', 'fullName employeeId')
-        .populate('closeRequest.managementApprover', 'fullName employeeId')
-        .populate('closeRequest.requester', 'fullName employeeId')
+    const companyMatch = companyId
+      ? { $or: [{ companyId }, { company: companyId }, { companyId: null }] }
+      : null;
+    const bcMatch = {
+      $or: [
+        ...(transaction.transactionId ? [{ transactionId: transaction.transactionId }] : []),
+        { transaction: transaction._id },
+      ],
+    };
+    const bcQuery = companyMatch ? { $and: [companyMatch, bcMatch] } : bcMatch;
+    const retQuery = companyMatch
+      ? { $and: [companyMatch, { transactionId: transaction.transactionId }] }
+      : { transactionId: transaction.transactionId };
+
+    const [barcodesRaw, returnsRaw, internalReceiptsRaw, allDepts] = await Promise.all([
+      Barcode.find(bcQuery)
+        .populate('owner', 'name fullName employeeId employeeIdCode department')
+        .populate('history.user', 'name fullName employeeId employeeIdCode')
+        .populate('closeRequest.managementApprover', 'name fullName employeeId employeeIdCode')
+        .populate('closeRequest.requester', 'name fullName employeeId employeeIdCode')
         .lean(),
-      ReturnModel.find({ ...(companyId ? { companyId } : {}), transactionId: transaction.transactionId })
-        .populate('fromUser', 'fullName employeeId')
-        .populate('returnHandler', 'fullName employeeId')
+      ReturnModel.find(retQuery)
+        .populate('fromUser', 'name fullName employeeId employeeIdCode')
+        .populate('returnHandler', 'name fullName employeeId employeeIdCode')
         .lean(),
       InternalReceipt.find({ transaction: transaction._id })
-        .populate('receiver', 'fullName employeeId')
+        .populate('receiver', 'name fullName employeeId employeeIdCode')
         .lean(),
       Department.find(companyId ? { companyId } : {}).lean()
     ]);
+
+    const hydrateLeanUser = (u) => {
+      if (!u || typeof u !== 'object') return u;
+      return {
+        ...u,
+        fullName: u.fullName || u.name || '',
+        name: u.name || u.fullName || '',
+        employeeId: u.employeeId || u.employeeIdCode || '',
+      };
+    };
+
+    const returns = (returnsRaw || []).map(r => ({
+      ...r,
+      fromUser: hydrateLeanUser(r.fromUser),
+      returnHandler: hydrateLeanUser(r.returnHandler),
+    }));
+    const internalReceipts = (internalReceiptsRaw || []).map(ir => ({
+      ...ir,
+      receiver: hydrateLeanUser(ir.receiver),
+    }));
 
     // Stage-aware access control for single transaction fetch
     const viewRole = String(req.user.role || '').toLowerCase();
@@ -1225,7 +1284,7 @@ exports.getTransaction = async (req, res) => {
       const storeAllowedStatuses = [
         'mgt_approved', 'ready_for_dispatch', 'ready_for_dispatch_checklist',
         'ready_for_return_checklist', 'store_accepted', 'handler_assigned',
-        'dispatched', 'received', 'active', 'partially_returned', 'closed', 'completed'
+        'dispatched', 'active', 'partially_returned', 'closed', 'completed'
       ];
       const hasMgtApprovalChain = Array.isArray(transaction.approvalChain) && transaction.approvalChain.some(
         a => (a.role === 'management' || a.role === 'department_admin') && a.action === 'approved'
@@ -1242,10 +1301,10 @@ exports.getTransaction = async (req, res) => {
       const canMgtViewAtStage = isAuthorizedMgtForTxn && (
         txnStatus === 'tl_approved' ||
         (txnStatus === 'submitted' && isTLBypassedView) ||
-        ['received', 'active', 'partially_returned', 'closed', 'completed'].includes(txnStatus) ||
+        ['active', 'partially_returned', 'closed', 'completed'].includes(txnStatus) ||
         (['rejected', 'cancelled'].includes(txnStatus) && (hasTLApprovalChain || isTLBypassedView || hasMgtApprovalChain || isDeliveryRej))
       );
-      const canAccViewAtStage = isAccUserView && ['received', 'active', 'partially_returned', 'closed', 'completed'].includes(txnStatus);
+      const canAccViewAtStage = isAccUserView && ['active', 'partially_returned', 'closed', 'completed'].includes(txnStatus);
 
       const isParticipant =
         canStoreViewAtStage ||
@@ -1279,8 +1338,21 @@ exports.getTransaction = async (req, res) => {
 
     const deptMap = new Map(allDepts.map(d => [d._id.toString(), d.name]));
 
-    const barcodes = barcodesRaw.map(b => {
-      const bObj = { ...b };
+    let barcodes = barcodesRaw.map(b => {
+      const bObj = {
+        ...b,
+        owner: hydrateLeanUser(b.owner),
+        history: Array.isArray(b.history)
+          ? b.history.map(h => ({ ...h, user: hydrateLeanUser(h.user) }))
+          : b.history,
+        closeRequest: b.closeRequest
+          ? {
+              ...b.closeRequest,
+              managementApprover: hydrateLeanUser(b.closeRequest.managementApprover),
+              requester: hydrateLeanUser(b.closeRequest.requester),
+            }
+          : b.closeRequest,
+      };
       if (bObj.ownerDepartment) {
         const dVal = typeof bObj.ownerDepartment === 'object' ? (bObj.ownerDepartment.name || bObj.ownerDepartment._id) : String(bObj.ownerDepartment);
         bObj.ownerDepartment = { name: deptMap.get(String(dVal)) || String(dVal) };
@@ -1288,11 +1360,77 @@ exports.getTransaction = async (req, res) => {
       return bObj;
     });
 
+    // Restrict uploaded conversion invoice number & PDF/image files to Super Admin, Company Admin, Store TL/Admin, and Accounts Admin
+    let canViewInvoice = false;
+    {
+      const ivRole = String(req.user?.role || '').toLowerCase().trim();
+      const ivRoleNorm = ivRole.replace(/[-_ ]/g, '');
+      const ivRoleCode = String(req.user?.roleCode || '').toUpperCase().trim().replace(/[-\s]/g, '_');
+      const ivAdminType = String(req.user?.departmentAdminType || req.user?.adminType || '').toLowerCase().trim();
+      const ivDesig = String(req.user?.designation || '').toLowerCase().trim();
+      const ivIsExec =
+        !['TCCA1', 'TCSA1', 'COMPANY_ADMIN', 'SUPER_ADMIN'].includes(ivRoleCode) && (
+          /^[A-Z]{2,5}[A-Z]{2}\d{1,2}[A-Z]$/i.test(ivRoleCode) ||
+          (Number.isFinite(Number(req.user?.roleLevel)) && Number(req.user?.roleLevel) >= 1) ||
+          ivDesig === 'management'
+        );
+      const isSuperOrCompanySide =
+        req.user?.isSuperAdmin === true ||
+        req.user?.scope === 'GLOBAL' ||
+        ['super_admin', 'superadmin', 'company_admin', 'companyadmin'].includes(ivRole) ||
+        ['superadmin', 'companyadmin'].includes(ivRoleNorm) ||
+        ['TCSA1', 'TCCA1', 'SUPER_ADMIN', 'COMPANY_ADMIN'].includes(ivRoleCode) ||
+        (ivRole === 'admin' && !ivIsExec);
+      const isStoreSide =
+        ['store', 'store_admin', 'store_manager', 'store_team_lead', 'tcstr1'].includes(ivRole) ||
+        ['storeadmin', 'storemanager', 'storeteamlead'].includes(ivRoleNorm) ||
+        ['STORE_ADMIN', 'TCSTR1', 'TCST7A'].includes(ivRoleCode) ||
+        (ivRole === 'department_admin' && ['store', 'warehouse'].includes(ivAdminType));
+      const isAccountsSide =
+        ['accounts', 'account_admin', 'accounts_admin', 'account', 'finance', 'tcacc1', 'tcacc2'].includes(ivRole) ||
+        ['accountadmin', 'accountsadmin'].includes(ivRoleNorm) ||
+        ['ACCOUNT_ADMIN', 'ACCOUNTS_ADMIN', 'TCACC1', 'TCACC2', 'FINANCE'].includes(ivRoleCode) ||
+        (ivRole === 'department_admin' && ['accounts', 'account', 'finance'].includes(ivAdminType));
+      canViewInvoice = isSuperOrCompanySide || isStoreSide || isAccountsSide;
+      if (!canViewInvoice && companyId) {
+        try {
+          const StoreConfiguration = require('../../../models/StoreConfiguration');
+          const sc = await StoreConfiguration.findOne({ companyId }).select('teamLead').lean();
+          if (sc?.teamLead && String(sc.teamLead) === String(req.user._id)) {
+            canViewInvoice = true;
+          }
+        } catch (_) { }
+      }
+    }
+    if (!canViewInvoice) {
+      barcodes = barcodes.map((bObj) => {
+        const cleaned = { ...bObj };
+        if (cleaned.closeRequest && typeof cleaned.closeRequest === 'object') {
+          const cr = { ...cleaned.closeRequest };
+          delete cr.invoiceNumber;
+          delete cr.invoiceUrl;
+          delete cr.invoiceFiles;
+          cleaned.closeRequest = cr;
+        }
+        if (Array.isArray(cleaned.documents)) {
+          cleaned.documents = cleaned.documents.filter((d) => String(d?.type || '').toLowerCase().trim() !== 'invoice');
+        }
+        if (Array.isArray(cleaned.history)) {
+          cleaned.history = cleaned.history.map((h) => (
+            h && typeof h.remarks === 'string' && /with Invoice #/i.test(h.remarks)
+              ? { ...h, remarks: h.remarks.replace(/\s*with Invoice #[^.]*/gi, '') }
+              : h
+          ));
+        }
+        return cleaned;
+      });
+    }
+
     // Calculate chatLocked dynamically for the current user
     let dynamicChatLocked = transaction.chatLocked;
     const isTeamLead = (transaction.teamLead?._id || transaction.teamLead)?.toString() === req.user._id.toString();
     if (req.user.role === 'employee' && !isTeamLead) {
-      const activePostDispatch = ['dispatched', 'received', 'active', 'partially_returned', 'closed', 'completed'];
+      const activePostDispatch = ['dispatched', 'active', 'partially_returned', 'closed', 'completed'];
       if (activePostDispatch.includes(transaction.status)) {
         const hasActiveMaterial = barcodes.some(b =>
           (b.owner?._id || b.owner)?.toString() === req.user._id.toString() ||
@@ -1321,9 +1459,13 @@ exports.getTransaction = async (req, res) => {
       }
     }
 
-    const externalReceipts = await ExternalReceipt.find({ 'materials.barcode': { $in: barcodes.map(b => b.barcode) } })
-      .populate('receiver', 'fullName employeeId')
+    const externalReceiptsRaw = await ExternalReceipt.find({ 'materials.barcode': { $in: barcodes.map(b => b.barcode) } })
+      .populate('receiver', 'name fullName employeeId employeeIdCode')
       .lean();
+    const externalReceipts = (externalReceiptsRaw || []).map(er => ({
+      ...er,
+      receiver: hydrateLeanUser(er.receiver),
+    }));
     const receipts = [...internalReceipts, ...externalReceipts];
 
     const transactionObj = transaction.toObject();
@@ -1333,7 +1475,7 @@ exports.getTransaction = async (req, res) => {
     }
 
     // Auto-sync status: If all barcodes of this transaction are merged, returned, or closed:
-    const activePostDispatchCheck = ['received', 'active', 'partially_returned', 'completed'];
+    const activePostDispatchCheck = ['active', 'partially_returned', 'completed'];
     if (activePostDispatchCheck.includes((transactionObj.status || '').toLowerCase()) && barcodes.length > 0) {
       const hasActiveBc = barcodes.some(b => IN_FLIGHT_BARCODE_STATUSES.includes((b.status || '').toLowerCase()));
       if (!hasActiveBc) {
@@ -1369,14 +1511,46 @@ exports.getTransaction = async (req, res) => {
       transactionObj.materials = normalizedMaterials;
     }
 
+    // Overlay live Barcode status & owner onto embedded transactionObj.materials[].barcodes
+    if (Array.isArray(transactionObj.materials) && barcodes.length > 0) {
+      const liveBcMap = new Map(
+        barcodes.map((b) => [String(b.barcode || '').trim().toUpperCase(), b])
+      );
+      transactionObj.materials = transactionObj.materials.map((m) => {
+        if (!Array.isArray(m.barcodes)) return m;
+        return {
+          ...m,
+          barcodes: m.barcodes.map((bEntry) => {
+            const bCode = typeof bEntry === 'string' ? bEntry : bEntry?.barcode;
+            const live = bCode ? liveBcMap.get(String(bCode).trim().toUpperCase()) : null;
+            if (!live) return bEntry;
+            return typeof bEntry === 'object'
+              ? { ...bEntry, status: live.status, owner: live.owner || bEntry.owner }
+              : { barcode: bCode, status: live.status, owner: live.owner };
+          }),
+        };
+      });
+    }
+
     transactionObj.chatLocked = dynamicChatLocked;
+
+    const { getPendingVouchersForRecord } = require('../services/tallyVoucherQueue.service');
+    const pendingTallyVouchers = await getPendingVouchersForRecord({
+      companyId,
+      transactionObjectId: transaction._id,
+      transactionIdStr: transaction.transactionId,
+      barcodeList: barcodes.map((b) => b.barcode).filter(Boolean),
+      sourceIds: (returns || []).map((r) => r._id).filter(Boolean),
+    });
+    transactionObj.pendingTallyVouchers = pendingTallyVouchers;
 
     res.json({
       data: transactionObj,
       transaction: transactionObj,
       barcodes,
       returns,
-      receipts
+      receipts,
+      pendingTallyVouchers
     });
   } catch (error) {
     console.error('Get transaction error:', error);
@@ -1724,7 +1898,7 @@ exports.rejectTransaction = async (req, res) => {
     }
 
     const notifMessage = isPermanentRejection
-      ? `Your request ${updatedTransaction.transactionId} was rejected by ${req.user.fullName}: ${reason}.`
+      ? `Your request ${updatedTransaction.transactionId} was rejected by ${req.user.fullName}: ${reason}. You can edit and resubmit this request.`
       : `Your request ${updatedTransaction.transactionId} was rejected by ${req.user.fullName}: ${reason}. It has been reverted for re-review.`;
 
     await createNotification(
@@ -1832,11 +2006,18 @@ exports.storeAccept = async (req, res) => {
 exports.assignHandler = async (req, res) => {
   try {
     const { id } = req.params;
-    const { handlerId, remarks, expectedDeliveryDate } = req.body;
+    const { handlerId, otherHandlerName, remarks, expectedDeliveryDate } = req.body;
     const companyId = req.tenant?.companyId || req.user?.companyId || null;
+    const cleanOtherHandlerName = String(otherHandlerName || '').trim();
+    const isOtherHandler =
+      String(handlerId || '').trim().toUpperCase() === 'OTHER' ||
+      (!handlerId && Boolean(cleanOtherHandlerName));
 
-    if (!handlerId) {
+    if (!handlerId && !cleanOtherHandlerName) {
       return res.status(400).json({ message: 'Handler is required.' });
+    }
+    if (isOtherHandler && !cleanOtherHandlerName) {
+      return res.status(400).json({ message: 'Please enter the external handler name.' });
     }
 
     const transaction = await Transaction.findOne(getQueryByIdOrTxnId(id, companyId));
@@ -1851,6 +2032,77 @@ exports.assignHandler = async (req, res) => {
 
     if (!isStore && !isCurrentHandler) {
       return res.status(403).json({ message: 'Access denied. You are not authorized to assign handler for this transaction.' });
+    }
+
+    // External ("Other") non-employee handler: skip employee lookup & handler workflow, dispatch directly to requester
+    if (isOtherHandler) {
+      if (isCurrentHandler) {
+        if (!transaction.handlerAccepted) {
+          return res.status(400).json({ message: 'Please accept the handler assignment first before changing handler.' });
+        }
+        if (!['handler_assigned', 'dispatched'].includes(transaction.status)) {
+          return res.status(400).json({ message: `Cannot transfer handler while transaction is in "${transaction.status}" status.` });
+        }
+        if (transaction.pendingHandlerTransfer && transaction.pendingHandlerTransfer.status === 'pending') {
+          return res.status(400).json({ message: 'There is already a pending handler transfer request. Please wait for it to be resolved or cancel it first.' });
+        }
+        if (!Array.isArray(transaction.handlerHistory)) transaction.handlerHistory = [];
+        if (transaction.handler && !transaction.handlerHistory.some((h) => String(h) === String(transaction.handler))) {
+          transaction.handlerHistory.push(transaction.handler);
+        }
+      } else if (!['mgt_approved', 'store_accepted', 'ready_for_dispatch', 'handler_assigned'].includes(transaction.status)) {
+        return res.status(400).json({ message: `Cannot assign handler while transaction is in "${transaction.status}" status.` });
+      }
+
+      transaction.handler = null;
+      transaction.otherHandlerName = cleanOtherHandlerName;
+      transaction.dispatchMethod = 'handler';
+      transaction.status = 'dispatched';
+      transaction.handlerAccepted = false;
+      transaction.handlerStatus = 'external_dispatched';
+      transaction.handlerRejected = false;
+      transaction.handlerRejectReason = '';
+      transaction.requesterRejected = false;
+      transaction.rejectedDeliveryStatus = '';
+      transaction.pendingHandlerTransfer = undefined;
+
+      await Barcode.updateMany(
+        { ...(companyId ? { companyId } : {}), transactionId: transaction.transactionId },
+        { status: 'pending_acceptance' }
+      );
+
+      addTimeline(
+        transaction,
+        'Dispatched via External Handler',
+        `External Handler: ${cleanOtherHandlerName}. Sent directly to requester.${remarks ? ` Remarks: ${remarks}` : ''}`,
+        req.user._id,
+        { otherHandlerName: cleanOtherHandlerName }
+      );
+
+      await transaction.save();
+
+      if (transaction.requester) {
+        await createNotification(
+          companyId,
+          transaction.requester,
+          'material_dispatched',
+          'Materials Dispatched via External Handler',
+          `Your requested materials for ${transaction.transactionId} have been sent via external handler (${cleanOtherHandlerName}). Please inspect and receive materials.`,
+          transaction.transactionId
+        );
+      }
+
+      await AuditLog.create({
+        companyId,
+        action: 'ASSIGN_EXTERNAL_HANDLER',
+        entity: 'Transaction',
+        entityId: transaction.transactionId,
+        user: req.user._id,
+        userName: req.user.fullName,
+        description: `Dispatched ${transaction.transactionId} to requester via external handler ${cleanOtherHandlerName}`,
+      });
+
+      return res.json({ message: `Dispatched via external handler (${cleanOtherHandlerName}) to requester.`, transaction });
     }
 
     const User = require('../../../models/User');
@@ -1923,6 +2175,7 @@ exports.assignHandler = async (req, res) => {
     }
 
     transaction.handler = handlerId;
+    transaction.otherHandlerName = '';
     transaction.dispatchMethod = 'handler';
     transaction.status = 'handler_assigned';
     transaction.handlerAccepted = false;
@@ -2017,7 +2270,7 @@ exports.cancelTransaction = async (req, res) => {
  */
 exports.getPendingApprovals = async (req, res) => {
   try {
-    const { department, priority, dueToday, escalated } = req.query;
+    const { department, dueToday, escalated } = req.query;
     const companyId = req.tenant?.companyId || req.user?.companyId || null;
     const filter = companyId ? { companyId } : {};
 
@@ -2055,7 +2308,6 @@ exports.getPendingApprovals = async (req, res) => {
     }
 
     if (department) filter.department = department;
-    if (priority) filter.priority = priority;
     if (escalated === 'true') filter.escalated = true;
     if (dueToday === 'true') {
       const today = new Date();
@@ -2069,7 +2321,7 @@ exports.getPendingApprovals = async (req, res) => {
       .populate('requester', 'fullName employeeId department')
       .populate('department', 'name')
       .populate('teamLead', 'fullName')
-      .sort({ priority: -1, dueDate: 1, createdAt: -1 });
+      .sort({ dueDate: 1, createdAt: -1 });
 
     res.json({
       data: approvals, // Added for frontend compatibility
@@ -2471,7 +2723,7 @@ exports.receiveTransaction = async (req, res) => {
       return res.status(403).json({ message: 'Only the requester or designated receiver can confirm material receipt.' });
     }
 
-    if (['active', 'received', 'closed'].includes(transaction.status)) {
+    if (['active', 'closed'].includes(transaction.status)) {
       return res.status(400).json({ message: 'Transaction has already been received.' });
     }
 
@@ -2743,6 +2995,7 @@ exports.storeDispatchTransaction = async (req, res) => {
       materials,
       dispatchMethod,
       handlerId,
+      otherHandlerName,
       remarks
     } = req.body;
 
@@ -2947,7 +3200,14 @@ exports.storeDispatchTransaction = async (req, res) => {
 
     // Determine status and handler: case-insensitive check for handler dispatch
     const normalizedDispatchMethod = String(dispatchMethod || 'direct').trim().toLowerCase();
-    const isHandlerDispatch = normalizedDispatchMethod === 'handler' && Boolean(handlerId);
+    const cleanOtherHandlerName = String(otherHandlerName || '').trim();
+    const isOtherHandlerDispatch =
+      normalizedDispatchMethod === 'handler' &&
+      (String(handlerId || '').trim().toUpperCase() === 'OTHER' || (!handlerId && Boolean(cleanOtherHandlerName)));
+    if (isOtherHandlerDispatch && !cleanOtherHandlerName) {
+      return res.status(400).json({ message: 'Please enter the external handler name.' });
+    }
+    const isHandlerDispatch = normalizedDispatchMethod === 'handler' && Boolean(handlerId) && !isOtherHandlerDispatch;
     let handlerUser = null;
     if (isHandlerDispatch) {
       const User = require('../../../models/User');
@@ -2957,21 +3217,30 @@ exports.storeDispatchTransaction = async (req, res) => {
       }
     }
 
-    transaction.dispatchMethod = isHandlerDispatch ? 'handler' : 'direct';
+    transaction.dispatchMethod = (isHandlerDispatch || isOtherHandlerDispatch) ? 'handler' : 'direct';
     transaction.dispatchedAt = new Date();
     transaction.dispatchedBy = req.user._id;
 
     if (isHandlerDispatch) {
       transaction.status = 'handler_assigned';
       transaction.handler = handlerId;
+      transaction.otherHandlerName = '';
       if (!transaction.chatMembers.includes(handlerId)) {
         transaction.chatMembers.push(handlerId);
       }
       const handlerName = handlerUser.fullName || handlerUser.name || 'Handler';
       addTimeline(transaction, 'Handler Assigned', `Handler Assigned: ${handlerName}. Remarks: Assigned handler for delivery`, req.user._id, { handlerId });
+    } else if (isOtherHandlerDispatch) {
+      transaction.status = 'dispatched';
+      transaction.handler = null;
+      transaction.otherHandlerName = cleanOtherHandlerName;
+      transaction.handlerAccepted = false;
+      transaction.handlerStatus = 'external_dispatched';
+      addTimeline(transaction, 'Dispatched via External Handler', `Materials dispatched via external handler (${cleanOtherHandlerName}) directly to requester`, req.user._id, { otherHandlerName: cleanOtherHandlerName });
     } else {
       transaction.status = 'dispatched';
       transaction.handler = null;
+      transaction.otherHandlerName = '';
       addTimeline(transaction, 'Dispatched', 'Materials dispatched direct to requester', req.user._id);
     }
 
@@ -3074,7 +3343,6 @@ exports.updateTransaction = async (req, res) => {
     if (updates.documentNumber !== undefined) transaction.documentNumber = updates.documentNumber;
     if (updates.expectedReturnDate !== undefined) transaction.expectedReturnDate = updates.expectedReturnDate;
     if (updates.dueDate !== undefined) transaction.dueDate = updates.dueDate;
-    if (updates.priority !== undefined) transaction.priority = updates.priority;
     if (updates.costCenter !== undefined) transaction.costCenter = updates.costCenter;
     if (updates.dcType !== undefined) transaction.dcType = updates.dcType;
     if (updates.description !== undefined) transaction.description = updates.description;
@@ -3089,7 +3357,9 @@ exports.updateTransaction = async (req, res) => {
     }
     if (updates.jobCardPhotos !== undefined) {
       transaction.jobCardPhotos = Array.isArray(updates.jobCardPhotos) ? updates.jobCardPhotos.map(s => String(s).trim()).filter(Boolean) : [];
-      if (!updates.jobCardPhoto && transaction.jobCardPhotos.length > 0) transaction.jobCardPhoto = transaction.jobCardPhotos[0];
+      if (updates.jobCardPhoto === undefined) {
+        transaction.jobCardPhoto = transaction.jobCardPhotos[0] || '';
+      }
     }
     if (updates.jobCardPhoto !== undefined) {
       transaction.jobCardPhoto = updates.jobCardPhoto ? String(updates.jobCardPhoto).trim() : '';
@@ -3099,7 +3369,9 @@ exports.updateTransaction = async (req, res) => {
     }
     if (updates.previousJobCardPhotos !== undefined) {
       transaction.previousJobCardPhotos = Array.isArray(updates.previousJobCardPhotos) ? updates.previousJobCardPhotos.map(s => String(s).trim()).filter(Boolean) : [];
-      if (!updates.previousJobCardPhoto && transaction.previousJobCardPhotos.length > 0) transaction.previousJobCardPhoto = transaction.previousJobCardPhotos[0];
+      if (updates.previousJobCardPhoto === undefined) {
+        transaction.previousJobCardPhoto = transaction.previousJobCardPhotos[0] || '';
+      }
     }
     if (updates.previousJobCardPhoto !== undefined) {
       transaction.previousJobCardPhoto = updates.previousJobCardPhoto ? String(updates.previousJobCardPhoto).trim() : '';
@@ -3109,13 +3381,35 @@ exports.updateTransaction = async (req, res) => {
     }
     if (updates.warrantyFormPhotos !== undefined) {
       transaction.warrantyFormPhotos = Array.isArray(updates.warrantyFormPhotos) ? updates.warrantyFormPhotos.map(s => String(s).trim()).filter(Boolean) : [];
-      if (!updates.warrantyFormPhoto && transaction.warrantyFormPhotos.length > 0) transaction.warrantyFormPhoto = transaction.warrantyFormPhotos[0];
+      if (updates.warrantyFormPhoto === undefined) {
+        transaction.warrantyFormPhoto = transaction.warrantyFormPhotos[0] || '';
+      }
     }
     if (updates.warrantyFormPhoto !== undefined) {
       transaction.warrantyFormPhoto = updates.warrantyFormPhoto ? String(updates.warrantyFormPhoto).trim() : '';
       if (transaction.warrantyFormPhoto && (!transaction.warrantyFormPhotos || !transaction.warrantyFormPhotos.length)) {
         transaction.warrantyFormPhotos = [transaction.warrantyFormPhoto];
       }
+    }
+    // Keep transaction.photos in sync when any proof attachment array was edited
+    if (
+      updates.jobCardPhotos !== undefined ||
+      updates.jobCardPhoto !== undefined ||
+      updates.previousJobCardPhotos !== undefined ||
+      updates.previousJobCardPhoto !== undefined ||
+      updates.warrantyFormPhotos !== undefined ||
+      updates.warrantyFormPhoto !== undefined
+    ) {
+      const nonProofPhotos = (transaction.photos || []).filter((p) => {
+        const addr = String(p?.metadata?.address || '');
+        return !/job\s*card|warranty\s*form/i.test(addr);
+      });
+      transaction.photos = [
+        ...nonProofPhotos,
+        ...(transaction.jobCardPhotos || []).map((url) => ({ url, metadata: { address: 'Job Card Attachment' } })),
+        ...(transaction.previousJobCardPhotos || []).map((url) => ({ url, metadata: { address: 'Job Card Attachment' } })),
+        ...(transaction.warrantyFormPhotos || []).map((url) => ({ url, metadata: { address: 'Warranty Form Attachment' } })),
+      ];
     }
     if (updates.remarks !== undefined) transaction.remarks = updates.remarks;
     // Prevent non-admin requesters from clearing or bypassing an assigned Team Lead
@@ -3136,6 +3430,15 @@ exports.updateTransaction = async (req, res) => {
       }
     }
 
+    // Ensure assigned TL and Management Approver are included in chatMembers
+    if (!Array.isArray(transaction.chatMembers)) transaction.chatMembers = [];
+    if (transaction.teamLead && !transaction.chatMembers.some((m) => String(m) === String(transaction.teamLead))) {
+      transaction.chatMembers.push(transaction.teamLead);
+    }
+    if (transaction.managementApprover && !transaction.chatMembers.some((m) => String(m) === String(transaction.managementApprover))) {
+      transaction.chatMembers.push(transaction.managementApprover);
+    }
+
     if (updates.materials !== undefined && Array.isArray(updates.materials)) {
       transaction.materials = updates.materials.map(m => ({
         name: String(m.name || m.materialName || '').trim(),
@@ -3151,18 +3454,56 @@ exports.updateTransaction = async (req, res) => {
         : 0;
     }
 
-    // If transaction was rejected, reset status to submitted
-    if (transaction.status === 'rejected') {
+    // If transaction was rejected by TL/Management, reset status to submitted so it restarts approval flow
+    const wasRejected = transaction.status === 'rejected';
+    if (wasRejected) {
       transaction.status = 'submitted';
       transaction.rejectionReason = '';
       transaction.approvalChain = [];
-      addTimeline(transaction, 'Request Resubmitted', 'Requester edited and resubmitted the request', req.user._id);
+      addTimeline(transaction, 'Request Resubmitted', 'Requester edited and resubmitted the rejected request for approval', req.user._id);
     } else {
       addTimeline(transaction, 'Request Updated', 'Requester edited transaction details', req.user._id);
     }
 
     await transaction.save();
-    res.json({ message: 'Transaction updated successfully.', transaction });
+
+    if (wasRejected) {
+      const nextApproverId = transaction.teamLead || transaction.managementApprover;
+      const actorName = req.user.fullName || req.user.name || 'Requester';
+      if (nextApproverId && String(nextApproverId) !== String(req.user._id)) {
+        try {
+          await createNotification(
+            companyId,
+            nextApproverId,
+            'request_submitted',
+            'Material Request Resubmitted',
+            `${actorName} edited and resubmitted rejected material request ${transaction.transactionId} for your approval.`,
+            transaction.transactionId
+          );
+        } catch (notifErr) {
+          console.warn('Could not notify approver on resubmit:', notifErr.message);
+        }
+      }
+
+      try {
+        await AuditLog.create({
+          companyId,
+          action: 'REQUEST_RESUBMITTED',
+          entity: 'Transaction',
+          entityId: transaction.transactionId,
+          user: req.user._id,
+          userName: actorName,
+          description: `Edited and resubmitted rejected material request ${transaction.transactionId}`,
+        });
+      } catch (auditErr) {
+        console.warn('Could not write resubmit audit log:', auditErr.message);
+      }
+    }
+
+    res.json({
+      message: wasRejected ? 'Material request edited and resubmitted for approval.' : 'Transaction updated successfully.',
+      transaction,
+    });
   } catch (error) {
     console.error('Update transaction error:', error);
     res.status(500).json({ message: 'Server error updating transaction.' });
@@ -3208,7 +3549,6 @@ exports.exportTransactionToExcel = async (req, res) => {
     worksheet.addRow({ field: 'Document Number', value: transaction.documentNumber || 'N/A' });
     worksheet.addRow({ field: 'Date Created', value: new Date(transaction.createdAt).toLocaleDateString('en-IN') });
     worksheet.addRow({ field: 'Expected Return Date', value: transaction.expectedReturnDate ? new Date(transaction.expectedReturnDate).toLocaleDateString('en-IN') : 'N/A' });
-    worksheet.addRow({ field: 'Priority', value: transaction.priority || 'medium' });
     worksheet.addRow({ field: 'Cost Center', value: transaction.costCenter || 'N/A' });
     worksheet.addRow({ field: 'DC Type', value: transaction.dcType || 'N/A' });
     worksheet.addRow({ field: 'Description / Purpose', value: transaction.description || '-' });
@@ -3226,10 +3566,10 @@ exports.exportTransactionToExcel = async (req, res) => {
     worksheet.addRow({ field: 'Employee ID', value: transaction.receiver?.employeeId || 'N/A' });
 
     // Handler Details
-    if (transaction.handler) {
+    if (transaction.handler || transaction.otherHandlerName) {
       worksheet.addRow({ field: '--- Handler Details ---', value: '' });
-      worksheet.addRow({ field: 'Name', value: transaction.handler?.fullName || 'N/A' });
-      worksheet.addRow({ field: 'Employee ID', value: transaction.handler?.employeeId || 'N/A' });
+      worksheet.addRow({ field: 'Name', value: transaction.handler?.fullName || transaction.otherHandlerName || 'N/A' });
+      worksheet.addRow({ field: 'Employee ID', value: transaction.handler?.employeeId || (transaction.otherHandlerName ? 'External' : 'N/A') });
     }
 
     // Materials Breakdown
@@ -3311,7 +3651,6 @@ exports.exportTransactionToPDF = async (req, res) => {
     doc.text(`Document Number: ${transaction.documentNumber || 'N/A'}`);
     doc.text(`Created Date: ${new Date(transaction.createdAt).toLocaleDateString('en-IN')} ${new Date(transaction.createdAt).toLocaleTimeString('en-IN')}`);
     doc.text(`Expected Return Date: ${transaction.expectedReturnDate ? new Date(transaction.expectedReturnDate).toLocaleDateString('en-IN') : 'N/A'}`);
-    doc.text(`Priority: ${transaction.priority || 'medium'}`);
     doc.text(`Cost Center: ${transaction.costCenter || 'N/A'}`);
     doc.text(`DC Type: ${transaction.dcType || 'N/A'}`);
     doc.text(`Purpose: ${transaction.description || '-'}`);
@@ -3324,8 +3663,8 @@ exports.exportTransactionToPDF = async (req, res) => {
     doc.text(`Sender (Requester): ${transaction.requester?.fullName || 'N/A'} (Emp ID: ${transaction.requester?.employeeId || 'N/A'})`);
     doc.text(`Sender Department: ${transaction.department?.name || 'N/A'}`);
     doc.text(`Receiver: ${transaction.receiver?.fullName || transaction.otherReceiverName || 'N/A'} (Emp ID: ${transaction.receiver?.employeeId || 'N/A'})`);
-    if (transaction.handler) {
-      doc.text(`Handler Assigned: ${transaction.handler?.fullName || 'N/A'} (Emp ID: ${transaction.handler?.employeeId || 'N/A'})`);
+    if (transaction.handler || transaction.otherHandlerName) {
+      doc.text(`Handler Assigned: ${transaction.handler?.fullName || transaction.otherHandlerName || 'N/A'} (${transaction.handler ? `Emp ID: ${transaction.handler?.employeeId || 'N/A'}` : 'External'})`);
     }
     doc.moveDown();
 

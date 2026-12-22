@@ -162,7 +162,6 @@ exports.uploadBase64 = async (req, res) => {
     const detectedMime = String(type || (dataPrefixMatch && dataPrefixMatch[1]) || '').toLowerCase();
     const rawName = String(name || '').trim();
     const nameExt = path.extname(rawName).toLowerCase();
-    const isPdf = detectedMime === 'application/pdf' || nameExt === '.pdf';
 
     // Strip data URI prefix and validate decoded size (<= 15MB)
     const base64Data = rawStr.replace(/^data:[^;]+;base64,/i, '');
@@ -171,15 +170,20 @@ exports.uploadBase64 = async (req, res) => {
       return res.status(400).json({ success: false, message: 'Invalid or oversized file (max 15MB).' });
     }
 
+    // Sniff PDF magic bytes (%PDF-) so PDFs uploaded without .pdf extension or mime are never corrupted as images
+    const hasPdfMagic = buffer.length >= 5 && buffer.slice(0, 5).toString('ascii') === '%PDF-';
+    const isPdf = hasPdfMagic || detectedMime === 'application/pdf' || nameExt === '.pdf';
+    const isRawDoc = isPdf || ['.doc', '.docx', '.xls', '.xlsx', '.csv', '.txt', '.ppt', '.pptx'].includes(nameExt) || (detectedMime.startsWith('application/') && !detectedMime.includes('octet-stream'));
+
     const folder = req.tenant?.companyId ? `mms/company/${req.tenant.companyId}` : 'mms';
     const ext = isPdf ? '.pdf' : (nameExt || '.jpg');
     const originalName = rawName || `document_${Date.now()}${ext}`;
-    const geoTag = isPdf ? null : parseGeoTag(rawGeoTag);
+    const geoTag = isRawDoc ? null : parseGeoTag(rawGeoTag);
 
     const result = await uploadToCloudinary(buffer, folder, {
       ext,
       originalName,
-      resource_type: isPdf ? 'raw' : 'image',
+      resource_type: isRawDoc ? 'raw' : 'image',
       forceCloudinary: true,
       strictCloudinary: true,
       ...(geoTag ? { extraTransformations: geoTagOverlay(geoTag) } : {}),

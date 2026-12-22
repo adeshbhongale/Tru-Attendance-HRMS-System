@@ -27,6 +27,7 @@ import MaterialHeader from '../components/MaterialHeader';
 import BarcodeScannerModal from '../components/BarcodeScannerModal';
 import GeoCameraModal from '../components/GeoCameraModal';
 import MaterialImageZoomModal, { isImageAttachment } from '../components/MaterialImageZoomModal';
+import { appendGeoTagIfImage, captureGeoTaggedCameraPhoto } from '../utils/materialGeoPhoto';
 import {
   FormScreenShell,
   FormContextCard,
@@ -112,6 +113,7 @@ const ExchangeBarcodeScreen = ({ route, navigation }) => {
 
       const formData = new FormData();
       formData.append('file', { uri: fileUri, name: fileName, type: fileType });
+      await appendGeoTagIfImage(formData, fileType || fileName);
 
       let uploadedUrl = '';
       try {
@@ -146,50 +148,23 @@ const ExchangeBarcodeScreen = ({ route, navigation }) => {
 
   const capturePhotoWithCamera = useCallback(async () => {
     try {
-      const { status } = await ImagePicker.requestCameraPermissionsAsync();
-      if (status !== 'granted') {
-        Alert.alert('Permission Denied', 'Camera permission is required to capture photos.');
-        return;
-      }
-
-      const result = await ImagePicker.launchCameraAsync({
-        quality: 0.8,
-        allowsEditing: false,
-      });
-
-      if (result.canceled || !result.assets || result.assets.length === 0) return;
-
-      const asset = result.assets[0];
-      const fileUri = asset.uri;
-      const fileName = `Photo_${Date.now()}.jpg`;
-      const fileType = asset.mimeType || 'image/jpeg';
-
       setUploadingDoc(true);
+      const res = await captureGeoTaggedCameraPhoto({ prefix: 'Photo', quality: 0.5 });
+      if (res.canceled) return;
 
-      const formData = new FormData();
-      formData.append('file', { uri: fileUri, name: fileName, type: fileType });
-
-      let uploadedUrl = '';
-      try {
-        const upRes = await materialApi.uploadFile(formData);
-        if (upRes && upRes.url) uploadedUrl = upRes.url;
-      } catch (upErr) {
-        console.warn('Photo upload error:', upErr.message);
-      }
-
-      const finalUrl = uploadedUrl || fileUri;
       setDocuments((prev) => [
         ...prev,
         {
-          url: finalUrl,
-          name: fileName,
+          url: res.url,
+          name: res.name,
           type: 'image',
-          mime: fileType,
-          uploadedAt: new Date().toISOString(),
+          mime: res.mime || 'image/jpeg',
+          geoTag: res.geoTag || null,
+          uploadedAt: res.uploadedAt || new Date().toISOString(),
         },
       ]);
 
-      if (!uploadedUrl) {
+      if (!res.uploaded) {
         Alert.alert('Upload Notice', 'Photo saved locally. It will be included when you submit.');
       }
     } catch (err) {

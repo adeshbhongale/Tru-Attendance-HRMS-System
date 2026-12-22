@@ -1,6 +1,9 @@
 import {
+  AlertTriangle,
   ArrowLeft,
-  ChevronRight
+  ChevronRight,
+  FileText,
+  RefreshCw
 } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { useSelector } from 'react-redux';
@@ -11,6 +14,7 @@ import Button from '../components/ui/Button';
 import Card from '../components/ui/Card';
 import Spinner from '../components/ui/Spinner';
 import useActiveRole from '../hooks/useActiveRole';
+import { getViewableProofUrl, isPdfProof, openProofDocument, resolveProofUrl } from '../utils/proofUrl';
 
 // Import sub modals
 
@@ -29,6 +33,9 @@ const TransactionDetailPage = () => {
   const [returnsList, setReturnsList] = useState([]);
   const [receiptsList, setReceiptsList] = useState([]);
   const [exchangeRequests, setExchangeRequests] = useState([]);
+  const [pendingTallyVouchers, setPendingTallyVouchers] = useState([]);
+  const [syncingVoucherId, setSyncingVoucherId] = useState(null);
+  const [syncFeedback, setSyncFeedback] = useState(null);
   const [error, setError] = useState('');
   const [activeTab, setActiveTab] = useState('materials');
 
@@ -39,6 +46,7 @@ const TransactionDetailPage = () => {
   const [storeModal, setStoreModal] = useState(false);
   const [storeActionType, setStoreActionType] = useState('assign_handler');
   const [handlerId, setHandlerId] = useState('');
+  const [otherHandlerName, setOtherHandlerName] = useState('');
   const [storeRemarks, setStoreRemarks] = useState('');
   const [handlers, setHandlers] = useState([]);
 
@@ -55,6 +63,11 @@ const TransactionDetailPage = () => {
       setTxn(txnData);
       setReturnsList(txnRes.data?.returns || []);
       setReceiptsList(txnRes.data?.receipts || []);
+      setPendingTallyVouchers(
+        Array.isArray(txnRes.data?.pendingTallyVouchers)
+          ? txnRes.data.pendingTallyVouchers
+          : (Array.isArray(txnData?.pendingTallyVouchers) ? txnData.pendingTallyVouchers : [])
+      );
 
       const bcRes = await api.get(`/material/barcodes/transaction/${txnData.transactionId || id}`)
         .catch(() => api.get(`/barcodes/transaction/${txnData.transactionId || id}`))
@@ -146,15 +159,15 @@ const TransactionDetailPage = () => {
 
   const handleConfirmReject = async (e) => {
     e.preventDefault();
-    if (!rejectReason.trim()) {
+    if (!rejectionReason.trim()) {
       alert('Rejection reason is required.');
       return;
     }
     try {
-      await api.put(`/transactions/${id}/reject`, { reason: rejectReason.trim(), permanent: true });
+      await api.put(`/transactions/${id}/reject`, { reason: rejectionReason.trim(), permanent: true });
       alert('Transaction rejected successfully.');
       setRejectModal(false);
-      setRejectReason('');
+      setRejectionReason('');
       fetchData();
     } catch (err) {
       alert(err.response?.data?.message || 'Rejection failed.');
@@ -194,15 +207,25 @@ const TransactionDetailPage = () => {
         });
         alert('Transaction accepted by store successfully.');
       } else {
+        if (handlerId === 'OTHER' && !otherHandlerName.trim()) {
+          alert('Please enter the external handler name.');
+          return;
+        }
         await api.put(`/transactions/${id}/assign-handler`, {
           handlerId,
+          otherHandlerName: handlerId === 'OTHER' ? otherHandlerName.trim() : undefined,
           remarks: storeRemarks
         });
-        alert('Sourcing handler assigned successfully.');
+        alert(
+          handlerId === 'OTHER'
+            ? `Dispatched via external handler (${otherHandlerName.trim()}) directly to requester.`
+            : 'Sourcing handler assigned successfully.'
+        );
       }
       setStoreModal(false);
       setStoreRemarks('');
       setHandlerId('');
+      setOtherHandlerName('');
       fetchData();
     } catch (err) {
       alert(err.response?.data?.message || 'Store action failed.');
@@ -251,7 +274,9 @@ const TransactionDetailPage = () => {
     if (txn.dispatchedAt) {
       timelineList.push({
         action: 'Store Dispatched Materials',
-        by: getUserDisplayName(txn.handler, 'Store Handler'),
+        by: txn.handler
+          ? getUserDisplayName(txn.handler, 'Store Handler')
+          : (txn.otherHandlerName ? `${txn.otherHandlerName} (External)` : 'Store Handler'),
         timestamp: txn.dispatchedAt,
         remarks: 'Dispatched from store warehouse',
         status: 'COMPLETED',
@@ -288,6 +313,35 @@ const TransactionDetailPage = () => {
 
     timelineList.sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp));
     return timelineList;
+  };
+
+  const handleSyncPendingVoucher = async (pv) => {
+    if (!pv?._id || syncingVoucherId) return;
+    setSyncingVoucherId(pv._id);
+    setSyncFeedback(null);
+    try {
+      const res = await api.post(`/tally/pending-sync/${pv._id}/retry`);
+      const syncedDoc = res.data?.data;
+      if (syncedDoc && syncedDoc.status === 'Synced') {
+        setSyncFeedback({
+          type: 'success',
+          text: `${pv.voucherTypeLabel || 'Tally Voucher'} synced successfully (Voucher #${syncedDoc.tallyVoucherNumber || 'Synced'}).`,
+        });
+      } else {
+        setSyncFeedback({
+          type: 'warning',
+          text: res.data?.message || syncedDoc?.lastError || 'Tally is still offline or unreachable. Voucher remains in Pending Sync.',
+        });
+      }
+      await fetchData();
+    } catch (err) {
+      setSyncFeedback({
+        type: 'error',
+        text: err.response?.data?.message || err.message || 'Failed to sync Tally voucher.',
+      });
+    } finally {
+      setSyncingVoucherId(null);
+    }
   };
 
   if (loading) {
@@ -376,6 +430,62 @@ const TransactionDetailPage = () => {
         </div>
       </div>
 
+      {/* Offline Tally Voucher Pending Sync Banner (ONLY shown when offline voucher not yet created) */}
+      {Array.isArray(pendingTallyVouchers) && pendingTallyVouchers.length > 0 && (() => {
+        const uRole = String(user?.role || '').toLowerCase();
+        const uCode = String(user?.roleCode || '').toUpperCase();
+        const uDesig = String(user?.designation || '').toLowerCase();
+        const isExecUser = !['TCCA1', 'TCSA1', 'COMPANY_ADMIN', 'SUPER_ADMIN'].includes(uCode) && uDesig === 'management';
+        const canTriggerSync = Boolean(
+          isStore ||
+          isAdmin ||
+          user?.scope === 'GLOBAL' ||
+          ['super_admin', 'superadmin', 'company_admin', 'store', 'store_admin', 'store_manager', 'store_team_lead'].includes(uRole) ||
+          (uRole === 'admin' && !isExecUser) ||
+          ['TCSA1', 'TCCA1', 'TCSTR1', 'TCST7A', 'STORE_ADMIN'].includes(uCode) ||
+          (uRole === 'department_admin' && ['store', 'warehouse'].includes(String(user?.departmentAdminType || user?.adminType || '').toLowerCase()))
+        );
+        return (
+          <div className="bg-amber-50 border border-amber-300 rounded-xl px-3 py-2 space-y-1.5">
+            {syncFeedback && (
+              <div className={`text-[11px] font-bold px-2 py-1 rounded-lg border ${syncFeedback.type === 'success' ? 'bg-emerald-50 border-emerald-200 text-emerald-800' : syncFeedback.type === 'error' ? 'bg-rose-50 border-rose-200 text-rose-700' : 'bg-white border-amber-200 text-amber-800'}`}>
+                {syncFeedback.text}
+              </div>
+            )}
+            {pendingTallyVouchers.map((pv) => {
+              const isSyncingThis = syncingVoucherId === pv._id;
+              return (
+                <div key={pv._id} className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                  <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                    <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                    <span className="font-extrabold text-amber-900">Tally Pending Sync</span>
+                    <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 font-bold text-[10px]">
+                      {pv.voucherTypeLabel || pv.voucherType}
+                    </span>
+                    {!canTriggerSync && (
+                      <span className="text-amber-800 font-medium">
+                        — Voucher not created, ask Store to sync.
+                      </span>
+                    )}
+                  </div>
+                  {canTriggerSync && (
+                    <button
+                      type="button"
+                      disabled={Boolean(syncingVoucherId)}
+                      onClick={() => handleSyncPendingVoucher(pv)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 disabled:opacity-60 text-white text-[11px] font-extrabold cursor-pointer shrink-0"
+                    >
+                      <RefreshCw className={`w-3 h-3 ${isSyncingThis ? 'animate-spin' : ''}`} />
+                      <span>{isSyncingThis ? 'Syncing' : 'Sync Now'}</span>
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        );
+      })()}
+
       {/* Comprehensive Voucher Summary Card */}
       <Card title="Voucher Summary">
         <div className="grid grid-cols-2 md:grid-cols-4 gap-6 text-xs">
@@ -428,7 +538,7 @@ const TransactionDetailPage = () => {
           <div>
             <span className="text-xs font-semibold text-slate-500 block mb-1">Sourcing Handler</span>
             <span className="font-extrabold text-slate-900 text-sm block">
-              {txn.handler?.fullName || txn.handler?.name || (typeof txn.handler === 'string' ? txn.handler : 'N/A')}
+              {txn.handler?.fullName || txn.handler?.name || (typeof txn.handler === 'string' ? txn.handler : (txn.otherHandlerName ? `${txn.otherHandlerName} (External)` : 'N/A'))}
             </span>
           </div>
           <div>
@@ -445,56 +555,99 @@ const TransactionDetailPage = () => {
       </Card>
 
       {/* Request Attachments & Job Cards Card */}
-      {((txn.jobCardPhotos && txn.jobCardPhotos.length > 0) || txn.jobCardPhoto ||
-        (txn.previousJobCardPhotos && txn.previousJobCardPhotos.length > 0) || txn.previousJobCardPhoto ||
-        (txn.warrantyFormPhotos && txn.warrantyFormPhotos.length > 0) || txn.warrantyFormPhoto) && (
-        <Card title="Attached Documents & Job Cards">
-          <div className="flex flex-wrap gap-6 text-xs">
-            {((txn.jobCardPhotos && txn.jobCardPhotos.length > 0)
-              ? txn.jobCardPhotos
-              : (txn.jobCardPhoto ? [txn.jobCardPhoto] : [])
-            ).map((photoUrl, idx, arr) => (
-              <div key={`jc-${idx}`} className="flex flex-col items-start gap-2">
-                <span className="text-xs font-semibold text-slate-500">
-                  Job Card Document {arr.length > 1 ? `#${idx + 1}` : ''}
-                </span>
-                <a href={photoUrl} target="_blank" rel="noopener noreferrer" className="group block relative overflow-hidden rounded-xl border border-slate-200 shadow-xs hover:shadow-md transition-all">
-                  <img src={photoUrl} alt="Job Card" className="w-28 h-28 object-cover group-hover:scale-105 transition-transform" />
-                  <span className="absolute bottom-0 inset-x-0 bg-slate-900/70 text-white text-[10px] font-bold text-center py-1">View Full</span>
-                </a>
-              </div>
-            ))}
-            {((txn.previousJobCardPhotos && txn.previousJobCardPhotos.length > 0)
-              ? txn.previousJobCardPhotos
-              : (txn.previousJobCardPhoto ? [txn.previousJobCardPhoto] : [])
-            ).map((photoUrl, idx, arr) => (
-              <div key={`pjc-${idx}`} className="flex flex-col items-start gap-2">
-                <span className="text-xs font-semibold text-slate-500">
-                  Job Card {arr.length > 1 ? `#${idx + 1}` : ''}
-                </span>
-                <a href={photoUrl} target="_blank" rel="noopener noreferrer" className="group block relative overflow-hidden rounded-xl border border-slate-200 shadow-xs hover:shadow-md transition-all">
-                  <img src={photoUrl} alt="Job Card" className="w-28 h-28 object-cover group-hover:scale-105 transition-transform" />
-                  <span className="absolute bottom-0 inset-x-0 bg-slate-900/70 text-white text-[10px] font-bold text-center py-1">View Full</span>
-                </a>
-              </div>
-            ))}
-            {((txn.warrantyFormPhotos && txn.warrantyFormPhotos.length > 0)
-              ? txn.warrantyFormPhotos
-              : (txn.warrantyFormPhoto ? [txn.warrantyFormPhoto] : [])
-            ).map((photoUrl, idx, arr) => (
-              <div key={`wf-${idx}`} className="flex flex-col items-start gap-2">
-                <span className="text-xs font-semibold text-slate-500">
-                  Warranty Form {arr.length > 1 ? `#${idx + 1}` : ''}
-                </span>
-                <a href={photoUrl} target="_blank" rel="noopener noreferrer" className="group block relative overflow-hidden rounded-xl border border-slate-200 shadow-xs hover:shadow-md transition-all">
-                  <img src={photoUrl} alt="Warranty Form" className="w-28 h-28 object-cover group-hover:scale-105 transition-transform" />
-                  <span className="absolute bottom-0 inset-x-0 bg-slate-900/70 text-white text-[10px] font-bold text-center py-1">View Full</span>
-                </a>
-              </div>
-            ))}
-          </div>
-        </Card>
-      )}
+      {(() => {
+        const seenUrls = new Set();
+        const extractValidDocs = (list, defaultTitle) => {
+          const out = [];
+          (list || []).forEach((entry, idx, arr) => {
+            if (!entry) return;
+            const rawUrl = typeof entry === 'string'
+              ? entry
+              : (entry.url || entry.uri || entry.secure_url || entry.fileUrl || entry.path || '');
+            const trimmed = String(rawUrl || '').trim();
+            if (!trimmed || trimmed === 'null' || trimmed === 'undefined' || trimmed.toUpperCase() === 'N/A' || trimmed === '[object Object]') return;
+            if (!/^(https?:\/\/|\/|uploads\/|data:)/i.test(trimmed)) return;
+            const resolved = resolveProofUrl(trimmed);
+            if (!resolved || seenUrls.has(resolved)) return;
+            seenUrls.add(resolved);
+            const fallbackName = `${defaultTitle}${arr.length > 1 ? ` #${idx + 1}` : ''}`;
+            const docName = (typeof entry === 'object' && entry.name) ? String(entry.name).trim() : fallbackName;
+            const isPdf = isPdfProof({ url: resolved, name: docName, type: typeof entry === 'object' ? entry.type : '' }) || /\/raw\/upload\//i.test(resolved);
+            out.push({ url: resolved, name: docName, title: fallbackName, isPdf });
+          });
+          return out;
+        };
+
+        const jcList = extractValidDocs(
+          [...(Array.isArray(txn.jobCardPhotos) ? txn.jobCardPhotos : []), txn.jobCardPhoto],
+          'Job Card Document'
+        );
+        const pjcList = extractValidDocs(
+          [...(Array.isArray(txn.previousJobCardPhotos) ? txn.previousJobCardPhotos : []), txn.previousJobCardPhoto],
+          'Prev. Job Card'
+        );
+        const wfList = extractValidDocs(
+          [...(Array.isArray(txn.warrantyFormPhotos) ? txn.warrantyFormPhotos : []), txn.warrantyFormPhoto],
+          'Warranty Form'
+        );
+        const extraDocs = extractValidDocs(
+          [...(Array.isArray(txn.documents) ? txn.documents : [])],
+          'Document'
+        );
+        const allAttached = [...jcList, ...pjcList, ...wfList, ...extraDocs];
+        if (allAttached.length === 0) return null;
+
+        return (
+          <Card title="Attached Documents & Job Cards">
+            <div className="flex flex-wrap gap-5 text-xs">
+              {allAttached.map((doc, idx) => (
+                <div key={`att-${idx}`} className="flex flex-col items-start gap-2 w-32">
+                  <span className="text-xs font-semibold text-slate-500 truncate w-full" title={doc.name}>
+                    {doc.title}
+                  </span>
+                  {doc.isPdf ? (
+                    <a
+                      href={getViewableProofUrl(doc.url, doc.name)}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      onClick={(e) => openProofDocument(doc.url, doc.name, e)}
+                      className="w-28 h-28 rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-100/70 flex flex-col items-center justify-center gap-1.5 p-2 text-center shadow-xs hover:shadow-md transition-all"
+                    >
+                      <FileText className="w-8 h-8 text-rose-600" />
+                      <span className="px-2 py-0.5 rounded bg-rose-600 text-white text-[10px] font-extrabold">PDF</span>
+                      <span className="text-[10px] font-bold text-rose-700 truncate w-full">Open Document ↗</span>
+                    </a>
+                  ) : (
+                    <a
+                      href={getViewableProofUrl(doc.url, doc.name)}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      onClick={(e) => openProofDocument(doc.url, doc.name, e)}
+                      className="group block relative overflow-hidden rounded-xl border border-slate-200 bg-slate-50 shadow-xs hover:shadow-md transition-all w-28 h-28"
+                    >
+                      <img
+                        src={doc.url}
+                        alt={doc.name}
+                        className="w-28 h-28 object-cover group-hover:scale-105 transition-transform"
+                        onError={(e) => {
+                          e.currentTarget.style.display = 'none';
+                          const fallbackEl = e.currentTarget.nextElementSibling;
+                          if (fallbackEl) fallbackEl.style.display = 'flex';
+                        }}
+                      />
+                      <div style={{ display: 'none' }} className="w-28 h-28 flex-col items-center justify-center gap-1 p-2 text-slate-600 bg-slate-100">
+                        <FileText className="w-7 h-7 text-indigo-600" />
+                        <span className="text-[10px] font-bold text-center">Open File ↗</span>
+                      </div>
+                      <span className="absolute bottom-0 inset-x-0 bg-slate-900/70 text-white text-[10px] font-bold text-center py-1">View Full</span>
+                    </a>
+                  )}
+                </div>
+              ))}
+            </div>
+          </Card>
+        );
+      })()}
 
       {/* Tabs Navigation Bar */}
       <div className="flex border-b border-slate-200 gap-6 overflow-x-auto select-none no-scrollbar">
@@ -648,8 +801,8 @@ const TransactionDetailPage = () => {
               <div>
                 <label className="block text-slate-700 font-bold mb-1">Rejection Reason *</label>
                 <textarea
-                  value={rejectReason}
-                  onChange={(e) => setRejectReason(e.target.value)}
+                  value={rejectionReason}
+                  onChange={(e) => setRejectionReason(e.target.value)}
                   rows="3"
                   required
                   placeholder="Enter clear reason for rejection..."
@@ -675,15 +828,32 @@ const TransactionDetailPage = () => {
                 <label className="block text-slate-700 font-bold mb-1">Select Handler</label>
                 <select
                   value={handlerId}
-                  onChange={(e) => setHandlerId(e.target.value)}
+                  onChange={(e) => {
+                    setHandlerId(e.target.value);
+                    if (e.target.value !== 'OTHER') setOtherHandlerName('');
+                  }}
                   className="w-full bg-slate-50 border border-slate-200 rounded-xl p-2.5 text-slate-900 font-semibold"
                 >
                   <option value="">Select Employee...</option>
+                  <option value="OTHER">Other (External Handler — Direct to Requester)</option>
                   {handlers.map(h => (
                     <option key={h.value} value={h.value}>{h.label}</option>
                   ))}
                 </select>
               </div>
+              {handlerId === 'OTHER' && (
+                <div>
+                  <label className="block text-slate-700 font-bold mb-1">External Handler Name *</label>
+                  <input
+                    type="text"
+                    value={otherHandlerName}
+                    onChange={(e) => setOtherHandlerName(e.target.value)}
+                    required
+                    placeholder="Enter external handler name..."
+                    className="w-full bg-slate-50 border border-slate-200 rounded-xl p-2.5 text-slate-900 font-semibold"
+                  />
+                </div>
+              )}
               <div>
                 <label className="block text-slate-700 font-bold mb-1">Remarks</label>
                 <textarea

@@ -184,7 +184,7 @@ exports.getDashboard = async (req, res) => {
       unreadNotifications,
     ] = await Promise.all([
       Transaction.countDocuments(txnFilter),
-      Transaction.countDocuments({ ...txnFilter, status: { $in: ['received', 'active', 'partially_returned'] } }),
+      Transaction.countDocuments({ ...txnFilter, status: { $in: ['active', 'partially_returned'] } }),
       Transaction.countDocuments({ ...txnFilter, status: { $in: ['submitted', 'tl_approved', 'mgt_approved'] } }),
       Transaction.countDocuments({ ...txnFilter, status: 'partially_returned' }),
       Transaction.countDocuments({ ...txnFilter, status: 'closed' }),

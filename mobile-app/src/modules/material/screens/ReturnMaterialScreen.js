@@ -19,6 +19,7 @@ import { loadEligibleHandlers } from '../utils/handlerFilter';
 import GeoCameraModal from '../components/GeoCameraModal';
 import MaterialHeader from '../components/MaterialHeader';
 import MaterialImageZoomModal, { isImageAttachment } from '../components/MaterialImageZoomModal';
+import { appendGeoTagIfImage, captureGeoTaggedCameraPhoto } from '../utils/materialGeoPhoto';
 import {
   FormScreenShell,
   FormContextCard,
@@ -60,6 +61,7 @@ const ReturnMaterialScreen = ({ route, navigation }) => {
   const [returnMethod, setReturnMethod] = useState('direct'); // 'direct' | 'handler'
   const [handlers, setHandlers] = useState([]);
   const [selectedHandlerId, setSelectedHandlerId] = useState('');
+  const [otherHandlerName, setOtherHandlerName] = useState('');
   const [handlerSearchQuery, setHandlerSearchQuery] = useState('');
 
   // Modal Picker States
@@ -147,6 +149,7 @@ const ReturnMaterialScreen = ({ route, navigation }) => {
 
       const formData = new FormData();
       formData.append('file', { uri: fileUri, name: fileName, type: fileType });
+      await appendGeoTagIfImage(formData, fileType || fileName);
 
       let uploadedUrl = '';
       try {
@@ -181,50 +184,23 @@ const ReturnMaterialScreen = ({ route, navigation }) => {
 
   const capturePhotoWithCamera = useCallback(async () => {
     try {
-      const { status } = await ImagePicker.requestCameraPermissionsAsync();
-      if (status !== 'granted') {
-        Alert.alert('Permission Denied', 'Camera permission is required to capture photos.');
-        return;
-      }
-
-      const result = await ImagePicker.launchCameraAsync({
-        quality: 0.8,
-        allowsEditing: false,
-      });
-
-      if (result.canceled || !result.assets || result.assets.length === 0) return;
-
-      const asset = result.assets[0];
-      const fileUri = asset.uri;
-      const fileName = `ReturnDocPhoto_${Date.now()}.jpg`;
-      const fileType = asset.mimeType || 'image/jpeg';
-
       setUploadingDoc(true);
+      const res = await captureGeoTaggedCameraPhoto({ prefix: 'ReturnDocPhoto', quality: 0.5 });
+      if (res.canceled) return;
 
-      const formData = new FormData();
-      formData.append('file', { uri: fileUri, name: fileName, type: fileType });
-
-      let uploadedUrl = '';
-      try {
-        const upRes = await materialApi.uploadFile(formData);
-        if (upRes && upRes.url) uploadedUrl = upRes.url;
-      } catch (upErr) {
-        console.warn('Photo upload error:', upErr.message);
-      }
-
-      const finalUrl = uploadedUrl || fileUri;
       setDocuments((prev) => [
         ...prev,
         {
-          url: finalUrl,
-          name: fileName,
+          url: res.url,
+          name: res.name,
           type: 'image',
-          mime: fileType,
-          uploadedAt: new Date().toISOString(),
+          mime: res.mime || 'image/jpeg',
+          geoTag: res.geoTag || null,
+          uploadedAt: res.uploadedAt || new Date().toISOString(),
         },
       ]);
 
-      if (!uploadedUrl) {
+      if (!res.uploaded) {
         Alert.alert('Upload Notice', 'Photo saved locally. It will be included when you submit.');
       }
     } catch (err) {
@@ -270,6 +246,10 @@ const ReturnMaterialScreen = ({ route, navigation }) => {
       Alert.alert('Validation Error', 'Please select a sourcing handler to collect this item from the field.');
       return;
     }
+    if (returnMethod === 'handler' && selectedHandlerId === 'OTHER' && !otherHandlerName.trim()) {
+      Alert.alert('Validation Error', 'Please enter the external handler name.');
+      return;
+    }
     if (photosList.length === 0) {
       Alert.alert('Validation Error', 'Please capture at least one live geo-tagged physical photo of the material.');
       return;
@@ -296,6 +276,7 @@ const ReturnMaterialScreen = ({ route, navigation }) => {
         returnMethod: isDirect ? 'direct' : 'handler',
         returnHandler: isDirect ? null : (selectedHandlerId || null),
         handlerId: isDirect ? null : (selectedHandlerId || null),
+        otherHandlerName: (!isDirect && selectedHandlerId === 'OTHER') ? otherHandlerName.trim() : undefined,
       };
 
       const res = await materialApi.returnBarcode(payload);
@@ -434,39 +415,59 @@ const ReturnMaterialScreen = ({ route, navigation }) => {
           </FormField>
 
           {returnMethod === 'handler' && (
-            <FormField label="Select Handler" required hint="Searchable list">
-              <TouchableOpacity
-                style={formStyles.selectBtn}
-                onPress={() => setHandlerPickerVisible(true)}
-                activeOpacity={0.8}
-              >
-                <User size={17} color={FORM_UI.primary} />
-                <View style={{ flex: 1 }}>
-                  <Text
-                    style={
-                      handlers.find((x) => (x._id || x.id) === selectedHandlerId)
-                        ? formStyles.selectText
-                        : formStyles.selectPlaceholder
-                    }
-                    numberOfLines={1}
-                  >
-                    {(() => {
-                      const h = handlers.find((x) => (x._id || x.id) === selectedHandlerId);
-                      return h ? (h.fullName || h.name) : 'Select Handler...';
-                    })()}
-                  </Text>
-                  {(() => {
-                    const h = handlers.find((x) => (x._id || x.id) === selectedHandlerId);
-                    return h ? (
+            <>
+              <FormField label="Select Handler" required hint="Searchable list">
+                <TouchableOpacity
+                  style={formStyles.selectBtn}
+                  onPress={() => setHandlerPickerVisible(true)}
+                  activeOpacity={0.8}
+                >
+                  <User size={17} color={FORM_UI.primary} />
+                  <View style={{ flex: 1 }}>
+                    <Text
+                      style={
+                        selectedHandlerId === 'OTHER' || handlers.find((x) => (x._id || x.id) === selectedHandlerId)
+                          ? formStyles.selectText
+                          : formStyles.selectPlaceholder
+                      }
+                      numberOfLines={1}
+                    >
+                      {selectedHandlerId === 'OTHER'
+                        ? (otherHandlerName.trim() ? `Other: ${otherHandlerName.trim()}` : 'Other (External Handler)')
+                        : (() => {
+                            const h = handlers.find((x) => (x._id || x.id) === selectedHandlerId);
+                            return h ? (h.fullName || h.name) : 'Select Handler...';
+                          })()}
+                    </Text>
+                    {selectedHandlerId === 'OTHER' ? (
                       <Text style={{ fontSize: 11, color: '#64748b' }} numberOfLines={1}>
-                        {h.department?.name || h.designation || 'Staff Member'}
+                        External / Non-employee — goes directly to Store
                       </Text>
-                    ) : null;
-                  })()}
-                </View>
-                <ChevronDown size={17} color="#64748b" />
-              </TouchableOpacity>
-            </FormField>
+                    ) : (() => {
+                      const h = handlers.find((x) => (x._id || x.id) === selectedHandlerId);
+                      return h ? (
+                        <Text style={{ fontSize: 11, color: '#64748b' }} numberOfLines={1}>
+                          {h.department?.name || h.designation || 'Staff Member'}
+                        </Text>
+                      ) : null;
+                    })()}
+                  </View>
+                  <ChevronDown size={17} color="#64748b" />
+                </TouchableOpacity>
+              </FormField>
+
+              {selectedHandlerId === 'OTHER' && (
+                <FormField label="External Handler Name" required hint="Non-employee name">
+                  <TextInput
+                    style={formStyles.input}
+                    value={otherHandlerName}
+                    onChangeText={setOtherHandlerName}
+                    placeholder="Enter external handler name..."
+                    placeholderTextColor="#94a3b8"
+                  />
+                </FormField>
+              )}
+            </>
           )}
 
           <FormField label="Remarks / Details" hint="Optional" last>
@@ -713,6 +714,25 @@ const ReturnMaterialScreen = ({ route, navigation }) => {
               placeholderTextColor="#94a3b8"
             />
             <ScrollView style={{ maxHeight: 340 }} nestedScrollEnabled>
+              {(!handlerSearchQuery.trim() || 'other external non-employee'.includes(handlerSearchQuery.trim().toLowerCase())) && (
+                <TouchableOpacity
+                  style={[styles.modalOption, selectedHandlerId === 'OTHER' && styles.modalOptionActive]}
+                  onPress={() => {
+                    setSelectedHandlerId('OTHER');
+                    setHandlerPickerVisible(false);
+                  }}
+                >
+                  <View style={{ flex: 1 }}>
+                    <Text style={[styles.modalOptionText, selectedHandlerId === 'OTHER' && styles.modalOptionTextActive]} numberOfLines={1}>
+                      Other (External Handler)
+                    </Text>
+                    <Text style={{ fontSize: 11, color: '#64748b' }}>
+                      Type handler name — sent directly to Store
+                    </Text>
+                  </View>
+                  {selectedHandlerId === 'OTHER' && <Check size={16} color="#2563eb" />}
+                </TouchableOpacity>
+              )}
               {handlers
                 .filter((h) => {
                   if (!handlerSearchQuery.trim()) return true;
@@ -733,6 +753,7 @@ const ReturnMaterialScreen = ({ route, navigation }) => {
                       style={[styles.modalOption, isSelected && styles.modalOptionActive]}
                       onPress={() => {
                         setSelectedHandlerId(hid);
+                        setOtherHandlerName('');
                         setHandlerPickerVisible(false);
                       }}
                     >

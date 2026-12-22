@@ -50,6 +50,7 @@ const BarcodeDetailScreen = ({ route, navigation }) => {
   const [loading, setLoading] = useState(true);
   const [activeTab, setActiveTab] = useState('overview');
   const [actionLoading, setActionLoading] = useState(false);
+  const [syncingVoucherId, setSyncingVoucherId] = useState(null);
 
   const [currentUser, setCurrentUser] = useState(null);
   const [storedUserId, setStoredUserId] = useState('');
@@ -417,10 +418,15 @@ const BarcodeDetailScreen = ({ route, navigation }) => {
     pendingApprovalDescription = `Transfer requested to ${toName}. Material is awaiting recipient acceptance.`;
   } else if (pendingReturn) {
     const handlerName = pendingReturn.returnHandler ? getCleanName(pendingReturn.returnHandler, 'Handler') : null;
+    const externalHandlerName = !handlerName && pendingReturn.otherHandlerName ? String(pendingReturn.otherHandlerName).trim() : null;
     pendingApprovalStage = handlerName ? 'Return Handler Pickup Pending' : 'Store Return Acceptance Pending';
     pendingApproverName = handlerName ? `Handler: ${handlerName}` : 'Central Store Warehouse';
     pendingApproverRole = handlerName ? 'Return Handler' : 'Store Admin';
-    pendingApprovalDescription = handlerName ? `Material assigned to ${handlerName} for pickup & store handover.` : 'Material return submitted. Awaiting receipt & acceptance by Store.';
+    pendingApprovalDescription = handlerName
+      ? `Material assigned to ${handlerName} for pickup & store handover.`
+      : (externalHandlerName
+        ? `Material return submitted via external handler (${externalHandlerName}). Awaiting receipt & acceptance by Store.`
+        : 'Material return submitted. Awaiting receipt & acceptance by Store.');
   } else if (pendingSplit) {
     if (pendingSplit.status === 'store_accepted') {
       pendingApprovalStage = 'Store Accepted — Awaiting Barcode Assignment';
@@ -635,10 +641,11 @@ const BarcodeDetailScreen = ({ route, navigation }) => {
     const isPending = ['pending', 'initiated', 'handler_assigned', 'collected', 'store_received'].includes(rt.status);
     const isRejected = rt.status === 'rejected';
     const isCompleted = rt.status === 'completed' || rt.status === 'closed';
+    const extHandlerNote = (!rt.returnHandler && rt.otherHandlerName) ? ` via External Handler (${String(rt.otherHandlerName).trim()})` : '';
 
     if (isCompleted) {
       timelineHistory.push({
-        action: 'Return Initiated to Store',
+        action: `Return Initiated to Store${extHandlerNote}`,
         user: rt.fromUser,
         timestamp: rt.createdAt,
         status: 'COMPLETED',
@@ -655,7 +662,7 @@ const BarcodeDetailScreen = ({ route, navigation }) => {
       });
     } else if (isRejected) {
       timelineHistory.push({
-        action: 'Return Initiated to Store',
+        action: `Return Initiated to Store${extHandlerNote}`,
         user: rt.fromUser,
         timestamp: rt.createdAt,
         status: 'COMPLETED',
@@ -672,7 +679,7 @@ const BarcodeDetailScreen = ({ route, navigation }) => {
       });
     } else {
       timelineHistory.push({
-        action: 'Return Initiated (Pending Store Acceptance)',
+        action: `Return Initiated${extHandlerNote} (Pending Store Acceptance)`,
         user: rt.fromUser,
         timestamp: rt.createdAt,
         status: 'PENDING',
@@ -733,23 +740,25 @@ const BarcodeDetailScreen = ({ route, navigation }) => {
     const isPending = s.status === 'pending';
     const isStoreAccepted = s.status === 'store_accepted';
     const isRejected = s.status === 'rejected';
+    const splitRequester = s.requester || s.requestedBy || s.user;
+    const splitQty = s.newQuantity || s.splitQuantity || '';
     if (isPending) {
       timelineHistory.push({
         action: 'Reel Split Requested (Pending Store Acceptance)',
-        user: s.requestedBy || s.user,
+        user: splitRequester,
         timestamp: s.createdAt,
         status: 'PENDING',
         stepOrder: 1,
-        remarks: `Split ${s.splitQuantity || ''} meters from parent reel ${bc.barcode}`,
+        remarks: `Split ${splitQty} ${s.unit || 'units'} from parent reel ${bc.barcode}`.trim(),
       });
     } else if (isStoreAccepted) {
       timelineHistory.push({
         action: 'Reel Split Requested',
-        user: s.requestedBy || s.user,
+        user: splitRequester,
         timestamp: s.createdAt,
         status: 'COMPLETED',
         stepOrder: 1,
-        remarks: `Split ${s.splitQuantity || ''} meters requested.`,
+        remarks: `Split ${splitQty} ${s.unit || 'units'} requested.`.trim(),
       });
       timelineHistory.push({
         action: 'Store Accepted (Tally Stock Journal Generated)',
@@ -762,11 +771,11 @@ const BarcodeDetailScreen = ({ route, navigation }) => {
     } else if (isRejected) {
       timelineHistory.push({
         action: 'Reel Split Requested',
-        user: s.requestedBy || s.user,
+        user: splitRequester,
         timestamp: s.createdAt,
         status: 'COMPLETED',
         stepOrder: 1,
-        remarks: `Split ${s.splitQuantity || ''} meters requested.`,
+        remarks: `Split ${splitQty} ${s.unit || 'units'} requested.`.trim(),
       });
       timelineHistory.push({
         action: 'Reel Split Rejected',
@@ -779,11 +788,11 @@ const BarcodeDetailScreen = ({ route, navigation }) => {
     } else {
       timelineHistory.push({
         action: 'Reel Split Requested',
-        user: s.requestedBy || s.user,
+        user: splitRequester,
         timestamp: s.createdAt,
         status: 'COMPLETED',
         stepOrder: 1,
-        remarks: `Split ${s.splitQuantity || ''} meters from parent reel.`,
+        remarks: `Split ${splitQty} ${s.unit || 'units'} from parent reel.`.trim(),
       });
       timelineHistory.push({
         action: 'Reel Split Completed',
@@ -955,6 +964,29 @@ const BarcodeDetailScreen = ({ route, navigation }) => {
     return (b.stepOrder || 0) - (a.stepOrder || 0);
   });
 
+  const handleSyncPendingVoucher = async (voucherItem) => {
+    if (!voucherItem?._id || syncingVoucherId) return;
+    try {
+      setSyncingVoucherId(voucherItem._id);
+      const res = await materialApi.retryPendingTallyVoucher(voucherItem._id);
+      if (res && res.success !== false) {
+        const syncedDoc = res.data;
+        if (syncedDoc && syncedDoc.status === 'Synced') {
+          Alert.alert('Synced to Tally', `${voucherItem.voucherTypeLabel || 'Tally Voucher'} created successfully (Voucher #${syncedDoc.tallyVoucherNumber || 'Synced'}).`);
+        } else {
+          Alert.alert('Sync Attempted', res.message || syncedDoc?.lastError || 'Tally is still offline or unreachable. Voucher remains in Pending Sync.');
+        }
+        await fetchBarcodeDetails();
+      } else {
+        Alert.alert('Sync Failed', (res && res.message) || 'Could not sync voucher to Tally. Ensure Tally Prime is online.');
+      }
+    } catch (err) {
+      Alert.alert('Sync Failed', err?.message || 'Could not sync voucher to Tally.');
+    } finally {
+      setSyncingVoucherId(null);
+    }
+  };
+
   // Button Handlers
   // (Split action navigates to the dedicated SplitMaterialScreen per spec — see action grid below)
 
@@ -989,6 +1021,73 @@ const BarcodeDetailScreen = ({ route, navigation }) => {
       <ScrollView contentContainerStyle={styles.scrollContent}>
         {activeTab === 'overview' ? (
           <View>
+            {/* Offline Tally Voucher Pending Sync Banner (ONLY shown when offline voucher not yet created) */}
+            {Array.isArray(data?.pendingTallyVouchers) && data.pendingTallyVouchers.length > 0 && (() => {
+              const uRole = String(currentUser?.role || '').toLowerCase();
+              const uCode = String(currentUser?.roleCode || '').toUpperCase();
+              const uAdminType = String(currentUser?.adminType || currentUser?.departmentAdminType || '').toLowerCase();
+              const uDesig = String(currentUser?.designation || '').toLowerCase();
+              const isExecUser = !['TCCA1', 'TCSA1', 'COMPANY_ADMIN', 'SUPER_ADMIN'].includes(uCode) && uDesig === 'management';
+              const canTriggerSync =
+                ['super_admin', 'superadmin', 'company_admin', 'store', 'store_admin', 'store_manager', 'store_team_lead'].includes(uRole) ||
+                (uRole === 'admin' && !isExecUser) ||
+                ['TCSA1', 'TCCA1', 'TCSTR1', 'TCST7A', 'STORE_ADMIN'].includes(uCode) ||
+                (uRole === 'department_admin' && ['store', 'warehouse'].includes(uAdminType)) ||
+                currentUser?.scope === 'GLOBAL';
+              return (
+                <View style={{ backgroundColor: '#fffbeb', borderWidth: 1, borderColor: '#fcd34d', borderRadius: 8, paddingHorizontal: 9, paddingVertical: 6, marginBottom: 8, gap: 4 }}>
+                  {data.pendingTallyVouchers.map((pv) => {
+                    const isSyncingThis = syncingVoucherId === pv._id;
+                    return (
+                      <View
+                        key={String(pv._id)}
+                        style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}
+                      >
+                        <View style={{ flex: 1, flexDirection: 'row', alignItems: 'center', gap: 5 }}>
+                          <Clock size={13} color="#d97706" />
+                          <View style={{ flex: 1 }}>
+                            <Text style={{ fontSize: 10.5, fontWeight: '800', color: '#92400e' }} numberOfLines={1}>
+                              Tally Pending Sync • {pv.voucherTypeLabel || pv.voucherType}
+                            </Text>
+                            {!canTriggerSync ? (
+                              <Text style={{ fontSize: 9.5, color: '#78350f' }} numberOfLines={1}>
+                                Voucher not created — ask Store to sync.
+                              </Text>
+                            ) : null}
+                          </View>
+                        </View>
+                        {canTriggerSync ? (
+                          <TouchableOpacity
+                            style={{
+                              backgroundColor: '#d97706',
+                              paddingHorizontal: 8,
+                              paddingVertical: 4,
+                              borderRadius: 6,
+                              flexDirection: 'row',
+                              alignItems: 'center',
+                              gap: 4,
+                              opacity: isSyncingThis ? 0.65 : 1,
+                            }}
+                            disabled={Boolean(syncingVoucherId)}
+                            onPress={() => handleSyncPendingVoucher(pv)}
+                          >
+                            {isSyncingThis ? (
+                              <ActivityIndicator size="small" color="#ffffff" />
+                            ) : (
+                              <RefreshCw size={10} color="#ffffff" />
+                            )}
+                            <Text style={{ color: '#ffffff', fontSize: 10, fontWeight: '800' }}>
+                              {isSyncingThis ? 'Syncing' : 'Sync Now'}
+                            </Text>
+                          </TouchableOpacity>
+                        ) : null}
+                      </View>
+                    );
+                  })}
+                </View>
+              );
+            })()}
+
             {/* Main Barcode Info Card */}
             <View style={styles.card}>
               <View style={styles.cardHeader}>
@@ -996,7 +1095,14 @@ const BarcodeDetailScreen = ({ route, navigation }) => {
                   <QrCode size={24} color="#2563eb" />
                   <Text style={styles.barcodeTitle}>{bc.barcode}</Text>
                 </View>
-                <StatusBadge status={displayStatus} />
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+                  {Array.isArray(data?.pendingTallyVouchers) && data.pendingTallyVouchers.length > 0 ? (
+                    <View style={{ backgroundColor: '#fef3c7', borderWidth: 1, borderColor: '#f59e0b', paddingHorizontal: 8, paddingVertical: 3, borderRadius: 999 }}>
+                      <Text style={{ fontSize: 10, fontWeight: '800', color: '#b45309' }}>Tally Pending Sync</Text>
+                    </View>
+                  ) : null}
+                  <StatusBadge status={displayStatus} />
+                </View>
               </View>
 
               <Text style={styles.materialName}>{bc.materialName || 'Material Unit'}</Text>

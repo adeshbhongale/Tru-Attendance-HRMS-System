@@ -10,6 +10,7 @@ const { createTallyGodownTransfer } = require('./tally.controller');
 const { getStoreTallyConfig } = require('../services/tallyConfig.service');
 const {
   PENDING_SYNC_VOUCHER_MARKER,
+  enqueuePendingVoucher,
   executeOrQueueVoucher,
 } = require('../services/tallyVoucherQueue.service');
 const ErrorResponse = require('../../../utils/errorResponse');
@@ -232,7 +233,8 @@ const getStoreAuthContext = async (user, companyId) => {
   );
   const isStoreRole =
     ['store', 'store_admin', 'store_manager', 'tcstr1'].includes(uRole) ||
-    ['STORE_ADMIN', 'TCSTR1'].includes(uRoleCode) ||
+    ['storeadmin', 'storemanager'].includes(uRoleNorm) ||
+    ['STORE_ADMIN', 'TCSTR1', 'TCST7A'].includes(uRoleCode) ||
     (uRole === 'department_admin' && uAdminType === 'store');
 
   return {
@@ -242,7 +244,7 @@ const getStoreAuthContext = async (user, companyId) => {
     isConfiguredStoreEmp,
     isStoreRole,
     isStoreUser: isAdmin || isConfiguredStoreTL || isConfiguredStoreEmp || isStoreRole,
-    isStoreTLOrAdmin: isAdmin || isConfiguredStoreTL
+    isStoreTLOrAdmin: isAdmin || isConfiguredStoreTL || isStoreRole
   };
 };
 
@@ -292,12 +294,13 @@ exports.escalateTask = async (req, res, next) => {
         _id: { $in: retIds },
         status: { $nin: ['completed', 'rejected', 'cancelled'] },
         ...companyQuery,
-      }).select('barcode status returnMethod returnHandler').lean();
+      }).select('barcode status returnMethod returnHandler otherHandlerName').lean();
       if (targetReturns.length === 0) {
         return next(new ErrorResponse('No active return requests found for this return task.', 400));
       }
       const undeliveredHandlerRet = targetReturns.find(
         (r) =>
+          !(Boolean(r.otherHandlerName) && !r.returnHandler) &&
           (r.returnMethod === 'handler' || Boolean(r.returnHandler) || ['handler_assigned', 'collected'].includes(r.status)) &&
           !['store_received', 'ready_for_return_checklist', 'submitted_for_check'].includes(r.status)
       );
@@ -610,7 +613,7 @@ exports.submitTaskForCheck = async (req, res, next) => {
           await TransactionModel.updateOne(
             {
               _id: storeTask.transactionId,
-              status: { $in: ['received', 'active', 'partially_returned', 'ready_for_return_checklist'] },
+              status: { $in: ['active', 'partially_returned', 'ready_for_return_checklist'] },
               ...companyQuery,
             },
             { 
@@ -711,11 +714,13 @@ exports.approveTask = async (req, res, next) => {
     const defaultStoreGodown = tallyCfg?.tallyGodownName || process.env.TALLY_STORE_GODOWN || 'GOKUL SHIRGAON';
     let tallyVoucherNumber = null;
     let tallySyncPending = false;
+    let tallyPendingReason = '';
 
     if (storeTask.taskType === 'DISPATCH') {
       const chkData = storeTask.checklistData || {};
       const dispatchMethod = chkData.dispatchMethod || 'direct';
       const handlerId = chkData.handlerId;
+      const otherHandlerName = String(chkData.otherHandlerName || '').trim();
       const formMaterials = chkData.materials;
       const receiverId = chkData.receiver;
       const docPhotos = chkData.photos;
@@ -723,7 +728,14 @@ exports.approveTask = async (req, res, next) => {
       const remarks = chkData.remarks;
       const documentType = chkData.documentType;
 
-      const isHandlerDispatch = (dispatchMethod === 'handler' || dispatchMethod === 'HANDLER') && handlerId;
+      const isOtherHandlerDispatch =
+        (dispatchMethod === 'handler' || dispatchMethod === 'HANDLER') &&
+        (String(handlerId || '').trim().toUpperCase() === 'OTHER' || (!handlerId && Boolean(otherHandlerName)));
+      if (isOtherHandlerDispatch && !otherHandlerName) {
+        await StoreTask.updateOne({ _id: storeTask._id }, { $set: { tallyOperationState: 'failed', tallyLastError: 'Missing external handler name' } });
+        return next(new ErrorResponse('External handler name is required when "Other" handler is selected.', 400));
+      }
+      const isHandlerDispatch = (dispatchMethod === 'handler' || dispatchMethod === 'HANDLER') && Boolean(handlerId) && !isOtherHandlerDispatch;
 
       // Validate checklist materials & barcode conflict BEFORE posting to Tally
       if (!Array.isArray(formMaterials) || formMaterials.length === 0) {
@@ -814,17 +826,35 @@ exports.approveTask = async (req, res, next) => {
         });
 
         if (!queueRes.ok) {
-          console.error('Tally dispatch voucher creation error:', queueRes.error);
-          await StoreTask.updateOne(
-            { _id: storeTask._id },
-            { $set: { tallyOperationState: 'failed', tallyLastError: queueRes.error } }
-          );
-          return next(new ErrorResponse(`Tally Godown Transfer failed: ${queueRes.error}. Dispatch not finalized.`, 400));
+          console.warn('Tally dispatch voucher creation failed — queuing as Pending Sync and proceeding forward:', queueRes.error);
+          try {
+            await enqueuePendingVoucher({
+              companyId,
+              idempotencyKey: `dispatch:${storeTask._id}`,
+              voucherType: 'GODOWN_TRANSFER',
+              flowLabel: `Material Dispatch (${txn.transactionId})`,
+              payload: dispatchPayload,
+              sourceModel: 'StoreTask',
+              sourceId: storeTask._id,
+              relatedTransactionId: txn._id,
+              queuedBy: req.user?._id,
+              reason: queueRes.error || 'Tally voucher creation failed — queued as Pending Sync',
+            });
+          } catch (qErr) {
+            console.warn('Could not enqueue fallback dispatch voucher:', qErr.message);
+          }
+          rawVoucher = PENDING_SYNC_VOUCHER_MARKER;
+          tallyState = 'pending_sync';
+          tallySyncPending = true;
+          tallyPendingReason = queueRes.error || 'Tally offline / voucher queued in Pending Sync';
+        } else {
+          rawVoucher = queueRes.voucherNumber;
+          tallyState = queueRes.pendingSync ? 'pending_sync' : 'posted';
+          tallySyncPending = Boolean(queueRes.pendingSync);
+          if (queueRes.pendingSync) {
+            tallyPendingReason = queueRes.reason || 'Queued as Pending Sync (Tally offline)';
+          }
         }
-
-        rawVoucher = queueRes.voucherNumber;
-        tallyState = queueRes.pendingSync ? 'pending_sync' : 'posted';
-        tallySyncPending = Boolean(queueRes.pendingSync);
 
         // Persist confirmed voucher (or PENDING-SYNC marker) immediately for crash recovery
         postedVoucherForRecovery = rawVoucher;
@@ -834,7 +864,7 @@ exports.approveTask = async (req, res, next) => {
             $set: {
               tallyVoucherNumber: rawVoucher,
               tallyOperationState: tallyState,
-              tallyLastError: queueRes.pendingSync ? (queueRes.reason || 'Queued as Pending Sync (Tally offline)') : '',
+              tallyLastError: tallySyncPending ? (tallyPendingReason || 'Queued as Pending Sync (Tally offline)') : '',
             },
           }
         );
@@ -955,6 +985,7 @@ exports.approveTask = async (req, res, next) => {
       if (isHandlerDispatch) {
         txn.status = 'handler_assigned';
         txn.handler = handlerId;
+        txn.otherHandlerName = '';
         txn.dispatchMethod = 'handler';
         txn.handlerAccepted = false;
         txn.handlerStatus = 'assigned';
@@ -962,9 +993,17 @@ exports.approveTask = async (req, res, next) => {
         if (!txn.chatMembers.includes(handlerId)) {
           txn.chatMembers.push(handlerId);
         }
+      } else if (isOtherHandlerDispatch) {
+        txn.status = 'dispatched';
+        txn.handler = null;
+        txn.otherHandlerName = otherHandlerName;
+        txn.dispatchMethod = 'handler';
+        txn.handlerAccepted = false;
+        txn.handlerStatus = 'external_dispatched';
       } else {
         txn.status = 'dispatched';
         txn.handler = null;
+        txn.otherHandlerName = '';
         txn.dispatchMethod = 'direct';
         txn.handlerStatus = 'dispatched_direct';
       }
@@ -972,20 +1011,28 @@ exports.approveTask = async (req, res, next) => {
       txn.dispatchedAt = new Date();
       txn.dispatchedBy = req.user._id;
       txn.tallyVoucherNumber = tallyVoucherNumber;
-      txn.tallyStatus = 'synced';
+      txn.tallyStatus = tallySyncPending ? 'pending_sync' : 'synced';
 
       txn.timeline = txn.timeline || [];
       txn.timeline.push({
-        action: isHandlerDispatch ? 'Assigned Handler for Dispatch' : 'Store Dispatched Materials',
-        description: `Final checklist verified and approved by Team Lead ${req.user.fullName || req.user.name || 'Store TL'}. Materials ${isHandlerDispatch ? 'assigned to handler' : 'dispatched direct to requester'} from store warehouse (${sourceGodown} -> ${destGodown}). Voucher: ${tallyVoucherNumber}.`,
+        action: isHandlerDispatch
+          ? 'Assigned Handler for Dispatch'
+          : (isOtherHandlerDispatch ? 'Store Dispatched via External Handler' : 'Store Dispatched Materials'),
+        description: `Final checklist verified and approved by Team Lead ${req.user.fullName || req.user.name || 'Store TL'}. Materials ${
+          isHandlerDispatch
+            ? 'assigned to handler'
+            : (isOtherHandlerDispatch ? `dispatched via external handler (${otherHandlerName}) to requester` : 'dispatched direct to requester')
+        } from store warehouse (${sourceGodown} -> ${destGodown}). ${tallySyncPending ? 'Tally offline — voucher queued in Pending Sync.' : `Voucher: ${tallyVoucherNumber}.`}`,
         user: req.user._id,
         timestamp: new Date(),
         metadata: {
           tallyVoucherNumber,
+          tallySyncPending,
           sourceGodown,
           destGodown,
           storeTaskId: storeTask._id,
-          dispatchMethod: isHandlerDispatch ? 'handler' : 'direct'
+          dispatchMethod: (isHandlerDispatch || isOtherHandlerDispatch) ? 'handler' : 'direct',
+          ...(isOtherHandlerDispatch ? { otherHandlerName } : {})
         }
       });
       await txn.save();
@@ -997,8 +1044,10 @@ exports.approveTask = async (req, res, next) => {
           companyId,
           requesterId,
           'material_dispatched',
-          'Materials Dispatched Direct',
-          `Your requested materials for ${txn.transactionId} have been dispatched directly to you from store. Please inspect and receive materials.`,
+          isOtherHandlerDispatch ? 'Materials Dispatched via External Handler' : 'Materials Dispatched Direct',
+          isOtherHandlerDispatch
+            ? `Your requested materials for ${txn.transactionId} have been dispatched via external handler (${otherHandlerName}). Please inspect and receive materials.`
+            : `Your requested materials for ${txn.transactionId} have been dispatched directly to you from store. Please inspect and receive materials.`,
           txn.transactionId
         );
       } else if (isHandlerDispatch && handlerId) {
@@ -1131,20 +1180,38 @@ exports.approveTask = async (req, res, next) => {
             });
 
             if (!queueRes.ok) {
-              console.error('Tally return voucher creation error:', queueRes.error);
-              await StoreTask.updateOne(
-                { _id: storeTask._id },
-                { $set: { tallyOperationState: 'failed', tallyLastError: queueRes.error } }
-              );
-              return next(new ErrorResponse(`Tally voucher creation failed: ${queueRes.error}. Cannot complete return.`, 400));
+              console.warn('Tally return voucher creation failed — queuing as Pending Sync and proceeding forward:', queueRes.error);
+              try {
+                await enqueuePendingVoucher({
+                  companyId,
+                  idempotencyKey: idempKey,
+                  voucherType: 'GODOWN_TRANSFER',
+                  flowLabel: `Material Return (${returnNarrationId})`,
+                  payload: returnPayload,
+                  sourceModel: 'StoreTask',
+                  sourceId: storeTask._id,
+                  sourceIds: group.returns.map((r) => r._id),
+                  relatedTransactionId: storeTask.transactionId?._id || storeTask.transactionId || null,
+                  queuedBy: req.user?._id,
+                  reason: queueRes.error || 'Tally return voucher failed — queued as Pending Sync',
+                });
+              } catch (qErr) {
+                console.warn('Could not enqueue fallback return voucher:', qErr.message);
+              }
+              groupVoucher = PENDING_SYNC_VOUCHER_MARKER;
+              tallySyncPending = true;
+              tallyPendingReason = queueRes.error || 'Tally offline / voucher queued in Pending Sync';
+            } else {
+              groupVoucher = queueRes.voucherNumber;
+              if (queueRes.pendingSync) {
+                tallySyncPending = true;
+                tallyPendingReason = queueRes.reason || 'Queued as Pending Sync (Tally offline)';
+              }
             }
-
-            groupVoucher = queueRes.voucherNumber;
-            if (queueRes.pendingSync) tallySyncPending = true;
 
             // Persist voucher immediately on the group's Return docs & StoreTask for crash recovery
             postedVoucherForRecovery = groupVoucher;
-            const groupOpState = queueRes.pendingSync ? 'pending_sync' : 'posted';
+            const groupOpState = (groupVoucher === PENDING_SYNC_VOUCHER_MARKER || queueRes.pendingSync) ? 'pending_sync' : 'posted';
             await Return.updateMany(
               { _id: { $in: group.returns.map((r) => r._id) }, ...companyQuery },
               { $set: { tallyVoucherNumber: groupVoucher, tallyOperationState: groupOpState } }
@@ -1155,7 +1222,7 @@ exports.approveTask = async (req, res, next) => {
                 $set: {
                   tallyVoucherNumber: allPostedVouchers[0] || groupVoucher,
                   tallyOperationState: tallySyncPending ? 'pending_sync' : 'posted',
-                  tallyLastError: queueRes.pendingSync ? (queueRes.reason || 'Queued as Pending Sync (Tally offline)') : '',
+                  tallyLastError: tallySyncPending ? (tallyPendingReason || 'Queued as Pending Sync (Tally offline)') : '',
                 },
               }
             );
@@ -1351,6 +1418,7 @@ exports.approveTask = async (req, res, next) => {
       voucherNumber: tallyVoucherNumber || null,
       tallySyncStatus: tallySyncPending ? 'Pending Sync' : 'Synced',
       pendingSync: tallySyncPending,
+      tallyPendingReason: tallySyncPending ? (tallyPendingReason || 'Tally offline — queued in Pending Sync') : '',
     });
   } catch (error) {
     if (claimedTaskId) {
@@ -1523,7 +1591,8 @@ exports.sendBackTask = async (req, res, next) => {
 
 exports.getStoreEmployees = async (req, res) => {
   try {
-    const storeConfig = await StoreConfiguration.findOne({ companyId: req.user.companyId })
+    const companyId = req.tenant?.companyId || req.user?.companyId || null;
+    const storeConfig = await StoreConfiguration.findOne({ companyId })
       .populate('employees', '_id id name fullName email role')
       .populate('teamLead', '_id id name fullName email role');
       

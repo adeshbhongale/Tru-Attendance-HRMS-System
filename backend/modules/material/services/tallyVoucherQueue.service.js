@@ -46,12 +46,16 @@ const isTallyOfflineError = (errOrMessage) => {
     'EPIPE',
     'EAI_AGAIN',
     'ERR_NETWORK',
+    'ERR_CANCELED',
+    'ABORT_ERR',
+    'TALLY_AGENT_OFFLINE',
+    'TALLY_BRIDGE_ERROR',
   ]);
   if (networkCodes.has(code)) return true;
-  if (status === 502 || status === 503 || status === 504 || (status >= 520 && status <= 526) || status === 530) return true;
+  if (status === 404 || status === 502 || status === 503 || status === 504 || (status >= 520 && status <= 526) || status === 530) return true;
 
   if (
-    /ECONNREFUSED|ECONNABORTED|ETIMEDOUT|ENOTFOUND|EHOSTUNREACH|ECONNRESET|socket hang up|network error|status code 5(0[234]|2[0-6]|30)|timed out|timeout of \d+ms|offline|unreachable|Unable to reach Tally|Cannot connect to Tally|SVCurrentCompany|Could not find Company|is not open in Tally Prime|No Tally company is configured/i.test(
+    /ECONNREFUSED|ECONNABORTED|ETIMEDOUT|ENOTFOUND|EHOSTUNREACH|ECONNRESET|ERR_CANCELED|socket hang up|network error|status code (404|50[234]|52[0-6]|530)|timed out|timeout of \d+ms|canceled|aborted|offline|unreachable|Unable to reach Tally|Cannot connect to Tally|Tally Bridge Agent|SVCurrentCompany|Could not find Company|is not open in Tally Prime|No Tally company is configured|Unexpected Tally Prime response|Non-whitespace before first tag|cloudflare|ngrok|tunnel/i.test(
       msg
     )
   ) {
@@ -74,8 +78,8 @@ const isTallyTimeoutError = (errOrMessage) => {
       ? errOrMessage
       : errOrMessage?.message || errOrMessage?.error || ''
   );
-  if (['ETIMEDOUT', 'ECONNABORTED', 'ECONNRESET', 'EPIPE'].includes(code)) return true;
-  return /ETIMEDOUT|ECONNABORTED|ECONNRESET|socket hang up|timed out|timeout of \d+ms/i.test(msg);
+  if (['ETIMEDOUT', 'ECONNABORTED', 'ECONNRESET', 'EPIPE', 'ERR_CANCELED', 'ABORT_ERR'].includes(code)) return true;
+  return /ETIMEDOUT|ECONNABORTED|ECONNRESET|ERR_CANCELED|socket hang up|timed out|timeout of \d+ms|canceled|aborted/i.test(msg);
 };
 
 /**
@@ -400,7 +404,7 @@ const backfillSourceRecord = async (queueDoc, { voucherNumber, voucherDate, tall
         const Transaction = require('../models/Transaction');
         await Transaction.updateOne(
           { _id: relatedTransactionId },
-          { $set: { tallyVoucherNumber: voucherNumber } }
+          { $set: { tallyVoucherNumber: voucherNumber, tallyStatus: 'synced' } }
         );
       }
       if (Array.isArray(sourceIds) && sourceIds.length > 0) {
@@ -821,6 +825,108 @@ const stopTallyVoucherSyncWorker = () => {
   }
 };
 
+const getVoucherTypeDisplayLabel = (voucherType, payload = {}, flowLabel = '') => {
+  const vt = String(voucherType || '').toUpperCase().trim();
+  const flowType = String(payload?.flowType || '').toLowerCase().trim();
+  const narration = String(payload?.narrationId || '').trim();
+  const labelLower = String(flowLabel || '').toLowerCase();
+  if (vt === 'GODOWN_TRANSFER') {
+    if (narration === 'DC Internal' || labelLower.includes('dc internal')) return 'Stock Journal / Godown Transfer (DC Internal)';
+    if (flowType === 'dispatch' || labelLower.includes('dispatch')) return 'Stock Journal / Godown Transfer (Dispatch)';
+    if (flowType === 'return' || labelLower.includes('return')) return 'Stock Journal / Godown Transfer (Return)';
+    if (flowType === 'transfer' || labelLower.includes('transfer')) return 'Stock Journal / Godown Transfer (Transfer)';
+    return 'Stock Journal / Godown Transfer';
+  }
+  if (vt === 'DELIVERY_NOTE') return 'Delivery Note (DC FOC)';
+  if (vt === 'BARCODE_SPLIT') return 'Autofill Stock Journal (Barcode Split)';
+  if (vt === 'BARCODE_EXCHANGE') return 'Autofill Stock Journal (Barcode Exchange)';
+  if (vt === 'BARCODE_MERGE') return 'Autofill Stock Journal (Barcode Merge)';
+  return vt ? vt.replace(/_/g, ' ') : 'Tally Voucher';
+};
+
+/**
+ * Fetch unsynced (Pending Sync / Syncing / Failed) Tally voucher queue entries linked to
+ * a specific Transaction and/or Barcode(s). Returns [] when all vouchers were created online or already synced.
+ */
+const getPendingVouchersForRecord = async ({
+  companyId = null,
+  transactionObjectId = null,
+  transactionIdStr = '',
+  barcodeList = [],
+  sourceIds = [],
+  matchTransactionDispatchOnly = false,
+} = {}) => {
+  try {
+    const cleanBarcodes = [...new Set((barcodeList || []).map((b) => String(b || '').trim()).filter(Boolean))];
+    const cleanSourceIds = [...new Set((sourceIds || []).filter((id) => id && mongoose.isValidObjectId(id)).map((id) => String(id)))]
+      .map((id) => new mongoose.Types.ObjectId(id));
+    const orClauses = [];
+
+    if (cleanSourceIds.length > 0) {
+      orClauses.push({ sourceId: { $in: cleanSourceIds } });
+      orClauses.push({ sourceIds: { $in: cleanSourceIds } });
+    }
+    if (transactionObjectId && mongoose.isValidObjectId(transactionObjectId)) {
+      const txnObjId = new mongoose.Types.ObjectId(String(transactionObjectId));
+      if (matchTransactionDispatchOnly) {
+        orClauses.push({ relatedTransactionId: txnObjId, sourceModel: 'StoreTask', 'payload.flowType': { $in: ['dispatch', 'transfer'] } });
+      } else {
+        orClauses.push({ relatedTransactionId: txnObjId });
+      }
+    }
+    if (transactionIdStr) {
+      const cleanTxnStr = String(transactionIdStr).trim();
+      if (matchTransactionDispatchOnly) {
+        orClauses.push({ 'payload.narrationId': cleanTxnStr, sourceModel: 'StoreTask', 'payload.flowType': { $in: ['dispatch', 'transfer'] } });
+      } else {
+        orClauses.push({ 'payload.narrationId': cleanTxnStr });
+      }
+    }
+    if (cleanBarcodes.length > 0) {
+      orClauses.push({ 'payload.barcodeStr': { $in: cleanBarcodes } });
+      orClauses.push({ 'payload.oldBarcode': { $in: cleanBarcodes } });
+      orClauses.push({ 'payload.newBarcode': { $in: cleanBarcodes } });
+      orClauses.push({ 'payload.parentBarcode': { $in: cleanBarcodes } });
+      orClauses.push({ 'payload.childBarcode': { $in: cleanBarcodes } });
+      orClauses.push({ 'payload.childBarcodes': { $in: cleanBarcodes } });
+      orClauses.push({ 'payload.materials.barcodes': { $in: cleanBarcodes } });
+      orClauses.push({ 'payload.materials.barcodes.barcode': { $in: cleanBarcodes } });
+    }
+
+    if (orClauses.length === 0) return [];
+
+    const andClauses = [{ $or: orClauses }];
+    if (companyId) {
+      andClauses.push({ $or: [{ companyId }, { companyId: null }, { companyId: { $exists: false } }] });
+    }
+    const query = {
+      status: { $in: ['Pending Sync', 'Syncing', 'Failed'] },
+      $and: andClauses,
+    };
+
+    const docs = await TallyVoucherQueue.find(query)
+      .select('_id voucherType flowLabel status lastError attempts sourceModel payload.flowType payload.narrationId createdAt updatedAt')
+      .sort({ createdAt: -1 })
+      .lean();
+
+    return docs.map((q) => ({
+      _id: q._id,
+      voucherType: q.voucherType,
+      voucherTypeLabel: getVoucherTypeDisplayLabel(q.voucherType, q.payload, q.flowLabel),
+      flowLabel: q.flowLabel || getVoucherTypeDisplayLabel(q.voucherType, q.payload, q.flowLabel),
+      status: q.status,
+      lastError: q.lastError || '',
+      attempts: q.attempts || 0,
+      sourceModel: q.sourceModel || '',
+      createdAt: q.createdAt,
+      updatedAt: q.updatedAt,
+    }));
+  } catch (err) {
+    console.warn('[Tally Queue Lookup] Failed fetching pending vouchers for record:', err.message);
+    return [];
+  }
+};
+
 module.exports = {
   PENDING_SYNC_VOUCHER_MARKER,
   isTallyOfflineError,
@@ -833,4 +939,6 @@ module.exports = {
   retryQueueItem,
   startTallyVoucherSyncWorker,
   stopTallyVoucherSyncWorker,
+  getVoucherTypeDisplayLabel,
+  getPendingVouchersForRecord,
 };

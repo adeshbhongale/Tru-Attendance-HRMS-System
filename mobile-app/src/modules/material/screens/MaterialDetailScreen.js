@@ -16,6 +16,7 @@ import {
   Image as ImageIcon,
   Package,
   QrCode,
+  RefreshCw,
   RotateCcw,
   ShieldAlert,
   Square,
@@ -29,6 +30,7 @@ import {
   ActivityIndicator,
   Alert,
   Image,
+  Linking,
   Modal,
   ScrollView,
   StyleSheet,
@@ -39,7 +41,7 @@ import {
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import PdfPreviewModal from '../../hr/expense/components/PdfPreviewModal';
-import { resolveProofImageUrl } from '../../../utils/imageUrl';
+import { getFullProfileImageUrl, resolveProofImageUrl } from '../../../utils/imageUrl';
 import materialApi from '../api/materialApi';
 import GeoCameraModal from '../components/GeoCameraModal';
 import MaterialHeader from '../components/MaterialHeader';
@@ -50,10 +52,72 @@ import { formatIndianDate, formatIndianDateTime } from '../utils/dateFormat';
 
 const resolveMaterialDocUrl = (entry) => {
   if (!entry) return '';
-  const raw = typeof entry === 'string' ? entry : (entry.url || entry.uri || entry.secure_url || '');
+  const raw = typeof entry === 'string'
+    ? entry
+    : (entry.url || entry.uri || entry.secure_url || entry.fileUrl || entry.path || '');
   const trimmed = String(raw || '').trim();
-  if (!trimmed) return '';
-  return resolveProofImageUrl(trimmed) || trimmed;
+  if (
+    !trimmed ||
+    trimmed === 'null' ||
+    trimmed === 'undefined' ||
+    trimmed.toUpperCase() === 'N/A' ||
+    trimmed === '[object Object]'
+  ) {
+    return '';
+  }
+  const hasValidScheme = /^(https?:\/\/|file:\/\/|content:\/\/|data:|\/|uploads\/)/i.test(trimmed);
+  if (!hasValidScheme) return '';
+  if (trimmed.startsWith('/uploads/') || trimmed.startsWith('uploads/')) {
+    return getFullProfileImageUrl(trimmed) || trimmed;
+  }
+  return resolveProofImageUrl(trimmed) || getFullProfileImageUrl(trimmed) || trimmed;
+};
+
+const getBarcodeStatusChipStyle = (rawStatus) => {
+  const s = String(rawStatus || '').trim().toLowerCase();
+  switch (s) {
+    case 'active':
+    case 'issued':
+      return { label: 'Active', bg: '#dcfce7', text: '#15803d', border: '#bbf7d0' };
+    case 'returned':
+      return { label: 'Returned', bg: '#f1f5f9', text: '#475569', border: '#cbd5e1' };
+    case 'closed':
+      return { label: 'Closed', bg: '#e2e8f0', text: '#334155', border: '#cbd5e1' };
+    case 'invoice':
+      return { label: 'Invoiced', bg: '#ede9fe', text: '#6d28d9', border: '#ddd6fe' };
+    case 'exchanged':
+      return { label: 'Exchanged', bg: '#f3e8ff', text: '#7c3aed', border: '#d8b4fe' };
+    case 'merged':
+      return { label: 'Merged', bg: '#faf5ff', text: '#7e22ce', border: '#e9d5ff' };
+    case 'split':
+      return { label: 'Split', bg: '#e0f2fe', text: '#0284c7', border: '#bae6fd' };
+    case 'cancelled':
+    case 'rejected':
+      return { label: s === 'cancelled' ? 'Cancelled' : 'Rejected', bg: '#fee2e2', text: '#dc2626', border: '#fecaca' };
+    case 'transfer pending':
+      return { label: 'Transfer Pending', bg: '#ffedd5', text: '#c2410c', border: '#fed7aa' };
+    case 'return pending':
+      return { label: 'Return Pending', bg: '#fef3c7', text: '#b45309', border: '#fde68a' };
+    case 'split pending':
+      return { label: 'Split Pending', bg: '#e0f2fe', text: '#0369a1', border: '#bae6fd' };
+    case 'exchange pending':
+      return { label: 'Exchange Pending', bg: '#f5f3ff', text: '#7c3aed', border: '#ddd6fe' };
+    case 'close pending':
+      return { label: 'Conv Pending', bg: '#fef3c7', text: '#b45309', border: '#fde68a' };
+    case 'merge pending':
+      return { label: 'Merge Pending', bg: '#f3e8ff', text: '#7e22ce', border: '#d8b4fe' };
+    case 'pending_acceptance':
+      return { label: 'Pending Hand-off', bg: '#ffedd5', text: '#ea580c', border: '#fed7aa' };
+    case 'pending':
+      return { label: 'Pending', bg: '#fff7ed', text: '#ea580c', border: '#fed7aa' };
+    default:
+      return {
+        label: rawStatus ? String(rawStatus).replace(/_/g, ' ') : 'Active',
+        bg: '#f1f5f9',
+        text: '#475569',
+        border: '#cbd5e1',
+      };
+  }
 };
 
 const resolveMaterialDocName = (entry, fallback = 'Document') => {
@@ -68,15 +132,27 @@ const resolveMaterialDocName = (entry, fallback = 'Document') => {
   }
 };
 
-const isMaterialPdfDoc = (entry) => {
+const isNonPdfRawDoc = (entry) => {
   if (!entry) return false;
+  const url = resolveMaterialDocUrl(entry).toLowerCase();
+  const name = resolveMaterialDocName(entry, '').toLowerCase();
+  const mime = typeof entry === 'object' ? String(entry.mime || entry.mimeType || entry.type || '').toLowerCase() : '';
+  return (
+    /\.(doc|docx|xls|xlsx|csv|txt|ppt|pptx|zip)($|\?)/i.test(name) ||
+    /\.(doc|docx|xls|xlsx|csv|txt|ppt|pptx|zip)($|\?)/i.test(url) ||
+    /msword|wordprocessingml|spreadsheetml|excel|csv|plain/i.test(mime)
+  );
+};
+
+const isMaterialPdfDoc = (entry) => {
+  if (!entry || isNonPdfRawDoc(entry)) return false;
   const url = resolveMaterialDocUrl(entry).toLowerCase();
   const name = resolveMaterialDocName(entry, '').toLowerCase();
   const mime = typeof entry === 'object' ? String(entry.mime || entry.mimeType || entry.type || '').toLowerCase() : '';
   return mime.includes('pdf') || /\.pdf($|\?)/i.test(name) || /\.pdf($|\?)/i.test(url) || (/\/raw\/upload\//i.test(url) && !isImageAttachment(entry));
 };
 
-const MaterialDocTile = ({ url, label, labelColor = '#2563eb', isPdf, onOpenImage, onOpenPdf }) => {
+const MaterialDocTile = ({ url, label, labelColor = '#2563eb', isPdf, isOtherDoc = false, onOpenImage, onOpenPdf }) => {
   const [imgFailed, setImgFailed] = useState(false);
 
   useEffect(() => {
@@ -85,12 +161,19 @@ const MaterialDocTile = ({ url, label, labelColor = '#2563eb', isPdf, onOpenImag
 
   if (!url) return null;
 
+  const showAsPdf = isPdf || (imgFailed && /\/raw\/upload\/|\.pdf($|\?)/i.test(url));
+
   return (
     <TouchableOpacity
       style={{ alignItems: 'center', width: 94, gap: 6 }}
       onPress={() => {
-        if (isPdf) onOpenPdf({ url, name: label || 'Document.pdf' });
-        else onOpenImage(url, label || 'Document View');
+        if (showAsPdf) {
+          onOpenPdf({ url, name: label || 'Document.pdf' });
+        } else if (isOtherDoc || imgFailed) {
+          Linking.openURL(url).catch(() => onOpenPdf({ url, name: label || 'Document' }));
+        } else {
+          onOpenImage(url, label || 'Document View');
+        }
       }}
       activeOpacity={0.85}
     >
@@ -101,17 +184,24 @@ const MaterialDocTile = ({ url, label, labelColor = '#2563eb', isPdf, onOpenImag
           borderRadius: 10,
           overflow: 'hidden',
           borderWidth: 1,
-          borderColor: isPdf ? '#fecaca' : '#cbd5e1',
-          backgroundColor: isPdf ? '#fef2f2' : '#f1f5f9',
+          borderColor: showAsPdf ? '#fecaca' : isOtherDoc ? '#bfdbfe' : '#cbd5e1',
+          backgroundColor: showAsPdf ? '#fef2f2' : isOtherDoc ? '#eff6ff' : '#f1f5f9',
           alignItems: 'center',
           justifyContent: 'center',
         }}
       >
-        {isPdf ? (
+        {showAsPdf ? (
           <View style={{ alignItems: 'center', justifyContent: 'center', gap: 4 }}>
             <FileText size={28} color="#dc2626" />
             <View style={{ backgroundColor: '#dc2626', paddingHorizontal: 6, paddingVertical: 1, borderRadius: 4 }}>
               <Text style={{ color: '#ffffff', fontSize: 9, fontWeight: '800' }}>PDF</Text>
+            </View>
+          </View>
+        ) : isOtherDoc ? (
+          <View style={{ alignItems: 'center', justifyContent: 'center', gap: 4 }}>
+            <FileText size={28} color="#2563eb" />
+            <View style={{ backgroundColor: '#2563eb', paddingHorizontal: 6, paddingVertical: 1, borderRadius: 4 }}>
+              <Text style={{ color: '#ffffff', fontSize: 9, fontWeight: '800' }}>DOC</Text>
             </View>
           </View>
         ) : !imgFailed ? (
@@ -123,8 +213,8 @@ const MaterialDocTile = ({ url, label, labelColor = '#2563eb', isPdf, onOpenImag
           />
         ) : (
           <View style={{ alignItems: 'center', justifyContent: 'center', gap: 4 }}>
-            <ImageIcon size={24} color="#64748b" />
-            <Text style={{ fontSize: 9, color: '#64748b', fontWeight: '700' }}>Tap to view</Text>
+            <FileText size={24} color="#475569" />
+            <Text style={{ fontSize: 9, color: '#475569', fontWeight: '700' }}>Open File</Text>
           </View>
         )}
         <View
@@ -172,6 +262,7 @@ const MaterialDetailScreen = ({ route, navigation }) => {
   const [returnMethod, setReturnMethod] = useState('direct');
   const [handlersList, setHandlersList] = useState([]);
   const [selectedHandlerId, setSelectedHandlerId] = useState('');
+  const [otherHandlerName, setOtherHandlerName] = useState('');
   const [returnGeoPayload, setReturnGeoPayload] = useState(null);
   const [returnGeoCameraVisible, setReturnGeoCameraVisible] = useState(false);
   const [returnSubmitting, setReturnSubmitting] = useState(false);
@@ -183,6 +274,8 @@ const MaterialDetailScreen = ({ route, navigation }) => {
   const [pendingReturnsList, setPendingReturnsList] = useState([]);
   const [pendingMergesList, setPendingMergesList] = useState([]);
   const [pendingClosesList, setPendingClosesList] = useState([]);
+  const [pendingTallyVouchers, setPendingTallyVouchers] = useState([]);
+  const [syncingVoucherId, setSyncingVoucherId] = useState(null);
 
   useEffect(() => {
     loadUser();
@@ -216,6 +309,11 @@ const MaterialDetailScreen = ({ route, navigation }) => {
           if (txnData && (txnData.transactionId || txnData._id || txnData.materials)) {
             setTxn(txnData);
           }
+          setPendingTallyVouchers(
+            Array.isArray(res.pendingTallyVouchers)
+              ? res.pendingTallyVouchers
+              : (Array.isArray(txnData?.pendingTallyVouchers) ? txnData.pendingTallyVouchers : [])
+          );
           let allBc = res.barcodes || [];
           if (txnData?.transactionId) {
             try {
@@ -235,12 +333,16 @@ const MaterialDetailScreen = ({ route, navigation }) => {
               // fallback
             }
           }
+          setBarcodes(allBc);
           if (allBc.length > 0) {
-            setBarcodes(allBc);
-
             // Auto-sync status: If all barcodes are merged, returned, or closed, transaction is Closed
-            if (txnData && ['received', 'active', 'partially_returned', 'completed'].includes((txnData.status || '').toLowerCase())) {
-              const hasActiveBc = allBc.some(b => ['active', 'issued', 'exchanged'].includes((b.status || '').toLowerCase()));
+            if (txnData && ['active', 'partially_returned', 'completed'].includes((txnData.status || '').toLowerCase())) {
+              const inFlightStatuses = [
+                'active', 'issued', 'exchanged', 'pending_acceptance',
+                'transfer pending', 'return pending', 'exchange pending',
+                'split pending', 'close pending', 'merge pending',
+              ];
+              const hasActiveBc = allBc.some(b => inFlightStatuses.includes((b.status || '').toLowerCase()));
               if (!hasActiveBc) {
                 setTxn({ ...txnData, status: 'closed' });
               }
@@ -252,6 +354,29 @@ const MaterialDetailScreen = ({ route, navigation }) => {
       console.warn('Failed loading updated transaction details:', e.message);
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleSyncPendingVoucher = async (voucherItem) => {
+    if (!voucherItem?._id || syncingVoucherId) return;
+    try {
+      setSyncingVoucherId(voucherItem._id);
+      const res = await materialApi.retryPendingTallyVoucher(voucherItem._id);
+      if (res && res.success !== false) {
+        const syncedDoc = res.data;
+        if (syncedDoc && syncedDoc.status === 'Synced') {
+          Alert.alert('Synced to Tally', `${voucherItem.voucherTypeLabel || 'Tally Voucher'} created successfully (Voucher #${syncedDoc.tallyVoucherNumber || 'Synced'}).`);
+        } else {
+          Alert.alert('Sync Attempted', res.message || syncedDoc?.lastError || 'Tally is still offline or unreachable. Voucher remains in Pending Sync.');
+        }
+        await fetchDetails();
+      } else {
+        Alert.alert('Sync Failed', (res && res.message) || 'Could not sync voucher to Tally. Ensure Tally Prime is online.');
+      }
+    } catch (err) {
+      Alert.alert('Sync Failed', err?.message || 'Could not sync voucher to Tally.');
+    } finally {
+      setSyncingVoucherId(null);
     }
   };
 
@@ -394,7 +519,7 @@ const MaterialDetailScreen = ({ route, navigation }) => {
   const getActiveUserBarcodes = (includeExchanged = false) => {
     if (!barcodes || barcodes.length === 0) return [];
     const txnStatus = (txn?.status || '').toString().toLowerCase();
-    const isTxnReceived = ['active', 'received', 'partially_returned', 'completed'].includes(txnStatus);
+    const isTxnReceived = ['active', 'partially_returned', 'completed'].includes(txnStatus);
     if (!isTxnReceived) return []; // In-transit / under delivery -> Barcode actions locked
 
     const currentUserIdStr = extractIdStr(currentUser) || extractIdStr(currentUser?.user) || extractIdStr(currentUser?.data);
@@ -498,6 +623,10 @@ const MaterialDetailScreen = ({ route, navigation }) => {
       Alert.alert('Validation Error', 'Please select a sourcing handler.');
       return;
     }
+    if (returnMethod === 'handler' && selectedHandlerId === 'OTHER' && !otherHandlerName.trim()) {
+      Alert.alert('Validation Error', 'Please enter the external handler name.');
+      return;
+    }
     if (!returnGeoPayload) {
       Alert.alert('Validation Error', 'GeoCamera photo verification is mandatory before returning materials.');
       return;
@@ -513,6 +642,8 @@ const MaterialDetailScreen = ({ route, navigation }) => {
         remarks: returnRemarks.trim(),
         returnMethod,
         handlerId: returnMethod === 'handler' ? selectedHandlerId : undefined,
+        returnHandler: returnMethod === 'handler' ? selectedHandlerId : undefined,
+        otherHandlerName: (returnMethod === 'handler' && selectedHandlerId === 'OTHER') ? otherHandlerName.trim() : undefined,
         photoUrl: returnGeoPayload.photoUrl,
         coordinates: returnGeoPayload.coordinates,
         gps: returnGeoPayload.gps || returnGeoPayload.coordinates,
@@ -743,15 +874,43 @@ const MaterialDetailScreen = ({ route, navigation }) => {
       }
     }
 
-    // 1. Requester Employee / Sender -> CAN EDIT OR DELETE REQUEST BEFORE APPROVAL
-    if (role === 'employee' || isSender) {
+    const isTLBypassed = !txn.teamLead || (typeof txn.teamLead === 'object' && !txn.teamLead?._id && !txn.teamLead?.id);
+    const isMgtViewer = isManagementUser(currentUser, txn);
+    const isStoreViewer = isAssignedStoreUser(currentUser, txn);
+
+    // 1. Requester Employee / Sender -> CAN EDIT OR DELETE REQUEST BEFORE APPROVAL, OR EDIT & RESUBMIT IF REJECTED BY TL/MG
+    if (isSender || (role === 'employee' && !isAssignedTL && !isMgtViewer && !isStoreViewer)) {
+      const isRejectedEditable = txn.status === 'rejected' && !txn.requesterRejected && !txn.rejectedDeliveryStatus;
+      if (isSender && isRejectedEditable) {
+        return (
+          <View style={{ gap: 8 }}>
+            <View style={styles.btnRow}>
+              <TouchableOpacity
+                onPress={() => navigation.navigate('MaterialRequestScreen', { editTransaction: txn })}
+                style={[styles.approveBtn, { backgroundColor: '#2563eb' }]}
+              >
+                <Edit size={16} color="#ffffff" />
+                <Text style={styles.btnText}>Edit & Resubmit</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                onPress={handleDeleteRequest}
+                style={[styles.rejectBtn, { backgroundColor: '#dc2626' }]}
+              >
+                <Trash2 size={16} color="#ffffff" />
+                <Text style={styles.btnText}>Delete Request</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        );
+      }
+
       if (['submitted', 'draft', 'tl_approved', 'mgt_approved'].includes(txn.status)) {
         return (
           <View style={{ gap: 8 }}>
             <View style={styles.statusBannerBox}>
               <ShieldAlert size={18} color="#2563eb" />
               <Text style={styles.statusBannerText}>
-                {['submitted', 'draft'].includes(txn.status) && 'Tracking: Awaiting Team Lead Approval'}
+                {['submitted', 'draft'].includes(txn.status) && (isTLBypassed ? 'Tracking: Awaiting Management Approval' : 'Tracking: Awaiting Team Lead Approval')}
                 {txn.status === 'tl_approved' && 'Tracking: Awaiting Management Approval'}
                 {txn.status === 'mgt_approved' && 'Tracking: Awaiting Store Sourcing'}
               </Text>
@@ -779,8 +938,8 @@ const MaterialDetailScreen = ({ route, navigation }) => {
       }
     }
 
-    // 2. Team Lead -> Can approve/reject submitted requests
-    if ((role === 'team_lead' || isAssignedTL) && !isSender) {
+    // 2. Team Lead -> Can approve/reject submitted requests (only when TL step is not bypassed)
+    if ((role === 'team_lead' || isAssignedTL) && !isSender && !isTLBypassed) {
       if (txn.status === 'submitted') {
         return (
           <View style={styles.btnRow}>
@@ -797,21 +956,9 @@ const MaterialDetailScreen = ({ route, navigation }) => {
       }
     }
 
-    // If still in 'submitted' status and current user is not Team Lead, NEVER show approve/reject buttons
-    if (txn.status === 'submitted') {
-      return (
-        <View style={styles.statusBannerBox}>
-          <ShieldAlert size={18} color="#2563eb" />
-          <Text style={styles.statusBannerText}>
-            Tracking: Awaiting Team Lead Approval
-          </Text>
-        </View>
-      );
-    }
-
-    // 3. Management -> Can ONLY approve/reject tl_approved requests (after Team Lead has approved)
-    if (isManagementUser(currentUser, txn) && !isSender) {
-      if (txn.status === 'tl_approved') {
+    // 3. Management -> Can approve/reject tl_approved requests, OR submitted requests when TL step is bypassed (e.g. TL requester)
+    if (isMgtViewer && !isSender) {
+      if (txn.status === 'tl_approved' || (txn.status === 'submitted' && isTLBypassed)) {
         return (
           <View style={styles.btnRow}>
             <TouchableOpacity onPress={handleApprove} style={styles.approveBtn}>
@@ -825,6 +972,18 @@ const MaterialDetailScreen = ({ route, navigation }) => {
           </View>
         );
       }
+    }
+
+    // If still in 'submitted' status and current user is not the active approver, show tracking banner only
+    if (txn.status === 'submitted') {
+      return (
+        <View style={styles.statusBannerBox}>
+          <ShieldAlert size={18} color="#2563eb" />
+          <Text style={styles.statusBannerText}>
+            {isTLBypassed ? 'Tracking: Awaiting Management Approval' : 'Tracking: Awaiting Team Lead Approval'}
+          </Text>
+        </View>
+      );
     }
 
     // 4. Store Incharge -> Can store accept & dispatch mgt_approved requests (ONLY assigned store user, NOT management)
@@ -934,7 +1093,11 @@ const MaterialDetailScreen = ({ route, navigation }) => {
   const teamLeadName = getCleanName(teamLeadObj, (tlApproval && tlApproval.user && getCleanName(tlApproval.user, null)) || 'Assigned Team Lead');
   const managementName = getCleanName(managementObj, (mgtApproval && mgtApproval.user && getCleanName(mgtApproval.user, null)) || 'Management Authority');
   const storeName = getCleanName(storeObj, (storeApproval && storeApproval.user && getCleanName(storeApproval.user, null)) || 'Store Warehouse Admin');
-  const handlerName = getCleanName(handlerObj, 'Sourcing Transporter');
+  const externalHandlerName = String(txn.otherHandlerName || '').trim();
+  const handlerName = getCleanName(
+    handlerObj,
+    externalHandlerName ? `${externalHandlerName} (External)` : 'Sourcing Transporter'
+  );
   const getDeptValue = (deptObj) => {
     if (!deptObj) return '';
     if (typeof deptObj === 'string') {
@@ -1008,7 +1171,7 @@ const MaterialDetailScreen = ({ route, navigation }) => {
     // If no raw events existed, fallback to status progression
     if (rawEvents.length === 0) {
       // TL Approval
-      if (['tl_approved', 'mgt_approved', 'store_accepted', 'handler_assigned', 'dispatched', 'received', 'completed', 'active'].includes(txn.status)) {
+      if (['tl_approved', 'mgt_approved', 'store_accepted', 'handler_assigned', 'dispatched', 'completed', 'active'].includes(txn.status)) {
         list.push({
           action: `Step ${stepNum++}: Team Lead Approved`,
           by: teamLeadName,
@@ -1020,7 +1183,7 @@ const MaterialDetailScreen = ({ route, navigation }) => {
 
       // Management Approval (only if required or approved)
       const hasMgt = txn.managementApprover || txn.managementRemarks || mgtApproval || txn.requiresManagementApproval;
-      if (hasMgt && ['mgt_approved', 'store_accepted', 'handler_assigned', 'dispatched', 'received', 'completed', 'active'].includes(txn.status)) {
+      if (hasMgt && ['mgt_approved', 'store_accepted', 'handler_assigned', 'dispatched', 'completed', 'active'].includes(txn.status)) {
         list.push({
           action: `Step ${stepNum++}: Management Authorized`,
           by: managementName,
@@ -1031,7 +1194,7 @@ const MaterialDetailScreen = ({ route, navigation }) => {
       }
 
       // Store Dispatch
-      if (['store_accepted', 'handler_assigned', 'dispatched', 'received', 'completed', 'active'].includes(txn.status)) {
+      if (['store_accepted', 'handler_assigned', 'dispatched', 'completed', 'active'].includes(txn.status)) {
         list.push({
           action: `Step ${stepNum++}: Store Accepted & Dispatched`,
           by: storeName,
@@ -1042,7 +1205,7 @@ const MaterialDetailScreen = ({ route, navigation }) => {
       }
 
       // Transporter Pickup
-      if (['dispatched', 'received', 'completed', 'active'].includes(txn.status) && handlerName && handlerName !== 'Sourcing Transporter') {
+      if (['dispatched', 'completed', 'active'].includes(txn.status) && handlerName && handlerName !== 'Sourcing Transporter') {
         list.push({
           action: `Step ${stepNum++}: Transporter Pickup`,
           by: handlerName,
@@ -1053,7 +1216,7 @@ const MaterialDetailScreen = ({ route, navigation }) => {
       }
 
       // Requester Received
-      if (['received', 'completed', 'active'].includes(txn.status)) {
+      if (['completed', 'active'].includes(txn.status)) {
         list.push({
           action: `Step ${stepNum++}: Received into Active Inventory`,
           by: requesterName,
@@ -1251,7 +1414,13 @@ const MaterialDetailScreen = ({ route, navigation }) => {
       (m.barcodes || []).forEach((b) => {
         const bStr = typeof b === 'string' ? b : b?.barcode;
         if (bStr && !rawList.some((r) => (typeof r === 'string' ? r : r.barcode) === bStr)) {
-          rawList.push({ barcode: bStr, materialName: m.name || m.materialName || '', explicitMatIdx: mIdx });
+          rawList.push({
+            barcode: bStr,
+            materialName: m.name || m.materialName || '',
+            explicitMatIdx: mIdx,
+            status: typeof b === 'object' ? b.status : undefined,
+            owner: typeof b === 'object' ? b.owner : undefined,
+          });
         }
       });
     });
@@ -1401,8 +1570,102 @@ const MaterialDetailScreen = ({ route, navigation }) => {
       </View>
 
       <ScrollView contentContainerStyle={styles.scrollContent}>
-        {/* Voucher Metadata Header Card */}
-        <View style={styles.card}>
+        {activeTab === 'materials' ? (
+          <View>
+            {txn.status === 'rejected' && !txn.requesterRejected && !txn.rejectedDeliveryStatus && (() => {
+              const lastRejChain = Array.isArray(txn.approvalChain)
+                ? [...txn.approvalChain].reverse().find((a) => a.action === 'rejected')
+                : null;
+              const lastRejTimeline = Array.isArray(txn.timeline)
+                ? [...txn.timeline].reverse().find((t) => String(t.action || '').toLowerCase().includes('reject'))
+                : null;
+              const rejectedByName = getCleanName(lastRejChain?.user || lastRejTimeline?.user, '');
+              const rejReason = txn.rejectionReason || lastRejChain?.remarks || lastRejTimeline?.description || 'No rejection reason provided.';
+              return (
+                <View style={{ backgroundColor: '#fef2f2', borderWidth: 1, borderColor: '#fecaca', borderRadius: 12, padding: 12, marginBottom: 12 }}>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, marginBottom: 4 }}>
+                    <ShieldAlert size={16} color="#dc2626" />
+                    <Text style={{ fontSize: 13, fontWeight: '800', color: '#dc2626' }}>
+                      REQUEST REJECTED{rejectedByName ? ` BY ${rejectedByName.toUpperCase()}` : ''}
+                    </Text>
+                  </View>
+                  <Text style={{ fontSize: 12.5, color: '#991b1b', lineHeight: 18 }}>
+                    Reason: {rejReason}
+                  </Text>
+                  <Text style={{ fontSize: 11.5, color: '#b91c1c', marginTop: 4, fontWeight: '600' }}>
+                    Requester can edit and resubmit this material request for re-approval.
+                  </Text>
+                </View>
+              );
+            })()}
+            {/* Offline Tally Voucher Pending Sync Banner (ONLY shown when offline voucher not yet created) */}
+            {Array.isArray(pendingTallyVouchers) && pendingTallyVouchers.length > 0 && (() => {
+              const uRole = String(currentUser?.role || '').toLowerCase();
+              const uCode = String(currentUser?.roleCode || '').toUpperCase();
+              const uDesig = String(currentUser?.designation || '').toLowerCase();
+              const isExecUser = !['TCCA1', 'TCSA1', 'COMPANY_ADMIN', 'SUPER_ADMIN'].includes(uCode) && uDesig === 'management';
+              const canTriggerSync =
+                isAssignedStoreUser(currentUser, txn) ||
+                ['super_admin', 'superadmin', 'company_admin', 'store', 'store_admin', 'store_manager', 'store_team_lead'].includes(uRole) ||
+                (uRole === 'admin' && !isExecUser) ||
+                ['TCSA1', 'TCCA1', 'TCSTR1', 'TCST7A', 'STORE_ADMIN'].includes(uCode) ||
+                currentUser?.scope === 'GLOBAL';
+              return (
+                <View style={{ backgroundColor: '#fffbeb', borderWidth: 1, borderColor: '#fcd34d', borderRadius: 8, paddingHorizontal: 9, paddingVertical: 6, marginBottom: 8, gap: 4 }}>
+                  {pendingTallyVouchers.map((pv) => {
+                    const isSyncingThis = syncingVoucherId === pv._id;
+                    return (
+                      <View
+                        key={String(pv._id)}
+                        style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}
+                      >
+                        <View style={{ flex: 1, flexDirection: 'row', alignItems: 'center', gap: 5 }}>
+                          <ShieldAlert size={13} color="#d97706" />
+                          <View style={{ flex: 1 }}>
+                            <Text style={{ fontSize: 10.5, fontWeight: '800', color: '#92400e' }} numberOfLines={1}>
+                              Tally Pending Sync • {pv.voucherTypeLabel || pv.voucherType}
+                            </Text>
+                            {!canTriggerSync ? (
+                              <Text style={{ fontSize: 9.5, color: '#78350f' }} numberOfLines={1}>
+                                Voucher not created — ask Store to sync.
+                              </Text>
+                            ) : null}
+                          </View>
+                        </View>
+                        {canTriggerSync ? (
+                          <TouchableOpacity
+                            style={{
+                              backgroundColor: '#d97706',
+                              paddingHorizontal: 8,
+                              paddingVertical: 4,
+                              borderRadius: 6,
+                              flexDirection: 'row',
+                              alignItems: 'center',
+                              gap: 4,
+                              opacity: isSyncingThis ? 0.65 : 1,
+                            }}
+                            disabled={Boolean(syncingVoucherId)}
+                            onPress={() => handleSyncPendingVoucher(pv)}
+                          >
+                            {isSyncingThis ? (
+                              <ActivityIndicator size="small" color="#ffffff" />
+                            ) : (
+                              <RefreshCw size={10} color="#ffffff" />
+                            )}
+                            <Text style={{ color: '#ffffff', fontSize: 10, fontWeight: '800' }}>
+                              {isSyncingThis ? 'Syncing' : 'Sync Now'}
+                            </Text>
+                          </TouchableOpacity>
+                        ) : null}
+                      </View>
+                    );
+                  })}
+                </View>
+              );
+            })()}
+
+            {/* Voucher Metadata Header Card */}
+            <View style={styles.card}>
           <View style={styles.cardHeader}>
             <View style={styles.txnIdRow}>
               <Text style={styles.docTypeBadge}>{txn.documentType || 'RDC'}</Text>
@@ -1495,107 +1758,134 @@ const MaterialDetailScreen = ({ route, navigation }) => {
         </View>
 
         {/* Request Attached Documents & Job Cards Card */}
-        {((txn.jobCardPhotos && txn.jobCardPhotos.length > 0) || txn.jobCardPhoto ||
-          (txn.previousJobCardPhotos && txn.previousJobCardPhotos.length > 0) || txn.previousJobCardPhoto ||
-          (txn.warrantyFormPhotos && txn.warrantyFormPhotos.length > 0) || txn.warrantyFormPhoto) ? (
-          <View style={styles.card}>
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, marginBottom: 12 }}>
-              <FileText size={18} color="#2563eb" />
-              <Text style={{ fontSize: 13, fontWeight: '800', color: '#0f172a' }}>
-                ATTACHED DOCUMENTS & JOB CARDS
-              </Text>
+        {(() => {
+          const seenDocUrls = new Set();
+          const collectUniqueDocs = (sources, baseLabel, labelColor) => {
+            const items = [];
+            sources.forEach((entry) => {
+              const url = resolveMaterialDocUrl(entry);
+              if (!url || seenDocUrls.has(url)) return;
+              seenDocUrls.add(url);
+              items.push({
+                entry,
+                url,
+                isPdf: isMaterialPdfDoc(entry),
+                isOtherDoc: isNonPdfRawDoc(entry),
+                baseLabel,
+                labelColor,
+              });
+            });
+            return items;
+          };
+
+          const bcList = Array.isArray(barcodes) ? barcodes : [];
+          const jobCardItems = collectUniqueDocs(
+            [
+              ...(Array.isArray(txn.jobCardPhotos) ? txn.jobCardPhotos : []),
+              txn.jobCardPhoto,
+              ...bcList.flatMap((b) => [
+                ...(Array.isArray(b?.jobCardPhotos) ? b.jobCardPhotos : []),
+                b?.jobCardPhoto,
+              ]),
+            ],
+            'Job Card',
+            '#2563eb'
+          );
+          const prevJobCardItems = collectUniqueDocs(
+            [
+              ...(Array.isArray(txn.previousJobCardPhotos) ? txn.previousJobCardPhotos : []),
+              txn.previousJobCardPhoto,
+              ...bcList.flatMap((b) => [
+                ...(Array.isArray(b?.previousJobCardPhotos) ? b.previousJobCardPhotos : []),
+                b?.previousJobCardPhoto,
+              ]),
+            ],
+            'Prev. Job Card',
+            '#d97706'
+          );
+          const warrantyItems = collectUniqueDocs(
+            [
+              ...(Array.isArray(txn.warrantyFormPhotos) ? txn.warrantyFormPhotos : []),
+              txn.warrantyFormPhoto,
+              ...bcList.flatMap((b) => [
+                ...(Array.isArray(b?.warrantyFormPhotos) ? b.warrantyFormPhotos : []),
+                b?.warrantyFormPhoto,
+              ]),
+            ],
+            'Warranty Form',
+            '#059669'
+          );
+          const otherDocItems = collectUniqueDocs(
+            [
+              ...(Array.isArray(txn.documents) ? txn.documents : []),
+              ...(Array.isArray(txn.photos) ? txn.photos : []),
+              ...(Array.isArray(txn.materials)
+                ? txn.materials.flatMap((m) => (Array.isArray(m?.photos) ? m.photos : []))
+                : []),
+              ...bcList.flatMap((b) => [
+                ...(Array.isArray(b?.documents) ? b.documents : []),
+                ...(Array.isArray(b?.closeRequest?.documents) ? b.closeRequest.documents : []),
+                ...(Array.isArray(b?.closeRequest?.invoiceFiles) ? b.closeRequest.invoiceFiles : []),
+                b?.closeRequest?.invoiceUrl,
+              ]),
+            ],
+            'Document',
+            '#475569'
+          );
+
+          const hasAnyDocs =
+            jobCardItems.length > 0 ||
+            prevJobCardItems.length > 0 ||
+            warrantyItems.length > 0 ||
+            otherDocItems.length > 0;
+
+          if (!hasAnyDocs) return null;
+
+          const renderGroup = (items, keyPrefix, useDocName = false) =>
+            items.map((doc, pIdx, arr) => {
+              const fallbackLabel = `${doc.baseLabel}${arr.length > 1 ? ` #${pIdx + 1}` : ''}`;
+              const label = useDocName ? resolveMaterialDocName(doc.entry, fallbackLabel) : fallbackLabel;
+              return (
+                <MaterialDocTile
+                  key={`${keyPrefix}-${pIdx}`}
+                  url={doc.url}
+                  label={label}
+                  labelColor={doc.labelColor}
+                  isPdf={doc.isPdf}
+                  isOtherDoc={doc.isOtherDoc}
+                  onOpenImage={(u, t) => {
+                    setPreviewModalTitle(t);
+                    setPreviewModalUrl(u);
+                  }}
+                  onOpenPdf={(pdfObj) =>
+                    setPreviewPdfFile({
+                      url: pdfObj.url,
+                      name: resolveMaterialDocName(doc.entry, `${fallbackLabel}.pdf`),
+                    })
+                  }
+                />
+              );
+            });
+
+          return (
+            <View style={styles.card}>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, marginBottom: 12 }}>
+                <FileText size={18} color="#2563eb" />
+                <Text style={{ fontSize: 13, fontWeight: '800', color: '#0f172a' }}>
+                  ATTACHED DOCUMENTS & JOB CARDS
+                </Text>
+              </View>
+
+              <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 12 }}>
+                {renderGroup(jobCardItems, 'jc')}
+                {renderGroup(prevJobCardItems, 'pjc')}
+                {renderGroup(warrantyItems, 'wf')}
+                {renderGroup(otherDocItems, 'doc', true)}
+              </View>
             </View>
+          );
+        })()}
 
-            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 12 }}>
-              {((txn.jobCardPhotos && txn.jobCardPhotos.length > 0)
-                ? txn.jobCardPhotos
-                : (txn.jobCardPhoto ? [txn.jobCardPhoto] : [])
-              ).map((entry, pIdx, arr) => {
-                const url = resolveMaterialDocUrl(entry);
-                const isPdf = isMaterialPdfDoc(entry);
-                const label = `Job Card${arr.length > 1 ? ` #${pIdx + 1}` : ''}`;
-                return (
-                  <MaterialDocTile
-                    key={`jc-${pIdx}`}
-                    url={url}
-                    label={label}
-                    labelColor="#2563eb"
-                    isPdf={isPdf}
-                    onOpenImage={(u, t) => {
-                      setPreviewModalTitle(t);
-                      setPreviewModalUrl(u);
-                    }}
-                    onOpenPdf={(pdfObj) =>
-                      setPreviewPdfFile({
-                        url: pdfObj.url,
-                        name: resolveMaterialDocName(entry, `${label}.pdf`),
-                      })
-                    }
-                  />
-                );
-              })}
-
-              {((txn.previousJobCardPhotos && txn.previousJobCardPhotos.length > 0)
-                ? txn.previousJobCardPhotos
-                : (txn.previousJobCardPhoto ? [txn.previousJobCardPhoto] : [])
-              ).map((entry, pIdx, arr) => {
-                const url = resolveMaterialDocUrl(entry);
-                const isPdf = isMaterialPdfDoc(entry);
-                const label = `Prev. Job Card${arr.length > 1 ? ` #${pIdx + 1}` : ''}`;
-                return (
-                  <MaterialDocTile
-                    key={`pjc-${pIdx}`}
-                    url={url}
-                    label={label}
-                    labelColor="#d97706"
-                    isPdf={isPdf}
-                    onOpenImage={(u, t) => {
-                      setPreviewModalTitle(t);
-                      setPreviewModalUrl(u);
-                    }}
-                    onOpenPdf={(pdfObj) =>
-                      setPreviewPdfFile({
-                        url: pdfObj.url,
-                        name: resolveMaterialDocName(entry, `${label}.pdf`),
-                      })
-                    }
-                  />
-                );
-              })}
-
-              {((txn.warrantyFormPhotos && txn.warrantyFormPhotos.length > 0)
-                ? txn.warrantyFormPhotos
-                : (txn.warrantyFormPhoto ? [txn.warrantyFormPhoto] : [])
-              ).map((entry, pIdx, arr) => {
-                const url = resolveMaterialDocUrl(entry);
-                const isPdf = isMaterialPdfDoc(entry);
-                const label = `Warranty Form${arr.length > 1 ? ` #${pIdx + 1}` : ''}`;
-                return (
-                  <MaterialDocTile
-                    key={`wf-${pIdx}`}
-                    url={url}
-                    label={label}
-                    labelColor="#059669"
-                    isPdf={isPdf}
-                    onOpenImage={(u, t) => {
-                      setPreviewModalTitle(t);
-                      setPreviewModalUrl(u);
-                    }}
-                    onOpenPdf={(pdfObj) =>
-                      setPreviewPdfFile({
-                        url: pdfObj.url,
-                        name: resolveMaterialDocName(entry, `${label}.pdf`),
-                      })
-                    }
-                  />
-                );
-              })}
-            </View>
-          </View>
-        ) : null}
-
-        {activeTab === 'materials' ? (
-          <View>
             {/* Material Items Box with Serialized Barcodes matching TransactionDetailPage */}
             <Text style={styles.sectionTitle}>
               MATERIAL ITEMS ({combinedMaterials.length})
@@ -1641,10 +1931,22 @@ const MaterialDetailScreen = ({ route, navigation }) => {
                           {matBarcodes.map((bItem, bIdx) => {
                             const bStr = typeof bItem === 'string' ? bItem : bItem.barcode;
                             const bCode = (bStr || '').trim().toUpperCase();
+                            const liveBcObj = Array.isArray(barcodes)
+                              ? barcodes.find((bc) => String(bc?.barcode || '').trim().toUpperCase() === bCode)
+                              : null;
                             const isBcClosePending = pendingClosesList.some(c => (c.barcode || '').trim().toUpperCase() === bCode && ['pending', 'pending_accounts_approval', 'pending_store_acceptance'].includes(c.status));
                             const isBcReturnPending = pendingReturnsList.some(r => (r.barcode || '').trim().toUpperCase() === bCode || (r.barcodes || []).map(rb => (typeof rb === 'string' ? rb : rb.barcode || '').trim().toUpperCase()).includes(bCode));
                             const isBcMergePending = pendingMergesList.some(m => (m.mergeBarcodes || []).map(mb => (typeof mb === 'string' ? mb : mb.barcode || '').trim().toUpperCase()).includes(bCode));
                             const isAnyPending = isBcClosePending || isBcReturnPending || isBcMergePending;
+
+                            const rawBcStatus = isBcClosePending
+                              ? 'Close Pending'
+                              : isBcReturnPending
+                                ? 'Return Pending'
+                                : isBcMergePending
+                                  ? 'Merge Pending'
+                                  : (liveBcObj?.status || (typeof bItem === 'object' ? bItem.status : '') || 'Active');
+                            const bcBadge = getBarcodeStatusChipStyle(rawBcStatus);
 
                             return (
                               <TouchableOpacity
@@ -1659,15 +1961,22 @@ const MaterialDetailScreen = ({ route, navigation }) => {
                               >
                                 <QrCode size={13} color={isAnyPending ? '#d97706' : '#2563eb'} />
                                 <Text style={[styles.barcodeChipText, isAnyPending && { color: '#b45309' }]}>{bStr}</Text>
-                                {isAnyPending ? (
-                                  <View style={{ backgroundColor: '#fef3c7', paddingHorizontal: 5, paddingVertical: 1, borderRadius: 4, marginLeft: 4 }}>
-                                    <Text style={{ fontSize: 9, fontWeight: '800', color: '#b45309' }}>
-                                      {isBcClosePending ? 'Pending Conv' : isBcReturnPending ? 'Pending Return' : 'Pending Merge'}
-                                    </Text>
-                                  </View>
-                                ) : (
-                                  <ChevronRight size={12} color="#94a3b8" />
-                                )}
+                                <View
+                                  style={{
+                                    backgroundColor: bcBadge.bg,
+                                    borderColor: bcBadge.border,
+                                    borderWidth: 1,
+                                    paddingHorizontal: 5,
+                                    paddingVertical: 1,
+                                    borderRadius: 4,
+                                    marginLeft: 2,
+                                  }}
+                                >
+                                  <Text style={{ fontSize: 9, fontWeight: '800', color: bcBadge.text }}>
+                                    {bcBadge.label}
+                                  </Text>
+                                </View>
+                                <ChevronRight size={12} color="#94a3b8" />
                               </TouchableOpacity>
                             );
                           })}
@@ -1711,7 +2020,7 @@ const MaterialDetailScreen = ({ route, navigation }) => {
             )}
 
             {/* Merge Material Lot Button - Only shown when transaction is open, at least 2 active barcodes exist, and NO return or merge is pending */}
-            {['active', 'received', 'completed', 'partially_returned'].includes(txn.status) && activeUserBarcodes.length >= 2 && !hasPendingMerge && !hasPendingReturn && (
+            {['active', 'completed', 'partially_returned'].includes(txn.status) && activeUserBarcodes.length >= 2 && !hasPendingMerge && !hasPendingReturn && (
               <TouchableOpacity
                 style={styles.mergeBtn}
                 onPress={() =>
@@ -1727,7 +2036,7 @@ const MaterialDetailScreen = ({ route, navigation }) => {
             )}
 
             {/* Return Multiple Material Button - Includes Active + Exchanged barcodes owned by current user */}
-            {['active', 'received', 'completed', 'partially_returned'].includes(txn.status) && returnableUserBarcodes.length >= 2 && !hasPendingReturn && !hasPendingMerge && (
+            {['active', 'completed', 'partially_returned'].includes(txn.status) && returnableUserBarcodes.length >= 2 && !hasPendingReturn && !hasPendingMerge && (
               <TouchableOpacity
                 style={styles.returnMultipleBtn}
                 onPress={() => navigation.navigate('ReturnMultipleScreen', { id: txn._id || txn.transactionId, availableBarcodes: returnableUserBarcodes })}
@@ -1946,6 +2255,16 @@ const MaterialDetailScreen = ({ route, navigation }) => {
                 <View style={{ marginTop: 10 }}>
                   <Text style={styles.fieldLabel}>Select Sourcing Handler *</Text>
                   <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ flexDirection: 'row', marginTop: 4 }}>
+                    <TouchableOpacity
+                      key="OTHER"
+                      style={[styles.handlerChip, selectedHandlerId === 'OTHER' && styles.handlerChipActive]}
+                      onPress={() => setSelectedHandlerId('OTHER')}
+                    >
+                      <User size={14} color={selectedHandlerId === 'OTHER' ? '#ffffff' : '#d97706'} />
+                      <Text style={[styles.handlerChipText, selectedHandlerId === 'OTHER' && styles.handlerChipTextActive]}>
+                        Other (External)
+                      </Text>
+                    </TouchableOpacity>
                     {handlersList.map((h) => {
                       const hId = h._id || h.id;
                       const isSel = selectedHandlerId === hId;
@@ -1953,7 +2272,10 @@ const MaterialDetailScreen = ({ route, navigation }) => {
                         <TouchableOpacity
                           key={hId}
                           style={[styles.handlerChip, isSel && styles.handlerChipActive]}
-                          onPress={() => setSelectedHandlerId(hId)}
+                          onPress={() => {
+                            setSelectedHandlerId(hId);
+                            setOtherHandlerName('');
+                          }}
                         >
                           <User size={14} color={isSel ? '#ffffff' : '#64748b'} />
                           <Text style={[styles.handlerChipText, isSel && styles.handlerChipTextActive]}>
@@ -1963,6 +2285,18 @@ const MaterialDetailScreen = ({ route, navigation }) => {
                       );
                     })}
                   </ScrollView>
+                  {selectedHandlerId === 'OTHER' && (
+                    <View style={{ marginTop: 10 }}>
+                      <Text style={styles.fieldLabel}>External Handler Name *</Text>
+                      <TextInput
+                        style={[styles.textArea, { minHeight: 44, textAlignVertical: 'center' }]}
+                        placeholder="Enter external handler name (goes directly to Store)..."
+                        placeholderTextColor="#94a3b8"
+                        value={otherHandlerName}
+                        onChangeText={setOtherHandlerName}
+                      />
+                    </View>
+                  )}
                 </View>
               )}
             </View>

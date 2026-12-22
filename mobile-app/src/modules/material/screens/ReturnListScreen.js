@@ -126,16 +126,31 @@ const ReturnListScreen = ({ navigation }) => {
       const myId = String(targetUserId).trim();
       const myEmpId = String(userObj?.employeeId || userObj?.employeeIdCode || '').trim().toLowerCase();
 
+      const extractUid = (u) => String(u?._id || u?.id || (typeof u === 'string' ? u : '')).trim();
+      const extractEmp = (u) => String(u?.employeeId || u?.employeeIdCode || '').trim().toLowerCase();
+
       const userReturns = list.filter((r) => {
-        const fromId = String(r.fromUser?._id || r.fromUser?.id || (typeof r.fromUser === 'string' ? r.fromUser : '')).trim();
-        const handlerId = String(r.returnHandler?._id || r.returnHandler?.id || (typeof r.returnHandler === 'string' ? r.returnHandler : '')).trim();
+        const participantIds = [
+          extractUid(r.fromUser),
+          extractUid(r.returnHandler),
+          extractUid(r.previousHandler),
+          extractUid(r.pendingHandlerTransfer?.toHandler),
+          extractUid(r.pendingHandlerTransfer?.fromHandler),
+          extractUid(r.assignedStoreUser),
+          extractUid(r.store),
+          ...(Array.isArray(r.handlerHistory) ? r.handlerHistory.map(extractUid) : []),
+        ].filter(Boolean);
+
         if (myId) {
-          return fromId === myId || handlerId === myId;
+          return participantIds.includes(myId);
         }
         if (myEmpId) {
-          const fromEmp = String(r.fromUser?.employeeId || r.fromUser?.employeeIdCode || '').trim().toLowerCase();
-          const handlerEmp = String(r.returnHandler?.employeeId || r.returnHandler?.employeeIdCode || '').trim().toLowerCase();
-          return fromEmp === myEmpId || handlerEmp === myEmpId;
+          const participantEmps = [
+            extractEmp(r.fromUser),
+            extractEmp(r.returnHandler),
+            extractEmp(r.previousHandler),
+          ].filter(Boolean);
+          return participantEmps.includes(myEmpId);
         }
         return false;
       });
@@ -162,13 +177,13 @@ const ReturnListScreen = ({ navigation }) => {
   const metrics = useMemo(() => {
     const total = returns.length;
     const pending = returns.filter((r) =>
-      ['pending', 'handler_assigned', 'escalated'].includes(String(r.status || '').toLowerCase())
+      ['pending', 'initiated', 'handler_assigned', 'escalated'].includes(String(r.status || '').toLowerCase())
     ).length;
     const inTransit = returns.filter((r) =>
       ['collected'].includes(String(r.status || '').toLowerCase())
     ).length;
     const received = returns.filter((r) =>
-      ['store_received', 'ready_for_return_checklist', 'completed'].includes(String(r.status || '').toLowerCase())
+      ['store_received', 'ready_for_return_checklist', 'submitted_for_check', 'received', 'completed'].includes(String(r.status || '').toLowerCase())
     ).length;
     return { total, pending, inTransit, received };
   }, [returns]);
@@ -182,13 +197,13 @@ const ReturnListScreen = ({ navigation }) => {
       list = list.filter((r) => {
         const s = String(r.status || '').toLowerCase();
         if (selectedFilter === 'pending') {
-          return ['pending', 'handler_assigned', 'escalated'].includes(s);
+          return ['pending', 'initiated', 'handler_assigned', 'escalated'].includes(s);
         }
         if (selectedFilter === 'collected') {
           return s === 'collected';
         }
         if (selectedFilter === 'store_received') {
-          return ['store_received', 'ready_for_return_checklist', 'received'].includes(s);
+          return ['store_received', 'ready_for_return_checklist', 'submitted_for_check', 'received'].includes(s);
         }
         if (selectedFilter === 'completed') {
           return s === 'completed';
@@ -215,6 +230,8 @@ const ReturnListScreen = ({ navigation }) => {
         const handlerMatch = (
           (r.returnHandler?.fullName || r.returnHandler?.name || '') +
           ' ' +
+          (r.otherHandlerName || '') +
+          ' ' +
           (r.store?.fullName || r.store?.name || '')
         ).toLowerCase().includes(q);
         return barcodeMatch || matMatch || txnMatch || userMatch || handlerMatch;
@@ -226,13 +243,18 @@ const ReturnListScreen = ({ navigation }) => {
 
   const renderReturnCard = ({ item }) => {
     const fromUserName =
-      cleanDisplayStr(item.fromUser?.fullName || item.fromUser?.name) ||
-      cleanDisplayStr(currentUser?.fullName || currentUser?.name) ||
-      'My Account';
+      cleanDisplayStr(item.fromUser?.name || item.fromUser?.fullName) ||
+      cleanDisplayStr(currentUser?.name || currentUser?.fullName) ||
+      'Employee';
     const fromUserDept = cleanDisplayStr(item.fromUser?.department);
 
-    const handlerName = cleanDisplayStr(item.returnHandler?.fullName || item.returnHandler?.name);
-    const storeName = cleanDisplayStr(item.store?.fullName || item.store?.name);
+    const externalHandlerName = cleanDisplayStr(item.otherHandlerName);
+    const handlerName =
+      cleanDisplayStr(item.returnHandler?.name || item.returnHandler?.fullName) ||
+      (externalHandlerName ? `${externalHandlerName} (External)` : '');
+    const storeName = cleanDisplayStr(item.store?.name || item.store?.fullName || item.assignedStoreUser?.name || item.assignedStoreUser?.fullName);
+    const activeHolderName = cleanDisplayStr(item.currentOwnerName);
+    const liveBarcodeStatus = String(item.barcodeStatus || '').trim();
     const condStyle = getConditionStyle(item.condition);
     const dateFormatted = safeDateTime(item.createdAt);
     const barcodeNumbers = extractBarcodeList(item);
@@ -302,6 +324,23 @@ const ReturnListScreen = ({ navigation }) => {
             <Text style={styles.infoValue} numberOfLines={1}>
               {handlerName || storeName}
             </Text>
+          </View>
+        )}
+
+        {/* Live Barcode Status & Current Active Holder */}
+        {(Boolean(activeHolderName) || Boolean(liveBarcodeStatus)) && (
+          <View style={styles.liveBarcodeRow}>
+            {Boolean(activeHolderName) && (
+              <View style={styles.liveHolderWrap}>
+                <User size={12} color="#0f766e" />
+                <Text style={styles.liveHolderText} numberOfLines={1}>
+                  Active Holder: {activeHolderName}
+                </Text>
+              </View>
+            )}
+            {Boolean(liveBarcodeStatus) && (
+              <StatusBadge status={liveBarcodeStatus} />
+            )}
           </View>
         )}
 
@@ -668,6 +707,31 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: '700',
     color: '#1e293b',
+    flex: 1,
+  },
+  liveBarcodeRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    backgroundColor: '#f0fdfa',
+    paddingHorizontal: 8,
+    paddingVertical: 5,
+    borderRadius: 6,
+    marginBottom: 6,
+    borderWidth: 1,
+    borderColor: '#ccfbf1',
+  },
+  liveHolderWrap: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    flex: 1,
+  },
+  liveHolderText: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: '#0f766e',
     flex: 1,
   },
   metaRow: {

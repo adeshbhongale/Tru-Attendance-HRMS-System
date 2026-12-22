@@ -1,5 +1,6 @@
-import { Image as ImageIcon, X } from 'lucide-react-native';
-import { Image, Modal, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
+import { useEffect, useState } from 'react';
+import { Image as ImageIcon, MapPin, X } from 'lucide-react-native';
+import { ActivityIndicator, Image, Modal, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import { Gesture, GestureDetector, GestureHandlerRootView } from 'react-native-gesture-handler';
 import Animated, { useAnimatedStyle, useSharedValue, withTiming } from 'react-native-reanimated';
 import { SafeAreaView } from 'react-native-safe-area-context';
@@ -11,12 +12,23 @@ const DOUBLE_TAP_SCALE = 2.5;
 
 const AnimatedImage = Animated.createAnimatedComponent(Image);
 
+const optimizeCloudinaryViewUrl = (url) => {
+  if (!url || typeof url !== 'string') return url;
+  if (!/^https?:\/\/res\.cloudinary\.com\/[^/]+\/image\/upload\/v\d+\//i.test(url)) return url;
+  return url.replace('/image/upload/', '/image/upload/f_auto,q_auto:good,w_1200,c_limit/');
+};
+
 /**
  * Pinch-to-zoom, pan while zoomed, and double-tap zoom in/out image viewer.
  * Matches Expense module's ZoomableImage component.
  * Wrapped in its own GestureHandlerRootView because RN <Modal> renders outside the app root on Android.
  */
 export const ZoomableImage = ({ uri, style, resizeMode = 'contain' }) => {
+  const resolvedUri = optimizeCloudinaryViewUrl(resolveProofImageUrl(uri) || uri);
+  const [loading, setLoading] = useState(() => /^https?:\/\//i.test(String(resolvedUri || '')));
+  useEffect(() => {
+    setLoading(/^https?:\/\//i.test(String(resolvedUri || '')));
+  }, [resolvedUri]);
   const scale = useSharedValue(1);
   const savedScale = useSharedValue(1);
   const tx = useSharedValue(0);
@@ -88,8 +100,6 @@ export const ZoomableImage = ({ uri, style, resizeMode = 'contain' }) => {
     transform: [{ translateX: tx.value }, { translateY: ty.value }, { scale: scale.value }],
   }));
 
-  const resolvedUri = resolveProofImageUrl(uri) || uri;
-
   return (
     <GestureHandlerRootView
       style={styles.zoomRoot}
@@ -99,8 +109,20 @@ export const ZoomableImage = ({ uri, style, resizeMode = 'contain' }) => {
       }}
     >
       <GestureDetector gesture={Gesture.Simultaneous(pinch, pan, doubleTap)}>
-        <AnimatedImage source={{ uri: resolvedUri }} style={[style, animatedStyle]} resizeMode={resizeMode} />
+        <AnimatedImage
+          source={{ uri: resolvedUri }}
+          style={[style, animatedStyle]}
+          resizeMode={resizeMode}
+          onLoad={() => setLoading(false)}
+          onLoadEnd={() => setLoading(false)}
+          onError={() => setLoading(false)}
+        />
       </GestureDetector>
+      {loading ? (
+        <View style={styles.loaderOverlay} pointerEvents="none">
+          <ActivityIndicator size="large" color="#ffffff" />
+        </View>
+      ) : null}
     </GestureHandlerRootView>
   );
 };
@@ -132,9 +154,16 @@ export const isImageAttachment = (docOrUrl) => {
  * Fullscreen Zoomable Photo Preview Modal for all Material Movement screens.
  * Matches Expense module's High-Resolution Photo Preview Modal (pinch, pan, double-tap zoom).
  */
-const MaterialImageZoomModal = ({ visible, uri, title = 'Photo Preview', onClose }) => {
+const MaterialImageZoomModal = ({ visible, uri, title = 'Photo Preview', geoTag = null, address = '', onClose }) => {
   const isVisible = visible !== undefined ? Boolean(visible && uri) : Boolean(uri);
   const resolvedUri = resolveProofImageUrl(uri) || uri;
+  const resolvedAddress = String(address || geoTag?.address || '').trim();
+  const hasCoords =
+    Number.isFinite(Number(geoTag?.latitude ?? geoTag?.lat)) &&
+    Number.isFinite(Number(geoTag?.longitude ?? geoTag?.lng));
+  const latVal = hasCoords ? Number(geoTag?.latitude ?? geoTag?.lat) : null;
+  const lngVal = hasCoords ? Number(geoTag?.longitude ?? geoTag?.lng) : null;
+  const showGeoBanner = Boolean(resolvedAddress || hasCoords);
 
   if (!isVisible) return null;
 
@@ -169,6 +198,25 @@ const MaterialImageZoomModal = ({ visible, uri, title = 'Photo Preview', onClose
             )}
           </View>
 
+          {showGeoBanner ? (
+            <View style={styles.geoBanner}>
+              <MapPin size={15} color="#34d399" style={{ marginTop: 1 }} />
+              <View style={{ flex: 1 }}>
+                {resolvedAddress ? (
+                  <Text style={styles.geoAddressText} numberOfLines={2}>
+                    {resolvedAddress}
+                  </Text>
+                ) : null}
+                {hasCoords ? (
+                  <Text style={styles.geoCoordText}>
+                    Lat {latVal.toFixed(6)} • Long {lngVal.toFixed(6)}
+                    {geoTag?.accuracy ? ` (±${Math.round(Number(geoTag.accuracy))}m)` : ''}
+                  </Text>
+                ) : null}
+              </View>
+            </View>
+          ) : null}
+
           <View style={styles.footerHint}>
             <Text style={styles.hintText}>Pinch or double-tap to zoom</Text>
           </View>
@@ -183,6 +231,11 @@ const styles = StyleSheet.create({
     width: '100%',
     height: '100%',
     overflow: 'hidden',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  loaderOverlay: {
+    ...StyleSheet.absoluteFillObject,
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -245,6 +298,30 @@ const styles = StyleSheet.create({
   footerHint: {
     paddingVertical: 10,
     alignItems: 'center',
+  },
+  geoBanner: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 8,
+    marginHorizontal: 14,
+    marginBottom: 4,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: 10,
+    backgroundColor: 'rgba(15, 23, 42, 0.85)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.16)',
+  },
+  geoAddressText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: '#ffffff',
+    lineHeight: 16,
+  },
+  geoCoordText: {
+    fontSize: 10.5,
+    color: '#cbd5e1',
+    marginTop: 2,
   },
   hintText: {
     fontSize: 12,

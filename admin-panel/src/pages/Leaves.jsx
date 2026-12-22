@@ -203,6 +203,22 @@ const isSameDayAppliedLeave = (item) => {
         return `${d}-${m}-${y} ${hrs}:${mins} ${ampm}`;
     };
 
+    const formatApprovedDateTime = (req) => {
+        if (!req || req.status !== 'Approved') return '—';
+        const dateStr = req.actionedAt || req.updatedAt;
+        if (!dateStr) return '—';
+        const date = new Date(dateStr);
+        if (isNaN(date.getTime())) return '—';
+        const d = String(date.getDate()).padStart(2, '0');
+        const m = String(date.getMonth() + 1).padStart(2, '0');
+        const y = date.getFullYear();
+        let hrs = date.getHours();
+        const mins = String(date.getMinutes()).padStart(2, '0');
+        const ampm = hrs >= 12 ? 'PM' : 'AM';
+        hrs = hrs % 12 || 12;
+        return `${d}-${m}-${y} ${hrs}:${mins} ${ampm}`;
+    };
+
     const formatTime12h = (timeStr) => {
         if (!timeStr || timeStr === 'NA') return '';
         const parts = timeStr.split(':');
@@ -262,7 +278,7 @@ const isSameDayAppliedLeave = (item) => {
     const handleExportCSV = () => {
         if (!filteredRequests.length) return toast.error('No leave records to export');
         const escapeCell = (val) => `"${String(val ?? '').replace(/"/g, '""')}"`;
-        const headers = ['Employee', 'Applied On', 'Type', 'Dates', 'Days', 'Leave Reason', 'Status', 'Approval / Actioned By', 'Rejection Reason'];
+        const headers = ['Employee', 'Applied On', 'Type', 'Dates', 'Days', 'Leave Reason', 'Status', 'Approval / Actioned By', 'Approved On', 'Rejection Reason'];
         const rows = filteredRequests.map(r => {
             const dates = (r.duration === 'Multiple Days' || (formatDate(r.startDate) !== formatDate(r.endDate) && r.duration !== 'Half Day'))
                 ? `${formatDate(r.startDate)} to ${formatDate(r.endDate)}`
@@ -276,6 +292,7 @@ const isSameDayAppliedLeave = (item) => {
                 r.reason || '',
                 r.status || 'Pending',
                 getApproverName(r),
+                formatApprovedDateTime(r),
                 r.status === 'Rejected' ? (getDecisionReason(r) || '—') : '—',
             ].map(escapeCell).join(',');
         });
@@ -313,12 +330,13 @@ const isSameDayAppliedLeave = (item) => {
                 r.reason || '—',
                 r.status || 'Pending',
                 getApproverName(r),
+                formatApprovedDateTime(r),
                 r.status === 'Rejected' ? (getDecisionReason(r) || '—') : '—',
             ];
         });
 
         autoTable(doc, {
-            head: [['Employee', 'Applied On', 'Type', 'Duration', 'Leave Reason', 'Status', 'Approval Name', 'Rejection Reason']],
+            head: [['Employee', 'Applied On', 'Type', 'Duration', 'Leave Reason', 'Status', 'Approval Name', 'Approved On', 'Rejection Reason']],
             body,
             startY: 31,
             theme: 'grid',
@@ -339,7 +357,7 @@ const isSameDayAppliedLeave = (item) => {
         );
     }
 
-    const totalColCount = canApproveLeave ? 8 : 7;
+    const totalColCount = canApproveLeave ? 9 : 8;
 
     return (
         <div className="space-y-8 animate-fade-up">
@@ -624,6 +642,7 @@ const isSameDayAppliedLeave = (item) => {
                                 <th className="px-5 py-5 text-center text-[11px] font-bold text-slate-800 tracking-[0.12em] border border-slate-200">Duration</th>
                                 <th className="px-5 py-5 text-center text-[11px] font-bold text-slate-800 tracking-[0.12em] border border-slate-200">Leave Reason</th>
                                 <th className="px-5 py-5 text-center text-[11px] font-bold text-slate-800 tracking-[0.12em] border border-slate-200">Approval Name</th>
+                                <th className="px-4 py-5 text-center text-[11px] font-bold text-slate-800 tracking-[0.12em] border border-slate-200">Approved On</th>
                                 <th className="px-4 py-5 text-center text-[11px] font-bold text-slate-800 tracking-[0.12em] border border-slate-200">Status</th>
                                 {canApproveLeave && (
                                     <th className="px-5 py-5 text-center text-[11px] font-bold text-slate-800 tracking-[0.12em] border border-slate-200">Actions</th>
@@ -705,6 +724,15 @@ const isSameDayAppliedLeave = (item) => {
                                                             <span className="text-[9px] font-bold text-slate-400">Assigned Approver</span>
                                                         )}
                                                     </div>
+                                                ) : (
+                                                    <span className="text-xs font-bold text-slate-300">—</span>
+                                                )}
+                                            </td>
+                                            <td className="px-4 py-5 text-center border border-slate-200">
+                                                {req.status === 'Approved' ? (
+                                                    <span className="text-[10px] font-bold text-emerald-700 whitespace-nowrap">
+                                                        {formatApprovedDateTime(req)}
+                                                    </span>
                                                 ) : (
                                                     <span className="text-xs font-bold text-slate-300">—</span>
                                                 )}

@@ -37,6 +37,7 @@ import MaterialHeader from '../components/MaterialHeader';
 import MaterialImageZoomModal from '../components/MaterialImageZoomModal';
 import { formatIndianDate, formatIndianDateTime } from '../utils/dateFormat';
 import { filterEligibleHandlers, extractUsersArray } from '../utils/handlerFilter';
+import { uploadGeoTaggedPhoto } from '../utils/materialGeoPhoto';
 import {
   FormScreenShell,
   FormContextCard,
@@ -65,6 +66,7 @@ const StoreDispatchScreen = ({ route, navigation }) => {
   const [expectedReturnDate, setExpectedReturnDate] = useState('');
   const [dispatchMethod, setDispatchMethod] = useState('handler'); // 'handler' | 'direct'
   const [handlerId, setHandlerId] = useState('');
+  const [otherHandlerName, setOtherHandlerName] = useState('');
   const [wfContext, setWfContext] = useState(null);
   const [remarks, setRemarks] = useState('');
 
@@ -134,7 +136,7 @@ const StoreDispatchScreen = ({ route, navigation }) => {
         return;
       }
 
-      if (['dispatched', 'in_transit', 'received', 'closed', 'completed'].includes(String(txData.status || '').toLowerCase())) {
+      if (['dispatched', 'in_transit', 'active', 'closed', 'completed'].includes(String(txData.status || '').toLowerCase())) {
         Alert.alert(
           'Already Dispatched',
           `Transaction #${txData.transactionId || id} has already been dispatched (${String(txData.status).toUpperCase()}). It cannot be reopened or resubmitted.`,
@@ -374,7 +376,7 @@ const StoreDispatchScreen = ({ route, navigation }) => {
         if (type === 'image') {
           try {
             const b64 = String(dataUrl).replace(/^data:image\/\w+;base64,/, '');
-            const upRes = await materialApi.uploadBase64(b64);
+            const upRes = await uploadGeoTaggedPhoto({ base64: b64, name: fileName, type: file.type || 'image/jpeg' });
             if (upRes && upRes.url) {
               finalUrl = upRes.url;
             }
@@ -424,7 +426,12 @@ const StoreDispatchScreen = ({ route, navigation }) => {
                   let docUrl = asset.uri;
                   if (asset.base64) {
                     try {
-                      const upRes = await materialApi.uploadBase64(asset.base64);
+                      const upRes = await uploadGeoTaggedPhoto({
+                        uri: asset.uri,
+                        base64: asset.base64,
+                        name: `Document_${Date.now()}.jpg`,
+                        type: asset.mimeType || 'image/jpeg',
+                      });
                       if (upRes && upRes.url) docUrl = upRes.url;
                     } catch (_) { }
                   }
@@ -501,6 +508,10 @@ const StoreDispatchScreen = ({ route, navigation }) => {
       Alert.alert('Validation Error', 'Sourcing handler assignment is required.');
       return;
     }
+    if (dispatchMethod === 'handler' && handlerId === 'OTHER' && !otherHandlerName.trim()) {
+      Alert.alert('Validation Error', 'Please enter the external handler name.');
+      return;
+    }
 
     // Material validation checks matching web StoreDispatchPage.jsx
     const seenBarcodes = new Set();
@@ -548,6 +559,7 @@ const StoreDispatchScreen = ({ route, navigation }) => {
         priority: 'medium',
         dispatchMethod,
         handlerId: dispatchMethod === 'handler' ? (typeof handlerId === 'object' ? (handlerId?._id || handlerId?.id) : handlerId) : undefined,
+        otherHandlerName: (dispatchMethod === 'handler' && handlerId === 'OTHER') ? otherHandlerName.trim() : undefined,
         remarks: remarks.trim(),
         materials: materialRows.map((row) => ({
           name: row.name,
@@ -761,39 +773,59 @@ const StoreDispatchScreen = ({ route, navigation }) => {
           </FormField>
 
           {dispatchMethod === 'handler' && (
-            <FormField label="Select Handler" required last>
-              <TouchableOpacity
-                style={formStyles.selectBtn}
-                onPress={() => setHandlerModalVisible(true)}
-                activeOpacity={0.8}
-              >
-                <User size={17} color={FORM_UI.primary} />
-                <View style={{ flex: 1 }}>
-                  <Text
-                    style={
-                      handlers.find((u) => (u._id || u.id) === handlerId)
-                        ? formStyles.selectText
-                        : formStyles.selectPlaceholder
-                    }
-                    numberOfLines={1}
-                  >
-                    {(() => {
-                      const h = handlers.find((u) => (u._id || u.id) === handlerId);
-                      return h ? (h.fullName || h.name) : 'Select Handler...';
-                    })()}
-                  </Text>
-                  {(() => {
-                    const h = handlers.find((u) => (u._id || u.id) === handlerId);
-                    return h ? (
+            <>
+              <FormField label="Select Handler" required last={handlerId !== 'OTHER'}>
+                <TouchableOpacity
+                  style={formStyles.selectBtn}
+                  onPress={() => setHandlerModalVisible(true)}
+                  activeOpacity={0.8}
+                >
+                  <User size={17} color={FORM_UI.primary} />
+                  <View style={{ flex: 1 }}>
+                    <Text
+                      style={
+                        handlerId === 'OTHER' || handlers.find((u) => (u._id || u.id) === handlerId)
+                          ? formStyles.selectText
+                          : formStyles.selectPlaceholder
+                      }
+                      numberOfLines={1}
+                    >
+                      {handlerId === 'OTHER'
+                        ? (otherHandlerName.trim() ? `Other: ${otherHandlerName.trim()}` : 'Other (External Handler)')
+                        : (() => {
+                            const h = handlers.find((u) => (u._id || u.id) === handlerId);
+                            return h ? (h.fullName || h.name) : 'Select Handler...';
+                          })()}
+                    </Text>
+                    {handlerId === 'OTHER' ? (
                       <Text style={{ fontSize: 11, color: '#64748b' }} numberOfLines={1}>
-                        {h.department?.name || h.designation || 'Staff Member'}
+                        External / Non-employee — goes directly to requester
                       </Text>
-                    ) : null;
-                  })()}
-                </View>
-                <ChevronDown size={17} color="#64748b" />
-              </TouchableOpacity>
-            </FormField>
+                    ) : (() => {
+                      const h = handlers.find((u) => (u._id || u.id) === handlerId);
+                      return h ? (
+                        <Text style={{ fontSize: 11, color: '#64748b' }} numberOfLines={1}>
+                          {h.department?.name || h.designation || 'Staff Member'}
+                        </Text>
+                      ) : null;
+                    })()}
+                  </View>
+                  <ChevronDown size={17} color="#64748b" />
+                </TouchableOpacity>
+              </FormField>
+
+              {handlerId === 'OTHER' && (
+                <FormField label="External Handler Name" required hint="Non-employee name" last>
+                  <TextInput
+                    style={formStyles.input}
+                    value={otherHandlerName}
+                    onChangeText={setOtherHandlerName}
+                    placeholder="Enter external handler name..."
+                    placeholderTextColor="#94a3b8"
+                  />
+                </FormField>
+              )}
+            </>
           )}
         </FormSectionCard>
 
@@ -1039,6 +1071,22 @@ const StoreDispatchScreen = ({ route, navigation }) => {
             placeholderTextColor="#94a3b8"
           />
           <ScrollView contentContainerStyle={{ padding: 16 }}>
+            {(!handlerSearchQuery.trim() || 'other external non-employee'.includes(handlerSearchQuery.trim().toLowerCase())) && (
+              <TouchableOpacity
+                style={styles.empRow}
+                onPress={() => {
+                  setHandlerId('OTHER');
+                  setHandlerModalVisible(false);
+                }}
+              >
+                <User size={18} color="#d97706" />
+                <View style={{ flex: 1, marginLeft: 10 }}>
+                  <Text style={styles.empName}>Other (External Handler)</Text>
+                  <Text style={styles.empSub}>Type handler name — sent directly to requester</Text>
+                </View>
+                {handlerId === 'OTHER' && <ShieldCheck size={18} color="#16a34a" />}
+              </TouchableOpacity>
+            )}
             {handlers
               .filter((h) => {
                 if (!handlerSearchQuery.trim()) return true;
@@ -1058,6 +1106,7 @@ const StoreDispatchScreen = ({ route, navigation }) => {
                     style={styles.empRow}
                     onPress={() => {
                       setHandlerId(hid);
+                      setOtherHandlerName('');
                       setHandlerModalVisible(false);
                     }}
                   >

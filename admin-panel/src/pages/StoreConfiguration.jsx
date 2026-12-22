@@ -4,6 +4,7 @@ import {
   Info,
   Loader2,
   Plus,
+  Printer,
   RotateCcw,
   Save,
   Search,
@@ -34,9 +35,11 @@ const StoreConfiguration = () => {
     managementApprovers: [],
     dispatchChecklist: [],
     returnChecklist: [],
+    printerTypes: [],
   });
 
   const [newChecklistItems, setNewChecklistItems] = useState({ dispatch: '', return: '' });
+  const [newPrinterType, setNewPrinterType] = useState('');
   const [employeeSearch, setEmployeeSearch] = useState('');
   const [mgtApproverSearch, setMgtApproverSearch] = useState('');
 
@@ -95,6 +98,7 @@ const StoreConfiguration = () => {
           managementApprovers: conf.managementApprovers?.map((e) => e._id || e) || [],
           dispatchChecklist: conf.dispatchChecklist || [],
           returnChecklist: conf.returnChecklist || [],
+          printerTypes: Array.isArray(conf.printerTypes) ? conf.printerTypes : [],
         });
       }
     } catch (err) {
@@ -135,6 +139,28 @@ const StoreConfiguration = () => {
       const list = [...prev[`${type}Checklist`]];
       list.splice(index, 1);
       return { ...prev, [`${type}Checklist`]: list };
+    });
+  };
+
+  const addPrinterType = () => {
+    const val = newPrinterType.trim();
+    if (!val) return;
+    if (formData.printerTypes.some((p) => p.toLowerCase() === val.toLowerCase())) {
+      toast.error('This printer type is already added');
+      return;
+    }
+    setFormData((prev) => ({
+      ...prev,
+      printerTypes: [...prev.printerTypes, val],
+    }));
+    setNewPrinterType('');
+  };
+
+  const removePrinterType = (index) => {
+    setFormData((prev) => {
+      const list = [...prev.printerTypes];
+      list.splice(index, 1);
+      return { ...prev, printerTypes: list };
     });
   };
 
@@ -625,6 +651,80 @@ const StoreConfiguration = () => {
               </div>
             )}
           </div>
+        </div>
+      </section>
+
+      {/* Printer Types Master */}
+      <section className="bg-white rounded-2xl border border-slate-200/80 shadow-sm overflow-hidden flex flex-col">
+        <div className="px-6 py-4 bg-slate-50/80 border-b border-slate-100 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <div className="w-8 h-8 rounded-lg bg-indigo-100/80 text-indigo-600 flex items-center justify-center shrink-0">
+              <Printer size={17} />
+            </div>
+            <div>
+              <h2 className="text-base font-bold text-slate-800">Types of Printers</h2>
+              <p className="text-xs text-slate-500">Printer types shown in the dropdown when creating Material Movement requests</p>
+            </div>
+          </div>
+          <span className="px-2.5 py-1 rounded-full text-xs font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200 shrink-0">
+            {formData.printerTypes.length} type{formData.printerTypes.length === 1 ? '' : 's'}
+          </span>
+        </div>
+
+        <div className="p-5 flex-1 flex flex-col gap-4">
+          <div className="flex gap-2">
+            <input
+              type="text"
+              value={newPrinterType}
+              onChange={(e) => setNewPrinterType(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  addPrinterType();
+                }
+              }}
+              placeholder="e.g., CIJ Printer, TIJ Printer, Laser Printer, TTO..."
+              className="flex-1 bg-slate-50 border border-slate-200 rounded-xl px-3.5 py-2.5 text-sm text-slate-800 placeholder:text-slate-400 focus:bg-white focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 outline-none transition-all"
+            />
+            <button
+              type="button"
+              onClick={addPrinterType}
+              className="inline-flex items-center gap-1.5 bg-indigo-600 hover:bg-indigo-700 text-white px-4 py-2.5 rounded-xl text-sm font-semibold transition-colors shrink-0 cursor-pointer"
+            >
+              <Plus size={16} />
+              Add
+            </button>
+          </div>
+
+          {formData.printerTypes.length > 0 ? (
+            <ul className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+              {formData.printerTypes.map((item, idx) => (
+                <li
+                  key={`printer-${idx}`}
+                  className="flex items-center justify-between gap-3 bg-slate-50/80 hover:bg-slate-100/70 px-3.5 py-2.5 rounded-xl border border-slate-200/70 transition-colors"
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <span className="w-6 h-6 rounded-lg bg-indigo-100 text-indigo-700 text-xs font-bold flex items-center justify-center shrink-0">
+                      {idx + 1}
+                    </span>
+                    <span className="text-sm text-slate-700 font-medium break-words">{item}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => removePrinterType(idx)}
+                    className="p-1.5 rounded-lg text-slate-400 hover:text-red-600 hover:bg-red-50 transition-colors shrink-0 cursor-pointer"
+                    aria-label={`Remove ${item}`}
+                  >
+                    <Trash2 size={15} />
+                  </button>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <div className="min-h-20 flex items-center justify-center rounded-xl border border-dashed border-slate-200 bg-slate-50/50 text-xs text-slate-400 p-4 text-center">
+              No printer types added yet. Add printer types above and save configuration.
+            </div>
+          )}
         </div>
       </section>
     </div>

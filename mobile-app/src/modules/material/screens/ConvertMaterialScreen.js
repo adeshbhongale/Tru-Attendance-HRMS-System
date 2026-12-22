@@ -51,6 +51,7 @@ import {
 } from '../components/MaterialFormUI';
 import materialApi from '../api/materialApi';
 import api from '../../../api/axios';
+import { appendGeoTagIfImage, captureGeoTaggedCameraPhoto } from '../utils/materialGeoPhoto';
 
 const ConvertMaterialScreen = ({ route, navigation }) => {
   const initialBarcode = route.params?.barcode || '';
@@ -334,6 +335,7 @@ const ConvertMaterialScreen = ({ route, navigation }) => {
         name: fileName,
         type: fileType,
       });
+      await appendGeoTagIfImage(formData, fileType || fileName);
 
       let uploadedUrl = '';
       try {
@@ -371,51 +373,23 @@ const ConvertMaterialScreen = ({ route, navigation }) => {
 
   const handleCaptureAttachmentPhoto = useCallback(async () => {
     try {
-      const { status } = await ImagePicker.requestCameraPermissionsAsync();
-      if (status !== 'granted') {
-        Alert.alert('Permission Denied', 'Camera permission is required to capture photos.');
-        return;
-      }
-
-      const result = await ImagePicker.launchCameraAsync({
-        quality: 0.8,
-        allowsEditing: false,
-      });
-
-      if (result.canceled || !result.assets || result.assets.length === 0) return;
-
-      const asset = result.assets[0];
-      const fileUri = asset.uri;
-      const fileName = `AttachmentPhoto_${Date.now()}.jpg`;
-      const fileType = asset.mimeType || 'image/jpeg';
-      const fileSize = asset.fileSize || 0;
-
       setUploadingDoc(true);
+      const res = await captureGeoTaggedCameraPhoto({ prefix: 'AttachmentPhoto', quality: 0.5 });
+      if (res.canceled) return;
 
-      const formData = new FormData();
-      formData.append('file', { uri: fileUri, name: fileName, type: fileType });
-
-      let uploadedUrl = '';
-      try {
-        const upRes = await materialApi.uploadFile(formData);
-        if (upRes && upRes.url) uploadedUrl = upRes.url;
-      } catch (upErr) {
-        console.warn('Attachment photo upload error:', upErr.message);
-      }
-
-      const finalUrl = uploadedUrl || fileUri;
       setCloseAttachments((prev) => [
         ...prev,
         {
-          name: fileName,
-          url: finalUrl,
+          name: res.name,
+          url: res.url,
           type: 'image',
-          size: fileSize,
-          uploadedAt: new Date().toISOString(),
+          size: res.size || 0,
+          geoTag: res.geoTag || null,
+          uploadedAt: res.uploadedAt || new Date().toISOString(),
         },
       ]);
 
-      if (!uploadedUrl) {
+      if (!res.uploaded) {
         Alert.alert('Upload Notice', 'Photo saved locally. It will be uploaded when you submit the form.');
       }
     } catch (err) {

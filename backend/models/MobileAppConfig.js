@@ -77,6 +77,27 @@ const MobileAppConfigSchema = new mongoose.Schema({
     }, { _id: false }),
     default: () => ({}),
   },
+  materialMovementControl: {
+    type: new mongoose.Schema({
+      restrictToStoreUsers: {
+        type: Boolean,
+        default: true,
+      },
+      allowedEmployees: [{
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'User',
+      }],
+      blockedEmployees: [{
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'User',
+      }],
+    }, { _id: false }),
+    default: () => ({
+      restrictToStoreUsers: true,
+      allowedEmployees: [],
+      blockedEmployees: [],
+    }),
+  },
 }, {
   timestamps: true,
 });

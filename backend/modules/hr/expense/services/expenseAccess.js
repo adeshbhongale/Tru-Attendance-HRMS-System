@@ -651,6 +651,8 @@ async function buildPendingClaimFilters(
       conditions.push({ status: { $in: ACCOUNTS_APPROVAL_PENDING_STATUSES } });
     } else if (stFilter === 'ACCOUNTS_APPROVED') {
       conditions.push({ status: { $in: ACCOUNTS_APPROVED_STATUSES } });
+    } else if (stFilter === 'CONFIRMED') {
+      conditions.push({ 'accountsConfirmation.confirmed': true });
     } else if (stFilter === 'FULL_PAYMENT') {
       conditions.push({ $or: [{ 'fullPayment.requested': true }, { fullPaymentRequested: true }] });
     }

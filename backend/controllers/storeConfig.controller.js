@@ -66,6 +66,18 @@ exports.upsertStoreConfig = async (req, res, next) => {
     if (typeof req.body.tallySgstLedgerName === 'string') {
       req.body.tallySgstLedgerName = req.body.tallySgstLedgerName.trim();
     }
+    if (Array.isArray(req.body.printerTypes)) {
+      const seenPrinters = new Set();
+      req.body.printerTypes = req.body.printerTypes
+        .map((p) => String(p || '').trim())
+        .filter((p) => {
+          if (!p) return false;
+          const key = p.toLowerCase();
+          if (seenPrinters.has(key)) return false;
+          seenPrinters.add(key);
+          return true;
+        });
+    }
 
     if (config) {
       config = await StoreConfiguration.findByIdAndUpdate(config._id, req.body, {

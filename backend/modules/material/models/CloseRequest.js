@@ -19,10 +19,10 @@ const closeRequestSchema = new mongoose.Schema(
       gps: { lat: Number, lng: Number, address: String }
     }],
     documents: [{
-      name: String,
-      url: String,
-      type: String,
-      size: Number,
+      name: { type: String, default: '' },
+      url: { type: String },
+      type: { type: String, default: '' },
+      size: { type: Number, default: 0 },
       uploadedAt: { type: Date, default: Date.now }
     }],
     requester: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },

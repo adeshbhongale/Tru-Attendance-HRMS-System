@@ -65,6 +65,10 @@ const StoreConfigurationSchema = new mongoose.Schema({
   returnChecklist: [{
     type: String,
     trim: true,
+  }],
+  printerTypes: [{
+    type: String,
+    trim: true,
   }]
 }, {
   timestamps: true,

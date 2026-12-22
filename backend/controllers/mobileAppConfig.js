@@ -1,9 +1,114 @@
 const MobileAppConfig = require('../models/MobileAppConfig');
+const StoreConfiguration = require('../models/StoreConfiguration');
 const User = require('../models/User');
 const Level = require('../models/Level');
 const Department = require('../models/Department');
 const { getEffectiveLevelNumber, getEffectiveCategory } = require('../middleware/rbac');
 const trackingCache = require('../services/trackingCache');
+
+const ADMIN_BYPASS_ROLES = new Set([
+  'superadmin', 'super_admin', 'admin', 'company_admin',
+  'hr_admin', 'store_admin', 'account_admin', 'accounts_admin',
+]);
+const ADMIN_BYPASS_CODES = new Set([
+  'TCSA1', 'TCCA1', 'HR_ADMIN', 'STORE_ADMIN', 'ACCOUNT_ADMIN', 'ACCOUNTS_ADMIN',
+]);
+
+const normalizeIdList = (list) => {
+  if (!Array.isArray(list)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const item of list) {
+    const id = String(item?._id || item?.id || item || '').trim();
+    if (id && !seen.has(id)) {
+      seen.add(id);
+      out.push(id);
+    }
+  }
+  return out;
+};
+
+const getStoreConfiguredUserIds = async (companyId) => {
+  if (!companyId) return new Set();
+  const configs = await StoreConfiguration.find({ companyId })
+    .select('teamLead employees managementApprovers')
+    .lean();
+  const ids = new Set();
+  for (const cfg of configs) {
+    if (cfg.teamLead) ids.add(String(cfg.teamLead));
+    for (const emp of cfg.employees || []) {
+      if (emp) ids.add(String(emp));
+    }
+    for (const mgt of cfg.managementApprovers || []) {
+      if (mgt) ids.add(String(mgt));
+    }
+  }
+  return ids;
+};
+
+/**
+ * Resolve whether a user can access the Material Movement module.
+ * Store configured users (Store TL, Store Employees, Management Approvers) & web admins always have access.
+ * By default (restrictToStoreUsers = true), all other employees are blocked unless explicitly in allowedEmployees.
+ * Any non-store employee in blockedEmployees is always blocked.
+ */
+const checkMaterialMovementAccess = async (user, companyId, mobileConfig = undefined) => {
+  if (!user) return { allowed: false, isStoreConfigured: false };
+
+  const userRole = String(user.role || '').trim().toLowerCase().replace(/[-\s]/g, '_');
+  const userRoleCode = String(user.roleCode || '').trim().toUpperCase().replace(/[-\s]/g, '_');
+  if (
+    ADMIN_BYPASS_ROLES.has(userRole) ||
+    ADMIN_BYPASS_CODES.has(userRoleCode) ||
+    user.isSuperAdmin === true ||
+    user.scope === 'GLOBAL'
+  ) {
+    return { allowed: true, isStoreConfigured: true };
+  }
+
+  const userId = String(user._id || user.id || '').trim();
+  const storeUserIds = await getStoreConfiguredUserIds(companyId);
+  if (userId && storeUserIds.has(userId)) {
+    return { allowed: true, isStoreConfigured: true };
+  }
+
+  const cfg = mobileConfig !== undefined
+    ? mobileConfig
+    : (companyId ? await MobileAppConfig.findOne({ companyId }).select('materialMovementControl').lean() : null);
+
+  const mmControl = cfg?.materialMovementControl || {};
+  const restrictToStoreUsers = mmControl.restrictToStoreUsers !== false;
+  const blockedIds = normalizeIdList(mmControl.blockedEmployees);
+  const allowedIds = normalizeIdList(mmControl.allowedEmployees);
+
+  if (userId && blockedIds.includes(userId)) {
+    return { allowed: false, isStoreConfigured: false };
+  }
+
+  if (restrictToStoreUsers) {
+    return { allowed: Boolean(userId && allowedIds.includes(userId)), isStoreConfigured: false };
+  }
+
+  return { allowed: true, isStoreConfigured: false };
+};
+
+exports.checkMaterialMovementAccess = checkMaterialMovementAccess;
+
+exports.guardMaterialMovementAccess = async (req, res, next) => {
+  try {
+    const companyId = req.tenant?.companyId || req.user?.companyId || req.user?.company || req.header('x-company-id');
+    const access = await checkMaterialMovementAccess(req.user, companyId);
+    if (!access.allowed) {
+      return res.status(403).json({
+        success: false,
+        message: 'Access to Material Movement module is restricted for your account.',
+      });
+    }
+    return next();
+  } catch (err) {
+    return next(err);
+  }
+};
 
 /**
  * Helper: Check if a user is blocked by a given access control rule set
@@ -80,7 +185,9 @@ exports.getMobileAppConfig = async (req, res) => {
     let config = await MobileAppConfig.findOne({ companyId })
       .populate('screenRules.blockedEmployees', 'name email mobile role roleCode employeeIdCode')
       .populate('loginControl.blockedEmployees', 'name email mobile role roleCode employeeIdCode')
-      .populate('trackingControl.blockedEmployees', 'name email mobile role roleCode employeeIdCode');
+      .populate('trackingControl.blockedEmployees', 'name email mobile role roleCode employeeIdCode')
+      .populate('materialMovementControl.allowedEmployees', 'name email mobile role roleCode employeeIdCode')
+      .populate('materialMovementControl.blockedEmployees', 'name email mobile role roleCode employeeIdCode');
 
     if (!config) {
       // Create default config
@@ -89,11 +196,19 @@ exports.getMobileAppConfig = async (req, res) => {
         screenRules: MobileAppConfig.getDefaultScreens(),
         loginControl: {},
         trackingControl: {},
+        materialMovementControl: { restrictToStoreUsers: true, allowedEmployees: [], blockedEmployees: [] },
       });
       config = await MobileAppConfig.findById(config._id)
         .populate('screenRules.blockedEmployees', 'name email mobile role roleCode employeeIdCode')
         .populate('loginControl.blockedEmployees', 'name email mobile role roleCode employeeIdCode')
-        .populate('trackingControl.blockedEmployees', 'name email mobile role roleCode employeeIdCode');
+        .populate('trackingControl.blockedEmployees', 'name email mobile role roleCode employeeIdCode')
+        .populate('materialMovementControl.allowedEmployees', 'name email mobile role roleCode employeeIdCode')
+        .populate('materialMovementControl.blockedEmployees', 'name email mobile role roleCode employeeIdCode');
+    }
+
+    if (!config.materialMovementControl) {
+      config.materialMovementControl = { restrictToStoreUsers: true, allowedEmployees: [], blockedEmployees: [] };
+      await config.save();
     }
 
     // Clean up any legacy trackMyRoute and ensure all default screens exist
@@ -115,19 +230,47 @@ exports.getMobileAppConfig = async (req, res) => {
       }
     }
 
-    // Also fetch company levels and departments for the admin UI dropdowns
-    const [levels, deptDocs] = await Promise.all([
+    // Also fetch company levels, departments, and store configured users for the admin UI
+    const [levels, deptDocs, storeConfigs] = await Promise.all([
       Level.find({ companyId, status: 'active' }).sort({ levelNumber: 1 }),
-      Department.find({ companyId }).select('name').lean()
+      Department.find({ companyId }).select('name').lean(),
+      StoreConfiguration.find({ companyId })
+        .populate('teamLead', 'name fullName email employeeIdCode role roleCode')
+        .populate('employees', 'name fullName email employeeIdCode role roleCode')
+        .populate('managementApprovers', 'name fullName email employeeIdCode role roleCode')
+        .lean(),
     ]);
 
     const departments = deptDocs.map(d => d.name).filter(Boolean);
+
+    const storeUserMap = new Map();
+    const registerStoreUser = (u, storeRole) => {
+      if (!u || !u._id) return;
+      const id = String(u._id);
+      if (storeUserMap.has(id)) {
+        const existing = storeUserMap.get(id);
+        if (!existing.storeRoles.includes(storeRole)) existing.storeRoles.push(storeRole);
+      } else {
+        storeUserMap.set(id, {
+          _id: id,
+          name: (u.name || u.fullName || 'Unnamed User').trim(),
+          employeeIdCode: u.employeeIdCode || '',
+          storeRoles: [storeRole],
+        });
+      }
+    };
+    for (const sc of storeConfigs || []) {
+      registerStoreUser(sc.teamLead, 'Store TL');
+      for (const emp of sc.employees || []) registerStoreUser(emp, 'Store Employee');
+      for (const mgt of sc.managementApprovers || []) registerStoreUser(mgt, 'Management');
+    }
 
     res.status(200).json({
       success: true,
       data: config,
       levels: levels,
       departments: departments,
+      storeUsers: Array.from(storeUserMap.values()),
     });
   } catch (err) {
     console.error('[MobileAppConfig] getMobileAppConfig error:', err.message);
@@ -145,7 +288,7 @@ exports.updateMobileAppConfig = async (req, res) => {
       return res.status(400).json({ success: false, message: 'Company context required' });
     }
 
-    const { screenRules, loginControl, trackingControl } = req.body;
+    const { screenRules, loginControl, trackingControl, materialMovementControl } = req.body;
     const updateData = { companyId };
 
     if (screenRules !== undefined) {
@@ -158,6 +301,19 @@ exports.updateMobileAppConfig = async (req, res) => {
     if (trackingControl !== undefined) {
       updateData.trackingControl = trackingControl;
     }
+    if (materialMovementControl !== undefined) {
+      const storeUserIds = await getStoreConfiguredUserIds(companyId);
+      const blockedEmployees = normalizeIdList(materialMovementControl.blockedEmployees)
+        .filter(id => !storeUserIds.has(id));
+      const blockedSet = new Set(blockedEmployees);
+      const allowedEmployees = normalizeIdList(materialMovementControl.allowedEmployees)
+        .filter(id => !storeUserIds.has(id) && !blockedSet.has(id));
+      updateData.materialMovementControl = {
+        restrictToStoreUsers: materialMovementControl.restrictToStoreUsers !== false,
+        allowedEmployees,
+        blockedEmployees,
+      };
+    }
 
     const config = await MobileAppConfig.findOneAndUpdate(
       { companyId },
@@ -166,7 +322,9 @@ exports.updateMobileAppConfig = async (req, res) => {
     )
       .populate('screenRules.blockedEmployees', 'name email mobile role roleCode employeeIdCode')
       .populate('loginControl.blockedEmployees', 'name email mobile role roleCode employeeIdCode')
-      .populate('trackingControl.blockedEmployees', 'name email mobile role roleCode employeeIdCode');
+      .populate('trackingControl.blockedEmployees', 'name email mobile role roleCode employeeIdCode')
+      .populate('materialMovementControl.allowedEmployees', 'name email mobile role roleCode employeeIdCode')
+      .populate('materialMovementControl.blockedEmployees', 'name email mobile role roleCode employeeIdCode');
 
     // Invalidate tracking cache so new config takes effect immediately
     trackingCache.invalidateConfig(companyId);
@@ -202,15 +360,22 @@ exports.getMyMobileAccess = async (req, res) => {
     }
 
     const config = await MobileAppConfig.findOne({ companyId });
+    const materialAccess = await checkMaterialMovementAccess(user, companyId, config);
 
     if (!config) {
+      const defaultKeys = MobileAppConfig.getDefaultScreens().map(s => s.screenKey);
+      const allowedScreens = materialAccess.allowed
+        ? defaultKeys
+        : defaultKeys.filter(k => k !== 'materialDashboard');
+      const blockedScreens = materialAccess.allowed ? [] : ['materialDashboard'];
       return res.status(200).json({
         success: true,
         data: {
           loginAllowed: true,
           trackingEnabled: true,
-          allowedScreens: MobileAppConfig.getDefaultScreens().map(s => s.screenKey),
-          blockedScreens: [],
+          materialMovementAllowed: materialAccess.allowed,
+          allowedScreens,
+          blockedScreens,
         },
       });
     }
@@ -250,6 +415,17 @@ exports.getMyMobileAccess = async (req, res) => {
 
     const defaultScreens = MobileAppConfig.getDefaultScreens();
     for (const defaultScreen of defaultScreens) {
+      if (defaultScreen.screenKey === 'materialDashboard') {
+        if (materialAccess.isStoreConfigured) {
+          allowedScreens.push('materialDashboard');
+          continue;
+        }
+        if (!materialAccess.allowed) {
+          blockedScreens.push('materialDashboard');
+          continue;
+        }
+      }
+
       const rule = (config.screenRules || []).find(r => r.screenKey === defaultScreen.screenKey);
       if (!rule) {
         allowedScreens.push(defaultScreen.screenKey);
@@ -297,6 +473,7 @@ exports.getMyMobileAccess = async (req, res) => {
       data: {
         loginAllowed: !loginBlocked,
         trackingEnabled: !trackingBlocked,
+        materialMovementAllowed: !blockedScreens.includes('materialDashboard'),
         allowedScreens,
         blockedScreens,
       },

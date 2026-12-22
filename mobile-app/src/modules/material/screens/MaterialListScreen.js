@@ -1,28 +1,28 @@
-import React, { useState, useEffect } from 'react';
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import { Calendar, Edit3, Layers, Search } from 'lucide-react-native';
+import { useEffect, useState } from 'react';
 import {
-  View,
-  Text,
-  FlatList,
-  TextInput,
-  TouchableOpacity,
-  StyleSheet,
   ActivityIndicator,
+  FlatList,
   RefreshControl,
   ScrollView,
+  StyleSheet,
+  Text,
+  TextInput,
+  TouchableOpacity,
+  View,
 } from 'react-native';
-import AsyncStorage from '@react-native-async-storage/async-storage';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { Search, Layers, Calendar } from 'lucide-react-native';
+import materialApi from '../api/materialApi';
 import MaterialHeader from '../components/MaterialHeader';
 import MaterialModuleFooter from '../components/MaterialModuleFooter';
-import materialApi from '../api/materialApi';
 import { formatIndianDate } from '../utils/dateFormat';
 
 const TABS = [
   { key: 'all', label: 'All' },
   { key: 'pending', label: 'Pending' },
   { key: 'in_progress', label: 'In Progress' },
-  { key: 'received', label: 'Received' },
+  { key: 'active', label: 'Active' },
   { key: 'partially_returned', label: 'Partially Returned' },
   { key: 'closed', label: 'Closed' },
   { key: 'rejected', label: 'Rejected' },
@@ -39,79 +39,28 @@ const getStatusBadgeVariant = (status) => {
       return { bg: '#fee2e2', text: '#b91c1c', border: '#fecaca', label: 'REJECTED' };
     case 'partially_returned':
       return { bg: '#fef3c7', text: '#b45309', border: '#fde68a', label: 'PARTIALLY RETURNED' };
-    case 'received':
     case 'active':
-      return { bg: '#dbeafe', text: '#1d4ed8', border: '#bfdbfe', label: 'RECEIVED' };
+      return { bg: '#dcfce7', text: '#15803d', border: '#bbf7d0', label: 'ACTIVE' };
     case 'dispatched':
+      return { bg: '#f3e8ff', text: '#7c3aed', border: '#ddd6fe', label: 'DISPATCHED' };
     case 'store_accepted':
+      return { bg: '#fef3c7', text: '#d97706', border: '#fde68a', label: 'STORE ACCEPTED' };
+    case 'ready_for_dispatch':
+      return { bg: '#e0f2fe', text: '#0284c7', border: '#bae6fd', label: 'READY FOR DISPATCH' };
+    case 'ready_for_dispatch_checklist':
+      return { bg: '#fef3c7', text: '#b45309', border: '#fde68a', label: 'DISPATCH CHECKLIST' };
+    case 'ready_for_return_checklist':
+      return { bg: '#fef3c7', text: '#b45309', border: '#fde68a', label: 'RETURN CHECKLIST' };
     case 'handler_assigned':
-      return { bg: '#e0e7ff', text: '#4338ca', border: '#c7d2fe', label: 'DISPATCHED' };
+      return { bg: '#fef9c3', text: '#a16207', border: '#fde047', label: 'HANDLER ASSIGNED' };
+    case 'tl_approved':
+      return { bg: '#f0fdf4', text: '#16a34a', border: '#bbf7d0', label: 'TL APPROVED' };
+    case 'mgt_approved':
+      return { bg: '#ecfdf5', text: '#059669', border: '#a7f3d0', label: 'MGT APPROVED' };
     case 'submitted':
     default:
-      return { bg: '#f3e8ff', text: '#6b21a8', border: '#e9d5ff', label: (status || 'SUBMITTED').replace('_', ' ').toUpperCase() };
+      return { bg: '#f3e8ff', text: '#6b21a8', border: '#e9d5ff', label: (status || 'SUBMITTED').replace(/_/g, ' ').toUpperCase() };
   }
-};
-
-const calculateProgress = (row) => {
-  const statusLower = (row.status || '').toLowerCase();
-  let progress = 0;
-
-  if (statusLower === 'rejected' || statusLower === 'cancelled') {
-    return 100;
-  }
-
-  // Workflow progress steps (up to 50%)
-  if (['submitted', 'tl_approved', 'mgt_approved', 'store_accepted', 'handler_assigned', 'dispatched', 'received', 'active', 'partially_returned', 'closed', 'completed'].includes(statusLower)) {
-    progress += 10;
-  }
-  if (['tl_approved', 'mgt_approved', 'store_accepted', 'handler_assigned', 'dispatched', 'received', 'active', 'partially_returned', 'closed', 'completed'].includes(statusLower)) {
-    progress += 10;
-  }
-  if (['mgt_approved', 'store_accepted', 'handler_assigned', 'dispatched', 'received', 'active', 'partially_returned', 'closed', 'completed'].includes(statusLower)) {
-    progress += 10;
-  }
-  if (['store_accepted', 'handler_assigned', 'dispatched', 'received', 'active', 'partially_returned', 'closed', 'completed'].includes(statusLower)) {
-    progress += 10;
-  }
-  if (['received', 'active', 'partially_returned', 'closed', 'completed'].includes(statusLower)) {
-    progress += 10;
-  }
-
-  // Item returns progress (remaining 50%)
-  let totalItems = 0;
-  if (row.materials && row.materials.length > 0) {
-    row.materials.forEach((m) => {
-      if (m.barcodes && m.barcodes.length > 0) {
-        totalItems += m.barcodes.length;
-      } else {
-        totalItems += m.quantity || 0;
-      }
-    });
-  }
-  if (!totalItems) totalItems = row.totalItems || 0;
-
-  let returnedOrClosed = 0;
-  if (row.materials && row.materials.length > 0) {
-    row.materials.forEach((m) => {
-      if (m.barcodes && m.barcodes.length > 0) {
-        m.barcodes.forEach((b) => {
-          if (b.status === 'Returned' || b.status === 'Closed') {
-            returnedOrClosed++;
-          }
-        });
-      }
-    });
-  }
-  if (!returnedOrClosed) {
-    returnedOrClosed = (row.returnedItems || 0) + (row.closedItems || 0);
-  }
-
-  if (totalItems > 0) {
-    const pctPerItem = 50 / totalItems;
-    progress += Math.round(returnedOrClosed * pctPerItem);
-  }
-
-  return Math.min(progress, 100);
 };
 
 const MaterialListScreen = ({ route, navigation }) => {
@@ -135,7 +84,7 @@ const MaterialListScreen = ({ route, navigation }) => {
             userObj = JSON.parse(userStr);
             setCurrentUser(userObj);
           }
-        } catch (_) {}
+        } catch (_) { }
       }
 
       const role = String(userObj?.role || userObj?.user?.role || '').toLowerCase();
@@ -143,9 +92,9 @@ const MaterialListScreen = ({ route, navigation }) => {
       const isTL = role === 'team_lead';
 
       let statusFilter = '';
-      if (activeTab === 'pending') statusFilter = 'submitted';
-      else if (activeTab === 'in_progress') statusFilter = 'in_progress';
-      else if (activeTab === 'received') statusFilter = 'received';
+      if (activeTab === 'pending') statusFilter = 'all';
+      else if (activeTab === 'in_progress') statusFilter = 'all';
+      else if (activeTab === 'active') statusFilter = 'active';
       else if (activeTab === 'partially_returned') statusFilter = 'partially_returned';
       else if (activeTab === 'closed') statusFilter = 'closed';
       else if (activeTab === 'rejected') statusFilter = 'rejected';
@@ -182,10 +131,19 @@ const MaterialListScreen = ({ route, navigation }) => {
         data = data.filter((t) => ['submitted', 'tl_approved'].includes(t.status));
       } else if (activeTab === 'in_progress') {
         data = data.filter((t) =>
-          ['tl_approved', 'mgt_approved', 'store_accepted', 'handler_assigned', 'dispatched', 'received'].includes(t.status)
+          [
+            'tl_approved',
+            'mgt_approved',
+            'store_accepted',
+            'ready_for_dispatch',
+            'ready_for_dispatch_checklist',
+            'ready_for_return_checklist',
+            'handler_assigned',
+            'dispatched',
+          ].includes(t.status)
         );
-      } else if (activeTab === 'received') {
-        data = data.filter((t) => ['received', 'active'].includes(t.status));
+      } else if (activeTab === 'active') {
+        data = data.filter((t) => t.status === 'active');
       } else if (activeTab === 'partially_returned') {
         data = data.filter((t) => t.status === 'partially_returned');
       } else if (activeTab === 'closed') {
@@ -310,12 +268,12 @@ const MaterialListScreen = ({ route, navigation }) => {
           return isStoreRole;
         }
 
-        if (['store_accepted', 'handler_assigned', 'dispatched'].includes(status)) {
+        if (['store_accepted', 'ready_for_dispatch', 'ready_for_dispatch_checklist', 'ready_for_return_checklist', 'handler_assigned', 'dispatched'].includes(status)) {
           // Visible to Store, Sourcing Handler
           return isStoreRole || isAssignedHandler || isPendingToHandler;
         }
 
-        if (['received', 'active', 'partially_returned', 'closed', 'completed'].includes(status)) {
+        if (['active', 'partially_returned', 'closed', 'completed'].includes(status)) {
           // Visible to all participants
           return isTLRole || isMgtRole || isStoreRole || isAssignedHandler || isPendingToHandler;
         }
@@ -331,6 +289,12 @@ const MaterialListScreen = ({ route, navigation }) => {
       setRefreshing(false);
     }
   };
+
+  useEffect(() => {
+    if (route.params?.tab && TABS.some((t) => t.key === route.params.tab)) {
+      setActiveTab(route.params.tab);
+    }
+  }, [route.params?.tab]);
 
   useEffect(() => {
     fetchTransactions();
@@ -450,6 +414,40 @@ const MaterialListScreen = ({ route, navigation }) => {
     return '';
   };
 
+  const getRequesterDepartment = (item) => {
+    if (!item) return '';
+    const extractDept = (d) => {
+      if (!d) return '';
+      const raw = typeof d === 'object' ? (d.name || d.departmentName || d.title || '') : String(d);
+      const s = String(raw || '').trim();
+      return s && !/^[0-9a-fA-F]{24}$/.test(s) ? s : '';
+    };
+
+    const directDept = extractDept(item.department);
+    if (directDept) return directDept;
+
+    const candidates = [item.requester, item.sender, item.createdBy, item.user, item.requestedBy];
+    for (const c of candidates) {
+      if (c && typeof c === 'object') {
+        const d = extractDept(c.department);
+        if (d) return d;
+      }
+      const idStr = String(typeof c === 'object' ? (c?._id || c?.id || '') : (c || '')).trim();
+      if (idStr && usersMap[idStr]) {
+        const d = extractDept(usersMap[idStr].department);
+        if (d) return d;
+      }
+      if (currentUser) {
+        const curId = String(currentUser._id || currentUser.id || currentUser.user?._id || '');
+        if (curId && idStr === curId) {
+          const d = extractDept(currentUser.department || currentUser.user?.department);
+          if (d) return d;
+        }
+      }
+    }
+    return '';
+  };
+
   const filteredTransactions = transactions.filter((t) => {
     if (!searchQuery.trim()) return true;
     const q = searchQuery.toLowerCase();
@@ -510,8 +508,8 @@ const MaterialListScreen = ({ route, navigation }) => {
           keyExtractor={(item) => item._id || item.transactionId}
           renderItem={({ item }) => {
             const badge = getStatusBadgeVariant(item.status);
-            const progress = calculateProgress(item);
             const reqName = getRequesterName(item);
+            const reqDept = getRequesterDepartment(item);
             const empId = getRequesterEmpId(item);
             const createdDate = formatIndianDate(item.createdAt, '');
             const dueDateFormatted = formatIndianDate(item.dueDate, 'N/A');
@@ -542,6 +540,9 @@ const MaterialListScreen = ({ route, navigation }) => {
                 <View style={styles.cardBody}>
                   <View style={styles.infoCol}>
                     <Text style={styles.requesterName}>{reqName}</Text>
+                    {Boolean(reqDept) && (
+                      <Text style={styles.departmentSpan}>{reqDept}</Text>
+                    )}
                   </View>
 
                   <View style={styles.dateCol}>
@@ -549,27 +550,62 @@ const MaterialListScreen = ({ route, navigation }) => {
                       <Calendar size={12} color="#64748b" />
                       <Text style={styles.dateText}>{createdDate}</Text>
                     </View>
-                    <Text style={styles.dueDateText}>Due: {dueDateFormatted}</Text>
+                    <Text style={styles.dueDateText}>Exp.Date: {dueDateFormatted}</Text>
                   </View>
                 </View>
 
-                {/* Materials Count & Items Summary */}
+                {/* Materials List with Full Names & Quantity Count (No Truncation) */}
                 {item.materials && item.materials.length > 0 && (
-                  <Text style={styles.materialsSummaryText} numberOfLines={1}>
-                    📦 {item.materials.map((m) => `${m.name || m.materialName || 'Item'} (${m.quantity || m.qty || 1} ${m.unit || 'pcs'})`).join(', ')}
-                  </Text>
+                  <View style={styles.materialsBox}>
+                    {item.materials.map((m, mIdx) => {
+                      const matName = m.name || m.materialName || 'Item';
+                      const qty = m.quantity || m.qty || (Array.isArray(m.barcodes) && m.barcodes.length > 0 ? m.barcodes.length : 1);
+                      const unit = m.unit || 'pcs';
+                      return (
+                        <View
+                          key={m._id || `${item._id || item.transactionId}-mat-${mIdx}`}
+                          style={[styles.materialItemRow, mIdx > 0 && styles.materialItemRowBorder]}
+                        >
+                          <Text style={styles.materialItemName}>📦 {matName}</Text>
+                          <View style={styles.materialQtyPill}>
+                            <Text style={styles.materialQtyText}>
+                              Qty: {qty} {unit}
+                            </Text>
+                          </View>
+                        </View>
+                      );
+                    })}
+                  </View>
                 )}
 
-                {/* Progress Bar matching TransactionListPage */}
-                <View style={styles.progressContainer}>
-                  <View style={styles.progressHeader}>
-                    <Text style={styles.progressLabel}>Lifecycle Progress</Text>
-                    <Text style={styles.progressPctText}>{progress}%</Text>
-                  </View>
-                  <View style={styles.progressBarTrack}>
-                    <View style={[styles.progressBarFill, { width: `${progress}%` }]} />
-                  </View>
-                </View>
+                {/* Rejected Request Reason + Edit & Resubmit Action for Requester */}
+                {item.status === 'rejected' && !item.requesterRejected && !item.rejectedDeliveryStatus && (() => {
+                  const curId = String(currentUser?._id || currentUser?.id || currentUser?.user?._id || currentUser?.user?.id || '');
+                  const reqObj = item.requester || item.sender || item.createdBy;
+                  const reqId = String(typeof reqObj === 'object' ? (reqObj?._id || reqObj?.id || '') : (reqObj || ''));
+                  const isOwner = Boolean(curId && reqId && curId === reqId);
+                  return (
+                    <View style={{ marginTop: 8, gap: 6 }}>
+                      {Boolean(item.rejectionReason) && (
+                        <View style={{ backgroundColor: '#fef2f2', borderWidth: 1, borderColor: '#fecaca', borderRadius: 8, paddingHorizontal: 8, paddingVertical: 5 }}>
+                          <Text style={{ fontSize: 11.5, color: '#b91c1c', fontWeight: '600' }} numberOfLines={2}>
+                            Rejected: {item.rejectionReason}
+                          </Text>
+                        </View>
+                      )}
+                      {isOwner && (
+                        <TouchableOpacity
+                          style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, backgroundColor: '#2563eb', paddingVertical: 8, borderRadius: 8 }}
+                          activeOpacity={0.85}
+                          onPress={() => navigation.navigate('MaterialRequestScreen', { editTransaction: item })}
+                        >
+                          <Edit3 size={14} color="#ffffff" />
+                          <Text style={{ color: '#ffffff', fontSize: 12.5, fontWeight: '700' }}>Edit & Resubmit</Text>
+                        </TouchableOpacity>
+                      )}
+                    </View>
+                  );
+                })()}
               </TouchableOpacity>
             );
           }}
@@ -718,6 +754,12 @@ const styles = StyleSheet.create({
     fontWeight: '700',
     color: '#1e293b',
   },
+  departmentSpan: {
+    fontSize: 10,
+    fontWeight: '600',
+    color: '#64748b',
+    marginTop: 2,
+  },
   employeeId: {
     fontSize: 11,
     fontWeight: '600',
@@ -742,44 +784,45 @@ const styles = StyleSheet.create({
     color: '#94a3b8',
     marginTop: 2,
   },
-  materialsSummaryText: {
-    fontSize: 12,
-    color: '#475569',
+  materialsBox: {
     backgroundColor: '#f8fafc',
-    padding: 8,
-    borderRadius: 6,
+    borderRadius: 8,
     borderWidth: 1,
     borderColor: '#f1f5f9',
+    paddingHorizontal: 10,
+    paddingVertical: 6,
   },
-  progressContainer: {
-    gap: 4,
-    marginTop: 2,
-  },
-  progressHeader: {
+  materialItemRow: {
     flexDirection: 'row',
+    alignItems: 'flex-start',
     justifyContent: 'space-between',
-    alignItems: 'center',
+    gap: 8,
+    paddingVertical: 4,
   },
-  progressLabel: {
-    fontSize: 11,
+  materialItemRowBorder: {
+    borderTopWidth: 1,
+    borderTopColor: '#e2e8f0',
+  },
+  materialItemName: {
+    flex: 1,
+    fontSize: 12,
     fontWeight: '600',
-    color: '#64748b',
+    color: '#334155',
+    lineHeight: 17,
   },
-  progressPctText: {
+  materialQtyPill: {
+    backgroundColor: '#eff6ff',
+    borderWidth: 1,
+    borderColor: '#bfdbfe',
+    borderRadius: 6,
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    flexShrink: 0,
+  },
+  materialQtyText: {
     fontSize: 11,
     fontWeight: '700',
-    color: '#2563eb',
-  },
-  progressBarTrack: {
-    height: 6,
-    backgroundColor: '#e2e8f0',
-    borderRadius: 3,
-    overflow: 'hidden',
-  },
-  progressBarFill: {
-    height: '100%',
-    backgroundColor: '#2563eb',
-    borderRadius: 3,
+    color: '#1d4ed8',
   },
   emptyBox: {
     padding: 40,

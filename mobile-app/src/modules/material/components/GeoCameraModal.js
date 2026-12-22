@@ -12,70 +12,14 @@ import {
   StatusBar,
 } from 'react-native';
 import { CameraView, useCameraPermissions } from 'expo-camera';
-import * as Location from 'expo-location';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { X, Camera, MapPin, Check, RefreshCw } from 'lucide-react-native';
-import materialApi from '../api/materialApi';
 import { ZoomableImage } from './MaterialImageZoomModal';
-
-// Convert a local file URI into raw base64 (fallback without native filesystem dependency)
-const readPhotoAsBase64 = async (uri) => {
-  try {
-    const response = await fetch(uri);
-    const blob = await response.blob();
-    return new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onloadend = () => {
-        const dataUrl = reader.result || '';
-        resolve(String(dataUrl).replace(/^data:image\/\w+;base64,/, ''));
-      };
-      reader.onerror = reject;
-      reader.readAsDataURL(blob);
-    });
-  } catch (err) {
-    console.warn('readPhotoAsBase64 fallback notice:', err.message);
-    return '';
-  }
-};
-
-// Format GPS coordinates fallback when native geocoder service is unavailable
-const formatCoordsFallback = (latitude, longitude) => {
-  if (typeof latitude === 'number' && typeof longitude === 'number') {
-    return `${latitude.toFixed(5)}, ${longitude.toFixed(5)}`;
-  }
-  return null;
-};
-
-let geocoderUnavailable = false;
-
-// Reverse geocode GPS coordinates into a full physical address string
-const reverseGeocodeAddress = async (latitude, longitude) => {
-  if (Platform.OS === 'web' || geocoderUnavailable) {
-    return formatCoordsFallback(latitude, longitude);
-  }
-  try {
-    const results = await Location.reverseGeocodeAsync({ latitude, longitude });
-    if (results && results.length > 0) {
-      const p = results[0];
-      const parts = [
-        p.name,
-        p.street,
-        p.district,
-        p.city || p.subregion,
-        p.region,
-        p.postalCode,
-        p.country,
-      ].filter(Boolean);
-      if (parts.length > 0) return parts.join(', ');
-    }
-  } catch (err) {
-    const msg = String(err?.message || '');
-    if (/geocoder|not running|unavailable|service/i.test(msg)) {
-      geocoderUnavailable = true;
-    }
-  }
-  return formatCoordsFallback(latitude, longitude);
-};
+import {
+  getFastMaterialGeoTag,
+  resolveFastAddress,
+  uploadGeoTaggedPhoto,
+} from '../utils/materialGeoPhoto';
 
 const GeoCameraModal = ({
   visible,
@@ -212,17 +156,6 @@ const GeoCameraModal = ({
       if (!permission || !permission.granted) {
         await requestPermission();
       }
-      const { status } = await Location.requestForegroundPermissionsAsync();
-      if (status === 'granted') {
-        fetchLocationInBackground();
-      } else if (!location) {
-        setLocation({
-          latitude: 18.5204,
-          longitude: 73.8567,
-          accuracy: 15,
-          timestamp: Date.now(),
-        });
-      }
     } catch (err) {
       console.warn('Error requesting permissions on mount:', err);
     }
@@ -231,82 +164,24 @@ const GeoCameraModal = ({
   const fetchLocationInBackground = async () => {
     try {
       setLoadingLoc(true);
-      let loc = null;
-
-      // Web standard geolocation
-      if (Platform.OS === 'web') {
-        const isSecure = typeof window !== 'undefined' ? (window.isSecureContext || window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1') : false;
-        if (isSecure && navigator && navigator.geolocation) {
-          navigator.geolocation.getCurrentPosition(
-            async (pos) => {
-              if (pos && pos.coords) {
-                const gLoc = {
-                  latitude: pos.coords.latitude,
-                  longitude: pos.coords.longitude,
-                  accuracy: pos.coords.accuracy || 10,
-                  timestamp: pos.timestamp || Date.now(),
-                };
-                setLocation(gLoc);
-                const resolved = await reverseGeocodeAddress(gLoc.latitude, gLoc.longitude);
-                if (resolved) setAddress(resolved);
-              }
-            },
-            () => {
-              if (!location) {
-                setLocation({
-                  latitude: 18.5204,
-                  longitude: 73.8567,
-                  accuracy: 15,
-                  timestamp: Date.now(),
-                });
-              }
-            },
-            { enableHighAccuracy: true, timeout: 5000, maximumAge: 60000 }
-          );
-        } else {
-          // Insecure HTTP origin fallback (e.g. testing on LAN IP)
-          if (!location) {
-            setLocation({
-              latitude: 18.5204,
-              longitude: 73.8567,
-              accuracy: 15,
-              timestamp: Date.now(),
-            });
-            reverseGeocodeAddress(18.5204, 73.8567).then((addr) => {
-              if (addr) setAddress(addr);
-            });
-          }
-        }
+      const geo = await getFastMaterialGeoTag({ requirePermissionAlert: false });
+      if (geo) {
+        setLocation({
+          latitude: geo.latitude,
+          longitude: geo.longitude,
+          accuracy: geo.accuracy || 15,
+          timestamp: Date.now(),
+        });
+        if (geo.address) setAddress(geo.address);
+      } else if (!location) {
+        setLocation({
+          latitude: 18.5204,
+          longitude: 73.8567,
+          accuracy: 15,
+          timestamp: Date.now(),
+        });
       }
-
-      const lastLoc = await Location.getLastKnownPositionAsync().catch(() => null);
-      if (lastLoc && lastLoc.coords) {
-        loc = {
-          latitude: lastLoc.coords.latitude,
-          longitude: lastLoc.coords.longitude,
-          accuracy: lastLoc.coords.accuracy || 15,
-          timestamp: lastLoc.timestamp || Date.now(),
-        };
-      }
-
-      const currLoc = await Location.getCurrentPositionAsync({
-        accuracy: Location.Accuracy.Balanced,
-      }).catch(() => null);
-      if (currLoc && currLoc.coords) {
-        loc = {
-          latitude: currLoc.coords.latitude,
-          longitude: currLoc.coords.longitude,
-          accuracy: currLoc.coords.accuracy || 10,
-          timestamp: currLoc.timestamp || Date.now(),
-        };
-      }
-
-      if (loc) {
-        setLocation(loc);
-        const resolved = await reverseGeocodeAddress(loc.latitude, loc.longitude);
-        if (resolved) setAddress(resolved);
-      }
-    } catch (err) {
+    } catch (_) {
       if (!location) {
         setLocation({
           latitude: 18.5204,
@@ -328,12 +203,15 @@ const GeoCameraModal = ({
         const video = webVideoRef.current;
         const webDoc = typeof globalThis !== 'undefined' ? globalThis.document : null;
         if (video && (video.videoWidth > 0 || video.readyState >= 2) && webDoc) {
+          const rawW = video.videoWidth || 1280;
+          const rawH = video.videoHeight || 720;
+          const scale = Math.min(1, 1280 / Math.max(rawW, rawH));
           const canvas = webDoc.createElement('canvas');
-          canvas.width = video.videoWidth || 1280;
-          canvas.height = video.videoHeight || 720;
+          canvas.width = Math.round(rawW * scale);
+          canvas.height = Math.round(rawH * scale);
           const ctx = canvas.getContext('2d');
           ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-          const dataUrl = canvas.toDataURL('image/jpeg', 0.85);
+          const dataUrl = canvas.toDataURL('image/jpeg', 0.5);
           const base64 = dataUrl.replace(/^data:image\/\w+;base64,/, '');
           setPhotoUri(dataUrl);
           setPhotoBase64(base64);
@@ -347,21 +225,19 @@ const GeoCameraModal = ({
           return;
         }
         const captured = await cameraRef.current.takePictureAsync({
-          quality: 0.65,
+          quality: 0.35,
           skipProcessing: true,
-          base64: true,
+          base64: false,
         });
 
         if (captured && captured.uri) {
           setPhotoUri(captured.uri);
-          if (captured.base64) {
-            setPhotoBase64(captured.base64);
-          }
+          setPhotoBase64(null);
         }
       }
 
       if (!location) {
-        await fetchLocationInBackground();
+        fetchLocationInBackground();
       }
     } catch (err) {
       console.warn('Camera photo capture error:', err);
@@ -378,38 +254,42 @@ const GeoCameraModal = ({
       return;
     }
 
-    const finalLocation = location || {
-      latitude: 18.5204,
-      longitude: 73.8567,
-      accuracy: 15,
-      timestamp: Date.now(),
-    };
-
     setSubmitting(true);
     try {
-      // 1. Upload base64 image to backend -> Cloudinary
-      let hostedUrl = photoUri;
-      let uploaded = false;
-      try {
-        const rawB64 = photoBase64 || (await readPhotoAsBase64(photoUri));
-        if (rawB64) {
-          const upRes = await materialApi.uploadBase64(rawB64);
-          if (upRes && upRes.url) {
-            hostedUrl = upRes.url;
-            uploaded = true;
+      // 1. Resolve fast cached/live GPS & address BEFORE upload so Cloudinary burns the Expense-style geo-tag onto the photo
+      const liveGeo = location
+        ? {
+            latitude: location.latitude,
+            longitude: location.longitude,
+            accuracy: location.accuracy ?? 15,
+            address: address || (await resolveFastAddress(location.latitude, location.longitude)),
+            capturedAt: new Date().toISOString(),
           }
-        }
-      } catch (upErr) {
-        console.warn('Geo photo upload fallback to local preview:', upErr.message);
-      }
+        : (await getFastMaterialGeoTag({ requirePermissionAlert: false })) || {
+            latitude: 18.5204,
+            longitude: 73.8567,
+            accuracy: 15,
+            address: '18.52040, 73.85670',
+            capturedAt: new Date().toISOString(),
+          };
 
-      // 2. Resolve address
-      let finalAddress = address;
-      if (!finalAddress) {
-        finalAddress =
-          (await reverseGeocodeAddress(finalLocation.latitude, finalLocation.longitude)) ||
-          'MIDC Kolhapur, Maharashtra, India';
-      }
+      const finalLocation = {
+        latitude: liveGeo.latitude,
+        longitude: liveGeo.longitude,
+        accuracy: liveGeo.accuracy ?? 15,
+      };
+      const finalAddress = liveGeo.address || '';
+
+      // 2. Upload image with geoTag so Cloudinary stamps Lat/Long + Address + Date/Time IST onto the photo
+      const upRes = await uploadGeoTaggedPhoto({
+        uri: photoUri,
+        base64: photoBase64,
+        name: `GeoPhoto_${Date.now()}.jpg`,
+        type: 'image/jpeg',
+        geoTag: liveGeo,
+      });
+      const hostedUrl = upRes.url || photoUri;
+      const uploaded = Boolean(upRes.uploaded);
 
       // 3. Resolve user metadata
       let employeeName = '';
@@ -421,13 +301,14 @@ const GeoCameraModal = ({
         }
       } catch (e) {}
 
-      const capturedAt = new Date().toISOString();
+      const capturedAt = liveGeo.capturedAt || new Date().toISOString();
 
       if (typeof callback === 'function') {
         callback({
           photoUrl: hostedUrl,
           url: hostedUrl,
           uploaded,
+          geoTag: liveGeo,
           coordinates: [finalLocation.longitude, finalLocation.latitude],
           gps: {
             latitude: finalLocation.latitude,

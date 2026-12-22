@@ -109,6 +109,11 @@ const transactionSchema = new mongoose.Schema(
       type: mongoose.Schema.Types.ObjectId,
       ref: 'User',
     },
+    otherHandlerName: {
+      type: String,
+      default: '',
+      trim: true,
+    },
     handlerHistory: [
       {
         type: mongoose.Schema.Types.ObjectId,
@@ -179,7 +184,6 @@ const transactionSchema = new mongoose.Schema(
         'store_accepted',
         'handler_assigned',
         'dispatched',
-        'received',
         'active',
         'partially_returned',
         'closed',
@@ -203,11 +207,6 @@ const transactionSchema = new mongoose.Schema(
       type: String,
       default: '',
       trim: true,
-    },
-    priority: {
-      type: String,
-      enum: ['low', 'medium', 'high', 'critical'],
-      default: 'medium',
     },
     dueDate: { type: Date },
     expectedReturnDate: { type: Date },
@@ -305,7 +304,7 @@ transactionSchema.index(
   { unique: true, partialFilterExpression: { idempotencyKey: { $type: 'string' } } }
 );
 
-// Auto generate sequential transaction ID: RDC-YYYY-NNNNNN
+// Auto generate sequential transaction ID: RDC-YYYY-NNNN
 transactionSchema.pre('save', async function (next) {
   if (Array.isArray(this.materials)) {
     this.grandTotal = this.materials.reduce((sum, m) => sum + ((m.price || 0) * (m.quantity || 0)), 0);
@@ -324,7 +323,7 @@ transactionSchema.pre('save', async function (next) {
         { upsert: true, returnDocument: 'after' }
       );
       const nextSeq = counterRes?.seq ?? counterRes?.value?.seq ?? 1;
-      const candidateId = `${docPrefix}-${year}-${String(nextSeq).padStart(6, '0')}`;
+      const candidateId = `${docPrefix}-${year}-${String(nextSeq).padStart(4, '0')}`;
       const exists = await this.constructor.exists({
         ...(this.companyId ? { companyId: this.companyId } : {}),
         transactionId: candidateId,

@@ -28,6 +28,7 @@ import materialApi from '../api/materialApi';
 import GeoCameraModal from '../components/GeoCameraModal';
 import MaterialHeader from '../components/MaterialHeader';
 import MaterialImageZoomModal from '../components/MaterialImageZoomModal';
+import { appendGeoTagIfImage } from '../utils/materialGeoPhoto';
 import {
   FormScreenShell,
   FormContextCard,
@@ -184,7 +185,7 @@ const ReceivingFormScreen = ({ route, navigation }) => {
 
       setTxn(txData);
 
-      if (txData && ['received', 'closed', 'completed'].includes(txData.status) && activeMode !== 'store-return') {
+      if (txData && ['active', 'closed', 'completed'].includes(txData.status) && activeMode !== 'store-return') {
         Alert.alert(
           'Already Received',
           `Transaction #${txData.transactionId || targetId} has already been received and completed. It cannot be reopened or resubmitted.`,
@@ -415,6 +416,7 @@ const ReceivingFormScreen = ({ route, navigation }) => {
             name: fileName,
             type: asset.mimeType || 'application/octet-stream',
           });
+          if (isImg) await appendGeoTagIfImage(formData, asset.mimeType || fileName);
           const upRes = await materialApi.uploadFile(formData);
           if (upRes && (upRes.url || upRes.secure_url)) {
             finalUrl = upRes.url || upRes.secure_url;
@@ -461,6 +463,7 @@ const ReceivingFormScreen = ({ route, navigation }) => {
         try {
           const formData = new FormData();
           formData.append('file', file);
+          if (isImg) await appendGeoTagIfImage(formData, file.type || fileName);
           const upRes = await materialApi.uploadFile(formData);
           if (upRes && (upRes.url || upRes.secure_url)) {
             finalUrl = upRes.url || upRes.secure_url;

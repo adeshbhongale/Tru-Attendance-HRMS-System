@@ -147,7 +147,7 @@ const MaterialMovementDashboardPage = () => {
       setActivities(recentRes.data?.data || auditRes.data?.auditLogs || []);
 
       const activeItemsCount = bcList.filter(b => (b.status || '').toLowerCase() === 'active').length ||
-        txnsList.filter(t => ['received', 'active', 'partially_returned'].includes((t.status || '').toLowerCase())).reduce((sum, t) => sum + (t.totalItems || (t.materials?.length) || 1), 0);
+        txnsList.filter(t => ['active', 'partially_returned'].includes((t.status || '').toLowerCase())).reduce((sum, t) => sum + (t.totalItems || (t.materials?.length) || 1), 0);
       const exchangeCount = bcList.filter(b => (b.status || '').toLowerCase() === 'exchanged').length;
       const returnedCount = bcList.filter(b => (b.status || '').toLowerCase() === 'returned').length;
 
@@ -605,62 +605,6 @@ const MaterialMovementDashboardPage = () => {
     { name: 'Closed', value: stats?.closed || 0, color: '#64748b' }
   ];
 
-  const getProgressPercentage = (row) => {
-    if (!row) return 0;
-    const statusLower = (row.status || '').toLowerCase();
-    if (statusLower === 'rejected' || statusLower === 'cancelled') {
-      return 100;
-    }
-    if (statusLower === 'closed' || statusLower === 'completed') {
-      return 100;
-    }
-    if (statusLower === 'draft') {
-      return 5;
-    }
-
-    let baseProgress = 0;
-    if (['submitted', 'tl_approved', 'mgt_approved', 'store_accepted', 'handler_assigned', 'dispatched', 'received', 'active', 'partially_returned'].includes(statusLower)) {
-      baseProgress += 15;
-    }
-    if (['tl_approved', 'mgt_approved', 'store_accepted', 'handler_assigned', 'dispatched', 'received', 'active', 'partially_returned'].includes(statusLower)) {
-      baseProgress += 15;
-    }
-    if (['mgt_approved', 'store_accepted', 'handler_assigned', 'dispatched', 'received', 'active', 'partially_returned'].includes(statusLower)) {
-      baseProgress += 15;
-    }
-    if (['store_accepted', 'handler_assigned', 'dispatched', 'received', 'active', 'partially_returned'].includes(statusLower)) {
-      baseProgress += 15;
-    }
-    if (['received', 'active', 'partially_returned'].includes(statusLower)) {
-      baseProgress += 20;
-    }
-
-    let itemsProgress = 0;
-    let totalItems = 0;
-    if (row.materials && row.materials.length > 0) {
-      row.materials.forEach(m => {
-        if (m.barcodes && m.barcodes.length > 0) {
-          totalItems += m.barcodes.length;
-        } else {
-          totalItems += m.quantity || 0;
-        }
-      });
-    }
-    if (!totalItems) {
-      totalItems = row.totalItems || 0;
-    }
-
-    let returnedOrClosed = (row.returnedItems || 0) + (row.closedItems || 0);
-    if (totalItems > 0) {
-      const pctPerItem = 20 / totalItems;
-      itemsProgress = returnedOrClosed * pctPerItem;
-    }
-
-    let finalProgress = Math.round(baseProgress + itemsProgress);
-    if (finalProgress > 100) finalProgress = 100;
-    return finalProgress;
-  };
-
   const getStatusBadge = (status) => {
     const rawStr = typeof status === 'string'
       ? status
@@ -681,8 +625,6 @@ const MaterialMovementDashboardPage = () => {
         return <Badge variant="info">Handler Assigned</Badge>;
       case 'dispatched':
         return <Badge variant="purple">Dispatched</Badge>;
-      case 'received':
-        return <Badge variant="info">Received</Badge>;
       case 'active':
         return <Badge variant="success">Active</Badge>;
       case 'partially_returned':
@@ -716,7 +658,7 @@ const MaterialMovementDashboardPage = () => {
     } else if (statusFilter === 'pending') {
       matchesStatus = ['submitted', 'tl_approved', 'mgt_approved'].includes(s);
     } else if (statusFilter === 'in_progress') {
-      matchesStatus = ['store_accepted', 'handler_assigned', 'dispatched', 'received', 'active', 'partially_returned'].includes(s);
+      matchesStatus = ['store_accepted', 'handler_assigned', 'dispatched', 'active', 'partially_returned'].includes(s);
     } else if (statusFilter === 'rejected') {
       matchesStatus = s === 'rejected';
     } else if (statusFilter === 'draft') {
@@ -1025,13 +967,11 @@ const MaterialMovementDashboardPage = () => {
                 <th className="py-3.5 px-4">Materials / Barcodes</th>
                 <th className="py-3.5 px-4">Date</th>
                 <th className="py-3.5 px-4">Status</th>
-                <th className="py-3.5 px-4">Progress</th>
                 <th className="py-3.5 px-4 text-right">Actions</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 font-medium text-slate-700">
               {displayedTransactions.map((t) => {
-                const progressPct = getProgressPercentage(t);
                 const dateStr = new Date(t.createdAt).toLocaleDateString('en-IN', {
                   day: 'numeric',
                   month: 'short',
@@ -1098,26 +1038,6 @@ const MaterialMovementDashboardPage = () => {
                     <td className="py-4 px-4">
                       {getStatusBadge(t.status)}
                     </td>
-                    <td className="py-4 px-4">
-                      <div className="flex items-center gap-2">
-                        <div className="w-20 bg-slate-100 rounded-full h-1.5 overflow-hidden shrink-0">
-                          <div
-                            className={`h-full rounded-full transition-all duration-500 ${(t.status || '').toLowerCase() === 'rejected'
-                                ? 'bg-rose-500'
-                                : (t.status || '').toLowerCase() === 'cancelled'
-                                  ? 'bg-slate-300'
-                                  : (t.status || '').toLowerCase() === 'closed'
-                                    ? 'bg-slate-400'
-                                    : (t.status || '').toLowerCase() === 'draft'
-                                      ? 'bg-slate-300'
-                                      : 'bg-emerald-500'
-                              }`}
-                            style={{ width: `${progressPct}%` }}
-                          />
-                        </div>
-                        <span className="text-[11px] font-bold text-slate-600">{progressPct}%</span>
-                      </div>
-                    </td>
                     <td className="py-4 px-4 text-right">
                       <div className="flex items-center justify-end gap-1.5 flex-wrap">
                         {/* Quick View Details Button */}
@@ -1172,7 +1092,7 @@ const MaterialMovementDashboardPage = () => {
               })}
               {displayedTransactions.length === 0 && (
                 <tr>
-                  <td colSpan="7" className="py-12 text-center text-slate-400 font-semibold">
+                  <td colSpan="6" className="py-12 text-center text-slate-400 font-semibold">
                     No material movement transactions found matching your criteria.
                   </td>
                 </tr>

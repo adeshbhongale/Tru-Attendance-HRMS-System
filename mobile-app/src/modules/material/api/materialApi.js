@@ -18,7 +18,7 @@ const materialApi = {
       const activeStatuses = [
         'submitted', 'tl_approved', 'mgt_approved',
         'ready_for_dispatch', 'ready_for_dispatch_checklist', 'ready_for_return_checklist',
-        'store_accepted', 'handler_assigned', 'dispatched', 'received', 'active', 'partially_returned'
+        'store_accepted', 'handler_assigned', 'dispatched', 'active', 'partially_returned'
       ];
       const activeRequests = txns.filter(t => activeStatuses.includes(t.status)).length;
       const pendingApprovals = txns.filter(t => ['submitted', 'tl_approved'].includes(t.status)).length;
@@ -69,6 +69,26 @@ const materialApi = {
       return res.data;
     } catch (err) {
       return { success: false, customers: [], message: toResult(err).message };
+    }
+  },
+
+  // POST /api/tally/pending-sync/:id/retry -> Retry syncing an offline Tally voucher
+  retryPendingTallyVoucher: async (queueId) => {
+    try {
+      const res = await api.post(`/tally/pending-sync/${queueId}/retry`);
+      return res.data;
+    } catch (err) {
+      return { success: false, message: toResult(err).message };
+    }
+  },
+
+  // POST /api/tally/pending-sync/run -> Trigger sync for all pending offline Tally vouchers
+  runPendingTallySync: async () => {
+    try {
+      const res = await api.post('/tally/pending-sync/run', { retryFailed: true });
+      return res.data;
+    } catch (err) {
+      return { success: false, message: toResult(err).message };
     }
   },
 

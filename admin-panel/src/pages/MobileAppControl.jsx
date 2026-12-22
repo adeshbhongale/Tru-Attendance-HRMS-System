@@ -7,6 +7,7 @@ import {
   Lock,
   MapPinOff,
   Monitor,
+  Package,
   Save,
   Search,
   Shield,
@@ -400,7 +401,8 @@ const MobileAppControl = () => {
   const [levels, setLevels] = useState([]);
   const [departments, setDepartments] = useState([]);
   const [employees, setEmployees] = useState([]);
-  const [activeTab, setActiveTab] = useState('screens'); // 'screens' | 'login' | 'tracking'
+  const [storeUsers, setStoreUsers] = useState([]);
+  const [activeTab, setActiveTab] = useState('screens'); // 'screens' | 'login' | 'tracking' | 'materialMovement'
 
   // Access Control check: Super Admin only
   const user = (() => {
@@ -442,8 +444,16 @@ const MobileAppControl = () => {
             });
           }
         }
+        if (!fetchedData.materialMovementControl) {
+          fetchedData.materialMovementControl = {
+            restrictToStoreUsers: true,
+            allowedEmployees: [],
+            blockedEmployees: [],
+          };
+        }
         setConfig(fetchedData);
         setLevels(res.data.levels || []);
+        setStoreUsers(res.data.storeUsers || []);
         if (res.data.departments && res.data.departments.length > 0) {
           setDepartments(res.data.departments);
         }
@@ -484,10 +494,16 @@ const MobileAppControl = () => {
     try {
       setSaving(true);
       const cleanedScreenRules = (config.screenRules || []).filter(r => r.screenKey !== 'trackMyRoute');
+      const mmCtrl = config.materialMovementControl || {};
       const payload = {
         screenRules: cleanedScreenRules,
         loginControl: config.loginControl || {},
         trackingControl: config.trackingControl || {},
+        materialMovementControl: {
+          restrictToStoreUsers: mmCtrl.restrictToStoreUsers !== false,
+          allowedEmployees: (mmCtrl.allowedEmployees || []).map(e => typeof e === 'object' ? (e._id || e.id) : e),
+          blockedEmployees: (mmCtrl.blockedEmployees || []).map(e => typeof e === 'object' ? (e._id || e.id) : e),
+        },
       };
       const res = await api.put('/mobile-config', payload);
       if (res.data.success) {
@@ -516,7 +532,11 @@ const MobileAppControl = () => {
     { key: 'screens', label: 'Screen Visibility & Targeting', icon: Monitor, color: 'text-indigo-600' },
     { key: 'login', label: 'Login Control', icon: Lock, color: 'text-rose-600' },
     { key: 'tracking', label: 'Tracking Control', icon: MapPinOff, color: 'text-amber-600' },
+    { key: 'materialMovement', label: 'Material Movement Control', icon: Package, color: 'text-emerald-600' },
   ];
+
+  const storeUserIdSet = new Set(storeUsers.map(u => String(u._id)));
+  const nonStoreEmployees = employees.filter(e => !storeUserIdSet.has(String(e._id || e.id)));
 
   // If not super admin, show access denied
   if (!isSuperAdmin) {
@@ -597,7 +617,7 @@ const MobileAppControl = () => {
       </div>
 
       {/* Tabs */}
-      <div className="flex gap-1 bg-slate-100 p-1.5 rounded-2xl mb-6 w-fit">
+      <div className="flex flex-wrap gap-1 bg-slate-100 p-1.5 rounded-2xl mb-6 w-fit">
         {tabs.map(tab => {
           const TabIcon = tab.icon;
           const isActive = activeTab === tab.key;
@@ -703,6 +723,149 @@ const MobileAppControl = () => {
           />
         </div>
       )}
+
+      {activeTab === 'materialMovement' && config && (() => {
+        const mm = config.materialMovementControl || {
+          restrictToStoreUsers: true,
+          allowedEmployees: [],
+          blockedEmployees: [],
+        };
+        const restrictOn = mm.restrictToStoreUsers !== false;
+        const allowedIds = (mm.allowedEmployees || []).map(e => typeof e === 'object' ? (e._id || e.id) : e);
+        const blockedIds = (mm.blockedEmployees || []).map(e => typeof e === 'object' ? (e._id || e.id) : e);
+
+        const updateMM = (patch) => {
+          setConfig({
+            ...config,
+            materialMovementControl: {
+              restrictToStoreUsers: restrictOn,
+              allowedEmployees: allowedIds,
+              blockedEmployees: blockedIds,
+              ...patch,
+            },
+          });
+        };
+
+        return (
+          <div className="space-y-4">
+            <div className="flex items-center gap-2 mb-1">
+              <Package size={18} className="text-emerald-600" />
+              <h2 className="text-lg font-extrabold text-slate-800 tracking-tight">Material Movement Control</h2>
+            </div>
+            <p className="text-xs font-semibold text-slate-400">
+              Hide the Material Movement button and restrict the whole module for non-store employees. Store Configured users (Store TL, Store Employees, Management Approvers) always retain access.
+            </p>
+
+            {/* Default Store-Only Restriction Toggle */}
+            <div className="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm flex items-center justify-between gap-4">
+              <div>
+                <h3 className="text-sm font-extrabold text-slate-800">
+                  Block Non-Store Employees by Default
+                </h3>
+                <p className="text-[11px] text-slate-500 mt-0.5">
+                  When ON, the Material Movement button is hidden and the module is blocked for all employees except Store Configured users and explicitly allowed employees below.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => updateMM({ restrictToStoreUsers: !restrictOn })}
+                className="shrink-0 transition-transform hover:scale-105 active:scale-95"
+              >
+                {restrictOn ? (
+                  <ToggleRight size={34} className="text-emerald-600" />
+                ) : (
+                  <ToggleLeft size={34} className="text-slate-300" />
+                )}
+              </button>
+            </div>
+
+            {/* Store Configured Users (Auto-Allowed & Exempt) */}
+            <div className="bg-emerald-50/60 border border-emerald-200 rounded-2xl p-5">
+              <div className="flex items-center justify-between mb-2">
+                <h3 className="text-sm font-extrabold text-emerald-900">
+                  Store Configured Users (Always Allowed)
+                </h3>
+                <span className="px-2.5 py-0.5 bg-white text-emerald-700 border border-emerald-200 rounded-full text-[10px] font-bold">
+                  {storeUsers.length} user(s)
+                </span>
+              </div>
+              <p className="text-[11px] text-emerald-700 mb-3">
+                Pulled automatically from Store Configuration (Store TL, Store Employees, Management Approvers). These users always see Material Movement and cannot be blocked here.
+              </p>
+              {storeUsers.length === 0 ? (
+                <p className="text-xs font-semibold text-emerald-700/70">No store users configured in Store Configuration yet.</p>
+              ) : (
+                <div className="flex flex-wrap gap-2">
+                  {storeUsers.map((u) => (
+                    <span
+                      key={u._id}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-white border border-emerald-200 rounded-lg text-xs font-bold text-slate-700"
+                    >
+                      {u.name}
+                      <span className="text-[10px] font-bold text-emerald-700 bg-emerald-50 px-1.5 py-0.5 rounded">
+                        {u.storeRoles.join(', ')}
+                      </span>
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Particular Employee Controls */}
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              {/* Explicitly Allowed Non-Store Employees */}
+              <div className="bg-white border border-slate-200 rounded-2xl p-5 shadow-sm">
+                <h3 className="text-sm font-extrabold text-slate-800 mb-1">
+                  Allowed Employees (Non-Store)
+                </h3>
+                <p className="text-[11px] text-slate-500 mb-3">
+                  Grant Material Movement access to specific non-store employees while default restriction is ON.
+                </p>
+                <MultiSelectDropdown
+                  label="Select allowed employees"
+                  placeholder="No extra employees allowed"
+                  options={nonStoreEmployees}
+                  selected={allowedIds}
+                  onChange={(val) => {
+                    const valSet = new Set(val);
+                    updateMM({
+                      allowedEmployees: val,
+                      blockedEmployees: blockedIds.filter(id => !valSet.has(id)),
+                    });
+                  }}
+                  getKey={e => e._id || e.id}
+                  getLabel={e => `${e.name} (${e.employeeIdCode || e.role || 'Staff'})`}
+                />
+              </div>
+
+              {/* Explicitly Blocked Employees (Cannot Use Whole Module) */}
+              <div className="bg-white border border-rose-200 rounded-2xl p-5 shadow-sm">
+                <h3 className="text-sm font-extrabold text-rose-800 mb-1">
+                  Blocked Employees (Disable Whole Module)
+                </h3>
+                <p className="text-[11px] text-slate-500 mb-3">
+                  Choose particular employees who cannot use the whole Material Movement module and will not see its button.
+                </p>
+                <MultiSelectDropdown
+                  label="Select blocked employees"
+                  placeholder="No specific employees blocked"
+                  options={nonStoreEmployees}
+                  selected={blockedIds}
+                  onChange={(val) => {
+                    const valSet = new Set(val);
+                    updateMM({
+                      blockedEmployees: val,
+                      allowedEmployees: allowedIds.filter(id => !valSet.has(id)),
+                    });
+                  }}
+                  getKey={e => e._id || e.id}
+                  getLabel={e => `${e.name} (${e.employeeIdCode || e.role || 'Staff'})`}
+                />
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Save Button (bottom) */}
       <div className="mt-8 flex justify-end">

@@ -25,6 +25,7 @@ import {
 } from '../components/MaterialFormUI';
 import {
   Plus,
+  Printer,
   Trash2,
   Calendar,
   Send,
@@ -104,6 +105,10 @@ const MaterialRequestScreen = ({ route, navigation }) => {
   const [customerName, setCustomerName] = useState('');
   const [purpose, setPurpose] = useState(''); // 'Testing' | 'Repair' | 'Demo' | 'Warranty Replacement'
   const [printerType, setPrinterType] = useState('');
+  const [printerTypesList, setPrinterTypesList] = useState([]);
+  const [printerTypesLoading, setPrinterTypesLoading] = useState(false);
+  const [printerTypeDropdownVisible, setPrinterTypeDropdownVisible] = useState(false);
+  const [printerTypeSearchQuery, setPrinterTypeSearchQuery] = useState('');
   const [printerSerialNumber, setPrinterSerialNumber] = useState('');
   const [printerBarcode, setPrinterBarcode] = useState('');
   const [printerScannerVisible, setPrinterScannerVisible] = useState(false);
@@ -134,6 +139,8 @@ const MaterialRequestScreen = ({ route, navigation }) => {
   const [loading, setLoading] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [isSubmitted, setIsSubmitted] = useState(false);
+  const [editStatus, setEditStatus] = useState(editTransaction?.status || '');
+  const [editRejectionReason, setEditRejectionReason] = useState(editTransaction?.rejectionReason || '');
   const [tallyModalVisible, setTallyModalVisible] = useState(false);
   const [datePickerVisible, setDatePickerVisible] = useState(false);
   const [calendarViewDate, setCalendarViewDate] = useState(() => new Date());
@@ -143,6 +150,8 @@ const MaterialRequestScreen = ({ route, navigation }) => {
   const applyTransactionToForm = (tx) => {
     if (!tx || typeof tx !== 'object') return;
     setIsSubmitted(false);
+    if (tx.status) setEditStatus(tx.status);
+    if (tx.rejectionReason !== undefined) setEditRejectionReason(String(tx.rejectionReason || '').trim());
 
     // 1. Customer Name
     setCustomerName(String(tx.customerName || '').trim());
@@ -201,9 +210,17 @@ const MaterialRequestScreen = ({ route, navigation }) => {
         const d = new Date(rawDate);
         resolvedIso = !isNaN(d.getTime()) ? formatLocalISODate(d) : strDate.split('T')[0];
       }
-      setExpectedReturnDate(resolvedIso);
       const parsedCal = parseISODateLocal(resolvedIso);
-      if (parsedCal) setCalendarViewDate(parsedCal);
+      const todayStart = new Date();
+      todayStart.setHours(0, 0, 0, 0);
+      if (tx.status === 'rejected' && parsedCal && parsedCal < todayStart) {
+        const bumpedIso = formatLocalISODate(todayStart);
+        setExpectedReturnDate(bumpedIso);
+        setCalendarViewDate(todayStart);
+      } else {
+        setExpectedReturnDate(resolvedIso);
+        if (parsedCal) setCalendarViewDate(parsedCal);
+      }
     }
 
     // 7. Department & Step 1 Team Lead (if already saved on transaction)
@@ -432,10 +449,16 @@ const MaterialRequestScreen = ({ route, navigation }) => {
       // 4. Setup workflow steps and selections
       let foundMgtCandidates = [];
 
-      // 4a. Primary source: Management Approvers configured in Store Configuration
+      // 4a. Primary source: Management Approvers & Printer Types configured in Store Configuration
       try {
         const storeConfRes = await api.get('/store-config');
-        const storeMgtList = storeConfRes?.data?.data?.managementApprovers || [];
+        const storeConfData = storeConfRes?.data?.data || null;
+        const storePrinterTypes = Array.isArray(storeConfData?.printerTypes)
+          ? storeConfData.printerTypes.map((p) => String(p || '').trim()).filter(Boolean)
+          : [];
+        setPrinterTypesList(storePrinterTypes);
+
+        const storeMgtList = storeConfData?.managementApprovers || [];
         if (Array.isArray(storeMgtList) && storeMgtList.length > 0) {
           foundMgtCandidates = storeMgtList
             .map((emp) => {
@@ -836,17 +859,21 @@ const MaterialRequestScreen = ({ route, navigation }) => {
     setDatePickerVisible(true);
   };
 
+  const isRejectedEdit = isEditMode && editStatus === 'rejected';
+
   return (
     <FormScreenShell>
       <MaterialHeader
-        title={isEditMode ? 'Edit Material Request' : 'Create Material Request'}
+        title={isRejectedEdit ? 'Edit & Resubmit Request' : (isEditMode ? 'Edit Material Request' : 'Create Material Request')}
         subtitle={
-          isEditMode
-            ? `Edit #${editTransaction.transactionId || ''} before manager approval`
-            : 'New outward material requisition (RDC)'
+          isRejectedEdit
+            ? `Update & resubmit rejected #${editTransaction.transactionId || ''}`
+            : (isEditMode
+              ? `Edit #${editTransaction.transactionId || ''} before manager approval`
+              : 'New outward material requisition (RDC)')
         }
         navigation={navigation}
-        rightElement={<FormHeaderBadge label={isEditMode ? 'EDIT' : 'RDC'} tone="indigo" />}
+        rightElement={<FormHeaderBadge label={isRejectedEdit ? 'RESUBMIT' : (isEditMode ? 'EDIT' : 'RDC')} tone={isRejectedEdit ? 'amber' : 'indigo'} />}
       />
 
       <ScrollView
@@ -854,6 +881,17 @@ const MaterialRequestScreen = ({ route, navigation }) => {
         keyboardShouldPersistTaps="handled"
         showsVerticalScrollIndicator={false}
       >
+        {isRejectedEdit && (
+          <View style={{ backgroundColor: '#fef2f2', borderWidth: 1, borderColor: '#fecaca', borderRadius: 12, padding: 12, marginBottom: 12 }}>
+            <Text style={{ fontSize: 12.5, fontWeight: '800', color: '#dc2626', marginBottom: 3 }}>
+              REJECTED REQUEST — EDIT & RESUBMIT
+            </Text>
+            <Text style={{ fontSize: 12, color: '#991b1b', lineHeight: 17 }}>
+              Reason: {editRejectionReason || 'Rejected by Team Lead / Management. Please review and update details before resubmitting.'}
+            </Text>
+          </View>
+        )}
+
         {/* Section 01: Schedule & Approval Routing */}
         <FormSectionCard step="01" title="Schedule & Approval Routing">
           <FormField label="Expected Return Date" required>
@@ -1121,13 +1159,56 @@ const MaterialRequestScreen = ({ route, navigation }) => {
         {/* Section 03: Printer Info */}
         <FormSectionCard step="03" title="Printer Info">
           <FormField label="Type of Printer" required>
-            <TextInput
-              style={formStyles.input}
-              placeholder="e.g., CIJ, TIJ, Laser, TTO Printer..."
-              placeholderTextColor="#94a3b8"
-              value={printerType}
-              onChangeText={setPrinterType}
-            />
+            {(() => {
+              const openPrinterDropdown = async () => {
+                setPrinterTypeSearchQuery('');
+                setPrinterTypeDropdownVisible(true);
+                if (printerTypesList.length === 0 && !printerTypesLoading) {
+                  try {
+                    setPrinterTypesLoading(true);
+                    const confRes = await api.get('/store-config');
+                    const list = Array.isArray(confRes?.data?.data?.printerTypes)
+                      ? confRes.data.data.printerTypes.map((p) => String(p || '').trim()).filter(Boolean)
+                      : [];
+                    setPrinterTypesList(list);
+                  } catch (_) {} finally {
+                    setPrinterTypesLoading(false);
+                  }
+                }
+              };
+              return (
+                <View style={formStyles.selectBtn}>
+                  <TouchableOpacity
+                    activeOpacity={0.8}
+                    style={{ flex: 1, flexDirection: 'row', alignItems: 'center', gap: 8 }}
+                    onPress={openPrinterDropdown}
+                  >
+                    <Printer size={17} color={FORM_UI.primary} />
+                    <Text
+                      style={printerType ? formStyles.selectText : formStyles.selectPlaceholder}
+                      numberOfLines={1}
+                    >
+                      {printerType || 'Select type of printer...'}
+                    </Text>
+                  </TouchableOpacity>
+                  {printerType ? (
+                    <TouchableOpacity
+                      hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                      onPress={() => setPrinterType('')}
+                    >
+                      <X size={16} color="#94a3b8" />
+                    </TouchableOpacity>
+                  ) : (
+                    <TouchableOpacity
+                      hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                      onPress={openPrinterDropdown}
+                    >
+                      <ChevronDown size={17} color="#64748b" />
+                    </TouchableOpacity>
+                  )}
+                </View>
+              );
+            })()}
           </FormField>
 
           <FormField label="Serial Number" required>
@@ -1597,6 +1678,116 @@ const MaterialRequestScreen = ({ route, navigation }) => {
             </View>
           );
         })()}
+      </Modal>
+
+      {/* Printer Type Dropdown Modal (fetched from Store Configuration) */}
+      <Modal
+        visible={printerTypeDropdownVisible}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setPrinterTypeDropdownVisible(false)}
+      >
+        <TouchableOpacity
+          style={styles.dropdownBackdrop}
+          activeOpacity={1}
+          onPress={() => setPrinterTypeDropdownVisible(false)}
+        />
+        <View style={styles.dropdownSheet}>
+          <View style={styles.dropdownHandle} />
+          <View style={styles.dropdownHeader}>
+            <Text style={styles.dropdownHeaderTitle}>Select Type of Printer</Text>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+              <TouchableOpacity
+                onPress={async () => {
+                  try {
+                    setPrinterTypesLoading(true);
+                    const confRes = await api.get('/store-config');
+                    const list = Array.isArray(confRes?.data?.data?.printerTypes)
+                      ? confRes.data.data.printerTypes.map((p) => String(p || '').trim()).filter(Boolean)
+                      : [];
+                    setPrinterTypesList(list);
+                  } catch (_) {} finally {
+                    setPrinterTypesLoading(false);
+                  }
+                }}
+                disabled={printerTypesLoading}
+                style={styles.dropdownCloseBtn}
+              >
+                {printerTypesLoading ? (
+                  <ActivityIndicator size="small" color="#4f46e5" />
+                ) : (
+                  <RefreshCw size={17} color="#4f46e5" />
+                )}
+              </TouchableOpacity>
+              <TouchableOpacity
+                onPress={() => setPrinterTypeDropdownVisible(false)}
+                style={styles.dropdownCloseBtn}
+              >
+                <X size={20} color="#64748b" />
+              </TouchableOpacity>
+            </View>
+          </View>
+
+          <View style={styles.dropdownSearchBox}>
+            <Search size={16} color="#94a3b8" />
+            <TextInput
+              style={styles.dropdownSearchInput}
+              placeholder="Search printer type..."
+              placeholderTextColor="#94a3b8"
+              value={printerTypeSearchQuery}
+              onChangeText={setPrinterTypeSearchQuery}
+            />
+          </View>
+
+          {printerTypesLoading && printerTypesList.length === 0 ? (
+            <View style={styles.dropdownEmptyBox}>
+              <ActivityIndicator size="small" color="#4f46e5" />
+              <Text style={[styles.dropdownEmptyText, { marginTop: 8 }]}>Loading printer types...</Text>
+            </View>
+          ) : (
+            <FlatList
+              style={styles.dropdownList}
+              keyboardShouldPersistTaps="handled"
+              data={printerTypesList.filter((pt) => {
+                const q = printerTypeSearchQuery.trim().toLowerCase();
+                return !q || pt.toLowerCase().includes(q);
+              })}
+              keyExtractor={(item, idx) => `${item}-${idx}`}
+              renderItem={({ item }) => {
+                const isSelected = printerType === item;
+                return (
+                  <TouchableOpacity
+                    style={[styles.dropdownItem, isSelected && styles.dropdownItemActive]}
+                    onPress={() => {
+                      setPrinterType(item);
+                      setPrinterTypeDropdownVisible(false);
+                    }}
+                  >
+                    <View style={[styles.dropdownItemIcon, isSelected && styles.dropdownItemIconActive]}>
+                      <Printer size={16} color={isSelected ? '#ffffff' : '#4f46e5'} />
+                    </View>
+                    <Text
+                      style={[styles.dropdownItemText, isSelected && styles.dropdownItemTextActive, { flex: 1 }]}
+                      numberOfLines={1}
+                    >
+                      {item}
+                    </Text>
+                    {isSelected ? <Check size={18} color="#4f46e5" /> : null}
+                  </TouchableOpacity>
+                );
+              }}
+              ListEmptyComponent={
+                <View style={styles.dropdownEmptyBox}>
+                  <Text style={styles.dropdownEmptyText}>
+                    {printerTypesList.length === 0
+                      ? 'No printer types configured in Store Configuration yet.'
+                      : 'No matching printer types found.'}
+                  </Text>
+                </View>
+              }
+            />
+          )}
+        </View>
       </Modal>
 
       {/* Customer Master Dropdown Modal */}

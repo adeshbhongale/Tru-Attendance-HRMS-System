@@ -224,15 +224,17 @@ export const fetchLivePendingRequestsCount = async () => {
       const isRequester = Boolean(userId && fromId && userId === fromId);
       const isRetHandler = Boolean(userId && handlerId && userId === handlerId);
       const isPendingRetParty = r.pendingHandlerTransfer?.status === 'pending' && (userId === toRetH || userId === fromRetH);
-      const isHandlerFlow = r.returnMethod === 'handler' || Boolean(handlerId) || ['handler_assigned', 'collected'].includes(r.status);
+      const isExternalReturnHandler = Boolean(r.otherHandlerName) && !handlerId;
+      const isHandlerFlow = !isExternalReturnHandler && (r.returnMethod === 'handler' || Boolean(handlerId) || ['handler_assigned', 'collected'].includes(r.status));
 
       if (isPureMgt && !isRequester && !isRetHandler && !isPendingRetParty) return;
       if (isHandlerFlow && !['store_received', 'ready_for_return_checklist'].includes(r.status) && !isRetHandler && !isPendingRetParty && !isRequester) return;
       if (!(isStore || isSuperOrCompanyAdmin || isRequester || isRetHandler || isPendingRetParty)) return;
 
+      const handlerGroupToken = handlerId || (r.otherHandlerName ? `ext_${String(r.otherHandlerName).trim().toLowerCase()}` : 'direct');
       const groupKey = r.bulkReturnId
         ? `BULK_${r.bulkReturnId}_${r.status}`
-        : `RET_${fromId}_${handlerId || 'direct'}_${r.transactionId || 'tx'}_${r.status}_${(r.createdAt || '').slice(0, 16)}`;
+        : `RET_${fromId}_${handlerGroupToken}_${r.transactionId || 'tx'}_${r.status}_${(r.createdAt || '').slice(0, 16)}`;
       if (!seenReturnGroups.has(groupKey)) {
         seenReturnGroups.add(groupKey);
         count += 1;

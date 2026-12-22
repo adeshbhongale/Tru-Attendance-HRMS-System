@@ -78,7 +78,7 @@ const syncStoreConfigCache = async (force = false) => {
 
 // Initial sync on module load ONLY if DB is already connected
 if (mongoose.connection.readyState === 1) {
-  syncStoreConfigCache().catch(() => {});
+  syncStoreConfigCache().catch(() => { });
 }
 
 const isUserStoreApprover = (user) => {
@@ -101,9 +101,9 @@ const isUserStoreApprover = (user) => {
   if (
     user.isSuperAdmin === true ||
     user.scope === 'GLOBAL' ||
-    ['superadmin', 'companyadmin', 'storeadmin'].includes(normalizedRole) ||
-    ['super_admin', 'company_admin', 'superadmin', 'companyadmin', 'store_admin', 'tcsa1', 'tcca1', 'tcstr1'].includes(uRole) ||
-    ['TCSA1', 'TCCA1', 'TCSTR1', 'SUPER_ADMIN', 'COMPANY_ADMIN', 'STORE_ADMIN'].includes(roleCode)
+    ['superadmin', 'companyadmin', 'storeadmin', 'storemanager'].includes(normalizedRole) ||
+    ['super_admin', 'company_admin', 'superadmin', 'companyadmin', 'store_admin', 'store', 'store_manager', 'tcsa1', 'tcca1', 'tcstr1'].includes(uRole) ||
+    ['TCSA1', 'TCCA1', 'TCSTR1', 'TCST7A', 'SUPER_ADMIN', 'COMPANY_ADMIN', 'STORE_ADMIN'].includes(roleCode)
   ) {
     return true;
   }
@@ -122,6 +122,84 @@ const isUserStoreApprover = (user) => {
   if (name.includes('ayush') && roleCode === 'TCST7A') return true;
 
   return false;
+};
+
+// Super Admin, Company Admin, Store TL, Store Admin, and Accounts Admin may view uploaded conversion invoice number & PDF/image files
+const canUserViewUploadedInvoice = (user) => {
+  if (!user) return false;
+  const userId = String(user._id || user.id || '');
+  const uRole = String(user.role || '').toLowerCase().trim();
+  const normalizedRole = uRole.replace(/[-_ ]/g, '');
+  const roleCode = String(user.roleCode || '').toUpperCase().trim().replace(/[-\s]/g, '_');
+  const adminType = String(user.adminType || user.departmentAdminType || '').toLowerCase().trim();
+  const userDesig = String(user.designation || '').toLowerCase().trim();
+  const name = String(user.fullName || user.name || '').toLowerCase();
+
+  const isExecutiveHierarchy =
+    !['TCCA1', 'TCSA1', 'COMPANY_ADMIN', 'SUPER_ADMIN'].includes(roleCode) && (
+      /^[A-Z]{2,5}[A-Z]{2}\d{1,2}[A-Z]$/i.test(roleCode) ||
+      (Number.isFinite(Number(user.roleLevel)) && Number(user.roleLevel) >= 1) ||
+      userDesig === 'management'
+    );
+
+  const isSuperOrCompanyAdmin =
+    user.isSuperAdmin === true ||
+    user.scope === 'GLOBAL' ||
+    ['super_admin', 'superadmin', 'company_admin', 'companyadmin'].includes(uRole) ||
+    ['superadmin', 'companyadmin'].includes(normalizedRole) ||
+    ['TCSA1', 'TCCA1', 'SUPER_ADMIN', 'COMPANY_ADMIN'].includes(roleCode) ||
+    (uRole === 'admin' && !isExecutiveHierarchy);
+
+  const isStoreTLOrStoreAdmin =
+    ['store', 'store_admin', 'store_manager', 'store_team_lead', 'tcstr1'].includes(uRole) ||
+    ['storeadmin', 'storemanager', 'storeteamlead'].includes(normalizedRole) ||
+    ['STORE_ADMIN', 'TCSTR1', 'TCST7A'].includes(roleCode) ||
+    (uRole === 'department_admin' && ['store', 'warehouse'].includes(adminType)) ||
+    Boolean(userId && storeConfigCache.teamLeadIds && storeConfigCache.teamLeadIds.has(userId)) ||
+    (name.includes('ayush') && roleCode === 'TCST7A');
+
+  const isAccountsAdmin =
+    ['accounts', 'account_admin', 'accounts_admin', 'account', 'finance', 'tcacc1', 'tcacc2'].includes(uRole) ||
+    ['accountadmin', 'accountsadmin'].includes(normalizedRole) ||
+    ['ACCOUNT_ADMIN', 'ACCOUNTS_ADMIN', 'TCACC1', 'TCACC2', 'FINANCE'].includes(roleCode) ||
+    (uRole === 'department_admin' && ['accounts', 'account', 'finance'].includes(adminType));
+
+  return isSuperOrCompanyAdmin || isStoreTLOrStoreAdmin || isAccountsAdmin;
+};
+
+const stripInvoiceFromCloseDoc = (doc) => {
+  if (!doc) return doc;
+  const obj = typeof doc.toObject === 'function' ? doc.toObject() : { ...doc };
+  delete obj.invoiceNumber;
+  delete obj.invoiceUrl;
+  delete obj.invoiceFiles;
+  if (Array.isArray(obj.documents)) {
+    obj.documents = obj.documents.filter((d) => String(d?.type || '').toLowerCase().trim() !== 'invoice');
+  }
+  return obj;
+};
+
+const stripInvoiceFromBarcodeDoc = (bcDoc) => {
+  if (!bcDoc) return bcDoc;
+  const obj = typeof bcDoc.toObject === 'function' ? bcDoc.toObject() : { ...bcDoc };
+  if (obj.closeRequest && typeof obj.closeRequest === 'object') {
+    const cr = { ...obj.closeRequest };
+    delete cr.invoiceNumber;
+    delete cr.invoiceUrl;
+    delete cr.invoiceFiles;
+    obj.closeRequest = cr;
+  }
+  if (Array.isArray(obj.documents)) {
+    obj.documents = obj.documents.filter((d) => String(d?.type || '').toLowerCase().trim() !== 'invoice');
+  }
+  if (Array.isArray(obj.history)) {
+    obj.history = obj.history.map((h) => (
+      h && typeof h.remarks === 'string' && /with Invoice #/i.test(h.remarks)
+        ? { ...h, remarks: h.remarks.replace(/\s*with Invoice #[^.]*/gi, '') }
+        : h
+    ));
+  }
+  return obj;
 };
 
 /**
@@ -185,7 +263,7 @@ exports.getBarcodeDetail = async (req, res) => {
       try {
         const MergeRequest = require('../models/MergeRequest');
         const activePendingMerge = await MergeRequest.findOne({
-          status: 'pending',
+          status: { $in: ['pending', 'store_accepted'] },
           ...companyQuery,
           $or: [
             { mergeBarcodes: normalizedBarcode },
@@ -258,32 +336,34 @@ exports.getBarcodeDetail = async (req, res) => {
 
     // Get related transfers, returns, splits, and close requests
     const allTransfers = await Transfer.find({ barcode: targetBarcodeString, ...companyQuery })
-      .populate('fromUser', 'name fullName employeeId email')
-      .populate('toUser', 'name fullName employeeId email')
+      .populate('fromUser', 'name fullName employeeId employeeIdCode email')
+      .populate('toUser', 'name fullName employeeId employeeIdCode email')
+      .populate('approvedBy', 'name fullName employeeId employeeIdCode email')
       .sort({ createdAt: -1 });
 
     const allReturns = await Return.find({ barcode: targetBarcodeString, ...companyQuery })
-      .populate('fromUser', 'fullName employeeId email')
-      .populate('returnHandler', 'fullName employeeId email')
+      .populate('fromUser', 'name fullName employeeId employeeIdCode email')
+      .populate('returnHandler', 'name fullName employeeId employeeIdCode email')
       .sort({ createdAt: -1 });
 
     const SplitRequest = require('../models/SplitRequest');
     const allSplits = await SplitRequest.find({ barcode: targetBarcodeString, ...companyQuery })
-      .populate('requester', 'fullName name employeeId email')
+      .populate('requester', 'name fullName employeeId employeeIdCode email')
+      .populate('approvedBy', 'name fullName employeeId employeeIdCode email')
       .sort({ createdAt: -1 });
 
     const CloseRequest = require('../models/CloseRequest');
     const allCloseRequests = await CloseRequest.find({ barcode: targetBarcodeString, ...companyQuery })
-      .populate('requester', 'fullName name employeeId email department')
-      .populate('teamLead', 'fullName name employeeId email department')
-      .populate('managementApprover', 'fullName name employeeId email department')
-      .populate('approvedBy', 'fullName name employeeId email department')
+      .populate('requester', 'name fullName employeeId employeeIdCode email department')
+      .populate('teamLead', 'name fullName employeeId employeeIdCode email department')
+      .populate('managementApprover', 'name fullName employeeId employeeIdCode email department')
+      .populate('approvedBy', 'name fullName employeeId employeeIdCode email department')
       .sort({ createdAt: -1 });
 
     const ExchangeRequest = require('../models/ExchangeRequest');
     const allExchanges = await ExchangeRequest.find({ ...companyQuery, $or: [{ oldBarcode: targetBarcodeString }, { newBarcode: targetBarcodeString }] })
-      .populate('requester', 'fullName employeeId email')
-      .populate('approvedBy', 'fullName employeeId email')
+      .populate('requester', 'name fullName employeeId employeeIdCode email')
+      .populate('approvedBy', 'name fullName employeeId employeeIdCode email')
       .sort({ createdAt: -1 });
 
     const MergeRequest = require('../models/MergeRequest');
@@ -294,8 +374,8 @@ exports.getBarcodeDetail = async (req, res) => {
         { finalParentBarcode: targetBarcodeString }
       ]
     })
-      .populate('requester', 'fullName employeeId email')
-      .populate('approvedBy', 'fullName employeeId email')
+      .populate('requester', 'name fullName employeeId employeeIdCode email')
+      .populate('approvedBy', 'name fullName employeeId employeeIdCode email')
       .sort({ createdAt: -1 });
 
     const InternalReceipt = require('../models/InternalReceipt');
@@ -304,8 +384,8 @@ exports.getBarcodeDetail = async (req, res) => {
     if (bc && bc.transaction) {
       const txnId = bc.transaction._id;
       const [intRecs, extRecs] = await Promise.all([
-        InternalReceipt.find({ transaction: txnId, ...companyQuery }).populate('receiver', 'fullName employeeId email'),
-        ExternalReceipt.find({ 'materials.barcode': targetBarcodeString, ...companyQuery }).populate('receiver', 'fullName employeeId email')
+        InternalReceipt.find({ transaction: txnId, ...companyQuery }).populate('receiver', 'name fullName employeeId employeeIdCode email'),
+        ExternalReceipt.find({ 'materials.barcode': targetBarcodeString, ...companyQuery }).populate('receiver', 'name fullName employeeId employeeIdCode email')
       ]);
       receipts = [...intRecs, ...extRecs];
     }
@@ -392,7 +472,29 @@ exports.getBarcodeDetail = async (req, res) => {
       }
     }
 
-    res.json({ barcode: bcObj, currentTransactionId: currentTxnId, transfers, returns, splits, closeRequests, exchanges, receipts, merges });
+    await syncStoreConfigCache();
+    const allowInvoiceView = canUserViewUploadedInvoice(req.user);
+    const safeBcObj = allowInvoiceView ? bcObj : stripInvoiceFromBarcodeDoc(bcObj);
+    const safeCloseRequests = allowInvoiceView ? closeRequests : closeRequests.map(stripInvoiceFromCloseDoc);
+
+    const { getPendingVouchersForRecord } = require('../services/tallyVoucherQueue.service');
+    const pendingTallyVouchers = await getPendingVouchersForRecord({
+      companyId: bcObj.companyId || req.tenant?.companyId || req.user?.companyId || null,
+      transactionObjectId: bcObj.transaction?._id || bcObj.transaction || null,
+      transactionIdStr: currentTxnId || bcObj.transactionId || '',
+      barcodeList: [bcObj.barcode],
+      sourceIds: [
+        ...(transfers || []).map((x) => x._id),
+        ...(returns || []).map((x) => x._id),
+        ...(splits || []).map((x) => x._id),
+        ...(closeRequests || []).map((x) => x._id),
+        ...(exchanges || []).map((x) => x._id),
+        ...(merges || []).map((x) => x._id),
+      ].filter(Boolean),
+      matchTransactionDispatchOnly: true,
+    });
+
+    res.json({ barcode: safeBcObj, currentTransactionId: currentTxnId, transfers, returns, splits, closeRequests: safeCloseRequests, exchanges, receipts, merges, pendingTallyVouchers });
   } catch (error) {
     console.error('getBarcodeDetail error:', error);
     res.status(500).json({ message: 'Server error.', error: error.message });
@@ -504,12 +606,17 @@ exports.getBarcodesByTransaction = async (req, res) => {
       }
     });
 
+    await syncStoreConfigCache();
+    const allowInvoiceView = canUserViewUploadedInvoice(req.user);
+    const safeBarcodes = allowInvoiceView ? barcodes : barcodes.map(stripInvoiceFromBarcodeDoc);
+    const safePendingCloses = allowInvoiceView ? pendingCloses : pendingCloses.map(stripInvoiceFromCloseDoc);
+
     res.json({
       success: true,
-      barcodes,
+      barcodes: safeBarcodes,
       pendingReturns,
       pendingMerges,
-      pendingCloses,
+      pendingCloses: safePendingCloses,
       pendingTransfers,
       hasPendingReturn: pendingReturns.length > 0,
       hasPendingMerge: pendingMerges.length > 0,
@@ -679,7 +786,7 @@ exports.transferBarcode = async (req, res) => {
     // Validate that the parent transaction is fully delivered and received by the requester
     if (existingBc.transactionId) {
       const txn = await Transaction.findOne({ transactionId: existingBc.transactionId, companyId });
-      if (txn && !['received', 'active', 'partially_returned', 'ready_for_return_checklist', 'closed'].includes(txn.status)) {
+      if (txn && !['active', 'partially_returned', 'ready_for_return_checklist', 'closed'].includes(txn.status)) {
         return res.status(400).json({ message: 'Cannot transfer barcode before the material is fully delivered and received.' });
       }
     }
@@ -1106,13 +1213,13 @@ exports.handleTransfer = async (req, res) => {
           .map((d) => (typeof d === 'string'
             ? { url: d, name: d.split('/').pop() || 'Document', type: 'document', uploadedAt: new Date() }
             : (d && d.url ? {
-                url: d.url,
-                name: d.name || 'Document',
-                type: d.type || 'document',
-                mime: d.mime || '',
-                size: typeof d.size === 'number' ? d.size : undefined,
-                uploadedAt: d.uploadedAt || new Date(),
-              } : null)))
+              url: d.url,
+              name: d.name || 'Document',
+              type: d.type || 'document',
+              mime: d.mime || '',
+              size: typeof d.size === 'number' ? d.size : undefined,
+              uploadedAt: d.uploadedAt || new Date(),
+            } : null)))
           .filter(Boolean);
       }
 
@@ -1265,7 +1372,15 @@ exports.returnBarcode = async (req, res) => {
 
   try {
     await syncStoreConfigCache();
-    const { barcode, reason, condition, remarks, gps, photos, returnHandler, handlerId, returnMethod } = req.body;
+    const { barcode, reason, condition, remarks, gps, photos, returnHandler, handlerId, otherHandlerName, returnMethod } = req.body;
+    const cleanOtherHandlerName = String(otherHandlerName || '').trim();
+    const rawHandlerId = returnHandler || handlerId;
+    const isOtherReturnHandler =
+      returnMethod === 'handler' &&
+      (String(rawHandlerId || '').trim().toUpperCase() === 'OTHER' || (!rawHandlerId && Boolean(cleanOtherHandlerName)));
+    if (isOtherReturnHandler && !cleanOtherHandlerName) {
+      return res.status(400).json({ message: 'Please enter the external handler name.' });
+    }
     const normalizedBarcode = barcode ? barcode.trim().toUpperCase() : '';
     if (!normalizedBarcode) return res.status(400).json({ message: 'Barcode is required.' });
 
@@ -1287,7 +1402,7 @@ exports.returnBarcode = async (req, res) => {
 
     if (existingBc.transactionId) {
       const txn = await Transaction.findOne({ transactionId: existingBc.transactionId, companyId });
-      if (txn && !['received', 'active', 'partially_returned', 'ready_for_return_checklist', 'closed'].includes(txn.status)) {
+      if (txn && !['active', 'partially_returned', 'ready_for_return_checklist', 'closed'].includes(txn.status)) {
         return res.status(400).json({ message: 'Cannot return barcode before the material is fully delivered and received.' });
       }
     }
@@ -1309,8 +1424,8 @@ exports.returnBarcode = async (req, res) => {
     lockAcquired = true;
     lockedBarcode = normalizedBarcode;
 
-    const isDirectToStore = returnMethod === 'direct' || (!returnHandler && !handlerId);
-    const finalReturnHandler = isDirectToStore ? null : (returnHandler || handlerId);
+    const isDirectToStore = returnMethod === 'direct' || (!isOtherReturnHandler && !rawHandlerId);
+    const finalReturnHandler = (isDirectToStore || isOtherReturnHandler) ? null : rawHandlerId;
     const status = finalReturnHandler ? 'handler_assigned' : 'pending';
 
     const returnDoc = await Return.create({
@@ -1319,6 +1434,7 @@ exports.returnBarcode = async (req, res) => {
       barcode: normalizedBarcode,
       fromUser: req.user._id,
       returnHandler: finalReturnHandler,
+      otherHandlerName: isOtherReturnHandler ? cleanOtherHandlerName : '',
       store: targetStoreUserId,
       returnMethod: isDirectToStore ? 'direct' : 'handler',
       status,
@@ -1337,17 +1453,23 @@ exports.returnBarcode = async (req, res) => {
     }
 
     bc.history.push({
-      action: finalReturnHandler ? 'Return Requested (Via Handler)' : 'Return Requested (Direct to Store)',
+      action: finalReturnHandler
+        ? 'Return Requested (Via Handler)'
+        : (isOtherReturnHandler ? `Return Requested (External Handler: ${cleanOtherHandlerName})` : 'Return Requested (Direct to Store)'),
       user: req.user._id,
-      remarks: reason || (finalReturnHandler ? 'Return via handler requested' : 'Direct return to store requested'),
+      remarks: reason || (finalReturnHandler ? 'Return via handler requested' : (isOtherReturnHandler ? `Return via external handler (${cleanOtherHandlerName}) directly to store` : 'Direct return to store requested')),
       gps,
       metadata: finalReturnHandler ? {
         handlerId: finalReturnHandler,
         handlerName: handlerUser ? handlerUser.fullName : 'Handler'
+      } : (isOtherReturnHandler ? {
+        method: 'external_handler_to_store',
+        otherHandlerName: cleanOtherHandlerName,
+        targetStoreId: targetStoreUserId
       } : {
         method: 'direct_to_store',
         targetStoreId: targetStoreUserId
-      }
+      })
     });
     await bc.save();
     lockAcquired = false;
@@ -1359,7 +1481,7 @@ exports.returnBarcode = async (req, res) => {
       entityId: normalizedBarcode,
       user: req.user._id,
       userName: req.user.fullName,
-      description: `Return requested for ${normalizedBarcode} (Method: ${finalReturnHandler ? 'Via Handler' : 'Direct to Store'})`,
+      description: `Return requested for ${normalizedBarcode} (Method: ${finalReturnHandler ? 'Via Handler' : (isOtherReturnHandler ? `External Handler: ${cleanOtherHandlerName}` : 'Direct to Store')})`,
     });
 
     if (finalReturnHandler) {
@@ -1396,8 +1518,10 @@ exports.returnBarcode = async (req, res) => {
             companyId,
             particularStoreUserId,
             'return_requested_store',
-            'Direct Return Request Submitted',
-            `${req.user.fullName || req.user.name || 'Employee'} submitted a direct return request for barcode ${normalizedBarcode}. Material awaiting physical store inspection.`,
+            isOtherReturnHandler ? 'Return Request via External Handler' : 'Direct Return Request Submitted',
+            isOtherReturnHandler
+              ? `${req.user.fullName || req.user.name || 'Employee'} submitted a return request for barcode ${normalizedBarcode} via external handler (${cleanOtherHandlerName}). Material awaiting physical store inspection.`
+              : `${req.user.fullName || req.user.name || 'Employee'} submitted a direct return request for barcode ${normalizedBarcode}. Material awaiting physical store inspection.`,
             bc.transactionId,
             normalizedBarcode
           );
@@ -1408,9 +1532,11 @@ exports.returnBarcode = async (req, res) => {
     }
 
     res.json({
-      message: isDirectToStore
-        ? 'Return request submitted directly to Store. Please hand over the material at Store for physical inspection.'
-        : 'Return request submitted. Assigned handler will collect item.',
+      message: isOtherReturnHandler
+        ? `Return request submitted to Store via external handler (${cleanOtherHandlerName}).`
+        : (isDirectToStore
+          ? 'Return request submitted directly to Store. Please hand over the material at Store for physical inspection.'
+          : 'Return request submitted. Assigned handler will collect item.'),
       return: returnDoc
     });
   } catch (error) {
@@ -1438,6 +1564,7 @@ exports.returnMultipleBarcodes = async (req, res) => {
       returnMethod,
       handlerId,
       returnHandler,
+      otherHandlerName,
       reason,
       condition,
       remarks,
@@ -1490,7 +1617,7 @@ exports.returnMultipleBarcodes = async (req, res) => {
       }
       if (bc.transactionId) {
         const txn = await Transaction.findOne({ transactionId: bc.transactionId, companyId });
-        if (txn && !['received', 'active', 'partially_returned', 'ready_for_return_checklist', 'closed'].includes(txn.status)) {
+        if (txn && !['active', 'partially_returned', 'ready_for_return_checklist', 'closed'].includes(txn.status)) {
           return res.status(400).json({ message: `Barcode "${barcodeStr}" cannot be returned before its transaction is delivered and received.` });
         }
       }
@@ -1511,7 +1638,19 @@ exports.returnMultipleBarcodes = async (req, res) => {
       lockedDocs.push(locked);
     }
 
-    const finalHandler = returnMethod === 'handler' ? (handlerId || returnHandler) : null;
+    const cleanOtherHandlerName = String(otherHandlerName || '').trim();
+    const rawBulkHandlerId = handlerId || returnHandler;
+    const isOtherBulkHandler =
+      returnMethod === 'handler' &&
+      (String(rawBulkHandlerId || '').trim().toUpperCase() === 'OTHER' || (!rawBulkHandlerId && Boolean(cleanOtherHandlerName)));
+    if (isOtherBulkHandler && !cleanOtherHandlerName) {
+      for (const prevBc of lockedBarcodes) {
+        await releaseBarcodeLock(prevBc, companyId, 'Return Pending');
+      }
+      return res.status(400).json({ message: 'Please enter the external handler name.' });
+    }
+
+    const finalHandler = (returnMethod === 'handler' && !isOtherBulkHandler) ? rawBulkHandlerId : null;
     const returnStatus = finalHandler ? 'handler_assigned' : 'pending';
     const crypto = require('crypto');
     const bulkReturnId = `BULK-RET-${Date.now()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
@@ -1525,8 +1664,9 @@ exports.returnMultipleBarcodes = async (req, res) => {
         barcode: bc.barcode,
         fromUser: req.user._id,
         returnHandler: finalHandler,
+        otherHandlerName: isOtherBulkHandler ? cleanOtherHandlerName : '',
         store: storeConfig.teamLead,
-        returnMethod: finalHandler ? 'handler' : 'direct',
+        returnMethod: (finalHandler || isOtherBulkHandler) ? 'handler' : 'direct',
         status: returnStatus,
         reason: reason || remarks || 'Bulk Return',
         condition: condition || 'good',
@@ -1537,7 +1677,9 @@ exports.returnMultipleBarcodes = async (req, res) => {
       });
 
       bc.history.push({
-        action: finalHandler ? 'Return Requested (Via Handler)' : 'Return Requested (Direct Store)',
+        action: finalHandler
+          ? 'Return Requested (Via Handler)'
+          : (isOtherBulkHandler ? `Return Requested (External Handler: ${cleanOtherHandlerName})` : 'Return Requested (Direct Store)'),
         user: req.user._id,
         remarks: remarks || reason || 'Bulk return to store requested',
       });
@@ -1547,9 +1689,42 @@ exports.returnMultipleBarcodes = async (req, res) => {
 
     lockedBarcodes.length = 0;
 
+    try {
+      const actorName = req.user.fullName || req.user.name || 'Employee';
+      const primaryTxnId = returnDocs[0]?.transactionId || transactionId || '';
+      const primaryBarcode = returnDocs[0]?.barcode || '';
+      if (finalHandler) {
+        await createNotification(
+          companyId,
+          finalHandler,
+          'handler_assigned',
+          'Bulk Return Delivery Assigned',
+          `${actorName} assigned you to collect and return ${returnDocs.length} item(s) to Store.`,
+          primaryTxnId,
+          primaryBarcode
+        );
+      } else if (storeConfig.teamLead) {
+        await createNotification(
+          companyId,
+          storeConfig.teamLead,
+          'return_requested_store',
+          isOtherBulkHandler ? 'Bulk Return via External Handler' : 'Direct Bulk Return Submitted',
+          isOtherBulkHandler
+            ? `${actorName} submitted ${returnDocs.length} return item(s) via external handler (${cleanOtherHandlerName}). Awaiting physical store inspection.`
+            : `${actorName} submitted ${returnDocs.length} direct return item(s) to Store. Awaiting physical store inspection.`,
+          primaryTxnId,
+          primaryBarcode
+        );
+      }
+    } catch (notifErr) {
+      console.warn('Could not notify on bulk return:', notifErr.message);
+    }
+
     res.json({
       success: true,
-      message: `Submitted ${returnDocs.length} return request(s).`,
+      message: isOtherBulkHandler
+        ? `Submitted ${returnDocs.length} return request(s) directly to Store via external handler (${cleanOtherHandlerName}).`
+        : `Submitted ${returnDocs.length} return request(s).`,
       returns: returnDocs,
       bulkReturnId
     });
@@ -1639,11 +1814,11 @@ exports.acceptReturn = async (req, res) => {
     if (returnDoc.transactionId) {
       await Transaction.updateOne(
         { transactionId: returnDoc.transactionId, ...(targetCompId ? { companyId: targetCompId } : {}) },
-        { 
-          $set: { 
+        {
+          $set: {
             status: 'ready_for_return_checklist',
             assignedStoreUser: req.user._id
-          } 
+          }
         }
       );
     }
@@ -1947,11 +2122,11 @@ exports.bulkAcceptReturns = async (req, res) => {
       if (returnDoc.transactionId) {
         await TransactionModel.updateOne(
           { transactionId: returnDoc.transactionId, ...(targetCompId ? { companyId: targetCompId } : {}) },
-          { 
-            $set: { 
+          {
+            $set: {
               status: 'ready_for_return_checklist',
               assignedStoreUser: req.user._id
-            } 
+            }
           }
         );
       }
@@ -2327,7 +2502,7 @@ exports.createSplitRequest = async (req, res) => {
 
     if (existingBc.transactionId) {
       const txn = await Transaction.findOne({ transactionId: existingBc.transactionId, companyId });
-      if (txn && !['received', 'active', 'partially_returned', 'ready_for_return_checklist', 'closed'].includes(txn.status)) {
+      if (txn && !['active', 'partially_returned', 'ready_for_return_checklist', 'closed'].includes(txn.status)) {
         return res.status(400).json({ message: 'Cannot split barcode before the material is fully delivered and received.' });
       }
     }
@@ -2714,7 +2889,7 @@ exports.approveSplitRequest = async (req, res) => {
         const parts = it.materialName.split('+').map(s => s.trim()).filter(Boolean);
         parts.forEach((partName) => {
           const barcodeForPart = (Array.isArray(childBarcodes) && childBarcodes[expandedItems.length]) ||
-                                 (expandedItems.length === 0 ? it.barcode : '');
+            (expandedItems.length === 0 ? it.barcode : '');
           expandedItems.push({
             ...it,
             materialName: partName,
@@ -2781,7 +2956,7 @@ exports.approveSplitRequest = async (req, res) => {
           unit: it.unit || parentBc.unit || 'Nos',
           price: Number(it.price) || 0,
         })),
-      }).catch(() => {});
+      }).catch(() => { });
     }
 
     const createdBarcodesList = [];
@@ -3358,7 +3533,7 @@ exports.searchBarcodes = async (req, res) => {
     }
 
     const barcodes = await Barcode.find(filter)
-      .populate('owner', 'fullName employeeId')
+      .populate('owner', 'name fullName employeeId employeeIdCode')
       .sort({ createdAt: -1 })
       .limit(50);
 
@@ -3506,7 +3681,8 @@ exports.getAllTransfers = async (req, res) => {
           const userScope = {
             $or: [
               { fromUser: userQuery },
-              { toUser: userQuery }
+              { toUser: userQuery },
+              { managementApprover: userQuery }
             ]
           };
           filter.$and = filter.$and ? [...filter.$and, userScope] : [userScope];
@@ -3525,9 +3701,10 @@ exports.getAllTransfers = async (req, res) => {
     }
 
     const transfersRaw = await Transfer.find(filter)
-      .populate('fromUser', 'fullName name employeeId role department designation')
-      .populate('toUser', 'fullName name employeeId role department designation')
-      .populate('managementApprover', 'fullName name employeeId role department designation')
+      .populate('fromUser', 'fullName name employeeId employeeIdCode role department designation')
+      .populate('toUser', 'fullName name employeeId employeeIdCode role department designation')
+      .populate('managementApprover', 'fullName name employeeId employeeIdCode role department designation')
+      .populate('approvedBy', 'fullName name employeeId employeeIdCode role department designation')
       .sort({ createdAt: -1 });
 
     const Department = require('../../../models/Department');
@@ -3536,12 +3713,25 @@ exports.getAllTransfers = async (req, res) => {
 
     const transferBarcodes = [...new Set(
       transfersRaw
-        .map(t => String(t.barcode || '').trim())
+        .flatMap(t => {
+          const list = [];
+          if (t.barcode) list.push(String(t.barcode).trim());
+          if (Array.isArray(t.barcodes)) {
+            t.barcodes.forEach(b => {
+              const code = typeof b === 'string' ? b.trim() : String(b?.barcode || b?.code || '').trim();
+              if (code) list.push(code);
+            });
+          }
+          return list;
+        })
         .filter(Boolean)
         .flatMap(b => [b, b.toUpperCase()])
     )];
     const barcodeDocs = transferBarcodes.length > 0
-      ? await Barcode.find({ ...companyFilter, barcode: { $in: transferBarcodes } }).select('barcode materialName unit price status').lean()
+      ? await Barcode.find({ ...companyFilter, barcode: { $in: transferBarcodes } })
+        .select('barcode materialName unit price status owner')
+        .populate('owner', 'name fullName employeeIdCode')
+        .lean()
       : [];
     const barcodeMap = new Map(barcodeDocs.map(b => [String(b.barcode || '').trim().toUpperCase(), b]));
 
@@ -3567,11 +3757,18 @@ exports.getAllTransfers = async (req, res) => {
         const resolved = deptMap.get(String(dStr)) || (!/^[0-9a-fA-F]{24}$/.test(String(dStr)) ? String(dStr) : '');
         tObj.toUser.department = resolved ? { name: resolved } : null;
       }
-      const normalizedBc = String(tObj.barcode || '').trim();
+      const normalizedBc = String(tObj.barcode || (Array.isArray(tObj.barcodes) && tObj.barcodes[0] ? (typeof tObj.barcodes[0] === 'string' ? tObj.barcodes[0] : tObj.barcodes[0]?.barcode) : '') || '').trim();
       const bInfo = barcodeMap.get(normalizedBc.toUpperCase());
       tObj.barcode = bInfo?.barcode || normalizedBc;
       tObj.materialName = bInfo?.materialName || tObj.materialName || 'Material';
       tObj.unit = bInfo?.unit || tObj.unit || '';
+      tObj.barcodeStatus = bInfo?.status || '';
+      tObj.currentOwnerName = bInfo?.owner && typeof bInfo.owner === 'object'
+        ? (bInfo.owner.name || bInfo.owner.fullName || '').trim()
+        : '';
+      tObj.currentOwnerId = bInfo?.owner && typeof bInfo.owner === 'object'
+        ? String(bInfo.owner._id || '')
+        : '';
       return tObj;
     });
 
@@ -3595,8 +3792,14 @@ exports.getAllReturns = async (req, res) => {
     const isStore = isUserStoreApprover(req.user);
     const filter = { ...companyFilter };
     const uRole = String(req.user.role || '').toLowerCase();
+    const uRoleCode = String(req.user.roleCode || '').toUpperCase().trim();
     const uAdminType = String(req.user.departmentAdminType || req.user.adminType || '').toLowerCase();
-    const isMgt = uRole === 'management' || uRole === 'admin' || uAdminType === 'management';
+    const isTopAdmin =
+      req.user.isSuperAdmin === true ||
+      req.user.scope === 'GLOBAL' ||
+      ['super_admin', 'superadmin', 'company_admin', 'companyadmin'].includes(uRole) ||
+      ['TCSA1', 'TCCA1', 'SUPER_ADMIN', 'COMPANY_ADMIN'].includes(uRoleCode);
+    const isMgt = !isTopAdmin && (uRole === 'management' || uRole === 'admin' || uAdminType === 'management');
     const isUserOnly = req.query.userOnly === 'true' || req.query.myReturns === 'true';
 
     const authUserId = req.user._id || req.user.id || req.user;
@@ -3617,6 +3820,8 @@ exports.getAllReturns = async (req, res) => {
         ]
       };
       filter.$and = filter.$and ? [...filter.$and, userScope] : [userScope];
+    } else if (isTopAdmin) {
+      // Super Admin & Company Admin see all company returns (including handler_assigned & collected in-transit returns)
     } else if (isMgt) {
       // Management sees returns they personally requested OR where they are/were assigned/targeted as a Return Handler
       const mgtScope = {
@@ -3663,13 +3868,13 @@ exports.getAllReturns = async (req, res) => {
     }
 
     const returnsRaw = await Return.find(filter)
-      .populate('fromUser', 'fullName name employeeId role department designation')
-      .populate('returnHandler', 'fullName name employeeId role department designation')
-      .populate('previousHandler', 'fullName name employeeId role department designation')
-      .populate('pendingHandlerTransfer.toHandler', 'fullName employeeId')
-      .populate('pendingHandlerTransfer.fromHandler', 'fullName employeeId')
-      .populate('store', 'fullName name employeeId role department designation')
-      .populate('assignedStoreUser', 'fullName name employeeId role department designation')
+      .populate('fromUser', 'fullName name employeeId employeeIdCode role department designation')
+      .populate('returnHandler', 'fullName name employeeId employeeIdCode role department designation')
+      .populate('previousHandler', 'fullName name employeeId employeeIdCode role department designation')
+      .populate('pendingHandlerTransfer.toHandler', 'fullName name employeeId employeeIdCode')
+      .populate('pendingHandlerTransfer.fromHandler', 'fullName name employeeId employeeIdCode')
+      .populate('store', 'fullName name employeeId employeeIdCode role department designation')
+      .populate('assignedStoreUser', 'fullName name employeeId employeeIdCode role department designation')
       .sort({ createdAt: -1 });
 
     const Department = require('../../../models/Department');
@@ -3690,7 +3895,10 @@ exports.getAllReturns = async (req, res) => {
         .flatMap(b => [b, b.toUpperCase()])
     )];
     const barcodeDocs = returnBarcodes.length > 0
-      ? await Barcode.find({ ...companyFilter, barcode: { $in: returnBarcodes } }).select('barcode materialName unit price status').lean()
+      ? await Barcode.find({ ...companyFilter, barcode: { $in: returnBarcodes } })
+        .select('barcode materialName unit price status owner')
+        .populate('owner', 'name fullName employeeIdCode')
+        .lean()
       : [];
     const barcodeMap = new Map(barcodeDocs.map(b => [String(b.barcode || '').trim().toUpperCase(), b]));
 
@@ -3704,6 +3912,41 @@ exports.getAllReturns = async (req, res) => {
       rObj.barcode = bInfo?.barcode || normalizedBc;
       rObj.materialName = bInfo?.materialName || rObj.materialName || 'Material';
       rObj.unit = bInfo?.unit || rObj.unit || '';
+      rObj.barcodeStatus = bInfo?.status || '';
+      rObj.currentOwnerName = bInfo?.owner && typeof bInfo.owner === 'object'
+        ? (bInfo.owner.name || bInfo.owner.fullName || '').trim()
+        : '';
+      rObj.currentOwnerId = bInfo?.owner && typeof bInfo.owner === 'object'
+        ? String(bInfo.owner._id || '')
+        : '';
+
+      // Auto-heal stale return checklist records whose barcode is already Active/Returned (not Return Pending)
+      const bStLower = String(bInfo?.status || '').trim().toLowerCase();
+      if (rObj.status === 'ready_for_return_checklist' && bStLower && bStLower !== 'return pending') {
+        const nextRetStatus = bStLower === 'returned' ? 'completed' : 'rejected';
+        rObj.status = nextRetStatus;
+        Return.updateOne(
+          { _id: rObj._id },
+          {
+            $set: {
+              status: nextRetStatus,
+              assignedStoreUser: null,
+              ...(nextRetStatus === 'rejected'
+                ? { rejectionReason: 'Auto-cleared: barcode is active in inventory', rejectedAt: new Date() }
+                : {}),
+            },
+          }
+        ).catch(() => { });
+        const StoreTask = require('../models/StoreTask');
+        StoreTask.updateMany(
+          {
+            taskType: 'RETURN',
+            status: { $nin: ['APPROVED', 'COMPLETED'] },
+            $or: [{ returnId: rObj._id }, { returnIds: rObj._id }],
+          },
+          { $set: { status: 'COMPLETED', completedAt: new Date() } }
+        ).catch(() => { });
+      }
       return rObj;
     });
 
@@ -3725,49 +3968,80 @@ exports.getMaterialsTree = async (req, res) => {
     const mongoose = require('mongoose');
 
     const isUserOnly = req.query.userOnly === 'true' || req.query.myMaterials === 'true';
-    const targetUserId = req.query.userId || req.user?._id || req.user?.id;
+    const viewerRole = String(req.user?.role || '').toLowerCase();
+    const isAdminViewer = ['super_admin', 'superadmin', 'company_admin', 'admin'].includes(viewerRole) || req.user?.scope === 'GLOBAL';
+    const targetUserId = (isAdminViewer && req.query.userId) ? req.query.userId : (req.user?._id || req.user?.id || req.query.userId);
     const uStr = targetUserId ? targetUserId.toString() : '';
     const userObjId = (uStr && mongoose.Types.ObjectId.isValid(uStr)) ? new mongoose.Types.ObjectId(uStr) : null;
+
+    const ExchangeRequest = require('../models/ExchangeRequest');
+    const MergeRequest = require('../models/MergeRequest');
 
     let barcodeFilter = { ...companyFilter };
     let transactionFilter = { ...companyFilter };
 
     if (isUserOnly && (userObjId || uStr)) {
       const userMatchOr = [];
+      const reqMatchValues = [];
       if (userObjId) {
         userMatchOr.push({ requester: userObjId }, { createdBy: userObjId }, { assignedTo: userObjId });
+        reqMatchValues.push(userObjId);
       }
       if (uStr) {
         userMatchOr.push({ requester: uStr }, { createdBy: uStr }, { assignedTo: uStr });
+        reqMatchValues.push(uStr);
       }
 
-      // Find all transactions where user is requester, creator, or assignedTo
+      // Find all transactions, exchange requests, and merge requests involving this user
       const userTxnsQuery = Object.keys(companyFilter).length > 0
         ? { $and: [companyFilter, { $or: userMatchOr }] }
         : { $or: userMatchOr };
+      const userReqQuery = Object.keys(companyFilter).length > 0
+        ? { $and: [companyFilter, { requester: { $in: reqMatchValues } }] }
+        : { requester: { $in: reqMatchValues } };
 
-      const userTxns = await Transaction.find(userTxnsQuery).select('transactionId materials barcodes').lean();
+      const [userTxns, userExchanges, userMerges] = await Promise.all([
+        Transaction.find(userTxnsQuery).select('transactionId materials barcodes').lean(),
+        ExchangeRequest.find(userReqQuery).select('oldBarcode newBarcode transactionId').lean(),
+        MergeRequest.find(userReqQuery).select('mergeBarcodes selectedParentBarcode finalParentBarcode transactionId').lean(),
+      ]);
 
-      const userTxnIds = userTxns.map(t => t.transactionId).filter(Boolean);
-      const userTxnBarcodes = [];
+      const userTxnIdsSet = new Set();
+      const userBarcodeCodesSet = new Set();
+      const pushCode = (raw) => {
+        const c = String(raw || '').trim();
+        if (!c) return;
+        userBarcodeCodesSet.add(c);
+        userBarcodeCodesSet.add(c.toUpperCase());
+      };
+
       userTxns.forEach(t => {
+        if (t.transactionId) userTxnIdsSet.add(t.transactionId);
         if (Array.isArray(t.barcodes)) {
-          t.barcodes.forEach(b => {
-            if (typeof b === 'string') userTxnBarcodes.push(b.trim().toUpperCase());
-            else if (b && b.barcode) userTxnBarcodes.push(b.barcode.trim().toUpperCase());
-          });
+          t.barcodes.forEach(b => pushCode(typeof b === 'string' ? b : b?.barcode));
         }
         if (Array.isArray(t.materials)) {
           t.materials.forEach(m => {
             if (Array.isArray(m.barcodes)) {
-              m.barcodes.forEach(b => {
-                if (typeof b === 'string') userTxnBarcodes.push(b.trim().toUpperCase());
-                else if (b && b.barcode) userTxnBarcodes.push(b.barcode.trim().toUpperCase());
-              });
+              m.barcodes.forEach(b => pushCode(typeof b === 'string' ? b : b?.barcode));
             }
           });
         }
       });
+      userExchanges.forEach(ex => {
+        if (ex.transactionId) userTxnIdsSet.add(ex.transactionId);
+        pushCode(ex.oldBarcode);
+        pushCode(ex.newBarcode);
+      });
+      userMerges.forEach(mg => {
+        if (mg.transactionId) userTxnIdsSet.add(mg.transactionId);
+        (mg.mergeBarcodes || []).forEach(pushCode);
+        pushCode(mg.selectedParentBarcode);
+        pushCode(mg.finalParentBarcode);
+      });
+
+      const userTxnIds = Array.from(userTxnIdsSet);
+      const userTxnBarcodes = Array.from(userBarcodeCodesSet);
 
       const bcOr = [];
       if (userObjId) {
@@ -3805,15 +4079,147 @@ exports.getMaterialsTree = async (req, res) => {
         : { $or: txnOr };
     }
 
-    const [barcodes, transactions] = await Promise.all([
+    const Department = require('../../../models/Department');
+    const companyId = req.tenant?.companyId || req.user?.companyId || null;
+
+    const [barcodes, transactions, allDepts] = await Promise.all([
       Barcode.find(barcodeFilter)
-        .populate('owner', 'fullName name employeeId department role')
+        .populate('owner', 'name fullName employeeId employeeIdCode department role')
         .sort({ createdAt: -1 })
         .lean(),
       Transaction.find(transactionFilter)
         .select('transactionId materials status requester department createdAt')
-        .lean()
+        .lean(),
+      Department.find(companyId ? { companyId } : {}).select('name').lean()
     ]);
+
+    // Fetch authoritative ExchangeRequest & MergeRequest records for these barcodes
+    const allBcCodeVariants = Array.from(new Set(
+      barcodes
+        .map(b => String(b.barcode || '').trim())
+        .filter(Boolean)
+        .flatMap(c => [c, c.toUpperCase()])
+    ));
+
+    const withCompany = (q) => (Object.keys(companyFilter).length > 0 ? { $and: [companyFilter, q] } : q);
+
+    const [relatedExchanges, relatedMerges] = allBcCodeVariants.length > 0
+      ? await Promise.all([
+        ExchangeRequest.find(withCompany({
+          status: { $in: ['pending', 'store_accepted', 'approved'] },
+          $or: [
+            { oldBarcode: { $in: allBcCodeVariants } },
+            { newBarcode: { $in: allBcCodeVariants } },
+          ],
+        })).select('oldBarcode newBarcode status').sort({ createdAt: -1 }).lean(),
+        MergeRequest.find(withCompany({
+          status: { $in: ['pending', 'store_accepted', 'approved'] },
+          $or: [
+            { mergeBarcodes: { $in: allBcCodeVariants } },
+            { selectedParentBarcode: { $in: allBcCodeVariants } },
+            { finalParentBarcode: { $in: allBcCodeVariants } },
+          ],
+        })).select('mergeBarcodes selectedParentBarcode finalParentBarcode status').sort({ createdAt: -1 }).lean(),
+      ])
+      : [[], []];
+
+    const normCode = (c) => String(c || '').trim().toUpperCase();
+
+    // Build Merge parent <-> child maps from both MergeRequest and Barcode.mergeChildren
+    const mergedIntoMap = new Map(); // childUpper -> { parentCode, status }
+    const mergeParentMap = new Map(); // parentUpper -> { children: Set, status }
+
+    for (const mg of relatedMerges || []) {
+      const parentRaw = String(mg.finalParentBarcode || mg.selectedParentBarcode || '').trim();
+      const parentUpper = normCode(parentRaw);
+      const mgStatus = String(mg.status || '').toLowerCase();
+      if (parentUpper) {
+        if (!mergeParentMap.has(parentUpper)) {
+          mergeParentMap.set(parentUpper, { children: new Set(), status: mgStatus });
+        }
+        const entry = mergeParentMap.get(parentUpper);
+        if (mgStatus === 'approved') entry.status = 'approved';
+        for (const childRaw of mg.mergeBarcodes || []) {
+          const childCode = String(childRaw || '').trim();
+          const childUpper = normCode(childCode);
+          if (!childUpper || childUpper === parentUpper) continue;
+          entry.children.add(childCode);
+          if (!mergedIntoMap.has(childUpper) || mgStatus === 'approved') {
+            mergedIntoMap.set(childUpper, { parentCode: parentRaw, status: mgStatus });
+          }
+        }
+      } else if (mgStatus === 'pending' || mgStatus === 'store_accepted') {
+        for (const childRaw of mg.mergeBarcodes || []) {
+          const childUpper = normCode(childRaw);
+          if (childUpper && !mergedIntoMap.has(childUpper)) {
+            mergedIntoMap.set(childUpper, { parentCode: '', status: mgStatus });
+          }
+        }
+      }
+    }
+
+    for (const bc of barcodes) {
+      const pCode = String(bc.barcode || '').trim();
+      const pUpper = normCode(pCode);
+      if (bc.isMerged || (Array.isArray(bc.mergeChildren) && bc.mergeChildren.length > 0)) {
+        if (!mergeParentMap.has(pUpper)) {
+          mergeParentMap.set(pUpper, { children: new Set(), status: 'approved' });
+        }
+        const entry = mergeParentMap.get(pUpper);
+        for (const ch of bc.mergeChildren || []) {
+          const chStr = String(ch || '').trim();
+          const chUpper = normCode(chStr);
+          if (!chUpper || chUpper === pUpper) continue;
+          entry.children.add(chStr);
+          if (!mergedIntoMap.has(chUpper)) {
+            mergedIntoMap.set(chUpper, { parentCode: pCode, status: 'approved' });
+          }
+        }
+      }
+    }
+
+    // Build Exchange old <-> new maps from both ExchangeRequest and Barcode.exchangeFrom
+    const exchangeOldMap = new Map(); // oldUpper -> { newCode, status }
+    const exchangeNewMap = new Map(); // newUpper -> { oldCode, status }
+
+    for (const ex of relatedExchanges || []) {
+      const oldRaw = String(ex.oldBarcode || '').trim();
+      const newRaw = String(ex.newBarcode || '').trim();
+      const oldUpper = normCode(oldRaw);
+      const newUpper = normCode(newRaw);
+      const exStatus = String(ex.status || '').toLowerCase();
+      if (oldUpper && (!exchangeOldMap.has(oldUpper) || exStatus === 'approved')) {
+        exchangeOldMap.set(oldUpper, { newCode: newRaw, status: exStatus });
+      }
+      if (newUpper && oldRaw && (!exchangeNewMap.has(newUpper) || exStatus === 'approved')) {
+        exchangeNewMap.set(newUpper, { oldCode: oldRaw, status: exStatus });
+      }
+    }
+
+    for (const bc of barcodes) {
+      const codeRaw = String(bc.barcode || '').trim();
+      const codeUpper = normCode(codeRaw);
+      const fromRaw = String(bc.exchangeFrom || '').trim();
+      const fromUpper = normCode(fromRaw);
+      if (fromUpper) {
+        if (!exchangeNewMap.has(codeUpper)) {
+          exchangeNewMap.set(codeUpper, { oldCode: fromRaw, status: 'approved' });
+        }
+        if (!exchangeOldMap.has(fromUpper)) {
+          exchangeOldMap.set(fromUpper, { newCode: codeRaw, status: 'approved' });
+        }
+      }
+    }
+
+    const deptMap = new Map((allDepts || []).map(d => [String(d._id), d.name]));
+    const resolveDeptName = (raw) => {
+      if (!raw) return '';
+      const val = typeof raw === 'object' ? (raw.name || raw._id || '') : String(raw);
+      const s = String(val || '').trim();
+      if (!s) return '';
+      if (deptMap.has(s)) return deptMap.get(s);
+      return /^[0-9a-fA-F]{24}$/.test(s) ? '' : s;
+    };
 
     // Build material metadata lookup from transactions
     const matMetaMap = new Map();
@@ -3853,8 +4259,11 @@ exports.getMaterialsTree = async (req, res) => {
           activeCount: 0,
           returnedCount: 0,
           transferredCount: 0,
+          closedCount: 0,
           exchangedCount: 0,
           splitCount: 0,
+          mergedCount: 0,
+          pendingCount: 0,
           barcodes: [],
           tree: []
         });
@@ -3862,46 +4271,113 @@ exports.getMaterialsTree = async (req, res) => {
 
       const grp = materialsGrouped.get(key);
       grp.totalCount += 1;
-      const st = (bc.status || '').toLowerCase();
-      if (st === 'active') grp.activeCount += 1;
-      else if (st === 'returned') grp.returnedCount += 1;
-      else if (st === 'transferred') grp.transferredCount += 1;
-      else if (st === 'exchanged') grp.exchangedCount += 1;
-      else if (st.includes('split')) grp.splitCount += 1;
 
-      const deptName = (bc.ownerDepartment && typeof bc.ownerDepartment === 'object' ? bc.ownerDepartment.name : (bc.ownerDepartment || '')) ||
-        (bc.owner?.department?.name || bc.owner?.department || '');
+      const bcUpper = normCode(bc.barcode);
+      const mergeChildMeta = mergedIntoMap.get(bcUpper) || null;
+      const mergeParentMeta = mergeParentMap.get(bcUpper) || null;
+      const exchangeOldMeta = exchangeOldMap.get(bcUpper) || null;
+      const exchangeNewMeta = exchangeNewMap.get(bcUpper) || null;
+
+      let effectiveStatus = String(bc.status || 'Active').trim();
+      const rawSt = effectiveStatus.toLowerCase();
+
+      // Reconcile stale 'Active' status if an approved or pending merge/exchange record exists
+      if (rawSt === 'active' || rawSt === 'issued') {
+        if (mergeChildMeta?.status === 'approved') effectiveStatus = 'Merged';
+        else if (mergeChildMeta && ['pending', 'store_accepted'].includes(mergeChildMeta.status)) effectiveStatus = 'Merge Pending';
+        else if (exchangeOldMeta?.status === 'approved') effectiveStatus = 'Exchanged';
+        else if (exchangeOldMeta && ['pending', 'store_accepted'].includes(exchangeOldMeta.status)) effectiveStatus = 'Exchange Pending';
+      }
+
+      const st = effectiveStatus.toLowerCase();
+      const isMergeParent = Boolean(bc.isMerged || (mergeParentMeta && mergeParentMeta.status === 'approved'));
+      const mergeChildrenList = Array.from(new Set([
+        ...(Array.isArray(bc.mergeChildren) ? bc.mergeChildren : []),
+        ...(mergeParentMeta ? Array.from(mergeParentMeta.children) : []),
+      ].filter(Boolean)));
+      const mergedInto = mergeChildMeta?.parentCode || null;
+      const isMergedChild = Boolean(st === 'merged' || (mergeChildMeta && mergeChildMeta.status === 'approved'));
+
+      const isExchangeChild = Boolean(bc.isExchangeChild || bc.exchangeFrom || exchangeNewMeta);
+      const exchangeFrom = bc.exchangeFrom || exchangeNewMeta?.oldCode || null;
+      const isExchangedOld = Boolean(st === 'exchanged' || (exchangeOldMeta && exchangeOldMeta.status === 'approved'));
+      const exchangedTo = exchangeOldMeta?.newCode || null;
+
+      const ownerId = bc.owner && typeof bc.owner === 'object' ? String(bc.owner._id || '') : (bc.owner ? String(bc.owner) : '');
+      const isTransferredOut = Boolean(
+        isUserOnly && uStr && ownerId && ownerId !== uStr &&
+        !['returned', 'closed', 'cancelled', 'invoice', 'merged', 'exchanged'].includes(st)
+      );
+      const hasTransferActivity = Number(bc.transferCount || 0) > 0;
+
+      if (st === 'active' || st === 'issued') grp.activeCount += 1;
+      else if (st === 'returned') grp.returnedCount += 1;
+      else if (st === 'closed' || st === 'invoice') grp.closedCount += 1;
+      else if (st.includes('split')) grp.splitCount += 1;
+      else if (st.includes('pending')) grp.pendingCount += 1;
+
+      if (st === 'exchanged' || st === 'exchange pending' || isExchangedOld || isExchangeChild) {
+        grp.exchangedCount += 1;
+      }
+      if (st === 'merged' || st === 'merge pending' || isMergeParent || isMergedChild) {
+        grp.mergedCount += 1;
+      }
+      if (st === 'transferred' || st === 'transfer pending' || isTransferredOut || hasTransferActivity) {
+        grp.transferredCount += 1;
+      }
+
+      const deptName = resolveDeptName(bc.ownerDepartment) || resolveDeptName(bc.owner?.department);
+      const ownerName = (bc.owner && typeof bc.owner === 'object'
+        ? (bc.owner.name || bc.owner.fullName || '')
+        : '').trim() || 'Store Warehouse';
+      const ownerEmployeeId = (bc.owner && typeof bc.owner === 'object'
+        ? (bc.owner.employeeIdCode || bc.owner.employeeId || '')
+        : '').trim();
+
+      // Avoid treating comma-joined merge parentBarcode as splitFrom
+      const safeParentBarcode = (!isMergeParent && bc.parentBarcode && !String(bc.parentBarcode).includes(','))
+        ? String(bc.parentBarcode).trim()
+        : null;
 
       grp.barcodes.push({
         _id: bc._id,
         barcode: bc.barcode,
-        status: bc.status,
+        status: effectiveStatus,
         unit: bc.unit || grp.unit,
-        ownerName: bc.owner?.fullName || bc.owner?.name || 'Store Warehouse',
-        ownerEmployeeId: bc.owner?.employeeId || '',
+        ownerId,
+        ownerName,
+        ownerEmployeeId,
         departmentName: deptName,
         transactionId: bc.transactionId || '',
+        transferCount: Number(bc.transferCount || 0),
+        isTransferredOut,
         isSplit: Boolean(bc.isSplit),
-        splitFrom: bc.splitFrom || bc.parentBarcode || null,
+        splitFrom: bc.splitFrom || safeParentBarcode || null,
         childBarcodes: bc.childBarcodes || [],
-        isExchangeChild: Boolean(bc.isExchangeChild),
-        exchangeFrom: bc.exchangeFrom || null,
-        isMerged: Boolean(bc.isMerged),
-        mergeChildren: bc.mergeChildren || [],
+        isExchangeChild,
+        exchangeFrom,
+        isExchangedOld,
+        exchangedTo,
+        isMerged: isMergeParent,
+        isMergeParent,
+        isMergedChild,
+        mergedInto,
+        mergeChildren: mergeChildrenList,
         createdAt: bc.createdAt
       });
     });
 
-    // Build hierarchical tree for each material group (parents -> children)
+    // Build hierarchical tree for each material group (parents -> children, case-insensitive)
     const result = Array.from(materialsGrouped.values()).map(grp => {
-      const barcodeMap = new Map(grp.barcodes.map(b => [b.barcode, { ...b, children: [] }]));
+      const barcodeMap = new Map(grp.barcodes.map(b => [normCode(b.barcode), { ...b, children: [] }]));
       const roots = [];
 
       grp.barcodes.forEach(b => {
-        const node = barcodeMap.get(b.barcode);
-        const parentCode = b.splitFrom || b.exchangeFrom;
-        if (parentCode && barcodeMap.has(parentCode) && parentCode !== b.barcode) {
-          barcodeMap.get(parentCode).children.push(node);
+        const selfKey = normCode(b.barcode);
+        const node = barcodeMap.get(selfKey);
+        const parentKey = normCode(b.splitFrom || b.exchangeFrom || b.mergedInto);
+        if (parentKey && barcodeMap.has(parentKey) && parentKey !== selfKey) {
+          barcodeMap.get(parentKey).children.push(node);
         } else {
           roots.push(node);
         }
@@ -3923,8 +4399,11 @@ exports.getMaterialsTree = async (req, res) => {
           activeCount: 0,
           returnedCount: 0,
           transferredCount: 0,
+          closedCount: 0,
           exchangedCount: 0,
           splitCount: 0,
+          mergedCount: 0,
+          pendingCount: 0,
           barcodes: [],
           tree: []
         });
@@ -3956,7 +4435,14 @@ exports.assignReturnHandler = async (req, res) => {
     if (!mongoose.isValidObjectId(returnId)) {
       return res.status(400).json({ success: false, message: 'Invalid return ID.' });
     }
-    const { handlerId, remarks } = req.body;
+    const { handlerId, otherHandlerName, remarks } = req.body;
+    const cleanOtherHandlerName = String(otherHandlerName || '').trim();
+    const isOtherReturnHandler =
+      String(handlerId || '').trim().toUpperCase() === 'OTHER' ||
+      (!handlerId && Boolean(cleanOtherHandlerName));
+    if (isOtherReturnHandler && !cleanOtherHandlerName) {
+      return res.status(400).json({ message: 'Please enter the external handler name.' });
+    }
 
     const uRole = String(req.user?.role || '').toLowerCase().trim();
     const uRoleNorm = uRole.replace(/[-_ ]/g, '');
@@ -3991,6 +4477,63 @@ exports.assignReturnHandler = async (req, res) => {
 
     if (!isAssignedHandler && !isStore) {
       return res.status(403).json({ message: 'Not authorized to change return handler.' });
+    }
+
+    // External ("Other") non-employee handler: no handler workflow, send straight to Store
+    if (isOtherReturnHandler) {
+      if (isAssignedHandler) {
+        if (returnDoc.status !== 'collected') {
+          return res.status(400).json({ message: 'Please accept the return handler request first before changing handler.' });
+        }
+        if (returnDoc.pendingHandlerTransfer && returnDoc.pendingHandlerTransfer.status === 'pending') {
+          return res.status(400).json({ message: 'There is already a pending handler transfer request.' });
+        }
+      }
+
+      if (returnDoc.returnHandler) {
+        returnDoc.previousHandler = returnDoc.returnHandler;
+        if (!Array.isArray(returnDoc.handlerHistory)) returnDoc.handlerHistory = [];
+        if (!returnDoc.handlerHistory.some((h) => String(h) === String(returnDoc.returnHandler))) {
+          returnDoc.handlerHistory.push(returnDoc.returnHandler);
+        }
+      }
+      returnDoc.returnHandler = null;
+      returnDoc.otherHandlerName = cleanOtherHandlerName;
+      returnDoc.returnMethod = 'handler';
+      returnDoc.status = 'pending';
+      returnDoc.pendingHandlerTransfer = undefined;
+
+      const bc = await Barcode.findOne({ barcode: returnDoc.barcode, ...(targetCompId ? { companyId: targetCompId } : {}) });
+      if (bc) {
+        bc.history.push({
+          action: 'Return Sent to Store (External Handler)',
+          user: req.user._id,
+          remarks: remarks || `Handed over to external handler (${cleanOtherHandlerName}) for return to Store`,
+          metadata: { otherHandlerName: cleanOtherHandlerName }
+        });
+        await bc.save();
+      }
+
+      await returnDoc.save();
+
+      const targetStoreId = returnDoc.store || (await getStoreTeamLeadId(targetCompId));
+      if (targetStoreId) {
+        try {
+          await createNotification(
+            targetCompId,
+            targetStoreId,
+            'return_requested_store',
+            'Return Sent via External Handler',
+            `Return for barcode ${returnDoc.barcode} was sent to Store via external handler (${cleanOtherHandlerName}).`,
+            returnDoc.transactionId,
+            returnDoc.barcode
+          );
+        } catch (notifErr) {
+          console.warn('Could not notify store user of external handler return:', notifErr.message);
+        }
+      }
+
+      return res.json({ message: `Return sent to Store via external handler (${cleanOtherHandlerName}).`, returnDoc });
     }
 
     const User = require('../../../models/User');
@@ -4039,6 +4582,7 @@ exports.assignReturnHandler = async (req, res) => {
       returnDoc.previousHandler = returnDoc.returnHandler;
     }
     returnDoc.returnHandler = handlerId;
+    returnDoc.otherHandlerName = '';
     returnDoc.status = 'handler_assigned';
     returnDoc.pendingHandlerTransfer = undefined;
 
@@ -4318,7 +4862,7 @@ exports.createCloseRequest = async (req, res) => {
           normalizedBarcode
         );
       }
-    } catch (_) {}
+    } catch (_) { }
 
     res.json({ message: 'Barcode close request submitted successfully.', data: closeReq });
   } catch (error) {
@@ -4457,7 +5001,9 @@ exports.getPendingCloseRequests = async (req, res) => {
       .populate('approvedBy', 'fullName name employeeId')
       .sort({ createdAt: -1 });
 
-    res.json({ data: requests, requests });
+    const allowInvoiceView = canUserViewUploadedInvoice(req.user);
+    const safeRequests = allowInvoiceView ? requests : requests.map(stripInvoiceFromCloseDoc);
+    res.json({ data: safeRequests, requests: safeRequests });
   } catch (error) {
     console.error('Get pending close requests error:', error);
     res.status(500).json({ message: 'Server error.' });
@@ -5047,7 +5593,7 @@ exports.createExchangeRequest = async (req, res) => {
             warrantyExpiry: custDoc.warrantyExpiry,
           });
         }
-      } catch (_) {}
+      } catch (_) { }
     }
 
     // ATOMIC LOCK: Active -> Exchange Pending
@@ -5438,7 +5984,7 @@ exports.handleExchangeRequest = async (req, res) => {
         );
       } else if (voucherNum === PENDING_SYNC_VOUCHER_MARKER) {
         // Phase 1 was queued offline without a Tally-generated barcode; attach the scanned barcode for replay
-        await updatePendingQueuePayload(`exchange:${exchangeReq._id}`, { newBarcode: inputBarcode }).catch(() => {});
+        await updatePendingQueuePayload(`exchange:${exchangeReq._id}`, { newBarcode: inputBarcode }).catch(() => { });
       }
 
       // Atomic transition to approved
@@ -5700,11 +6246,14 @@ exports.getAllCloseRequests = async (req, res) => {
     const filter = companyId ? { companyId } : {};
     const deptId = req.user.department?._id || req.user.department;
     const uRole = String(req.user.role || '').toLowerCase();
+    const uRoleCode = String(req.user.roleCode || '').toUpperCase().trim().replace(/[-\s]/g, '_');
     const uAdminType = String(req.user.departmentAdminType || req.user.adminType || '').toLowerCase();
-    const isTopAdmin = ['super_admin', 'superadmin', 'company_admin', 'admin'].includes(uRole) || req.user.scope === 'GLOBAL';
+    const isTopAdmin = ['super_admin', 'superadmin', 'company_admin', 'companyadmin', 'admin'].includes(uRole) || ['TCSA1', 'TCCA1', 'SUPER_ADMIN', 'COMPANY_ADMIN'].includes(uRoleCode) || req.user.scope === 'GLOBAL';
     const isStore = isUserStoreApprover(req.user) || uRole === 'store' || uRole === 'store_admin' || (uRole === 'department_admin' && ['store', 'warehouse'].includes(uAdminType));
-    const isAccounts = ['accounts', 'account_admin', 'account'].includes(uRole) || (uRole === 'department_admin' && ['accounts', 'account'].includes(uAdminType));
+    const isAccounts = ['accounts', 'account_admin', 'accounts_admin', 'account', 'finance', 'tcacc1', 'tcacc2'].includes(uRole) || ['ACCOUNT_ADMIN', 'ACCOUNTS_ADMIN', 'TCACC1', 'TCACC2', 'FINANCE'].includes(uRoleCode) || (uRole === 'department_admin' && ['accounts', 'account', 'finance'].includes(uAdminType));
     const isMgt = uRole === 'management' || (uRole === 'department_admin' && uAdminType === 'management');
+
+    const isTeamLead = uRole === 'team_lead' || uRole === 'tl' || uRole === 'teamlead' || uRoleCode === 'TCTL1' || uRoleCode.includes('TL') || Boolean(req.user.isTeamLead);
 
     if (isTopAdmin) {
       // Top admins see all close/conversion requests in company
@@ -5721,31 +6270,149 @@ exports.getAllCloseRequests = async (req, res) => {
         { documentType: { $in: ['DC FOC', 'Invoice'] }, status: { $in: ['pending_accounts_approval', 'pending_store_acceptance', 'approved', 'closed', 'rejected'] } }
       ];
     } else if (isMgt) {
-      // Management only sees DC FOC / Invoice assigned to them (or unassigned), never DC Internal
+      // Management sees DC FOC / Invoice assigned to or approved by this particular MG user
       filter.$or = [
         { requester: req.user._id },
+        { approvedBy: req.user._id },
         { documentType: { $in: ['DC FOC', 'Invoice'] }, managementApprover: req.user._id },
         { documentType: { $in: ['DC FOC', 'Invoice'] }, managementApprover: null }
       ];
-    } else if (uRole === 'team_lead') {
+    } else if (isTeamLead) {
       const User = require('../../../models/User');
       const deptUsers = deptId ? await User.find({ department: deptId, ...(companyId ? { companyId } : {}) }).select('_id') : [];
       const deptUserIds = deptUsers.map(u => u._id);
       filter.$or = [
         { requester: req.user._id },
+        { approvedBy: req.user._id },
         { documentType: 'DC Internal', teamLead: req.user._id },
         ...(deptUserIds.length > 0 ? [{ documentType: 'DC Internal', requester: { $in: deptUserIds } }] : [])
       ];
     } else {
-      filter.requester = req.user._id;
+      filter.$or = [
+        { requester: req.user._id },
+        { teamLead: req.user._id },
+        { approvedBy: req.user._id }
+      ];
     }
     const CloseRequest = require('../models/CloseRequest');
-    const requests = await CloseRequest.find(filter)
-      .populate('requester', 'fullName employeeId')
-      .populate('approvedBy', 'fullName employeeId')
-      .populate('managementApprover', 'fullName employeeId')
-      .sort({ createdAt: -1 });
-    res.json({ data: requests });
+    const requestsRaw = await CloseRequest.find(filter)
+      .populate('requester', 'name fullName employeeId employeeIdCode department designation role email phone reportsTo reportingTo')
+      .populate('teamLead', 'name fullName employeeId employeeIdCode')
+      .populate('approvedBy', 'name fullName employeeId employeeIdCode')
+      .populate('managementApprover', 'name fullName employeeId employeeIdCode')
+      .sort({ updatedAt: -1, createdAt: -1 });
+
+    // Enrich with resolved department name, barcode details (materialName, unit, price, status), and parent transaction metadata (job cards, purpose, store, dueDate)
+    const Department = require('../../../models/Department');
+    const [allDepts, barcodeDocs, txnDocs] = await Promise.all([
+      Department.find(companyId ? { companyId } : {}).lean().catch(() => []),
+      requestsRaw.length > 0
+        ? Barcode.find({
+            ...(companyId ? { companyId } : {}),
+            barcode: { $in: [...new Set(requestsRaw.map((r) => String(r.barcode || '').trim()).filter(Boolean))] },
+          })
+            .select('barcode materialName unit price status customerName purpose jobCardPhoto jobCardPhotos previousJobCardPhoto previousJobCardPhotos warrantyFormPhoto warrantyFormPhotos closeRequest documents history')
+            .lean()
+            .catch(() => [])
+        : [],
+      requestsRaw.length > 0
+        ? Transaction.find({
+            ...(companyId ? { companyId } : {}),
+            transactionId: { $in: [...new Set(requestsRaw.map((r) => String(r.transactionId || '').trim()).filter(Boolean))] },
+          })
+            .select('transactionId purpose dueDate expectedReturnDate customerName printerInfo jobCardPhoto jobCardPhotos previousJobCardPhoto previousJobCardPhotos warrantyFormPhoto warrantyFormPhotos store teamLead managementApprover documents photos')
+            .populate('store', 'name fullName employeeId employeeIdCode')
+            .populate('teamLead', 'name fullName employeeId employeeIdCode')
+            .populate('managementApprover', 'name fullName employeeId employeeIdCode')
+            .lean()
+            .catch(() => [])
+        : [],
+    ]);
+
+    const deptMap = new Map(allDepts.map((d) => [String(d._id), d.name]));
+    const bcMap = new Map(barcodeDocs.map((b) => [String(b.barcode || '').trim().toUpperCase(), b]));
+    const txnMap = new Map(txnDocs.map((t) => [String(t.transactionId || '').trim(), t]));
+
+    const requests = requestsRaw.map((r) => {
+      const rObj = r.toObject();
+      if (rObj.requester && typeof rObj.requester === 'object' && rObj.requester.department) {
+        const dStr = typeof rObj.requester.department === 'object'
+          ? (rObj.requester.department.name || rObj.requester.department._id)
+          : String(rObj.requester.department);
+        const resolved = deptMap.get(String(dStr)) || (!/^[0-9a-fA-F]{24}$/.test(String(dStr)) ? String(dStr) : '');
+        rObj.requester.department = resolved ? { name: resolved } : null;
+      }
+      const bInfo = bcMap.get(String(rObj.barcode || '').trim().toUpperCase());
+      const tInfo = txnMap.get(String(rObj.transactionId || '').trim());
+      rObj.materialName = bInfo?.materialName || rObj.materialName || '';
+      rObj.unit = bInfo?.unit || rObj.unit || '';
+      rObj.price = bInfo?.price ?? rObj.price ?? null;
+      rObj.barcodeStatus = bInfo?.status || '';
+      rObj.purpose = tInfo?.purpose || bInfo?.purpose || '';
+      rObj.dueDate = tInfo?.dueDate || tInfo?.expectedReturnDate || null;
+      rObj.printerInfo = tInfo?.printerInfo || null;
+      rObj.store = tInfo?.store || null;
+      if (!rObj.teamLead && tInfo?.teamLead) rObj.teamLead = tInfo.teamLead;
+      if (!rObj.managementApprover && tInfo?.managementApprover) rObj.managementApprover = tInfo.managementApprover;
+      rObj.jobCardPhotos = (tInfo?.jobCardPhotos?.length ? tInfo.jobCardPhotos : (bInfo?.jobCardPhotos?.length ? bInfo.jobCardPhotos : []))
+        .concat([tInfo?.jobCardPhoto, bInfo?.jobCardPhoto].filter(Boolean))
+        .filter((u, idx, arr) => u && arr.indexOf(u) === idx);
+      rObj.previousJobCardPhotos = (tInfo?.previousJobCardPhotos?.length ? tInfo.previousJobCardPhotos : (bInfo?.previousJobCardPhotos?.length ? bInfo.previousJobCardPhotos : []))
+        .concat([tInfo?.previousJobCardPhoto, bInfo?.previousJobCardPhoto].filter(Boolean))
+        .filter((u, idx, arr) => u && arr.indexOf(u) === idx);
+      rObj.warrantyFormPhotos = (tInfo?.warrantyFormPhotos?.length ? tInfo.warrantyFormPhotos : (bInfo?.warrantyFormPhotos?.length ? bInfo.warrantyFormPhotos : []))
+        .concat([tInfo?.warrantyFormPhoto, bInfo?.warrantyFormPhoto].filter(Boolean))
+        .filter((u, idx, arr) => u && arr.indexOf(u) === idx);
+
+      // Hydrate fallback invoice number & PDF/image files from Barcode.closeRequest / Barcode.documents / Barcode.history if missing on CloseRequest
+      if (!rObj.invoiceNumber) {
+        let fallbackInvNo = bInfo?.closeRequest?.invoiceNumber || bInfo?.closeRequest?.documentNumber || '';
+        if (!fallbackInvNo && Array.isArray(bInfo?.history)) {
+          const accEntry = [...bInfo.history].reverse().find((h) => /accounts approval/i.test(String(h?.action || '')) && /invoice\s*#/i.test(String(h?.remarks || '')));
+          const m = accEntry?.remarks ? String(accEntry.remarks).match(/invoice\s*#\s*([^.\n\r]+)/i) : null;
+          if (m && m[1]) fallbackInvNo = m[1].trim();
+        }
+        if (fallbackInvNo) rObj.invoiceNumber = fallbackInvNo;
+      }
+
+      const mergedInvFiles = [];
+      const seenInvUrls = new Set();
+      const pushInvFile = (f) => {
+        if (!f) return;
+        const url = typeof f === 'string' ? f.trim() : String(f.url || f.fileUrl || '').trim();
+        if (!url || url === 'N/A' || seenInvUrls.has(url)) return;
+        seenInvUrls.add(url);
+        mergedInvFiles.push({
+          name: (typeof f === 'object' && f.name) ? String(f.name).trim() : (rObj.invoiceNumber ? `Invoice-${rObj.invoiceNumber}` : `Tax-Invoice-${mergedInvFiles.length + 1}`),
+          url,
+          type: (typeof f === 'object' && f.type) ? String(f.type).trim() : 'Invoice',
+          size: (typeof f === 'object' && Number(f.size)) ? Number(f.size) : 0,
+        });
+      };
+      if (Array.isArray(rObj.invoiceFiles)) rObj.invoiceFiles.forEach(pushInvFile);
+      if (Array.isArray(bInfo?.closeRequest?.invoiceFiles)) bInfo.closeRequest.invoiceFiles.forEach(pushInvFile);
+      if (Array.isArray(bInfo?.documents)) {
+        bInfo.documents.forEach((d) => {
+          const dType = String(d?.type || '').toLowerCase();
+          const dName = String(d?.name || '').toLowerCase();
+          if (dType === 'invoice' || dName.startsWith('invoice-') || dName.includes('tax-invoice') || dName.includes('tax invoice')) {
+            pushInvFile(d);
+          }
+        });
+      }
+      if (rObj.invoiceUrl) pushInvFile({ url: rObj.invoiceUrl, name: rObj.invoiceNumber ? `Invoice-${rObj.invoiceNumber}` : 'Tax Invoice' });
+      if (bInfo?.closeRequest?.invoiceUrl) pushInvFile({ url: bInfo.closeRequest.invoiceUrl, name: rObj.invoiceNumber ? `Invoice-${rObj.invoiceNumber}` : 'Tax Invoice' });
+      if (mergedInvFiles.length > 0) {
+        rObj.invoiceFiles = mergedInvFiles;
+        if (!rObj.invoiceUrl) rObj.invoiceUrl = mergedInvFiles[0].url;
+      }
+
+      return rObj;
+    });
+
+    const allowInvoiceView = canUserViewUploadedInvoice(req.user);
+    const safeRequests = allowInvoiceView ? requests : requests.map(stripInvoiceFromCloseDoc);
+    res.json({ data: safeRequests, requests: safeRequests });
   } catch (error) {
     console.error('Get all close requests error:', error);
     res.status(500).json({ message: 'Server error.' });
@@ -5817,23 +6484,17 @@ exports.getUserActiveBarcodes = async (req, res) => {
 
     const { transactionId } = req.query;
     const isCentral = isUserStoreApprover(req.user);
-    const ownerFilter = isCentral
+    const ownerFilter = (isCentral && transactionId)
       ? {}
-      : {
-          $or: [
-            { owner: userId },
-            { 'ownershipHistory.user': userId },
-            { 'history.user': userId },
-          ],
-        };
+      : { owner: userId };
 
     const txnFilter = transactionId
       ? {
-          $or: [
-            { transactionId },
-            ...(mongoose.Types.ObjectId.isValid(transactionId) ? [{ transaction: transactionId }] : []),
-          ],
-        }
+        $or: [
+          { transactionId },
+          ...(mongoose.Types.ObjectId.isValid(transactionId) ? [{ transaction: transactionId }] : []),
+        ],
+      }
       : {};
 
     const barcodes = await Barcode.find({
@@ -5842,7 +6503,8 @@ exports.getUserActiveBarcodes = async (req, res) => {
       status: { $in: ['Active', 'active', 'ACTIVE', 'Issued', 'issued'] },
       ...companyQuery,
     })
-      .select('barcode materialName transactionId unit price createdAt owner status')
+      .select('barcode materialName transactionId unit price createdAt owner ownerDepartment status')
+      .populate('owner', 'name fullName employeeId employeeIdCode department')
       .sort({ createdAt: -1 });
 
     res.json({ success: true, count: barcodes.length, data: barcodes });
@@ -6354,7 +7016,7 @@ exports.approveMergeRequest = async (req, res) => {
         await updatePendingQueuePayload(`merge:${claimedMerge._id}`, {
           parentBarcode: inputBarcode,
           parentBarcodeMode: 'existing',
-        }).catch(() => {});
+        }).catch(() => { });
       }
 
       for (const bDoc of mergeBarcodeDocs) {
@@ -6749,7 +7411,7 @@ exports.cancelTransfer = async (req, res) => {
       user: req.user._id,
       userName: req.user.fullName || req.user.name,
       description: `Cancelled transfer for barcode ${cancelled.barcode}: ${reason}`,
-    }).catch(() => {});
+    }).catch(() => { });
 
     return res.json({ success: true, message: 'Transfer cancelled and barcode restored to Active.', transfer: cancelled });
   } catch (error) {

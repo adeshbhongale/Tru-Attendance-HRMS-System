@@ -567,9 +567,9 @@ const materialApi = {
     }
   },
 
-  getAllSplits: async () => {
+  getAllSplits: async (params = {}) => {
     try {
-      const res = await api.get('/barcodes/list/splits');
+      const res = await api.get('/barcodes/list/splits', { params });
       return res.data;
     } catch (err) {
       return { success: false, message: toResult(err).message, data: [] };
@@ -602,27 +602,27 @@ const materialApi = {
     }
   },
 
-  getAllCloseRequests: async () => {
+  getAllCloseRequests: async (params = {}) => {
     try {
-      const res = await api.get('/barcodes/list/close-requests');
+      const res = await api.get('/barcodes/list/close-requests', { params });
       return res.data;
     } catch (err) {
       return { success: false, message: toResult(err).message, data: [] };
     }
   },
 
-  getAllExchanges: async () => {
+  getAllExchanges: async (params = {}) => {
     try {
-      const res = await api.get('/barcodes/list/exchange-requests');
+      const res = await api.get('/barcodes/list/exchange-requests', { params });
       return res.data;
     } catch (err) {
       return { success: false, message: toResult(err).message, data: [] };
     }
   },
 
-  getAllMerges: async () => {
+  getAllMerges: async (params = {}) => {
     try {
-      const res = await api.get('/barcodes/list/merge-requests');
+      const res = await api.get('/barcodes/list/merge-requests', { params });
       return res.data;
     } catch (err) {
       return { success: false, message: toResult(err).message, data: [] };

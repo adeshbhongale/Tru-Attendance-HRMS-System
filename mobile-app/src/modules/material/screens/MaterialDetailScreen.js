@@ -2009,8 +2009,8 @@ const MaterialDetailScreen = ({ route, navigation }) => {
               </View>
             )}
 
-            {/* Merge Material Lot Button - Only shown when transaction is open, at least 2 active barcodes exist, and NO return or merge is pending */}
-            {['active', 'completed', 'partially_returned'].includes(txn.status) && activeUserBarcodes.length >= 2 && !hasPendingMerge && !hasPendingReturn && (
+            {/* Merge Material Lot Button - Shown when transaction is open, user owns at least 1 active barcode (can combine with other RDC barcodes), and NO return or merge is pending */}
+            {['active', 'completed', 'partially_returned'].includes(txn.status) && activeUserBarcodes.length >= 1 && !hasPendingMerge && !hasPendingReturn && (
               <TouchableOpacity
                 style={styles.mergeBtn}
                 onPress={() =>

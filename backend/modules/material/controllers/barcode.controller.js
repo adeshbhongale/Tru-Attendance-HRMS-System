@@ -398,7 +398,13 @@ exports.getBarcodeDetail = async (req, res) => {
     const currentSplits = currentTxnId ? allSplits.filter(belongsToCurrentTxn) : allSplits;
     const currentCloseRequests = currentTxnId ? allCloseRequests.filter(belongsToCurrentTxn) : allCloseRequests;
     const currentExchanges = currentTxnId ? allExchanges.filter(belongsToCurrentTxn) : allExchanges;
-    const currentMerges = currentTxnId ? allMerges.filter(m => !m.transactionId || belongsToCurrentTxn(m)) : allMerges;
+    const currentMerges = currentTxnId
+      ? allMerges.filter((m) =>
+          !m.transactionId ||
+          belongsToCurrentTxn(m) ||
+          (Array.isArray(m.mergeBarcodes) && m.mergeBarcodes.includes(targetBarcodeString))
+        )
+      : allMerges;
 
     // Check if any actual active pending request exists for this barcode in its CURRENT transaction lifecycle
     const hasActivePendingClose = currentCloseRequests.some(c => ['pending', 'pending_accounts_approval', 'pending_store_acceptance'].includes(c.status));
@@ -471,6 +477,54 @@ exports.getBarcodeDetail = async (req, res) => {
         if (ownStartIdx > 0) {
           bcObj.ownershipHistory = bcObj.ownershipHistory.slice(ownStartIdx);
         }
+      }
+    }
+
+    // Enrich legacy merge timeline entries in bcObj.history with source/target RDC numbers if missing
+    if (Array.isArray(bcObj.history) && bcObj.history.length > 0) {
+      const needsMergeRdcEnrich = bcObj.history.some((h) => {
+        const act = String(h?.action || '').toLowerCase();
+        const rem = String(h?.remarks || '');
+        return (act === 'merge parent created' || act === 'merged parent barcode' || act === 'barcode merged') && !rem.includes('RDC-');
+      });
+      if (needsMergeRdcEnrich) {
+        try {
+          const lookupCodes = new Set();
+          (bcObj.mergeChildren || []).forEach((c) => c && lookupCodes.add(String(c).trim().toUpperCase()));
+          (merges || []).forEach((m) => {
+            (m.mergeBarcodes || []).forEach((c) => c && lookupCodes.add(String(c).trim().toUpperCase()));
+            if (m.finalParentBarcode) lookupCodes.add(String(m.finalParentBarcode).trim().toUpperCase());
+            if (m.selectedParentBarcode) lookupCodes.add(String(m.selectedParentBarcode).trim().toUpperCase());
+          });
+          const relatedBcs = lookupCodes.size > 0
+            ? await Barcode.find({ barcode: { $in: Array.from(lookupCodes) }, ...companyQuery }).select('barcode transactionId').lean()
+            : [];
+          const bcRdcMap = new Map(relatedBcs.map((b) => [String(b.barcode || '').trim().toUpperCase(), b.transactionId || '']));
+          const fmtCodeWithRdc = (code) => {
+            const c = String(code || '').trim().toUpperCase();
+            const rdc = bcRdcMap.get(c);
+            return rdc ? `${c} (${rdc})` : c;
+          };
+          bcObj.history = bcObj.history.map((h) => {
+            const act = String(h?.action || '').toLowerCase();
+            const rem = String(h?.remarks || '');
+            if (rem.includes('RDC-')) return h;
+            if ((act === 'merge parent created' || act === 'merged parent barcode') && Array.isArray(bcObj.mergeChildren) && bcObj.mergeChildren.length > 0) {
+              const listStr = bcObj.mergeChildren.map(fmtCodeWithRdc).join(', ');
+              return { ...h, remarks: `${rem} • Source Barcodes: ${listStr}` };
+            }
+            if (act === 'barcode merged') {
+              const matchedMerge = (merges || []).find((m) => Array.isArray(m.mergeBarcodes) && m.mergeBarcodes.includes(targetBarcodeString));
+              const parentCode = matchedMerge?.finalParentBarcode || matchedMerge?.selectedParentBarcode || '';
+              const parentRdc = (parentCode && bcRdcMap.get(String(parentCode).trim().toUpperCase())) || matchedMerge?.transactionId || '';
+              const fromPart = bcObj.transactionId ? `from ${bcObj.transactionId}` : '';
+              const toPart = parentRdc ? `into ${parentCode ? `${parentCode} ` : ''}(${parentRdc})` : '';
+              const rdcNote = [fromPart, toPart].filter(Boolean).join(' ');
+              if (rdcNote) return { ...h, remarks: `${rem} • Merged ${rdcNote}` };
+            }
+            return h;
+          });
+        } catch (_) { }
       }
     }
 
@@ -6887,7 +6941,7 @@ exports.createMergeRequest = async (req, res) => {
 
   try {
     await syncStoreConfigCache();
-    const { mergeBarcodes: rawMergeBarcodes, parentBarcodeMode, selectedParentBarcode: rawSelectedParent, requestedMaterialName, reason, gps, photos, documents } = req.body;
+    const { mergeBarcodes: rawMergeBarcodes, parentBarcodeMode, selectedParentBarcode: rawSelectedParent, requestedMaterialName, targetTransactionId, reason, gps, photos, documents } = req.body;
     const MergeRequest = require('../models/MergeRequest');
 
     if (!Array.isArray(rawMergeBarcodes) || rawMergeBarcodes.length < 2) {
@@ -6922,13 +6976,13 @@ exports.createMergeRequest = async (req, res) => {
       return res.status(400).json({ message: 'One or more specified barcodes do not exist.' });
     }
 
-    const firstTxn = String(barcodeDocs[0].transactionId || barcodeDocs[0].transaction || '').trim();
-    const diffTxnBc = barcodeDocs.find(
-      (b) => String(b.transactionId || b.transaction || '').trim() !== firstTxn
+    // Cross-RDC merge allowed: barcodes may come from different RDCs as long as they share the same active custodian (Tally godown)
+    const distinctOwners = new Set(
+      barcodeDocs.map((b) => String(b.owner || '').trim()).filter(Boolean)
     );
-    if (diffTxnBc) {
+    if (distinctOwners.size > 1) {
       return res.status(400).json({
-        message: `All barcodes to merge must belong to the same transaction. Barcode ${diffTxnBc.barcode} belongs to a different transaction.`,
+        message: 'All barcodes to merge must currently belong to the same employee/custodian before merging.',
       });
     }
 
@@ -6959,7 +7013,15 @@ exports.createMergeRequest = async (req, res) => {
       lockedBarcodes.push(bcStr);
     }
 
-    const firstBc = barcodeDocs[0];
+    const normalizedTargetTxn = String(targetTransactionId || '').trim();
+    const firstBc =
+      (parentBarcodeMode === 'existing' && selectedParentBarcode
+        ? barcodeDocs.find((b) => b.barcode === selectedParentBarcode)
+        : null) ||
+      (normalizedTargetTxn
+        ? barcodeDocs.find((b) => String(b.transactionId || '').trim() === normalizedTargetTxn)
+        : null) ||
+      barcodeDocs[0];
     const mergeReq = await MergeRequest.create({
       companyId: companyId || firstBc.companyId || null,
       transactionId: firstBc.transactionId,
@@ -6975,6 +7037,11 @@ exports.createMergeRequest = async (req, res) => {
       status: 'pending'
     });
 
+    const barcodeRdcSummary = barcodeDocs
+      .map((b) => (b.transactionId ? `${b.barcode} (${b.transactionId})` : b.barcode))
+      .join(', ');
+    const targetRdcLabel = firstBc.transactionId ? ` -> Target RDC: ${firstBc.transactionId}` : '';
+
     await Barcode.updateMany(
       { barcode: { $in: mergeBarcodes }, ...companyQuery },
       {
@@ -6982,7 +7049,7 @@ exports.createMergeRequest = async (req, res) => {
           history: {
             action: 'Merge Requested',
             user: req.user._id,
-            remarks: reason || 'Merge requested, awaiting store approval'
+            remarks: `${reason || 'Merge requested, awaiting store approval'} • Barcodes: ${barcodeRdcSummary}${targetRdcLabel}`
           }
         }
       }
@@ -7432,17 +7499,25 @@ exports.approveMergeRequest = async (req, res) => {
         }).catch(() => { });
       }
 
+      const sampleBc =
+        mergeBarcodeDocs.find(
+          (b) => String(b.transactionId || '').trim() === String(mergeReq.transactionId || '').trim()
+        ) || mergeBarcodeDocs[0];
+      const targetRdcStr = sampleBc?.transactionId || mergeReq.transactionId || '';
+      const mergedBarcodesWithRdc = mergeBarcodeDocs
+        .map((b) => (b.transactionId ? `${b.barcode} (${b.transactionId})` : b.barcode))
+        .join(', ');
+
       for (const bDoc of mergeBarcodeDocs) {
         bDoc.status = 'Merged';
         bDoc.history.push({
           action: 'Barcode Merged',
           user: req.user._id,
-          remarks: `Barcode merged into new parent ${inputBarcode}.${storeRemark ? ` Store Remark: ${storeRemark}` : ''}`
+          remarks: `Barcode merged${bDoc.transactionId ? ` (from ${bDoc.transactionId})` : ''} into new parent ${inputBarcode}${targetRdcStr ? ` (${targetRdcStr})` : ''}.${storeRemark ? ` Store Remark: ${storeRemark}` : ''}`
         });
         await bDoc.save();
       }
 
-      const sampleBc = mergeBarcodeDocs[0];
       let parentBcDoc = null;
       if (existingBc && ['Cancelled', 'Returned', 'Exchanged', 'Merged'].includes(existingBc.status)) {
         existingBc.companyId = companyId || sampleBc.companyId || null;
@@ -7460,12 +7535,12 @@ exports.approveMergeRequest = async (req, res) => {
           user: mergeReq.requester,
           department: requesterUser.department,
           action: 'merge_created',
-          remarks: `Created from merging barcodes ${mergeReq.mergeBarcodes.join(', ')}.${storeRemark ? ` Store Remark: ${storeRemark}` : ''}`
+          remarks: `Created from merging barcodes: ${mergedBarcodesWithRdc}.${storeRemark ? ` Store Remark: ${storeRemark}` : ''}`
         });
         existingBc.history.push({
           action: 'Merge Parent Created',
           user: req.user._id,
-          remarks: storeRemark || `Created from merge approval of barcodes (${mergeReq.mergeBarcodes.join(', ')})`
+          remarks: `Created from merging barcodes: ${mergedBarcodesWithRdc}.${storeRemark ? ` Store Remark: ${storeRemark}` : ''}`
         });
         await existingBc.save();
         parentBcDoc = existingBc;
@@ -7487,12 +7562,12 @@ exports.approveMergeRequest = async (req, res) => {
             user: mergeReq.requester,
             department: requesterUser.department,
             action: 'merge_created',
-            remarks: `Created from merging barcodes ${mergeReq.mergeBarcodes.join(', ')}.${storeRemark ? ` Store Remark: ${storeRemark}` : ''}`
+            remarks: `Created from merging barcodes: ${mergedBarcodesWithRdc}.${storeRemark ? ` Store Remark: ${storeRemark}` : ''}`
           }],
           history: [{
             action: 'Merge Parent Created',
             user: req.user._id,
-            remarks: storeRemark || `Created from merge approval of barcodes (${mergeReq.mergeBarcodes.join(', ')})`
+            remarks: `Created from merging barcodes: ${mergedBarcodesWithRdc}.${storeRemark ? ` Store Remark: ${storeRemark}` : ''}`
           }]
         });
       }
@@ -7697,10 +7772,18 @@ exports.approveMergeRequest = async (req, res) => {
       parentBcDoc.isLocked = false;
       parentBcDoc.isMerged = true;
       parentBcDoc.mergeChildren = Array.from(new Set([...(parentBcDoc.mergeChildren || []), ...otherBarcodes]));
+      const otherBarcodesWithRdc = otherBarcodes
+        .map((code) => {
+          const doc = mergeBarcodeDocs.find((b) => b.barcode === code);
+          return doc?.transactionId ? `${code} (${doc.transactionId})` : code;
+        })
+        .join(', ');
+      const parentRdcStr = parentBcDoc.transactionId || '';
+
       parentBcDoc.history.push({
         action: 'Merged Parent Barcode',
         user: req.user._id,
-        remarks: `Merged materials absorbed barcodes: ${otherBarcodes.join(', ')}.${storeRemark ? ` Store Remark: ${storeRemark}` : ''}`
+        remarks: `Merged materials absorbed barcodes: ${otherBarcodesWithRdc}.${storeRemark ? ` Store Remark: ${storeRemark}` : ''}`
       });
       await parentBcDoc.save();
 
@@ -7711,7 +7794,7 @@ exports.approveMergeRequest = async (req, res) => {
           bDoc.history.push({
             action: 'Barcode Merged',
             user: req.user._id,
-            remarks: `Barcode merged into parent ${finalParent}.${storeRemark ? ` Store Remark: ${storeRemark}` : ''}`
+            remarks: `Barcode merged${bDoc.transactionId ? ` (from ${bDoc.transactionId})` : ''} into parent ${finalParent}${parentRdcStr ? ` (${parentRdcStr})` : ''}.${storeRemark ? ` Store Remark: ${storeRemark}` : ''}`
           });
           await bDoc.save();
         }

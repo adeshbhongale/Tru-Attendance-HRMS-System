@@ -73,17 +73,44 @@ const MergeMaterialScreen = ({ route, navigation }) => {
         } catch (_) {}
       }
 
-      let list = [];
+      const sameTxnMatch = (b) =>
+        Boolean(
+          filterTxnId &&
+          b &&
+          (String(b.transactionId || '').trim() === String(filterTxnId).trim() ||
+            String(b.transaction || '').trim() === String(filterTxnId).trim())
+        );
+
+      // Load BOTH current RDC barcodes AND all other Active barcodes owned by the logged-in user (enables cross-RDC merge)
+      let currentTxnList = [];
       if (Array.isArray(route.params?.availableBarcodes) && route.params.availableBarcodes.length > 0) {
-        list = route.params.availableBarcodes;
+        currentTxnList = route.params.availableBarcodes;
       } else if (filterTxnId) {
-        const bcRes = await materialApi.getBarcodesByTransaction(filterTxnId);
-        list = bcRes?.barcodes || bcRes?.data || bcRes || [];
-      } else {
-        const res = await materialApi.getMyActiveBarcodes();
-        list = res?.data || res || [];
+        const bcRes = await materialApi.getBarcodesByTransaction(filterTxnId).catch(() => null);
+        currentTxnList = bcRes?.barcodes || bcRes?.data || bcRes || [];
       }
-      if (!Array.isArray(list)) list = [];
+      if (!Array.isArray(currentTxnList)) currentTxnList = [];
+
+      const myActiveRes = await materialApi.getMyActiveBarcodes().catch(() => null);
+      let myActiveList = myActiveRes?.data || myActiveRes?.barcodes || myActiveRes || [];
+      if (!Array.isArray(myActiveList)) myActiveList = [];
+
+      // Merge & deduplicate by barcode string (current RDC items first, then other RDC items)
+      const dedupMap = new Map();
+      const pushUnique = (item) => {
+        if (!item) return;
+        const code = String(typeof item === 'object' ? (item.barcode || '') : item).trim().toUpperCase();
+        if (!code) return;
+        if (!dedupMap.has(code)) {
+          dedupMap.set(code, typeof item === 'object' ? item : { barcode: code, status: 'Active' });
+        } else if (typeof item === 'object') {
+          const prev = dedupMap.get(code);
+          dedupMap.set(code, { ...item, ...prev, transactionId: prev.transactionId || item.transactionId });
+        }
+      };
+      currentTxnList.forEach(pushUnique);
+      myActiveList.forEach(pushUnique);
+      const list = Array.from(dedupMap.values());
 
       // Strictly filter to Active-only barcodes owned by the current logged-in user
       const filtered = list.filter((b) => {
@@ -104,12 +131,19 @@ const MergeMaterialScreen = ({ route, navigation }) => {
         return true;
       });
 
-      if ((filterTxnId || (Array.isArray(route.params?.availableBarcodes) && route.params.availableBarcodes.length > 0)) && filtered.length < 2) {
+      // Keep current RDC barcodes at the top, followed by other RDC barcodes
+      filtered.sort((a, b) => {
+        const aCur = sameTxnMatch(a) ? 0 : 1;
+        const bCur = sameTxnMatch(b) ? 0 : 1;
+        return aCur - bCur;
+      });
+
+      if (filtered.length < 2) {
         setActiveBarcodes([]);
         setSelectedBarcodes([]);
         Alert.alert(
           'Access Restricted',
-          'You can only open the Merge form for active barcodes currently in your own custody (at least 2 required).',
+          'You need at least 2 active barcodes in your custody (from this or other RDCs) to create a Merge request.',
           [{ text: 'OK', onPress: () => navigation.goBack() }]
         );
         return;
@@ -119,7 +153,7 @@ const MergeMaterialScreen = ({ route, navigation }) => {
 
       if (filterTxnId && filtered.length > 0 && selectedBarcodes.length === 0) {
         const matching = filtered
-          .filter((b) => (b.transactionId === filterTxnId || String(b.transaction || '') === String(filterTxnId)))
+          .filter((b) => sameTxnMatch(b))
           .map((b) => (typeof b === 'string' ? b : b.barcode));
         if (matching.length > 0) {
           setSelectedBarcodes(matching);
@@ -185,6 +219,7 @@ const MergeMaterialScreen = ({ route, navigation }) => {
         parentBarcodeMode,
         selectedParentBarcode: parentBarcodeMode === 'existing' ? selectedParentBarcode : undefined,
         requestedMaterialName: parentBarcodeMode === 'new' ? resolvedMaterialName : undefined,
+        targetTransactionId: filterTxnId || undefined,
         reason: reason.trim(),
         gps: {
           lat: gps.latitude || gps.lat || 18.5204,
@@ -287,34 +322,70 @@ const MergeMaterialScreen = ({ route, navigation }) => {
               <Text style={styles.emptyText}>No active barcodes found in your custody.</Text>
             </View>
           ) : (
-            <ScrollView style={{ maxHeight: 240 }} nestedScrollEnabled showsVerticalScrollIndicator>
+            <ScrollView style={{ maxHeight: 300 }} nestedScrollEnabled showsVerticalScrollIndicator>
               <View style={styles.barcodeListContainer}>
-                {activeBarcodes.map((item) => {
-                  const isSelected = selectedBarcodes.includes(item.barcode);
-                  return (
-                    <TouchableOpacity
-                      key={item._id || item.barcode}
-                      style={[styles.barcodeChip, isSelected && styles.barcodeChipSelected]}
-                      onPress={() => toggleBarcodeSelection(item.barcode)}
-                      activeOpacity={0.8}
-                    >
-                      {isSelected ? (
-                        <CheckSquare size={18} color={FORM_UI.primary} />
-                      ) : (
-                        <Square size={18} color="#94a3b8" />
-                      )}
-                      <View style={{ flex: 1 }}>
-                        <Text style={styles.chipTitle}>{item.barcode}</Text>
-                        <Text style={styles.chipSub} numberOfLines={1}>{item.materialName}</Text>
-                      </View>
-                      {isSelected && (
-                        <View style={styles.selectedBadge}>
-                          <Text style={styles.selectedBadgeText}>Selected</Text>
+                {(() => {
+                  const isCurrentTxnBc = (b) =>
+                    Boolean(
+                      filterTxnId &&
+                      b &&
+                      (String(b.transactionId || '').trim() === String(filterTxnId).trim() ||
+                        String(b.transaction || '').trim() === String(filterTxnId).trim())
+                    );
+                  const currentGroup = filterTxnId ? activeBarcodes.filter(isCurrentTxnBc) : activeBarcodes;
+                  const otherGroup = filterTxnId ? activeBarcodes.filter((b) => !isCurrentTxnBc(b)) : [];
+
+                  const renderRow = (item, showRdcTag) => {
+                    const isSelected = selectedBarcodes.includes(item.barcode);
+                    return (
+                      <TouchableOpacity
+                        key={item._id || item.barcode}
+                        style={[styles.barcodeChip, isSelected && styles.barcodeChipSelected]}
+                        onPress={() => toggleBarcodeSelection(item.barcode)}
+                        activeOpacity={0.8}
+                      >
+                        {isSelected ? (
+                          <CheckSquare size={18} color={FORM_UI.primary} />
+                        ) : (
+                          <Square size={18} color="#94a3b8" />
+                        )}
+                        <View style={{ flex: 1 }}>
+                          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                            <Text style={styles.chipTitle}>{item.barcode}</Text>
+                            {showRdcTag && item.transactionId ? (
+                              <View style={styles.rdcSourcePill}>
+                                <Text style={styles.rdcSourcePillText}>{item.transactionId}</Text>
+                              </View>
+                            ) : null}
+                          </View>
+                          <Text style={styles.chipSub} numberOfLines={1}>{item.materialName}</Text>
                         </View>
-                      )}
-                    </TouchableOpacity>
+                        {isSelected && (
+                          <View style={styles.selectedBadge}>
+                            <Text style={styles.selectedBadgeText}>Selected</Text>
+                          </View>
+                        )}
+                      </TouchableOpacity>
+                    );
+                  };
+
+                  return (
+                    <>
+                      {filterTxnId && currentGroup.length > 0 && otherGroup.length > 0 ? (
+                        <Text style={styles.groupSectionLabel}>CURRENT RDC ({filterTxnId})</Text>
+                      ) : null}
+                      {currentGroup.map((item) => renderRow(item, !filterTxnId))}
+                      {otherGroup.length > 0 ? (
+                        <>
+                          <Text style={[styles.groupSectionLabel, { marginTop: currentGroup.length > 0 ? 8 : 0 }]}>
+                            OTHER ACTIVE BARCODES IN YOUR CUSTODY ({otherGroup.length})
+                          </Text>
+                          {otherGroup.map((item) => renderRow(item, true))}
+                        </>
+                      ) : null}
+                    </>
                   );
-                })}
+                })()}
               </View>
             </ScrollView>
           )}
@@ -800,6 +871,27 @@ const styles = StyleSheet.create({
     marginTop: 10,
     marginBottom: 30,
     fontStyle: 'italic',
+  },
+  groupSectionLabel: {
+    fontSize: 10,
+    fontWeight: '800',
+    color: '#6366f1',
+    letterSpacing: 0.6,
+    marginBottom: 4,
+    marginTop: 2,
+  },
+  rdcSourcePill: {
+    backgroundColor: '#fef3c7',
+    borderWidth: 1,
+    borderColor: '#fde68a',
+    borderRadius: 6,
+    paddingHorizontal: 6,
+    paddingVertical: 1,
+  },
+  rdcSourcePillText: {
+    fontSize: 9.5,
+    fontWeight: '800',
+    color: '#92400e',
   },
 });
 

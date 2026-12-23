@@ -179,6 +179,21 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
   const [usersList, setUsersList] = useState([]);
   const [allCompanyUsers, setAllCompanyUsers] = useState([]);
 
+  // History-tab-only server-backed pagination state (Pending Actions tab remains unpaginated & untouched)
+  const HISTORY_PAGE_SIZE = 15;
+  const [historyTxns, setHistoryTxns] = useState([]);
+  const [historyTransfers, setHistoryTransfers] = useState([]);
+  const [historySplits, setHistorySplits] = useState([]);
+  const [historyReturns, setHistoryReturns] = useState([]);
+  const [historyCloseRequests, setHistoryCloseRequests] = useState([]);
+  const [historyExchanges, setHistoryExchanges] = useState([]);
+  const [historyMerges, setHistoryMerges] = useState([]);
+  const [historyPage, setHistoryPage] = useState(1);
+  const [historyLoadedLimit, setHistoryLoadedLimit] = useState(HISTORY_PAGE_SIZE);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyLoaded, setHistoryLoaded] = useState(false);
+  const [historyServerHasMore, setHistoryServerHasMore] = useState(false);
+
   // Search & Filter state
   const [search, setSearch] = useState('');
   const [statusTab, setStatusTab] = useState('pending'); // 'pending' | 'history'
@@ -367,6 +382,94 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
     }
   };
 
+  // Load History tab requests strictly based on pagination (only when History tab is active)
+  const fetchHistoryPage = async (targetPage = 1) => {
+    const safePage = Math.max(1, targetPage);
+    const fetchLimit = Math.max(HISTORY_PAGE_SIZE, safePage * HISTORY_PAGE_SIZE);
+    try {
+      setHistoryLoading(true);
+      const pgParams = { page: 1, limit: fetchLimit };
+      const histParams = { statusScope: 'history', page: 1, limit: fetchLimit };
+      const [
+        txnRes,
+        transferRes,
+        splitRes,
+        returnRes,
+        closeRes,
+        exchangeRes,
+        mergeRes,
+      ] = await Promise.all([
+        materialApi.getTransactions(pgParams).catch(() => ({ data: [] })),
+        materialApi.getAllTransfers(histParams).catch(() => ({ data: [] })),
+        materialApi.getAllSplits(histParams).catch(() => ({ data: [] })),
+        materialApi.getAllReturns(histParams).catch(() => ({ data: [] })),
+        materialApi.getAllCloseRequests(pgParams).catch(() => ({ data: [] })),
+        materialApi.getAllExchanges(histParams).catch(() => ({ data: [] })),
+        materialApi.getAllMerges(histParams).catch(() => ({ data: [] })),
+      ]);
+
+      const extractArr = (res) => {
+        if (!res) return [];
+        if (Array.isArray(res)) return res;
+        if (Array.isArray(res.data)) return res.data;
+        if (Array.isArray(res.requests)) return res.requests;
+        if (Array.isArray(res.transfers)) return res.transfers;
+        if (Array.isArray(res.transactions)) return res.transactions;
+        if (res.data && Array.isArray(res.data.data)) return res.data.data;
+        if (res.data && Array.isArray(res.data.requests)) return res.data.requests;
+        if (res.data && Array.isArray(res.data.transfers)) return res.data.transfers;
+        return [];
+      };
+
+      const hTxns = extractArr(txnRes);
+      const hTransfers = extractArr(transferRes);
+      const hSplits = extractArr(splitRes);
+      const hReturns = extractArr(returnRes);
+      const hCloses = extractArr(closeRes);
+      const hExchanges = extractArr(exchangeRes);
+      const hMerges = extractArr(mergeRes);
+
+      setHistoryTxns(hTxns);
+      setHistoryTransfers(hTransfers);
+      setHistorySplits(hSplits);
+      setHistoryReturns(hReturns);
+      setHistoryCloseRequests(hCloses);
+      setHistoryExchanges(hExchanges);
+      setHistoryMerges(hMerges);
+      setHistoryLoadedLimit(fetchLimit);
+      setHistoryPage(safePage);
+      setHistoryLoaded(true);
+
+      const hasMoreAny = [
+        { total: txnRes?.pagination?.total ?? txnRes?.total ?? hTxns.length, len: hTxns.length },
+        { total: transferRes?.total ?? hTransfers.length, len: hTransfers.length },
+        { total: splitRes?.total ?? hSplits.length, len: hSplits.length },
+        { total: returnRes?.total ?? hReturns.length, len: hReturns.length },
+        { total: closeRes?.total ?? hCloses.length, len: hCloses.length },
+        { total: exchangeRes?.total ?? hExchanges.length, len: hExchanges.length },
+        { total: mergeRes?.total ?? hMerges.length, len: hMerges.length },
+      ].some((x) => (Number(x.total) || 0) > x.len);
+      setHistoryServerHasMore(hasMoreAny);
+    } catch (err) {
+      console.warn('Error fetching history page:', err);
+    } finally {
+      setHistoryLoading(false);
+      setRefreshing(false);
+    }
+  };
+
+  useEffect(() => {
+    if (statusTab === 'history' && !historyLoaded && !historyLoading && currentUser) {
+      fetchHistoryPage(1);
+    }
+  }, [statusTab, historyLoaded, currentUser?._id, currentUser?.id]);
+
+  useEffect(() => {
+    if (statusTab === 'history') {
+      setHistoryPage(1);
+    }
+  }, [search, requestType]);
+
   const fetchApprovals = async () => {
     try {
       setLoading(true);
@@ -383,12 +486,12 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
         allUsersRes,
       ] = await Promise.all([
         materialApi.getTransactions().catch(() => ({ data: [] })),
-        materialApi.getAllTransfers().catch(() => ({ data: [] })),
-        materialApi.getAllSplits().catch(() => ({ data: [] })),
-        materialApi.getAllReturns().catch(() => ({ data: [] })),
+        materialApi.getAllTransfers({ statusScope: 'pending' }).catch(() => ({ data: [] })),
+        materialApi.getAllSplits({ statusScope: 'pending' }).catch(() => ({ data: [] })),
+        materialApi.getAllReturns({ statusScope: 'pending' }).catch(() => ({ data: [] })),
         materialApi.getAllCloseRequests().catch(() => ({ data: [] })),
-        materialApi.getAllExchanges().catch(() => ({ data: [] })),
-        materialApi.getAllMerges().catch(() => ({ data: [] })),
+        materialApi.getAllExchanges({ statusScope: 'pending' }).catch(() => ({ data: [] })),
+        materialApi.getAllMerges({ statusScope: 'pending' }).catch(() => ({ data: [] })),
         materialApi.getStoreEmployees().catch(() => []),
         materialApi.getUsers().catch(() => []),
       ]);
@@ -437,6 +540,7 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
       setCloseRequests(allCloses);
       setExchanges(allExchanges);
       setMerges(allMerges);
+      setHistoryLoaded(false);
     } catch (err) {
       console.warn('Error fetching pending approvals', err);
       setErrorMsg(err.message || 'Failed to load pending transactions.');
@@ -931,6 +1035,15 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
   };
 
   const getFilteredItems = (tabOverride = statusTab, typeOverride = requestType) => {
+    const useHistorySource = tabOverride === 'history';
+    const srcTxns = useHistorySource ? historyTxns : txns;
+    const srcTransfers = useHistorySource ? historyTransfers : transfers;
+    const srcSplits = useHistorySource ? historySplits : splits;
+    const srcReturns = useHistorySource ? historyReturns : returns;
+    const srcCloseRequests = useHistorySource ? historyCloseRequests : closeRequests;
+    const srcExchanges = useHistorySource ? historyExchanges : exchanges;
+    const srcMerges = useHistorySource ? historyMerges : merges;
+
     const list = [];
     const role = String(currentUser?.role || currentUser?.user?.role || '').toLowerCase();
     const userId = String(currentUser?._id || currentUser?.id || currentUser?.user?._id || currentUser?.user?.id || '');
@@ -957,7 +1070,7 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
 
     // 1. Material Requests
     if (['all', 'material'].includes(typeOverride)) {
-      const filteredTxns = txns.filter((t) => {
+      const filteredTxns = srcTxns.filter((t) => {
         const status = t.status;
         const senderId = String(typeof t.requester === 'object' ? (t.requester?._id || t.requester?.id || '') : (t.requester || ''));
         const senderEmpId = String(typeof t.requester === 'object' ? (t.requester?.employeeId || '') : '');
@@ -1142,7 +1255,7 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
 
     // 2. Barcode Transfers
     if (['all', 'transfer'].includes(typeOverride)) {
-      const filteredTransfers = transfers.filter((tr) => {
+      const filteredTransfers = srcTransfers.filter((tr) => {
         const fromId = String(typeof tr.fromUser === 'object' ? (tr.fromUser?._id || tr.fromUser?.id || '') : (tr.fromUser || ''));
         const toId = String(typeof tr.toUser === 'object' ? (tr.toUser?._id || tr.toUser?.id || '') : (tr.toUser || ''));
         const mgmtId = String(typeof tr.managementApprover === 'object' ? (tr.managementApprover?._id || tr.managementApprover?.id || '') : (tr.managementApprover || ''));
@@ -1190,7 +1303,7 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
 
     // 3. Split Requests
     if (['all', 'split'].includes(typeOverride)) {
-      const filteredSplits = splits.filter((s) => {
+      const filteredSplits = srcSplits.filter((s) => {
         const sStatus = String(s.status || '').toLowerCase().trim();
         const isPending = ['pending', 'submitted', 'initiated', 'store_accepted'].includes(sStatus);
         if (tabOverride === 'pending' ? !isPending : isPending) return false;
@@ -1223,7 +1336,7 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
 
     // 4. Returns
     if (['all', 'return'].includes(typeOverride)) {
-      const filteredReturns = returns.filter((r) => {
+      const filteredReturns = srcReturns.filter((r) => {
         const isPending = ['pending', 'initiated', 'handler_assigned', 'collected', 'store_received', 'ready_for_return_checklist'].includes(r.status);
         const reqId = String(typeof (r.fromUser || r.requester) === 'object' ? ((r.fromUser || r.requester)?._id || (r.fromUser || r.requester)?.id || '') : (r.fromUser || r.requester || r.user?._id || r.user?.id || r.user || ''));
         const reqEmpId = String(typeof (r.fromUser || r.requester) === 'object' ? ((r.fromUser || r.requester)?.employeeId || '') : '');
@@ -1381,7 +1494,7 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
 
     // 5. Conversions / Close Requests (DC Internal, DC FOC, Invoice)
     if (['all', 'conversion'].includes(typeOverride)) {
-      const filteredCloses = closeRequests.filter((c) => {
+      const filteredCloses = srcCloseRequests.filter((c) => {
         const isPending = ['pending', 'pending_accounts_approval', 'pending_store_acceptance'].includes(c.status);
 
         const reqId = String(typeof (c.requester || c.requestedBy) === 'object' ? ((c.requester || c.requestedBy)?._id || (c.requester || c.requestedBy)?.id || '') : (c.requester || c.requestedBy || c.user?._id || c.user?.id || c.user || ''));
@@ -1460,7 +1573,7 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
 
     // 6. Exchange Requests
     if (['all', 'exchange'].includes(typeOverride)) {
-      const filteredExchanges = exchanges.filter((e) => {
+      const filteredExchanges = srcExchanges.filter((e) => {
         const eStatus = String(e.status || '').toLowerCase().trim();
         const isPending = ['pending', 'store_accepted'].includes(eStatus);
         if (tabOverride === 'pending' ? !isPending : isPending) return false;
@@ -1493,7 +1606,7 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
 
     // 7. Merge Requests
     if (['all', 'merge'].includes(typeOverride)) {
-      const filteredMerges = merges.filter((m) => {
+      const filteredMerges = srcMerges.filter((m) => {
         const mStatus = String(m.status || '').toLowerCase().trim();
         const isPending = ['pending', 'store_accepted'].includes(mStatus);
         if (tabOverride === 'pending' ? !isPending : isPending) return false;
@@ -1666,10 +1779,12 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
       setRequestType('all');
       setSelectedReturnItem(chosen);
       setReturnDetailModalVisible(true);
+    } else if (!historyLoaded && !historyLoading && !pendingMatch) {
+      fetchHistoryPage(1);
     } else if (txns.length > 0 || transfers.length > 0 || returns.length > 0 || splits.length > 0 || closeRequests.length > 0 || exchanges.length > 0 || merges.length > 0) {
       lastHandledNotifTsRef.current = notifTs;
     }
-  }, [route?.params, loading, txns, transfers, splits, returns, closeRequests, exchanges, merges]);
+  }, [route?.params, loading, historyLoaded, txns, transfers, splits, returns, closeRequests, exchanges, merges, historyTxns, historyTransfers, historySplits, historyReturns, historyCloseRequests, historyExchanges, historyMerges]);
   const activeTabAllItems = statusTab === 'pending' ? allPendingItems : allHistoryItems;
   const displayedItems =
     requestType === 'all'
@@ -1678,6 +1793,30 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
           const bucket = statusTab === 'history' ? (it._historyCategory || it._cardType) : it._cardType;
           return bucket === requestType;
         });
+
+  // Pagination strictly for History tab only (Pending Actions tab displays all pending items without pagination)
+  const isHistoryTab = statusTab === 'history';
+  const historyTotalLoaded = displayedItems.length;
+  const historyKnownPages = Math.max(1, Math.ceil(historyTotalLoaded / HISTORY_PAGE_SIZE));
+  const historyTotalPages = historyServerHasMore
+    ? Math.max(historyKnownPages, Math.ceil(historyLoadedLimit / HISTORY_PAGE_SIZE) + 1)
+    : historyKnownPages;
+  const safeHistoryPage = Math.max(1, Math.min(historyPage, historyTotalPages));
+  const listData = isHistoryTab
+    ? displayedItems.slice((safeHistoryPage - 1) * HISTORY_PAGE_SIZE, safeHistoryPage * HISTORY_PAGE_SIZE)
+    : displayedItems;
+
+  const handleHistoryPageChange = (nextPage) => {
+    if (historyLoading) return;
+    const target = Math.max(1, Math.min(historyTotalPages, nextPage));
+    if (target === safeHistoryPage) return;
+    const neededCount = target * HISTORY_PAGE_SIZE;
+    if (neededCount > historyLoadedLimit && historyServerHasMore) {
+      fetchHistoryPage(target);
+    } else {
+      setHistoryPage(target);
+    }
+  };
 
   const categoryCounts = activeTabAllItems.reduce(
     (acc, it) => {
@@ -3951,17 +4090,24 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
           </TouchableOpacity>
           <TouchableOpacity
             style={[styles.tabBtn, statusTab === 'history' && styles.tabBtnActive]}
-            onPress={() => setStatusTab('history')}
+            onPress={() => {
+              setStatusTab('history');
+              if (!historyLoaded && !historyLoading) {
+                fetchHistoryPage(1);
+              }
+            }}
           >
             <View style={styles.tabBtnInner}>
               <Text style={[styles.tabBtnText, statusTab === 'history' && styles.tabBtnTextActive]}>
                 History
               </Text>
-              <View style={[styles.tabCountBadge, statusTab === 'history' && styles.tabCountBadgeActive]}>
-                <Text style={[styles.tabCountText, statusTab === 'history' && styles.tabCountTextActive]}>
-                  {allHistoryItems.length}
-                </Text>
-              </View>
+              {historyLoaded ? (
+                <View style={[styles.tabCountBadge, statusTab === 'history' && styles.tabCountBadgeActive]}>
+                  <Text style={[styles.tabCountText, statusTab === 'history' && styles.tabCountTextActive]}>
+                    {allHistoryItems.length}{historyServerHasMore ? '+' : ''}
+                  </Text>
+                </View>
+              ) : null}
             </View>
           </TouchableOpacity>
         </View>
@@ -4026,24 +4172,74 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
             <Text style={{ color: '#ffffff', fontWeight: 'bold', fontSize: 16 }}>Refresh</Text>
           </TouchableOpacity>
         </View>
-      ) : loading ? (
+      ) : (isHistoryTab ? (historyLoading && !historyLoaded) : loading) ? (
         <View style={styles.centerContainer}>
           <ActivityIndicator size="large" color="#2563eb" />
         </View>
       ) : (
         <FlatList
-          data={displayedItems}
+          data={listData}
           keyExtractor={(item, index) => item._id || item.id || `item-${index}`}
           renderItem={renderCardItem}
           contentContainerStyle={styles.listContent}
           refreshControl={
-            <RefreshControl refreshing={refreshing} onRefresh={() => { setRefreshing(true); fetchApprovals(); }} colors={['#2563eb']} />
+            <RefreshControl
+              refreshing={refreshing}
+              onRefresh={() => {
+                setRefreshing(true);
+                if (isHistoryTab) {
+                  fetchHistoryPage(safeHistoryPage);
+                } else {
+                  fetchApprovals();
+                }
+              }}
+              colors={['#2563eb']}
+            />
           }
           ListEmptyComponent={
             <View style={styles.emptyBox}>
               <Clock size={40} color="#94a3b8" />
               <Text style={styles.emptyText}>No requests found matching criteria.</Text>
             </View>
+          }
+          ListFooterComponent={
+            isHistoryTab && (historyTotalLoaded > 0 || historyServerHasMore) ? (
+              <View style={styles.historyPaginationBar}>
+                <Text style={styles.historyPaginationInfo}>
+                  Page {safeHistoryPage} of {historyTotalPages} • Showing{' '}
+                  {historyTotalLoaded === 0 ? 0 : (safeHistoryPage - 1) * HISTORY_PAGE_SIZE + 1}–
+                  {Math.min(safeHistoryPage * HISTORY_PAGE_SIZE, historyTotalLoaded)} of{' '}
+                  {historyTotalLoaded}{historyServerHasMore ? '+' : ''}
+                </Text>
+                <View style={styles.historyPaginationBtns}>
+                  <TouchableOpacity
+                    style={[styles.historyPageBtn, (safeHistoryPage <= 1 || historyLoading) && styles.historyPageBtnDisabled]}
+                    disabled={safeHistoryPage <= 1 || historyLoading}
+                    onPress={() => handleHistoryPageChange(safeHistoryPage - 1)}
+                  >
+                    <Text style={[styles.historyPageBtnText, (safeHistoryPage <= 1 || historyLoading) && styles.historyPageBtnTextDisabled]}>
+                      Prev
+                    </Text>
+                  </TouchableOpacity>
+                  <View style={styles.historyPageNumPill}>
+                    {historyLoading ? (
+                      <ActivityIndicator size="small" color="#ffffff" />
+                    ) : (
+                      <Text style={styles.historyPageNumText}>{safeHistoryPage}</Text>
+                    )}
+                  </View>
+                  <TouchableOpacity
+                    style={[styles.historyPageBtn, (safeHistoryPage >= historyTotalPages || historyLoading) && styles.historyPageBtnDisabled]}
+                    disabled={safeHistoryPage >= historyTotalPages || historyLoading}
+                    onPress={() => handleHistoryPageChange(safeHistoryPage + 1)}
+                  >
+                    <Text style={[styles.historyPageBtnText, (safeHistoryPage >= historyTotalPages || historyLoading) && styles.historyPageBtnTextDisabled]}>
+                      Next
+                    </Text>
+                  </TouchableOpacity>
+                </View>
+              </View>
+            ) : null
           }
         />
       )}
@@ -7708,6 +7904,64 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: '#cbd5e1',
     backgroundColor: '#f1f5f9',
+  },
+  historyPaginationBar: {
+    marginTop: 10,
+    marginBottom: 16,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+    backgroundColor: '#ffffff',
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: '#e2e8f0',
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+  },
+  historyPaginationInfo: {
+    fontSize: 11.5,
+    fontWeight: '700',
+    color: '#475569',
+    flex: 1,
+  },
+  historyPaginationBtns: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  historyPageBtn: {
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+    borderRadius: 8,
+    backgroundColor: '#f1f5f9',
+    borderWidth: 1,
+    borderColor: '#cbd5e1',
+  },
+  historyPageBtnDisabled: {
+    opacity: 0.45,
+  },
+  historyPageBtnText: {
+    fontSize: 12,
+    fontWeight: '800',
+    color: '#1e293b',
+  },
+  historyPageBtnTextDisabled: {
+    color: '#94a3b8',
+  },
+  historyPageNumPill: {
+    minWidth: 32,
+    height: 30,
+    borderRadius: 8,
+    backgroundColor: '#2563eb',
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 8,
+  },
+  historyPageNumText: {
+    fontSize: 12,
+    fontWeight: '800',
+    color: '#ffffff',
   },
 });
 

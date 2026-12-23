@@ -63,7 +63,7 @@ export const fetchLivePendingRequestsCount = async () => {
       materialApi.getAllTransfers().catch(() => ({ data: [] })),
       materialApi.getAllSplits().catch(() => ({ data: [] })),
       materialApi.getAllReturns().catch(() => ({ data: [] })),
-      materialApi.getPendingCloseRequests().catch(() => ({ data: [] })),
+      materialApi.getAllCloseRequests().catch(() => ({ data: [] })),
       materialApi.getAllExchanges().catch(() => ({ data: [] })),
       materialApi.getAllMerges().catch(() => ({ data: [] })),
       materialApi.getStoreEmployees().catch(() => ({})),
@@ -92,44 +92,43 @@ export const fetchLivePendingRequestsCount = async () => {
     const scope = String(currentUser?.scope || currentUser?.user?.scope || '').toUpperCase();
 
     const isSuperOrCompanyAdmin =
-      ['super_admin', 'superadmin', 'company_admin', 'tcsa1', 'tcca1'].includes(role) ||
-      ['TCSA1', 'TCCA1'].includes(roleCode) ||
+      ['super_admin', 'superadmin', 'company_admin', 'companyadmin', 'tcsa1', 'tcca1'].includes(role) ||
+      ['TCSA1', 'TCCA1', 'SUPER_ADMIN', 'COMPANY_ADMIN'].includes(roleCode) ||
       scope === 'GLOBAL' ||
       currentUser?.isSuperAdmin === true;
-
-    const isTL =
-      role === 'team_lead' ||
-      role === 'tl' ||
-      adminType === 'team_lead' ||
-      Boolean(currentUser?.isTeamLead || currentUser?.user?.isTeamLead) ||
-      roleCode === 'TCTL1' ||
-      roleCode.includes('TL') ||
-      currentUserName.includes('prathmesh');
-
-    const isMgt =
-      ['management', 'admin', 'department_admin'].includes(role) ||
-      adminType === 'management' ||
-      roleCode.startsWith('TCMN') ||
-      isSuperOrCompanyAdmin;
-
-    const isAcc =
-      ['accounts', 'account_admin', 'account', 'finance', 'tcacc1', 'tcacc2'].includes(role) ||
-      (role === 'department_admin' && ['accounts', 'account', 'finance'].includes(adminType)) ||
-      ['ACCOUNT_ADMIN', 'TCACC1', 'TCACC2', 'FINANCE'].includes(roleCode) ||
-      isSuperOrCompanyAdmin;
 
     const storeTlId = storeTeamLead
       ? String(typeof storeTeamLead === 'object' ? (storeTeamLead._id || storeTeamLead.id || '') : storeTeamLead)
       : '';
     const isStoreTeamLead = Boolean(userId && storeTlId && storeTlId === userId);
-    const isInStoreTeam = storeUsers.some((u) => String(u?._id || u?.id || '') === userId);
     const isStore =
-      isStoreTeamLead ||
-      isInStoreTeam ||
-      ['store', 'store_admin', 'store_team_lead', 'warehouse'].includes(role) ||
-      (role === 'department_admin' && ['store', 'warehouse'].includes(adminType)) ||
-      roleCode === 'TCSTR1' ||
-      roleCode.startsWith('TCST') ||
+      !currentUserName.includes('gokul') && (
+        isStoreTeamLead ||
+        ['store', 'store_admin', 'store_manager', 'store_team_lead', 'warehouse'].includes(role) ||
+        (role === 'department_admin' && ['store', 'warehouse'].includes(adminType)) ||
+        ['TCSTR1', 'TCST7A', 'STORE_ADMIN'].includes(roleCode) ||
+        isSuperOrCompanyAdmin
+      );
+
+    const isTL = !isStore && !isStoreTeamLead && (
+      role === 'team_lead' ||
+      role === 'tl' ||
+      adminType === 'team_lead' ||
+      Boolean(currentUser?.isTeamLead || currentUser?.user?.isTeamLead) ||
+      roleCode === 'TCTL1' ||
+      (roleCode.includes('TL') && !roleCode.startsWith('TCST'))
+    );
+
+    const isMgt =
+      ['management', 'admin'].includes(role) ||
+      (role === 'department_admin' && adminType === 'management') ||
+      adminType === 'management' ||
+      isSuperOrCompanyAdmin;
+
+    const isAcc =
+      ['accounts', 'account_admin', 'accounts_admin', 'account', 'finance', 'tcacc1', 'tcacc2'].includes(role) ||
+      (role === 'department_admin' && ['accounts', 'account', 'finance'].includes(adminType)) ||
+      ['ACCOUNT_ADMIN', 'ACCOUNTS_ADMIN', 'TCACC1', 'TCACC2', 'FINANCE'].includes(roleCode) ||
       isSuperOrCompanyAdmin;
 
     const isPureMgt = (role === 'management' || role === 'admin' || adminType === 'management' || isMgt) && !isStore && !isSuperOrCompanyAdmin;
@@ -140,24 +139,33 @@ export const fetchLivePendingRequestsCount = async () => {
     txns.forEach((t) => {
       const status = t.status;
       const senderId = String(typeof t.requester === 'object' ? (t.requester?._id || t.requester?.id || '') : (t.requester || ''));
+      const senderEmpId = String(typeof t.requester === 'object' ? (t.requester?.employeeId || '') : '');
       const receiverId = String(typeof t.receiver === 'object' ? (t.receiver?._id || t.receiver?.id || '') : (t.receiver || ''));
+      const receiverEmpId = String(typeof t.receiver === 'object' ? (t.receiver?.employeeId || '') : '');
       const handlerId = String(typeof t.handler === 'object' ? (t.handler?._id || t.handler?.id || '') : (t.handler || ''));
+      const handlerEmpId = String(typeof t.handler === 'object' ? (t.handler?.employeeId || '') : '');
       const tlId = String(typeof t.teamLead === 'object' ? (t.teamLead?._id || t.teamLead?.id || '') : (t.teamLead || ''));
       const mgtId = String(typeof t.managementApprover === 'object' ? (t.managementApprover?._id || t.managementApprover?.id || '') : (t.managementApprover || ''));
 
-      const isSender = Boolean(userId && senderId && userId === senderId);
-      const isReceiver = Boolean(userId && receiverId && userId === receiverId);
-      const isHandler = Boolean(userId && handlerId && userId === handlerId);
+      const isSender = Boolean((userId && senderId && userId === senderId) || (userEmpId && senderId && userEmpId === senderId) || (userEmpId && senderEmpId && userEmpId === senderEmpId));
+      const isReceiver = Boolean((userId && receiverId && userId === receiverId) || (userEmpId && receiverId && userEmpId === receiverId) || (userEmpId && receiverEmpId && userEmpId === receiverEmpId));
+      const isHandler = Boolean((userId && handlerId && userId === handlerId) || (userEmpId && handlerId && userEmpId === handlerId) || (userEmpId && handlerEmpId && userEmpId === handlerEmpId));
       const isAssignedTL = Boolean(userId && tlId && userId === tlId);
       const isAssignedMgt = Boolean(userId && mgtId && userId === mgtId);
 
       const storeFields = [t.store, t.storeAdmin, t.assignedStoreUser, t.assignedTo].filter(Boolean);
       const assignedStoreIds = storeFields.map((f) => String(typeof f === 'object' ? (f._id || f.id || '') : f));
+      const isAssignedStoreStaff = !currentUserName.includes('gokul') && assignedStoreIds.includes(userId);
       const isExplicitlyAssignedToSomeoneElse = assignedStoreIds.length > 0 && !assignedStoreIds.includes(userId) && !isStoreTeamLead;
 
       if (status === 'submitted') {
         if (isSender) return;
-        if (isAssignedTL) { count += 1; return; }
+        if (isSuperOrCompanyAdmin) { count += 1; return; }
+        if (tlId) {
+          if (isAssignedTL) count += 1;
+          return;
+        }
+        if (mgtId && isAssignedMgt) { count += 1; return; }
         if (isTL) {
           const userDept = currentUser?.department || currentUser?.user?.department;
           const userDeptId = String(typeof userDept === 'object' ? (userDept?._id || userDept?.id || '') : (userDept || ''));
@@ -165,29 +173,39 @@ export const fetchLivePendingRequestsCount = async () => {
           const txnDept = t.department;
           const txnDeptId = String(typeof txnDept === 'object' ? (txnDept?._id || txnDept?.id || '') : (txnDept || ''));
           const txnDeptName = String(typeof txnDept === 'object' ? (txnDept?.name || txnDept?.departmentName || '') : '').toLowerCase();
-          const sameDept = !txnDeptId || (userDeptId && txnDeptId && userDeptId === txnDeptId) || (userDeptName && txnDeptName && userDeptName === txnDeptName);
+          const sameDept = Boolean((userDeptId && txnDeptId && userDeptId === txnDeptId) || (userDeptName && txnDeptName && userDeptName === txnDeptName));
           if (sameDept) count += 1;
         }
         return;
       }
       if (status === 'tl_approved') {
         if (isSender) return;
-        if (isMgt || isAssignedMgt) count += 1;
+        if (isSuperOrCompanyAdmin) { count += 1; return; }
+        if (mgtId) {
+          if (isAssignedMgt) count += 1;
+          return;
+        }
+        if (isMgt) count += 1;
         return;
       }
       if (['mgt_approved', 'ready_for_dispatch', 'ready_for_dispatch_checklist', 'ready_for_return_checklist'].includes(status)) {
         if (isSender) return;
         if (isPureMgt) return;
-        if (isStoreTeamLead || isStore || assignedStoreIds.includes(userId) || isSuperOrCompanyAdmin) count += 1;
+        if (['ready_for_dispatch_checklist', 'ready_for_return_checklist'].includes(status)) {
+          if (isStoreTeamLead || isStore || isSuperOrCompanyAdmin) count += 1;
+          return;
+        }
+        if (isStoreTeamLead || isStore || isAssignedStoreStaff || isSuperOrCompanyAdmin) count += 1;
         return;
       }
       if (['dispatched', 'handler_assigned', 'in_transit', 'store_accepted'].includes(status)) {
         const toH = String(typeof t.pendingHandlerTransfer?.toHandler === 'object' ? (t.pendingHandlerTransfer?.toHandler?._id || t.pendingHandlerTransfer?.toHandler?.id || '') : (t.pendingHandlerTransfer?.toHandler || ''));
         const isPendingToHandler = t.pendingHandlerTransfer?.status === 'pending' && Boolean(userId && toH && userId === toH);
-        if (isPendingToHandler || isHandler) { count += 1; return; }
+        if (isPendingToHandler) { count += 1; return; }
+        if (isHandler && ['store_accepted', 'handler_assigned', 'collected'].includes(status)) { count += 1; return; }
         if (isPureMgt && !isSender && !isReceiver) return;
         if ((isSender || isReceiver || isSuperOrCompanyAdmin) && ['dispatched', 'in_transit'].includes(status)) { count += 1; return; }
-        if ((isStore || assignedStoreIds.includes(userId)) && (status === 'store_accepted' || t.handlerRejected || t.handlerStatus === 'declined' || t.handlerStatus === 'rejected') && !isHandler) {
+        if ((isStore || isAssignedStoreStaff) && (status === 'store_accepted' || t.handlerRejected || t.handlerStatus === 'declined' || t.handlerStatus === 'rejected') && !isHandler) {
           if (!isExplicitlyAssignedToSomeoneElse || isSuperOrCompanyAdmin) count += 1;
         }
       }
@@ -201,10 +219,10 @@ export const fetchLivePendingRequestsCount = async () => {
       const mgmtId = String(typeof tr.managementApprover === 'object' ? (tr.managementApprover?._id || tr.managementApprover?.id || '') : (tr.managementApprover || ''));
       if (userId && fromId && userId === fromId) return;
       if (tr.requiresApproval && tr.status === 'pending') {
-        if (userId === mgmtId || role === 'super_admin') count += 1;
+        if ((userId && mgmtId && userId === mgmtId) || isSuperOrCompanyAdmin) count += 1;
         return;
       }
-      if (userId === toId) count += 1;
+      if (userId && toId && userId === toId) count += 1;
     });
 
     // 3. Splits
@@ -229,12 +247,13 @@ export const fetchLivePendingRequestsCount = async () => {
       const isRetHandler = Boolean(userId && handlerId && userId === handlerId);
       const isPendingRetTo = r.pendingHandlerTransfer?.status === 'pending' && Boolean(userId && toRetH && userId === toRetH);
       const isExternalReturnHandler = Boolean(r.otherHandlerName) && !handlerId;
-      const isHandlerFlow = !isExternalReturnHandler && (r.returnMethod === 'handler' || Boolean(handlerId) || ['handler_assigned', 'collected'].includes(r.status));
+      const isHandlerFlow = !isExternalReturnHandler && (r.returnMethod === 'handler' || (r.returnMethod !== 'direct' && Boolean(handlerId)) || ['handler_assigned', 'collected'].includes(r.status));
+      const isRetHandlerActionable = isRetHandler && ['pending', 'initiated', 'handler_assigned', 'collected'].includes(r.status);
 
-      if (isRequester && !isRetHandler && !isPendingRetTo) return;
-      if (isPureMgt && !isRetHandler && !isPendingRetTo) return;
-      if (isHandlerFlow && !['store_received', 'ready_for_return_checklist'].includes(r.status) && !isRetHandler && !isPendingRetTo) return;
-      if (!(isStore || isSuperOrCompanyAdmin || isRetHandler || isPendingRetTo)) return;
+      if (isRequester && !isRetHandlerActionable && !isPendingRetTo) return;
+      if (isPureMgt && !isRetHandlerActionable && !isPendingRetTo) return;
+      if (isHandlerFlow && !['store_received', 'ready_for_return_checklist'].includes(r.status) && !isRetHandlerActionable && !isPendingRetTo) return;
+      if (!(isStore || isSuperOrCompanyAdmin || isRetHandlerActionable || isPendingRetTo)) return;
 
       const handlerGroupToken = handlerId || (r.otherHandlerName ? `ext_${String(r.otherHandlerName).trim().toLowerCase()}` : 'direct');
       const groupKey = r.bulkReturnId
@@ -254,16 +273,31 @@ export const fetchLivePendingRequestsCount = async () => {
       const mgtId = String(typeof cr.managementApprover === 'object' ? (cr.managementApprover?._id || cr.managementApprover?.id || '') : (cr.managementApprover || ''));
       const isRequester = Boolean(userId && reqId && userId === reqId);
       if (isRequester) return;
-      const isAssignedTL = Boolean(userId && tlId && userId === tlId);
+      const isAssignedTL = Boolean(
+        (userId && tlId && userId === tlId) ||
+        (!tlId && cr.requester && String(cr.requester.reportsTo?._id || cr.requester.reportsTo || cr.requester.reportingTo?._id || cr.requester.reportingTo || '') === userId)
+      );
       const isAssignedMgt = Boolean(userId && mgtId && userId === mgtId);
 
       if (cr.status === 'pending') {
-        if (cr.documentType === 'DC Internal' && (isAssignedTL || isTL || isSuperOrCompanyAdmin) && !isMgt) count += 1;
-        else if (['DC FOC', 'Invoice'].includes(cr.documentType) && (isAssignedMgt || (!mgtId && isMgt))) count += 1;
+        if (isSuperOrCompanyAdmin) { count += 1; return; }
+        if (cr.documentType === 'DC Internal') {
+          if (isPureMgt) return;
+          if (tlId) {
+            if (isAssignedTL) count += 1;
+            return;
+          }
+          const reqDept = String(typeof cr.requester === 'object' ? (cr.requester?.department?.name || cr.requester?.department?._id || cr.requester?.department || '') : (cr.requester?.department || '')).toLowerCase().trim();
+          const myDept = String(currentUser?.department?.name || currentUser?.department?._id || currentUser?.department || currentUser?.user?.department?.name || currentUser?.user?.department?._id || currentUser?.user?.department || '').toLowerCase().trim();
+          const isSameDept = Boolean(reqDept && myDept && reqDept === myDept);
+          if (isAssignedTL || (isTL && isSameDept)) count += 1;
+        } else if (['DC FOC', 'Invoice'].includes(cr.documentType) && (isAssignedMgt || (!mgtId && isMgt))) {
+          count += 1;
+        }
       } else if (cr.status === 'pending_accounts_approval') {
-        if (isAcc && !isMgt) count += 1;
+        if (isSuperOrCompanyAdmin || (isAcc && !isPureMgt)) count += 1;
       } else if (cr.status === 'pending_store_acceptance') {
-        if (isStore && !isMgt && !isPureMgt) count += 1;
+        if (isSuperOrCompanyAdmin || (isStore && !isPureMgt)) count += 1;
       }
     });
 

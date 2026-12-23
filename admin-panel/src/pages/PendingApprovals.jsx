@@ -382,17 +382,19 @@ const PendingApprovals = () => {
       userDesig === 'management'
     );
 
+  const userAdminType = (user?.adminType || '').trim().toLowerCase();
   const isSuperAdmin = userRole === 'superadmin' || userRole === 'super_admin' || userRoleCode === 'TCSA1' || user?.scope === 'GLOBAL';
   const isCompanyAdmin = userRole === 'company_admin' || userRole === 'companyadmin' || userRoleCode === 'TCCA1' || (userRole === 'admin' && !isExecutiveHierarchyUser);
-  const isHRAdmin = userRole === 'hr' || userRole === 'hr_admin' || userRoleCode === 'TCSF2A' || userRoleCode === 'TCSFA' || userRoleCode === 'HR_ADMIN';
-  const isStoreAdmin = userRole === 'store' || userRole === 'store_admin' || userRole === 'store_manager' || userRoleCode === 'STORE_ADMIN' || userRoleCode === 'TCSTR1' || userRoleCode === 'TCST7A';
-  const isAccountAdmin = userRole === 'accounts' || userRole === 'account_admin' || userRole === 'accounts_admin' || userRole === 'finance' || userRoleCode === 'TCACC1' || userRoleCode === 'TCACC2' || userRoleCode === 'ACCOUNT_ADMIN' || userRoleCode === 'ACCOUNTS_ADMIN';
+  const isHRAdmin = userRole === 'hr' || userRole === 'hr_admin' || (userRole === 'department_admin' && userAdminType === 'hr') || userRoleCode === 'TCSF2A' || userRoleCode === 'TCSFA' || userRoleCode === 'HR_ADMIN';
+  const isStoreAdmin = userRole === 'store' || userRole === 'store_admin' || userRole === 'store_manager' || (userRole === 'department_admin' && ['store', 'warehouse'].includes(userAdminType)) || userRoleCode === 'STORE_ADMIN' || userRoleCode === 'TCSTR1' || userRoleCode === 'TCST7A';
+  const isAccountAdmin = userRole === 'accounts' || userRole === 'account_admin' || userRole === 'accounts_admin' || userRole === 'finance' || (userRole === 'department_admin' && ['accounts', 'account', 'finance'].includes(userAdminType)) || userRoleCode === 'TCACC1' || userRoleCode === 'TCACC2' || userRoleCode === 'ACCOUNT_ADMIN' || userRoleCode === 'ACCOUNTS_ADMIN';
 
   const isSuperOrCompanyAdmin = isSuperAdmin || isCompanyAdmin;
   const isStoreOnlyAdmin = isStoreAdmin && !isSuperOrCompanyAdmin;
 
   // Active Category Tab - Store & Material tab is visible to Super Admin, Company Admin, and Store Admin
   const canViewStoreTab = isSuperAdmin || isCompanyAdmin || isStoreAdmin;
+  const canViewStoreHistoryTab = isSuperAdmin || isCompanyAdmin || isStoreAdmin;
   const canViewAccountMaterialsTab = isSuperAdmin || isCompanyAdmin || isAccountAdmin;
   const canViewAccountMaterialHistoryTab = isSuperAdmin || isCompanyAdmin || isAccountAdmin;
   const canViewExpenseTab = isSuperAdmin || isCompanyAdmin || isAccountAdmin;
@@ -414,7 +416,9 @@ const PendingApprovals = () => {
   const queryTab = searchParams.get('tab') || locationTab;
 
   const normalizeTab = (t) => {
-    if (isStoreOnlyAdmin) return 'store';
+    if (isStoreOnlyAdmin) {
+      return ['store_history', 'storeHistory'].includes(t) ? 'store_history' : 'store';
+    }
     if (!t) return defaultTab;
     if (['rm_pending_claims', 'reporting_manager_pending', 'rm_pending'].includes(t)) {
       return canViewRmPendingTab ? 'rm_pending_claims' : defaultTab;
@@ -430,6 +434,9 @@ const PendingApprovals = () => {
     }
     if (['expense_history', 'history'].includes(t)) {
       return canViewExpenseHistoryTab ? 'expense_history' : 'all';
+    }
+    if (['store_history', 'storeHistory'].includes(t)) {
+      return canViewStoreHistoryTab ? 'store_history' : defaultTab;
     }
     if (['account_materials_history', 'material_history'].includes(t)) {
       return canViewAccountMaterialHistoryTab ? 'account_materials_history' : defaultTab;
@@ -476,6 +483,15 @@ const PendingApprovals = () => {
   const [rmPendingClaims, setRmPendingClaims] = useState([]);
   const [expenseHistory, setExpenseHistory] = useState([]);
   const [closeRequests, setCloseRequests] = useState([]);
+  const [storeCloseRequests, setStoreCloseRequests] = useState([]);
+  const [accountMaterialHistory, setAccountMaterialHistory] = useState([]);
+  const [storeHistoryMaterials, setStoreHistoryMaterials] = useState([]);
+  const [storeHistoryTransfers, setStoreHistoryTransfers] = useState([]);
+  const [storeHistoryReturns, setStoreHistoryReturns] = useState([]);
+  const [storeHistorySplits, setStoreHistorySplits] = useState([]);
+  const [storeHistoryExchanges, setStoreHistoryExchanges] = useState([]);
+  const [storeHistoryMerges, setStoreHistoryMerges] = useState([]);
+  const [storeHistoryCloseRequests, setStoreHistoryCloseRequests] = useState([]);
   const [otherApprovalsPendingCount, setOtherApprovalsPendingCount] = useState(0);
 
   // Fetch Other Approvals pending count for tab badge (Super Admin, Company Admin, HR Admin only)
@@ -518,12 +534,24 @@ const PendingApprovals = () => {
   });
   const [rmMeta, setRmMeta] = useState({ loaded: false, page: 0, hasMore: false, total: 0, filteredTotal: null });
   const [historyMeta, setHistoryMeta] = useState({ loaded: false, countLoaded: false, page: 0, hasMore: false, total: 0, unfilteredTotal: null });
+  const [storeMeta, setStoreMeta] = useState({ loaded: false, page: 1, loadedLimit: PAGE_SIZE, total: 0, hasServerMore: false });
+  const [storeHistoryMeta, setStoreHistoryMeta] = useState({ loaded: false, page: 1, loadedLimit: PAGE_SIZE, total: 0, hasServerMore: false });
+  const [accMatMeta, setAccMatMeta] = useState({ loaded: false, page: 1, total: 0, totalPages: 1, unfilteredTotal: null });
+  const [accMatHistoryMeta, setAccMatHistoryMeta] = useState({ loaded: false, page: 1, total: 0, totalPages: 1, unfilteredTotal: null });
+  const [tabPages, setTabPages] = useState({
+    store: 1,
+    store_history: 1,
+    account_materials: 1,
+    account_materials_history: 1,
+    expense_history: 1,
+  });
   const [visibleLimits, setVisibleLimits] = useState({
     all: PAGE_SIZE,
     expense_claims: PAGE_SIZE,
     approved_claims: PAGE_SIZE,
     rm_pending_claims: PAGE_SIZE,
     store: PAGE_SIZE,
+    store_history: PAGE_SIZE,
     account_materials: PAGE_SIZE,
     account_materials_history: PAGE_SIZE,
     expense_history: PAGE_SIZE,
@@ -1551,55 +1579,175 @@ const PendingApprovals = () => {
     }
   };
 
-  const fetchStoreData = async (reqConfig) => {
+  const fetchStoreData = async (reqConfig, page = 1, customLimit = null) => {
     if (!canViewStoreTab) return;
-    const promises = [
-      api.get('/material/transactions?status=pending', reqConfig).then(res => {
-        const data = res.data.transactions || res.data.data || res.data || [];
-        setMaterials(Array.isArray(data) ? data : []);
-      }).catch(() => setMaterials([])),
+    const fetchLimit = customLimit || Math.max(PAGE_SIZE, page * PAGE_SIZE);
+    const makeCfg = (extra = {}) => ({
+      ...reqConfig,
+      params: { ...(reqConfig?.params || {}), page: 1, limit: fetchLimit, ...extra },
+    });
 
-      api.get('/barcodes/list/transfers', reqConfig).then(res => {
-        const data = res.data.transfers || res.data.data || res.data || [];
-        setTransfers(Array.isArray(data) ? data : []);
-      }).catch(() => setTransfers([])),
+    const [txRes, trRes, retRes, spRes, exRes, mgRes, clRes] = await Promise.all([
+      api.get('/material/transactions', makeCfg({ status: 'pending' })).catch(() => null),
+      api.get('/barcodes/list/transfers', makeCfg({ statusScope: 'pending' })).catch(() => null),
+      api.get('/barcodes/list/returns', makeCfg({ statusScope: 'pending' })).catch(() => null),
+      api.get('/barcodes/list/splits', makeCfg({ statusScope: 'pending' })).catch(() => null),
+      api.get('/barcodes/list/exchange-requests', makeCfg({ statusScope: 'pending' })).catch(() => null),
+      api.get('/barcodes/list/merge-requests', makeCfg({ statusScope: 'pending' })).catch(() => null),
+      api.get('/barcodes/list/close-requests', makeCfg({ statusScope: 'store_pending' })).catch(() => null),
+    ]);
 
-      api.get('/barcodes/list/returns', reqConfig).then(res => {
-        const data = res.data.data || res.data.returns || res.data || [];
-        setReturns(Array.isArray(data) ? data : []);
-      }).catch(() => setReturns([])),
+    const txData = Array.isArray(txRes?.data?.transactions || txRes?.data?.data) ? (txRes.data.transactions || txRes.data.data) : [];
+    const trData = Array.isArray(trRes?.data?.transfers || trRes?.data?.data) ? (trRes.data.transfers || trRes.data.data) : [];
+    const retData = Array.isArray(retRes?.data?.data || retRes?.data?.returns) ? (retRes.data.data || retRes.data.returns) : [];
+    const spData = Array.isArray(spRes?.data?.data || spRes?.data?.requests) ? (spRes.data.data || spRes.data.requests) : [];
+    const exData = Array.isArray(exRes?.data?.data || exRes?.data?.requests) ? (exRes.data.data || exRes.data.requests) : [];
+    const mgData = Array.isArray(mgRes?.data?.data || mgRes?.data?.requests) ? (mgRes.data.data || mgRes.data.requests) : [];
+    const clData = Array.isArray(clRes?.data?.requests || clRes?.data?.data) ? (clRes.data.requests || clRes.data.data) : [];
 
-      api.get('/barcodes/list/splits', reqConfig).then(res => {
-        const data = res.data.data || res.data.requests || res.data || [];
-        setSplits(Array.isArray(data) ? data : []);
-      }).catch(() => setSplits([])),
+    setMaterials(txData);
+    setTransfers(trData);
+    setReturns(retData);
+    setSplits(spData);
+    setExchanges(exData);
+    setMerges(mgData);
+    setStoreCloseRequests(clData);
 
-      api.get('/barcodes/list/exchange-requests', reqConfig).then(res => {
-        const data = res.data.data || res.data.requests || res.data || [];
-        setExchanges(Array.isArray(data) ? data : []);
-      }).catch(() => setExchanges([])),
-
-      api.get('/barcodes/list/merge-requests', reqConfig).then(res => {
-        const data = res.data.data || res.data.requests || res.data || [];
-        setMerges(Array.isArray(data) ? data : []);
-      }).catch(() => setMerges([]))
+    const totals = [
+      { total: txRes?.data?.pagination?.total ?? txData.length, len: txData.length },
+      { total: trRes?.data?.total ?? trData.length, len: trData.length },
+      { total: retRes?.data?.total ?? retData.length, len: retData.length },
+      { total: spRes?.data?.total ?? spData.length, len: spData.length },
+      { total: exRes?.data?.total ?? exData.length, len: exData.length },
+      { total: mgRes?.data?.total ?? mgData.length, len: mgData.length },
+      { total: clRes?.data?.total ?? clData.length, len: clData.length },
     ];
-    await Promise.all(promises);
+    const totalSum = totals.reduce((acc, x) => acc + (Number(x.total) || 0), 0);
+    const hasServerMore = totals.some((x) => (Number(x.total) || 0) > x.len);
+    setStoreMeta({ loaded: true, page, loadedLimit: fetchLimit, total: totalSum, hasServerMore });
   };
 
-  const fetchAccountMaterialsData = async (reqConfig) => {
-    if (!canViewStoreTab && !isAccountAdmin) return;
+  const fetchStoreHistoryData = async (reqConfig, page = 1, customLimit = null) => {
+    if (!canViewStoreHistoryTab) return;
+    const fetchLimit = customLimit || Math.max(PAGE_SIZE, page * PAGE_SIZE);
+    const makeCfg = (extra = {}) => ({
+      ...reqConfig,
+      params: { ...(reqConfig?.params || {}), page: 1, limit: fetchLimit, ...extra },
+    });
+
+    const [txRes, trRes, retRes, spRes, exRes, mgRes, clRes] = await Promise.all([
+      api.get('/material/transactions', makeCfg({ status: 'history' })).catch(() => null),
+      api.get('/barcodes/list/transfers', makeCfg({ statusScope: 'history' })).catch(() => null),
+      api.get('/barcodes/list/returns', makeCfg({ statusScope: 'history' })).catch(() => null),
+      api.get('/barcodes/list/splits', makeCfg({ statusScope: 'history' })).catch(() => null),
+      api.get('/barcodes/list/exchange-requests', makeCfg({ statusScope: 'history' })).catch(() => null),
+      api.get('/barcodes/list/merge-requests', makeCfg({ statusScope: 'history' })).catch(() => null),
+      api.get('/barcodes/list/close-requests', makeCfg({ statusScope: 'store_history' })).catch(() => null),
+    ]);
+
+    const txData = Array.isArray(txRes?.data?.transactions || txRes?.data?.data) ? (txRes.data.transactions || txRes.data.data) : [];
+    const trData = Array.isArray(trRes?.data?.transfers || trRes?.data?.data) ? (trRes.data.transfers || trRes.data.data) : [];
+    const retData = Array.isArray(retRes?.data?.data || retRes?.data?.returns) ? (retRes.data.data || retRes.data.returns) : [];
+    const spData = Array.isArray(spRes?.data?.data || spRes?.data?.requests) ? (spRes.data.data || spRes.data.requests) : [];
+    const exData = Array.isArray(exRes?.data?.data || exRes?.data?.requests) ? (exRes.data.data || exRes.data.requests) : [];
+    const mgData = Array.isArray(mgRes?.data?.data || mgRes?.data?.requests) ? (mgRes.data.data || mgRes.data.requests) : [];
+    const clData = Array.isArray(clRes?.data?.requests || clRes?.data?.data) ? (clRes.data.requests || clRes.data.data) : [];
+
+    setStoreHistoryMaterials(txData);
+    setStoreHistoryTransfers(trData);
+    setStoreHistoryReturns(retData);
+    setStoreHistorySplits(spData);
+    setStoreHistoryExchanges(exData);
+    setStoreHistoryMerges(mgData);
+    setStoreHistoryCloseRequests(clData);
+
+    const totals = [
+      { total: txRes?.data?.pagination?.total ?? txData.length, len: txData.length },
+      { total: trRes?.data?.total ?? trData.length, len: trData.length },
+      { total: retRes?.data?.total ?? retData.length, len: retData.length },
+      { total: spRes?.data?.total ?? spData.length, len: spData.length },
+      { total: exRes?.data?.total ?? exData.length, len: exData.length },
+      { total: mgRes?.data?.total ?? mgData.length, len: mgData.length },
+      { total: clRes?.data?.total ?? clData.length, len: clData.length },
+    ];
+    const totalSum = totals.reduce((acc, x) => acc + (Number(x.total) || 0), 0);
+    const hasServerMore = totals.some((x) => (Number(x.total) || 0) > x.len);
+    setStoreHistoryMeta({ loaded: true, page, loadedLimit: fetchLimit, total: totalSum, hasServerMore });
+  };
+
+  const fetchAccountMaterialsData = async (reqConfig, { mode = 'pending', page = 1, filters = {} } = {}) => {
+    if (!canViewAccountMaterialsTab && !canViewAccountMaterialHistoryTab) return;
+    const isHistoryMode = mode === 'history';
+    const f = filters || {};
+    const isFiltered = Boolean(f.search || f.dateFrom || f.dateTo || (f.statusFilter && f.statusFilter !== 'ALL'));
     try {
-      const res = await api.get('/barcodes/list/close-requests', reqConfig)
-        .catch(() => api.get('/barcodes/close-requests/pending', reqConfig));
-      const data = res.data.requests || res.data.data || res.data || [];
-      setCloseRequests(Array.isArray(data) ? data : []);
+      const res = await api.get('/barcodes/list/close-requests', {
+        ...reqConfig,
+        params: {
+          ...(reqConfig?.params || {}),
+          statusScope: isHistoryMode ? 'accounts_history' : 'accounts_pending',
+          page,
+          limit: PAGE_SIZE,
+          ...(f.search ? { search: f.search } : {}),
+          ...(f.dateFrom ? { dateFrom: f.dateFrom } : {}),
+          ...(f.dateTo ? { dateTo: f.dateTo } : {}),
+          ...(f.statusFilter && f.statusFilter !== 'ALL' ? { statusFilter: f.statusFilter } : {}),
+        },
+      }).catch(() => api.get('/barcodes/close-requests/pending', reqConfig));
+      const body = res?.data || {};
+      const list = Array.isArray(body.requests || body.data) ? (body.requests || body.data) : [];
+      const total = typeof body.total === 'number' ? body.total : list.length;
+      const totalPages = Math.max(1, body.totalPages || Math.ceil(total / PAGE_SIZE));
+
+      if (isHistoryMode) {
+        setAccountMaterialHistory(list);
+        setAccMatHistoryMeta((prev) => ({
+          loaded: true,
+          page,
+          total,
+          totalPages,
+          unfilteredTotal: typeof body.accountsHistoryCount === 'number'
+            ? body.accountsHistoryCount
+            : (!isFiltered ? total : prev.unfilteredTotal),
+        }));
+        if (typeof body.accountsPendingCount === 'number') {
+          setAccMatMeta((prev) => ({
+            ...prev,
+            unfilteredTotal: body.accountsPendingCount,
+            ...(!prev.loaded ? { total: body.accountsPendingCount, totalPages: Math.max(1, Math.ceil(body.accountsPendingCount / PAGE_SIZE)) } : {}),
+          }));
+        }
+      } else {
+        setCloseRequests(list);
+        setAccMatMeta((prev) => ({
+          loaded: true,
+          page,
+          total,
+          totalPages,
+          unfilteredTotal: typeof body.accountsPendingCount === 'number'
+            ? body.accountsPendingCount
+            : (!isFiltered ? total : prev.unfilteredTotal),
+        }));
+        if (typeof body.accountsHistoryCount === 'number') {
+          setAccMatHistoryMeta((prev) => ({
+            ...prev,
+            unfilteredTotal: body.accountsHistoryCount,
+            ...(!prev.loaded ? { total: body.accountsHistoryCount, totalPages: Math.max(1, Math.ceil(body.accountsHistoryCount / PAGE_SIZE)) } : {}),
+          }));
+        }
+      }
     } catch (_) {
-      setCloseRequests([]);
+      if (isHistoryMode) {
+        setAccountMaterialHistory([]);
+        setAccMatHistoryMeta((prev) => ({ ...prev, loaded: true, page: 1, total: 0, totalPages: 1 }));
+      } else {
+        setCloseRequests([]);
+        setAccMatMeta((prev) => ({ ...prev, loaded: true, page: 1, total: 0, totalPages: 1 }));
+      }
     }
   };
 
-  const fetchPendingData = useCallback(async (targetCompId = selectedCompanyId, tabToFetch = activeTab, force = false, filters = activeServerFilters) => {
+  const fetchPendingData = useCallback(async (targetCompId = selectedCompanyId, tabToFetch = activeTab, force = false, filters = activeServerFilters, targetPage = 1) => {
     const tabKey = `${targetCompId}_${tabToFetch}`;
     const fKey = JSON.stringify(filters || {});
     if (!force && loadedTabsRef.current.has(tabKey) && lastTabFilterKeyRef.current[tabKey] === fKey) {
@@ -1641,14 +1789,14 @@ const PendingApprovals = () => {
         }
         if (canViewStoreTab && (force && !isFiltered || !loadedTabsRef.current.has(`${targetCompId}_store`))) {
           allPromises.push(
-            fetchStoreData(reqConfig).then(() => {
+            fetchStoreData(reqConfig, 1).then(() => {
               loadedTabsRef.current.add(`${targetCompId}_store`);
             })
           );
         }
-        if ((canViewStoreTab || isAccountAdmin) && (force && !isFiltered || !loadedTabsRef.current.has(`${targetCompId}_account_materials`))) {
+        if (canViewAccountMaterialsTab && (force && !isFiltered || !loadedTabsRef.current.has(`${targetCompId}_account_materials`))) {
           allPromises.push(
-            fetchAccountMaterialsData(reqConfig).then(() => {
+            fetchAccountMaterialsData(reqConfig, { mode: 'pending', page: 1, filters: {} }).then(() => {
               loadedTabsRef.current.add(`${targetCompId}_account_materials`);
             })
           );
@@ -1669,7 +1817,7 @@ const PendingApprovals = () => {
         // For Account Admin, load close requests once so Sidebar pending count stays 100% accurate
         if (isAccountAdmin && ((force && !isFiltered) || !loadedTabsRef.current.has(`${targetCompId}_account_materials`))) {
           promises.push(
-            fetchAccountMaterialsData(reqConfig).then(() => {
+            fetchAccountMaterialsData(reqConfig, { mode: 'pending', page: 1, filters: {} }).then(() => {
               loadedTabsRef.current.add(`${targetCompId}_account_materials`);
             })
           );
@@ -1687,19 +1835,18 @@ const PendingApprovals = () => {
       } else if (tabToFetch === 'rm_pending_claims') {
         await fetchRmPendingClaimsData(reqConfig, { page: 1, append: false, filters });
       } else if (tabToFetch === 'store') {
-        await Promise.all([
-          fetchStoreData(reqConfig),
-          fetchAccountMaterialsData(reqConfig).then(() => {
-            loadedTabsRef.current.add(`${targetCompId}_account_materials`);
-          }),
-        ]);
-      } else if (tabToFetch === 'account_materials' || tabToFetch === 'account_materials_history') {
-        await fetchAccountMaterialsData(reqConfig);
-        loadedTabsRef.current.add(`${targetCompId}_account_materials`);
-        loadedTabsRef.current.add(`${targetCompId}_account_materials_history`);
+        const customLimit = isFiltered ? 200 : null;
+        await fetchStoreData(reqConfig, targetPage, customLimit);
+      } else if (tabToFetch === 'store_history') {
+        const customLimit = isFiltered ? 200 : null;
+        await fetchStoreHistoryData(reqConfig, targetPage, customLimit);
+      } else if (tabToFetch === 'account_materials') {
+        await fetchAccountMaterialsData(reqConfig, { mode: 'pending', page: targetPage, filters });
+      } else if (tabToFetch === 'account_materials_history') {
+        await fetchAccountMaterialsData(reqConfig, { mode: 'history', page: targetPage, filters });
       } else if (tabToFetch === 'expense_history') {
         await fetchExpenseHistoryData(reqConfig, {
-          page: 1,
+          page: targetPage,
           append: false,
           filters,
         });
@@ -1708,13 +1855,16 @@ const PendingApprovals = () => {
       loadedTabsRef.current.add(tabKey);
       lastTabFilterKeyRef.current[tabKey] = fKey;
       setVisibleLimits((prev) => ({ ...prev, [tabToFetch]: PAGE_SIZE }));
+      if (['store', 'store_history', 'account_materials', 'account_materials_history', 'expense_history'].includes(tabToFetch)) {
+        setTabPages((prev) => ({ ...prev, [tabToFetch]: targetPage }));
+      }
     } catch (err) {
       toast.error('Failed to load pending approvals');
     } finally {
       inFlightTabsRef.current.delete(flightKey);
       setLoading(false);
     }
-  }, [selectedCompanyId, activeTab, isSuperAdmin, isCompanyAdmin, isHRAdmin, isAccountAdmin, canViewStoreTab, canViewExpenseTab, canViewRmPendingTab, canViewExpenseHistoryTab, activeServerFilters]);
+  }, [selectedCompanyId, activeTab, isSuperAdmin, isCompanyAdmin, isHRAdmin, isAccountAdmin, canViewStoreTab, canViewStoreHistoryTab, canViewAccountMaterialsTab, canViewAccountMaterialHistoryTab, canViewExpenseTab, canViewRmPendingTab, canViewExpenseHistoryTab, activeServerFilters]);
 
   useEffect(() => {
     if (isSuperAdmin) {
@@ -1725,6 +1875,15 @@ const PendingApprovals = () => {
     setExpenseClaims([]);
     setRmPendingClaims([]);
     setExpenseHistory([]);
+    setStoreCloseRequests([]);
+    setAccountMaterialHistory([]);
+    setStoreHistoryMaterials([]);
+    setStoreHistoryTransfers([]);
+    setStoreHistoryReturns([]);
+    setStoreHistorySplits([]);
+    setStoreHistoryExchanges([]);
+    setStoreHistoryMerges([]);
+    setStoreHistoryCloseRequests([]);
     setExpenseMeta({
       loaded: false,
       pendingPage: 0,
@@ -1742,12 +1901,24 @@ const PendingApprovals = () => {
     });
     setRmMeta({ loaded: false, page: 0, hasMore: false, total: 0, filteredTotal: null });
     setHistoryMeta({ loaded: false, countLoaded: false, page: 0, hasMore: false, total: 0, unfilteredTotal: null });
+    setStoreMeta({ loaded: false, page: 1, loadedLimit: PAGE_SIZE, total: 0, hasServerMore: false });
+    setStoreHistoryMeta({ loaded: false, page: 1, loadedLimit: PAGE_SIZE, total: 0, hasServerMore: false });
+    setAccMatMeta({ loaded: false, page: 1, total: 0, totalPages: 1, unfilteredTotal: null });
+    setAccMatHistoryMeta({ loaded: false, page: 1, total: 0, totalPages: 1, unfilteredTotal: null });
+    setTabPages({
+      store: 1,
+      store_history: 1,
+      account_materials: 1,
+      account_materials_history: 1,
+      expense_history: 1,
+    });
     setVisibleLimits({
       all: PAGE_SIZE,
       expense_claims: PAGE_SIZE,
       approved_claims: PAGE_SIZE,
       rm_pending_claims: PAGE_SIZE,
       store: PAGE_SIZE,
+      store_history: PAGE_SIZE,
       account_materials: PAGE_SIZE,
       account_materials_history: PAGE_SIZE,
       expense_history: PAGE_SIZE,
@@ -1757,18 +1928,10 @@ const PendingApprovals = () => {
   // Unified loader for initial mount, tab switch, and server-side filters (always 15 matching items per page)
   useEffect(() => {
     const tabKey = `${selectedCompanyId}_${activeTab}`;
-    const isClientOnlyTab = activeTab === 'store' || activeTab === 'account_materials' || activeTab === 'account_materials_history';
-    if (isClientOnlyTab) {
-      setVisibleLimits((prev) => ({ ...prev, [activeTab]: PAGE_SIZE }));
-      if (!loadedTabsRef.current.has(tabKey)) {
-        fetchPendingData(selectedCompanyId, activeTab, false, {});
-      }
-      return;
-    }
     if (loadedTabsRef.current.has(tabKey) && lastTabFilterKeyRef.current[tabKey] === serverFilterKey) {
       return;
     }
-    fetchPendingData(selectedCompanyId, activeTab, true, activeServerFilters);
+    fetchPendingData(selectedCompanyId, activeTab, true, activeServerFilters, 1);
   }, [selectedCompanyId, activeTab, serverFilterKey]);
 
   useEffect(() => {
@@ -1780,7 +1943,7 @@ const PendingApprovals = () => {
   useEffect(() => {
     const needsExpense = canViewExpenseTab;
     const needsStore = canViewStoreTab;
-    const needsAccountMat = canViewStoreTab || isAccountAdmin;
+    const needsAccountMat = canViewAccountMaterialsTab;
 
     const expenseReady = !needsExpense || (expenseMeta.loaded && loadedTabsRef.current.has(`${selectedCompanyId}_visits`));
     const storeReady = !needsStore || loadedTabsRef.current.has(`${selectedCompanyId}_store`);
@@ -1792,12 +1955,16 @@ const PendingApprovals = () => {
       ? (expenseMeta.pendingTotal + expenseMeta.approvedTotal)
       : 0;
     const rmServerTotal = canViewRmPendingTab && rmMeta.loaded ? rmMeta.total : 0;
+    const storeTotalVal = storeMeta.hasServerMore ? Math.max(storeMeta.total, allStoreItems?.length || 0) : (allStoreItems?.length || 0);
+    const accMatTotalVal = accMatMeta.unfilteredTotal !== null
+      ? accMatMeta.unfilteredTotal
+      : (accMatMeta.loaded ? accMatMeta.total : (allAccountMaterialItems?.length || 0));
     const totalPendingCount =
       expenseServerTotal +
       rmServerTotal +
-      (allStoreItems?.length || 0) +
+      storeTotalVal +
       (accountsData?.length || 0) +
-      (allAccountMaterialItems?.length || 0);
+      accMatTotalVal;
 
     window.dispatchEvent(
       new CustomEvent('pendingApprovalsCountUpdated', {
@@ -1813,6 +1980,12 @@ const PendingApprovals = () => {
     merges,
     accountsData,
     closeRequests,
+    storeCloseRequests,
+    storeMeta.total,
+    storeMeta.hasServerMore,
+    accMatMeta.loaded,
+    accMatMeta.total,
+    accMatMeta.unfilteredTotal,
     expenseMeta.loaded,
     expenseMeta.pendingTotal,
     expenseMeta.approvedTotal,
@@ -1822,6 +1995,7 @@ const PendingApprovals = () => {
     canViewExpenseTab,
     canViewRmPendingTab,
     canViewStoreTab,
+    canViewAccountMaterialsTab,
     isAccountAdmin,
   ]);
 
@@ -1866,19 +2040,21 @@ const PendingApprovals = () => {
             ? (isAccClose ? 'pending_store_acceptance' : 'approved')
             : 'rejected';
           const returnedDoc = resp?.data?.data || {};
-          setCloseRequests(prev => prev.map(c => c._id === selectedItem._id ? {
-            ...c,
-            ...returnedDoc,
-            status: returnedDoc.status || nextCloseStatus,
-            ...(isAccClose && actionType === 'approve' ? {
-              invoiceNumber: invoiceNumber.trim() || returnedDoc.invoiceNumber || c.invoiceNumber,
-              invoiceUrl: primaryInvoiceUrl || returnedDoc.invoiceUrl || c.invoiceUrl,
-              invoiceFiles: invoiceFiles.length > 0 ? invoiceFiles : (returnedDoc.invoiceFiles || c.invoiceFiles),
-              approvedAt: returnedDoc.approvedAt || new Date().toISOString(),
-            } : {}),
-            ...(actionType === 'reject' ? { rejectionReason: adminNote || returnedDoc.rejectionReason || c.rejectionReason } : {}),
-            updatedAt: new Date().toISOString(),
-          } : c));
+          setCloseRequests(prev => prev.filter(c => c._id !== selectedItem._id));
+          setStoreCloseRequests(prev => prev.filter(c => c._id !== selectedItem._id));
+          if (isAccClose) {
+            setAccMatMeta((prev) => ({
+              ...prev,
+              total: Math.max(0, prev.total - 1),
+              unfilteredTotal: prev.unfilteredTotal !== null ? Math.max(0, prev.unfilteredTotal - 1) : prev.unfilteredTotal,
+            }));
+          } else {
+            setStoreMeta((prev) => ({ ...prev, total: Math.max(0, prev.total - 1) }));
+          }
+          loadedTabsRef.current.delete(`${selectedCompanyId}_store_history`);
+          loadedTabsRef.current.delete(`${selectedCompanyId}_account_materials_history`);
+          loadedTabsRef.current.delete(`${selectedCompanyId}_store`);
+          loadedTabsRef.current.delete(`${selectedCompanyId}_account_materials`);
         } else if (selectedItem.type === 'transfer') {
           // Custody Transfer approval / rejection
           const payload = {
@@ -1890,6 +2066,7 @@ const PendingApprovals = () => {
             .catch(() => api.post('/material/barcodes/handle-transfer', payload));
           toast.success(`Custody transfer ${actionType === 'approve' ? 'approved / accepted' : 'rejected'} successfully!`);
           setTransfers(prev => prev.filter(t => t._id !== selectedItem._id));
+          loadedTabsRef.current.delete(`${selectedCompanyId}_store_history`);
         } else if (selectedItem.type === 'return') {
           // Store return approval (accept) / rejection
           const hasPendingTransfer = selectedItem.raw?.pendingHandlerTransfer?.status === 'pending';
@@ -1942,6 +2119,7 @@ const PendingApprovals = () => {
             toast.success(hasPendingTransfer ? 'Return handler transfer rejected.' : 'Store return request rejected.');
           }
           setReturns(prev => prev.filter(r => r._id !== selectedItem._id));
+          loadedTabsRef.current.delete(`${selectedCompanyId}_store_history`);
         } else if (selectedItem.type === 'split') {
           if (actionType === 'reject') {
             const payload = {
@@ -1954,6 +2132,7 @@ const PendingApprovals = () => {
               .catch(() => api.post('/material/barcodes/approve-split', payload));
             toast.success('Split request rejected.');
             setSplits(prev => prev.filter(s => s._id !== selectedItem._id));
+            loadedTabsRef.current.delete(`${selectedCompanyId}_store_history`);
             resetActionModal();
             return;
           }
@@ -2028,6 +2207,7 @@ const PendingApprovals = () => {
               .catch(() => api.post('/material/barcodes/approve-split', payload));
             toast.success(`Split completed successfully! Barcode(s) ${scannedList.join(', ')} activated.`);
             setSplits(prev => prev.filter(s => s._id !== selectedItem._id));
+            loadedTabsRef.current.delete(`${selectedCompanyId}_store_history`);
             resetActionModal();
             return;
           }
@@ -2068,6 +2248,7 @@ const PendingApprovals = () => {
             .catch(() => api.post(`/material/barcodes/exchange-requests/${selectedItem._id}/respond`, payload));
           toast.success(`Warranty exchange request ${actionType === 'approve' ? 'completed' : 'rejected'} successfully!`);
           setExchanges(prev => prev.filter(e => e._id !== selectedItem._id));
+          loadedTabsRef.current.delete(`${selectedCompanyId}_store_history`);
         } else if (selectedItem.type === 'merge') {
           // 2-Phase Merge: when parentBarcodeMode === 'new' & pending, Phase 1 posts Tally & transitions to Phase 2
           const rawMerge = selectedItem.raw || {};
@@ -2106,6 +2287,7 @@ const PendingApprovals = () => {
             .catch(() => api.post('/material/barcodes/approve-merge', payload));
           toast.success(`Merge request ${actionType === 'approve' ? 'approved' : 'rejected'} successfully!`);
           setMerges(prev => prev.filter(m => m._id !== selectedItem._id));
+          loadedTabsRef.current.delete(`${selectedCompanyId}_store_history`);
         } else {
           // Material Transaction Action
           if (actionType === 'approve') {
@@ -2126,6 +2308,7 @@ const PendingApprovals = () => {
             toast.success(`Material request rejected.`);
           }
           setMaterials(prev => prev.filter(m => m._id !== selectedItem._id));
+          loadedTabsRef.current.delete(`${selectedCompanyId}_store_history`);
         }
       } else if (selectedItem.category === 'accounts') {
         if (selectedItem.type === 'accounts_expense') {
@@ -2488,13 +2671,19 @@ const PendingApprovals = () => {
       .map((r) => String(r.transactionId))
   );
 
+  const currentApproverUid = String(user?._id || user?.id || '');
+
   const allStoreItems = !canViewStoreTab ? [] : [
-    // 1. Material Transactions (Super/Company Admin: all pending/in-flight; Store Admin: Store TL actionable requests only)
+    // 1. Material Transactions (Super/Company Admin: all pending/in-flight; Store Admin: Store TL actionable requests only, excluding own requests)
     ...materials.filter(m => {
       if (!allowedMaterialStatuses.includes(m.status)) return false;
       // Avoid duplicating a Return Final Checklist card when Returns list already displays it
       if (m.status === 'ready_for_return_checklist' && m.transactionId && readyReturnChecklistTxnIds.has(String(m.transactionId))) {
         return false;
+      }
+      if (!isSuperOrCompanyAdmin && currentApproverUid) {
+        const reqUid = String(m.requester?._id || m.requester || '');
+        if (reqUid && reqUid === currentApproverUid) return false;
       }
       return true;
     }).map(m => {
@@ -2520,19 +2709,21 @@ const PendingApprovals = () => {
       };
     }),
 
-    // 2. Custody Transfers (Super/Company Admin: all pending/approved; Store Admin: exclude own sent transfers)
+    // 2. Custody Transfers (Super/Company Admin: all pending/approved; Store Admin: exclude own sent transfers and cross-dept transfers still awaiting Management approval)
     ...transfers.filter(t => {
       if (!['pending', 'approved'].includes(t.status)) return false;
       if (isStoreOnlyAdmin) {
-        const curUid = String(user?._id || user?.id || '');
+        if (t.requiresApproval && t.status === 'pending') return false;
         const fromUid = String(t.fromUser?._id || t.fromUser || '');
-        if (curUid && fromUid && curUid === fromUid) return false;
+        if (currentApproverUid && fromUid && currentApproverUid === fromUid) return false;
       }
       return true;
     }).map(t => {
       const fromName = t.fromUser?.fullName || t.fromUser?.name || 'Sender';
       const toName = t.toUser?.fullName || t.toUser?.name || 'Recipient';
-      const statusLabel = t.status === 'approved' ? 'Pending Recipient Acceptance' : 'Pending Management Approval';
+      const statusLabel = t.status === 'approved'
+        ? 'Pending Recipient Acceptance'
+        : (t.requiresApproval ? 'Pending Management Approval' : 'Pending Recipient Acceptance');
       return {
         _id: t._id,
         category: 'store',
@@ -2549,20 +2740,20 @@ const PendingApprovals = () => {
       };
     }),
 
-    // 3. Store Returns (Super/Company Admin: all pending returns including in-transit handler returns; Store Admin: direct, external-handler, and delivered returns)
+    // 3. Store Returns (Super/Company Admin: all pending returns including in-transit handler returns; Store Admin: direct, external-handler, and delivered returns, excluding own outgoing returns)
     ...returns.filter(r => {
       if (['completed', 'accepted', 'rejected', 'cancelled'].includes(r.status)) return false;
       if (isSuperOrCompanyAdmin) return true;
-      const curUid = String(user?._id || user?.id || '');
       const hId = String(r.returnHandler?._id || r.returnHandler || '');
       const reqId = String(r.fromUser?._id || r.fromUser || '');
-      const isHandlerSelf = curUid && hId && curUid === hId;
-      const isReqSelf = curUid && reqId && curUid === reqId;
+      const isHandlerSelf = Boolean(currentApproverUid && hId && currentApproverUid === hId);
+      const isReqSelf = Boolean(currentApproverUid && reqId && currentApproverUid === reqId);
+      if (isReqSelf && !isHandlerSelf) return false;
       const isExternalReturnHandler = Boolean(r.otherHandlerName) && !hId;
       const isHandlerUndelivered = !isExternalReturnHandler &&
         (r.returnMethod === 'handler' || Boolean(hId) || ['handler_assigned', 'collected'].includes(r.status)) &&
         !['store_received', 'ready_for_return_checklist', 'submitted_for_check'].includes(r.status);
-      if (isHandlerUndelivered && !isHandlerSelf && !isReqSelf) return false;
+      if (isHandlerUndelivered && !isHandlerSelf) return false;
       return true;
     }).map(r => {
       const userName = r.fromUser?.fullName || r.fromUser?.name || 'Employee';
@@ -2595,7 +2786,14 @@ const PendingApprovals = () => {
     }),
 
     // 4. Reel / Lot Split Requests
-    ...splits.filter(s => ['pending', 'store_accepted'].includes(s.status)).map(s => {
+    ...splits.filter(s => {
+      if (!['pending', 'store_accepted'].includes(s.status)) return false;
+      if (!isSuperOrCompanyAdmin && currentApproverUid) {
+        const reqUid = String(s.requester?._id || s.requester || '');
+        if (reqUid && reqUid === currentApproverUid) return false;
+      }
+      return true;
+    }).map(s => {
       const reqName = s.requester?.fullName || s.requester?.name || 'Requester';
       const isAccepted = s.status === 'store_accepted';
       return {
@@ -2617,7 +2815,14 @@ const PendingApprovals = () => {
     }),
 
     // 5. Warranty Barcode Exchange Requests (include store_accepted awaiting Phase 2 barcode scan)
-    ...exchanges.filter(e => ['pending', 'store_accepted'].includes(e.status)).map(e => {
+    ...exchanges.filter(e => {
+      if (!['pending', 'store_accepted'].includes(e.status)) return false;
+      if (!isSuperOrCompanyAdmin && currentApproverUid) {
+        const reqUid = String(e.requester?._id || e.requester || '');
+        if (reqUid && reqUid === currentApproverUid) return false;
+      }
+      return true;
+    }).map(e => {
       const reqName = e.requester?.fullName || e.requester?.name || 'Requester';
       return {
         _id: e._id,
@@ -2638,7 +2843,14 @@ const PendingApprovals = () => {
     }),
 
     // 6. Barcode Merge / Consolidation Requests (include Phase 2 store_accepted)
-    ...merges.filter(m => ['pending', 'store_accepted'].includes(m.status)).map(m => {
+    ...merges.filter(m => {
+      if (!['pending', 'store_accepted'].includes(m.status)) return false;
+      if (!isSuperOrCompanyAdmin && currentApproverUid) {
+        const reqUid = String(m.requester?._id || m.requester || '');
+        if (reqUid && reqUid === currentApproverUid) return false;
+      }
+      return true;
+    }).map(m => {
       const reqName = m.requester?.fullName || m.requester?.name || 'Requester';
       const bCount = (m.mergeBarcodes || []).length;
       const isAccepted = m.status === 'store_accepted';
@@ -2660,11 +2872,17 @@ const PendingApprovals = () => {
       };
     }),
 
-    // 7. Conversions & Closures (Super/Company Admin: Store Acceptance + Pending TL/Management Approval; Store Admin: Store Physical Acceptance only)
-    ...closeRequests.filter(c => (
-      c.status === 'pending_store_acceptance' ||
-      (isSuperOrCompanyAdmin && c.status === 'pending')
-    )).map(c => {
+    // 7. Conversions & Closures (Super/Company Admin: Store Acceptance + Pending TL/Management Approval; Store Admin: Store Physical Acceptance only, excluding own requests)
+    ...storeCloseRequests.filter(c => {
+      const allowed = c.status === 'pending_store_acceptance' ||
+        (isSuperOrCompanyAdmin && c.status === 'pending');
+      if (!allowed) return false;
+      if (!isSuperOrCompanyAdmin && currentApproverUid) {
+        const reqUid = String(c.requester?._id || c.requester || '');
+        if (reqUid && reqUid === currentApproverUid) return false;
+      }
+      return true;
+    }).map(c => {
       const stageLabel = c.status === 'pending_store_acceptance'
         ? 'Store Physical Verification'
         : c.documentType === 'DC Internal'
@@ -2687,6 +2905,236 @@ const PendingApprovals = () => {
     })
   ];
 
+  // Store History Items (strictly Store / Material movement final history — mirrors Mobile App History tab)
+  const getStoreHistoryBadge = (rawStatus, extraLabel = '') => {
+    const st = String(rawStatus || '').toLowerCase();
+    if (st === 'rejected') {
+      return { badge: 'Rejected', color: 'bg-rose-50 text-rose-700 border-rose-200', isRejected: true };
+    }
+    if (st === 'cancelled') {
+      return { badge: 'Cancelled', color: 'bg-rose-50 text-rose-700 border-rose-200', isRejected: true };
+    }
+    if (st === 'closed') {
+      return { badge: extraLabel ? `Closed (${extraLabel})` : 'Closed', color: 'bg-emerald-50 text-emerald-700 border-emerald-200', isRejected: false };
+    }
+    if (st === 'completed') {
+      return { badge: 'Completed', color: 'bg-emerald-50 text-emerald-700 border-emerald-200', isRejected: false };
+    }
+    if (st === 'active') {
+      return { badge: 'Active / Delivered', color: 'bg-emerald-50 text-emerald-700 border-emerald-200', isRejected: false };
+    }
+    if (st === 'partially_returned') {
+      return { badge: 'Partially Returned', color: 'bg-amber-50 text-amber-800 border-amber-200', isRejected: false };
+    }
+    return { badge: extraLabel ? `Approved (${extraLabel})` : 'Approved', color: 'bg-emerald-50 text-emerald-700 border-emerald-200', isRejected: false };
+  };
+
+  const allStoreHistoryItems = !canViewStoreHistoryTab ? [] : [
+    // 1. Material Requests History
+    ...storeHistoryMaterials
+      .filter((m) => ['active', 'partially_returned', 'completed', 'closed', 'approved', 'rejected', 'cancelled'].includes(String(m.status || '').toLowerCase()))
+      .map((m) => {
+        const badgeInfo = getStoreHistoryBadge(m.status);
+        const matSummary = m.materials && m.materials.length > 0
+          ? m.materials.map((x) => `${x.name} (Qty: ${x.quantity || 1} ${x.unit || ''})`).join(', ')
+          : (m.materialName || 'Material Items');
+        const reqName = m.requester?.fullName || m.requester?.name || m.requestedBy?.name || 'Requester Staff';
+        const reqEmpId = m.requester?.employeeId || m.transactionId || 'Material';
+        return {
+          _id: `sh-mat-${m._id}`,
+          category: 'store_history',
+          isMaterialRequest: true,
+          isHistory: true,
+          isApproved: !badgeInfo.isRejected,
+          isRejected: badgeInfo.isRejected,
+          statusBadge: badgeInfo.badge,
+          statusColor: badgeInfo.color,
+          type: 'material',
+          title: `Material Request (${m.transactionId || String(m._id).slice(-6).toUpperCase()})`,
+          applicant: reqName,
+          empCode: reqEmpId,
+          companyName: resolveItemCompany(m),
+          details: `Status: ${(m.status || '').replace(/_/g, ' ').toUpperCase()}${m.purpose ? ` • Purpose: ${m.purpose}` : ''} • Materials: ${matSummary}`,
+          reason: badgeInfo.isRejected
+            ? (m.rejectionReason || m.remarks || m.description || 'Material request rejected')
+            : (m.storeRemark || m.description || m.remarks || m.purpose || 'Material movement request completed'),
+          date: m.updatedAt || m.closedAt || m.dispatchedAt || m.createdAt,
+          raw: m,
+        };
+      }),
+
+    // 2. Custody Transfers History
+    ...storeHistoryTransfers
+      .filter((t) => ['completed', 'rejected', 'cancelled'].includes(String(t.status || '').toLowerCase()))
+      .map((t) => {
+        const badgeInfo = getStoreHistoryBadge(t.status);
+        const fromName = t.fromUser?.fullName || t.fromUser?.name || 'Sender';
+        const toName = t.toUser?.fullName || t.toUser?.name || 'Recipient';
+        return {
+          _id: `sh-tr-${t._id}`,
+          category: 'store_history',
+          isMaterialRequest: true,
+          isHistory: true,
+          isApproved: !badgeInfo.isRejected,
+          isRejected: badgeInfo.isRejected,
+          statusBadge: badgeInfo.badge,
+          statusColor: badgeInfo.color,
+          type: 'transfer',
+          title: `Custody Transfer — Barcode ${t.barcode || 'N/A'}`,
+          applicant: `${fromName} ➔ ${toName}`,
+          empCode: t.barcode || 'TRANSFER',
+          companyName: resolveItemCompany(t),
+          details: `Type: ${(t.type || 'Internal').replace('_', ' ').toUpperCase()}${t.tallyVoucherNumber ? ` • Tally: ${t.tallyVoucherNumber}` : ''}`,
+          reason: badgeInfo.isRejected
+            ? (t.rejectionReason || t.remarks || 'Transfer rejected')
+            : (t.remarks || t.reason || 'Custody transfer completed'),
+          date: t.updatedAt || t.approvedAt || t.createdAt,
+          raw: t,
+        };
+      }),
+
+    // 3. Store Returns History
+    ...storeHistoryReturns
+      .filter((r) => ['completed', 'accepted', 'approved', 'rejected', 'cancelled'].includes(String(r.status || '').toLowerCase()))
+      .map((r) => {
+        const badgeInfo = getStoreHistoryBadge(r.status);
+        const userName = r.fromUser?.fullName || r.fromUser?.name || 'Employee';
+        const handlerName = r.returnHandler?.fullName || r.returnHandler?.name ||
+          (r.otherHandlerName ? `${r.otherHandlerName} (External)` : 'Direct Return');
+        return {
+          _id: `sh-ret-${r._id}`,
+          category: 'store_history',
+          isMaterialRequest: true,
+          isHistory: true,
+          isApproved: !badgeInfo.isRejected,
+          isRejected: badgeInfo.isRejected,
+          statusBadge: badgeInfo.badge,
+          statusColor: badgeInfo.color,
+          type: 'return',
+          title: `Store Return — Barcode ${r.barcode || 'N/A'}`,
+          applicant: userName,
+          empCode: r.barcode || 'RETURN',
+          companyName: resolveItemCompany(r),
+          details: `${r.materialName ? `${r.materialName} • ` : ''}Handler: ${handlerName}${r.tallyVoucherNumber ? ` • Tally: ${r.tallyVoucherNumber}` : ''}`,
+          reason: badgeInfo.isRejected
+            ? (r.rejectionReason || r.remarks || r.reason || 'Return rejected')
+            : (r.remarks || r.reason || 'Material return completed'),
+          date: r.updatedAt || r.receivedAt || r.createdAt,
+          raw: r,
+        };
+      }),
+
+    // 4. Reel / Lot Splits History
+    ...storeHistorySplits
+      .filter((s) => ['approved', 'completed', 'rejected', 'cancelled'].includes(String(s.status || '').toLowerCase()))
+      .map((s) => {
+        const badgeInfo = getStoreHistoryBadge(s.status);
+        const reqName = s.requester?.fullName || s.requester?.name || 'Requester';
+        return {
+          _id: `sh-sp-${s._id}`,
+          category: 'store_history',
+          isMaterialRequest: true,
+          isHistory: true,
+          isApproved: !badgeInfo.isRejected,
+          isRejected: badgeInfo.isRejected,
+          statusBadge: badgeInfo.badge,
+          statusColor: badgeInfo.color,
+          type: 'split',
+          title: `Reel/Lot Split — Barcode ${s.barcode || 'N/A'}`,
+          applicant: reqName,
+          empCode: s.barcode || 'SPLIT',
+          companyName: resolveItemCompany(s),
+          details: `Material: ${s.materialName || 'Material'}${s.newBarcode ? ` • New Barcode: ${s.newBarcode}` : ''}${s.tallyVoucherNumber ? ` • Tally: ${s.tallyVoucherNumber}` : ''}`,
+          reason: s.storeRemark || s.reason || 'Material split processed',
+          date: s.updatedAt || s.approvedAt || s.createdAt,
+          raw: s,
+        };
+      }),
+
+    // 5. Warranty Exchanges History
+    ...storeHistoryExchanges
+      .filter((e) => ['approved', 'completed', 'rejected', 'cancelled'].includes(String(e.status || '').toLowerCase()))
+      .map((e) => {
+        const badgeInfo = getStoreHistoryBadge(e.status);
+        const reqName = e.requester?.fullName || e.requester?.name || 'Requester';
+        return {
+          _id: `sh-ex-${e._id}`,
+          category: 'store_history',
+          isMaterialRequest: true,
+          isHistory: true,
+          isApproved: !badgeInfo.isRejected,
+          isRejected: badgeInfo.isRejected,
+          statusBadge: badgeInfo.badge,
+          statusColor: badgeInfo.color,
+          type: 'exchange',
+          title: `Warranty Exchange — Old Barcode ${e.oldBarcode || 'N/A'}`,
+          applicant: reqName,
+          empCode: e.oldBarcode || 'EXCHANGE',
+          companyName: resolveItemCompany(e),
+          details: `${e.materialName ? `${e.materialName} • ` : ''}${e.newBarcode ? `New Barcode: ${e.newBarcode}` : 'Exchange Processed'}${e.tallyVoucherNumber ? ` • Tally: ${e.tallyVoucherNumber}` : ''}`,
+          reason: e.storeRemark || e.warrantyReason || e.reason || 'Warranty exchange processed',
+          date: e.updatedAt || e.approvedAt || e.createdAt,
+          raw: e,
+        };
+      }),
+
+    // 6. Material Merges History
+    ...storeHistoryMerges
+      .filter((m) => ['approved', 'completed', 'rejected', 'cancelled'].includes(String(m.status || '').toLowerCase()))
+      .map((m) => {
+        const badgeInfo = getStoreHistoryBadge(m.status);
+        const reqName = m.requester?.fullName || m.requester?.name || 'Requester';
+        const bCount = (m.mergeBarcodes || []).length;
+        return {
+          _id: `sh-mg-${m._id}`,
+          category: 'store_history',
+          isMaterialRequest: true,
+          isHistory: true,
+          isApproved: !badgeInfo.isRejected,
+          isRejected: badgeInfo.isRejected,
+          statusBadge: badgeInfo.badge,
+          statusColor: badgeInfo.color,
+          type: 'merge',
+          title: `Material Merge — ${bCount} Barcodes (${m.finalParentBarcode || m.selectedParentBarcode || m.mergeBarcodes?.[0] || 'Parent'})`,
+          applicant: reqName,
+          empCode: m.finalParentBarcode || m.selectedParentBarcode || 'MERGE',
+          companyName: resolveItemCompany(m),
+          details: `Merged: ${(m.mergeBarcodes || []).join(', ')}${m.tallyVoucherNumber ? ` • Tally: ${m.tallyVoucherNumber}` : ''}`,
+          reason: m.storeRemark || m.reason || 'Material merge processed',
+          date: m.updatedAt || m.approvedAt || m.createdAt,
+          raw: m,
+        };
+      }),
+
+    // 7. Store Conversions / Closures History
+    ...storeHistoryCloseRequests
+      .filter((c) => ['approved', 'closed', 'rejected', 'cancelled'].includes(String(c.status || '').toLowerCase()))
+      .map((c) => {
+        const badgeInfo = getStoreHistoryBadge(c.status, c.documentType || 'Converted');
+        return {
+          _id: `sh-cl-${c._id}`,
+          category: 'store_history',
+          isMaterialRequest: true,
+          isHistory: true,
+          isApproved: !badgeInfo.isRejected,
+          isRejected: badgeInfo.isRejected,
+          statusBadge: badgeInfo.badge,
+          statusColor: badgeInfo.color,
+          type: 'close_request_store',
+          title: `Material Conversion — ${c.documentType || 'DC'} (${c.barcode})`,
+          applicant: c.requester?.fullName || c.requester?.name || 'Requester Staff',
+          empCode: c.barcode || 'BARCODE',
+          companyName: resolveItemCompany(c),
+          details: `${c.materialName ? `${c.materialName} • ` : ''}Document: ${c.documentType || 'N/A'}${c.tallyVoucherNumber ? ` • Tally: ${c.tallyVoucherNumber}` : ''}`,
+          reason: badgeInfo.isRejected
+            ? (c.rejectionReason || c.remarks || 'Conversion rejected')
+            : (c.storeRemark || `Customer: ${c.customerName || 'N/A'} • ${c.remarks || 'Material conversion completed'}`),
+          date: c.updatedAt || c.approvedAt || c.createdAt,
+          raw: c,
+        };
+      }),
+  ];
+
   const allAccountClaimItems = accountsData.map(a => ({
     _id: a._id,
     category: 'accounts',
@@ -2702,7 +3150,14 @@ const PendingApprovals = () => {
     raw: a
   }));
 
-  const allAccountMaterialItems = closeRequests.filter(c => c.status === 'pending_accounts_approval').map(c => ({
+  const allAccountMaterialItems = !canViewAccountMaterialsTab ? [] : closeRequests.filter(c => {
+    if (c.status !== 'pending_accounts_approval') return false;
+    if (!isSuperOrCompanyAdmin && currentApproverUid) {
+      const reqUid = String(c.requester?._id || c.requester || '');
+      if (reqUid && reqUid === currentApproverUid) return false;
+    }
+    return true;
+  }).map(c => ({
     _id: c._id,
     category: 'accounts',
     isMaterialRequest: true,
@@ -2717,7 +3172,7 @@ const PendingApprovals = () => {
     raw: c
   }));
 
-  const allAccountMaterialHistoryItems = !canViewAccountMaterialHistoryTab ? [] : closeRequests
+  const allAccountMaterialHistoryItems = !canViewAccountMaterialHistoryTab ? [] : accountMaterialHistory
     .filter(c =>
       ['DC FOC', 'Invoice'].includes(c.documentType) &&
       ['pending_store_acceptance', 'approved', 'closed', 'rejected', 'cancelled'].includes(c.status)
@@ -2932,6 +3387,8 @@ const PendingApprovals = () => {
     displayItems = allRmPendingItems;
   } else if (activeTab === 'store') {
     displayItems = allStoreItems;
+  } else if (activeTab === 'store_history') {
+    displayItems = allStoreHistoryItems;
   } else if (activeTab === 'account_materials') {
     displayItems = allAccountMaterialItems;
   } else if (activeTab === 'account_materials_history') {
@@ -3001,7 +3458,8 @@ const PendingApprovals = () => {
   const isServerFilteredClaim = (item) =>
     item?.type === 'accounts_expense' ||
     item?.type === 'rm_pending_expense' ||
-    item?.type === 'expense_history';
+    item?.type === 'expense_history' ||
+    item?.type === 'close_request_accounts';
   const isSearchMidDebounce = searchTerm.trim() !== debouncedSearch;
 
   if (searchTerm) {
@@ -3169,14 +3627,22 @@ const PendingApprovals = () => {
 
   // Always show claims from latest apply claims (latest submission/creation date first)
   displayItems.sort((a, b) => {
-    const timeA = new Date(a.raw?.submittedAt || a.raw?.createdAt || a.date || 0).getTime();
-    const timeB = new Date(b.raw?.submittedAt || b.raw?.createdAt || b.date || 0).getTime();
+    const timeA = new Date(a.raw?.submittedAt || a.date || a.raw?.updatedAt || a.raw?.createdAt || 0).getTime();
+    const timeB = new Date(b.raw?.submittedAt || b.date || b.raw?.updatedAt || b.raw?.createdAt || 0).getTime();
     return timeB - timeA;
   });
 
-  // 15-per-page visible slice + server-side Load More for EVERY tab
+  // Numbered Pagination for Store, Store History, Account Material, Material History, Expense History
+  const isNumberedPaginatedTab = ['store', 'store_history', 'account_materials', 'account_materials_history', 'expense_history'].includes(activeTab);
+  const isSinglePageServerTab = ['account_materials', 'account_materials_history', 'expense_history'].includes(activeTab);
+  const activeTabPage = tabPages[activeTab] || 1;
   const currentTabLimit = visibleLimits[activeTab] || PAGE_SIZE;
-  const visibleItems = displayItems.slice(0, currentTabLimit);
+
+  const visibleItems = isNumberedPaginatedTab
+    ? (isSinglePageServerTab
+        ? displayItems
+        : displayItems.slice((activeTabPage - 1) * PAGE_SIZE, activeTabPage * PAGE_SIZE))
+    : displayItems.slice(0, currentTabLimit);
 
   const serverHasMoreForTab =
     activeTab === 'all'
@@ -3194,8 +3660,41 @@ const PendingApprovals = () => {
   const clientHasMoreForTab = displayItems.length > visibleItems.length;
   const hasMoreForTab = clientHasMoreForTab || serverHasMoreForTab;
 
+  const hasClientFilterOnStore = Boolean(
+    searchTerm.trim() ||
+    (filterEmployee && filterEmployee !== 'ALL') ||
+    (filterStatus && filterStatus !== 'ALL') ||
+    filterFromDate ||
+    filterToDate
+  );
+
+  const storeBadgeCount = storeMeta.hasServerMore ? Math.max(storeMeta.total, allStoreItems.length) : allStoreItems.length;
+  const storeHistoryBadgeCount = storeHistoryMeta.loaded
+    ? (storeHistoryMeta.hasServerMore ? Math.max(storeHistoryMeta.total, allStoreHistoryItems.length) : allStoreHistoryItems.length)
+    : null;
+  const accMatBadgeCount = accMatMeta.unfilteredTotal !== null
+    ? accMatMeta.unfilteredTotal
+    : (accMatMeta.loaded ? accMatMeta.total : allAccountMaterialItems.length);
+  const accMatHistoryBadgeCount = accMatHistoryMeta.unfilteredTotal !== null
+    ? accMatHistoryMeta.unfilteredTotal
+    : (accMatHistoryMeta.loaded ? accMatHistoryMeta.total : allAccountMaterialHistoryItems.length);
+
   const totalForCurrentTab = (() => {
     if (isSearchMidDebounce) return Math.max(displayItems.length, visibleItems.length);
+    if (activeTab === 'store') {
+      if (hasClientFilterOnStore) return displayItems.length;
+      return storeMeta.hasServerMore ? Math.max(storeMeta.total, displayItems.length) : displayItems.length;
+    }
+    if (activeTab === 'store_history') {
+      if (hasClientFilterOnStore) return displayItems.length;
+      return storeHistoryMeta.hasServerMore ? Math.max(storeHistoryMeta.total, displayItems.length) : displayItems.length;
+    }
+    if (activeTab === 'account_materials') {
+      return accMatMeta.loaded ? Math.max(displayItems.length, accMatMeta.total) : displayItems.length;
+    }
+    if (activeTab === 'account_materials_history') {
+      return accMatHistoryMeta.loaded ? Math.max(displayItems.length, accMatHistoryMeta.total) : displayItems.length;
+    }
     if (activeTab === 'expense_claims' || activeTab === 'account_claims') {
       if (hasServerFilters && typeof expenseMeta.pendingFilteredTotal === 'number') {
         const matchingVisits = displayItems.filter((i) => i.type === 'visit').length;
@@ -3225,10 +3724,77 @@ const PendingApprovals = () => {
       }
       const expTot = expenseMeta.loaded ? (expenseMeta.pendingTotal + expenseMeta.approvedTotal) : expenseClaims.length;
       const rmTot = canViewRmPendingTab ? (rmMeta.loaded ? rmMeta.total : allRmPendingItems.length) : 0;
-      return expTot + rmTot + allAccountClaimItems.length + allStoreItems.length + allAccountMaterialItems.length;
+      return expTot + rmTot + allAccountClaimItems.length + storeBadgeCount + accMatBadgeCount;
     }
     return displayItems.length;
   })();
+
+  const totalPagesForTab = Math.max(1, Math.ceil(totalForCurrentTab / PAGE_SIZE));
+
+  const handlePageChange = async (nextPage) => {
+    if (loadingMore || loading) return;
+    const clampedPage = Math.max(1, Math.min(totalPagesForTab, nextPage));
+    if (clampedPage === activeTabPage) return;
+
+    setTabPages((prev) => ({ ...prev, [activeTab]: clampedPage }));
+    if (typeof window !== 'undefined') {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+
+    const reqConfig = getReqConfig(selectedCompanyId);
+    const neededItems = clampedPage * PAGE_SIZE;
+
+    if (activeTab === 'store') {
+      if (!hasClientFilterOnStore && storeMeta.hasServerMore && neededItems > storeMeta.loadedLimit) {
+        setLoadingMore(true);
+        try {
+          await fetchStoreData(reqConfig, clampedPage);
+        } finally {
+          setLoadingMore(false);
+        }
+      }
+      return;
+    }
+
+    if (activeTab === 'store_history') {
+      if (!hasClientFilterOnStore && storeHistoryMeta.hasServerMore && neededItems > storeHistoryMeta.loadedLimit) {
+        setLoadingMore(true);
+        try {
+          await fetchStoreHistoryData(reqConfig, clampedPage);
+        } finally {
+          setLoadingMore(false);
+        }
+      }
+      return;
+    }
+
+    setLoadingMore(true);
+    try {
+      if (activeTab === 'account_materials') {
+        await fetchAccountMaterialsData(reqConfig, { mode: 'pending', page: clampedPage, filters: activeServerFilters });
+      } else if (activeTab === 'account_materials_history') {
+        await fetchAccountMaterialsData(reqConfig, { mode: 'history', page: clampedPage, filters: activeServerFilters });
+      } else if (activeTab === 'expense_history') {
+        await fetchExpenseHistoryData(reqConfig, { page: clampedPage, append: false, filters: activeServerFilters });
+      }
+    } finally {
+      setLoadingMore(false);
+    }
+  };
+
+  const getPaginationWindow = (current, total) => {
+    if (total <= 7) {
+      return Array.from({ length: total }, (_, idx) => idx + 1);
+    }
+    const pages = [1];
+    const start = Math.max(2, current - 1);
+    const end = Math.min(total - 1, current + 1);
+    if (start > 2) pages.push('...');
+    for (let p = start; p <= end; p++) pages.push(p);
+    if (end < total - 1) pages.push('...');
+    pages.push(total);
+    return pages;
+  };
 
   const handleLoadMore = async () => {
     if (loadingMore || loading) return;
@@ -3585,7 +4151,7 @@ const PendingApprovals = () => {
               className={`px-5 py-2.5 rounded-2xl font-bold text-xs transition-all flex items-center gap-2 whitespace-nowrap cursor-pointer ${activeTab === 'all' ? 'bg-indigo-600 text-white shadow-lg shadow-indigo-100' : 'bg-slate-50 text-slate-600 hover:bg-slate-100'}`}
             >
               <Layers size={15} />
-              All Approvals ({(expenseMeta.loaded ? (expenseMeta.pendingTotal + expenseMeta.approvedTotal + allAccountClaimItems.length) : allExpenseClaimItems.length) + (canViewRmPendingTab ? (rmMeta.loaded ? rmMeta.total : allRmPendingItems.length) : 0) + allStoreItems.length + allAccountMaterialItems.length})
+              All Approvals ({(expenseMeta.loaded ? (expenseMeta.pendingTotal + expenseMeta.approvedTotal + allAccountClaimItems.length) : allExpenseClaimItems.length) + (canViewRmPendingTab ? (rmMeta.loaded ? rmMeta.total : allRmPendingItems.length) : 0) + storeBadgeCount + accMatBadgeCount})
             </button>
           )}
 
@@ -3635,7 +4201,17 @@ const PendingApprovals = () => {
               className={`px-5 py-2.5 rounded-2xl font-bold text-xs transition-all flex items-center gap-2 whitespace-nowrap cursor-pointer ${activeTab === 'store' ? 'bg-indigo-600 text-white shadow-lg shadow-indigo-100' : 'bg-slate-50 text-slate-600 hover:bg-slate-100'}`}
             >
               <ArrowRightLeft size={15} />
-              Store & Material ({allStoreItems.length})
+              Store & Material ({storeBadgeCount})
+            </button>
+          )}
+
+          {canViewStoreHistoryTab && (
+            <button
+              onClick={() => setActiveTab('store_history')}
+              className={`px-5 py-2.5 rounded-2xl font-bold text-xs transition-all flex items-center gap-2 whitespace-nowrap cursor-pointer ${activeTab === 'store_history' ? 'bg-indigo-600 text-white shadow-lg shadow-indigo-100' : 'bg-slate-50 text-slate-600 hover:bg-slate-100'}`}
+            >
+              <History size={15} />
+              Store History{storeHistoryBadgeCount !== null ? ` (${storeHistoryBadgeCount})` : ''}
             </button>
           )}
 
@@ -3645,7 +4221,7 @@ const PendingApprovals = () => {
               className={`px-5 py-2.5 rounded-2xl font-bold text-xs transition-all flex items-center gap-2 whitespace-nowrap cursor-pointer ${activeTab === 'account_materials' ? 'bg-indigo-600 text-white shadow-lg shadow-indigo-100' : 'bg-slate-50 text-slate-600 hover:bg-slate-100'}`}
             >
               <Package size={15} />
-              Account Material ({allAccountMaterialItems.length})
+              Account Material ({accMatBadgeCount})
             </button>
           )}
 
@@ -3655,7 +4231,7 @@ const PendingApprovals = () => {
               className={`px-5 py-2.5 rounded-2xl font-bold text-xs transition-all flex items-center gap-2 whitespace-nowrap cursor-pointer ${activeTab === 'account_materials_history' ? 'bg-indigo-600 text-white shadow-lg shadow-indigo-100' : 'bg-slate-50 text-slate-600 hover:bg-slate-100'}`}
             >
               <History size={15} />
-              Material History ({allAccountMaterialHistoryItems.length})
+              Material History ({accMatHistoryBadgeCount})
             </button>
           )}
 
@@ -3793,6 +4369,11 @@ const PendingApprovals = () => {
                             { value: 'PAID', label: 'Paid', icon: CheckCircle2, iconColor: 'text-emerald-600' },
                             ...(!isAccountAdmin ? [{ value: 'REJECTED', label: 'Rejected', icon: XCircle, iconColor: 'text-rose-600' }] : []),
                           ]
+                        : (activeTab === 'store_history' || activeTab === 'account_materials_history')
+                          ? [
+                              { value: 'PAID', label: 'Approved / Completed', icon: CheckCircle2, iconColor: 'text-emerald-600' },
+                              { value: 'REJECTED', label: 'Rejected / Cancelled', icon: XCircle, iconColor: 'text-rose-600' },
+                            ]
                         : activeTab === 'approved_claims'
                           ? [
                               ...(isTwoApprovalEnabled
@@ -3949,20 +4530,28 @@ const PendingApprovals = () => {
           <h3 className="text-lg font-bold text-slate-900 m-0">
             {activeTab === 'expense_history'
               ? 'No Expense History Found'
-              : activeTab === 'approved_claims'
-                ? 'No Approved Claims Pending Payment!'
-                : activeTab === 'rm_pending_claims'
-                  ? 'No Reporting Manager Pending Claims!'
-                  : 'All Pending Approvals Cleared!'}
+              : activeTab === 'store_history'
+                ? 'No Store History Found'
+                : activeTab === 'account_materials_history'
+                  ? 'No Material History Found'
+                  : activeTab === 'approved_claims'
+                    ? 'No Approved Claims Pending Payment!'
+                    : activeTab === 'rm_pending_claims'
+                      ? 'No Reporting Manager Pending Claims!'
+                      : 'All Pending Approvals Cleared!'}
           </h3>
           <p className="text-xs font-medium text-slate-400 max-w-sm">
             {activeTab === 'expense_history'
               ? 'There are currently no approved or rejected expense claims recorded.'
-              : activeTab === 'approved_claims'
-                ? 'There are currently no approved expense claims awaiting payment.'
-                : activeTab === 'rm_pending_claims'
-                  ? 'There are currently no claims waiting on Reporting Manager approval.'
-                  : 'There are currently no pending approval requests matching your selection.'}
+              : activeTab === 'store_history'
+                ? 'There are currently no completed, approved, or rejected store material requests recorded.'
+                : activeTab === 'account_materials_history'
+                  ? 'There are currently no processed DC FOC or Invoice material conversion records.'
+                  : activeTab === 'approved_claims'
+                    ? 'There are currently no approved expense claims awaiting payment.'
+                    : activeTab === 'rm_pending_claims'
+                      ? 'There are currently no claims waiting on Reporting Manager approval.'
+                      : 'There are currently no pending approval requests matching your selection.'}
           </p>
         </div>
       ) : (
@@ -4372,34 +4961,97 @@ const PendingApprovals = () => {
           })}
           </div>
 
-          {/* Load More Footer (15 per batch across every tab) */}
-          <div className="flex flex-col sm:flex-row items-center justify-between gap-3 bg-white rounded-2xl border border-slate-200/80 px-5 py-3.5 shadow-xs">
-            <p className="text-xs font-bold text-slate-500 m-0">
-              Showing <span className="text-slate-900 font-extrabold">{visibleItems.length}</span> of{' '}
-              <span className="text-indigo-700 font-extrabold">{totalForCurrentTab}</span> item{totalForCurrentTab === 1 ? '' : 's'}
-            </p>
-            {hasMoreForTab ? (
-              <button
-                type="button"
-                onClick={handleLoadMore}
-                disabled={loadingMore}
-                className="px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white text-xs font-extrabold shadow-sm shadow-indigo-200 transition-all flex items-center gap-2 active:scale-95 cursor-pointer"
-              >
-                {loadingMore ? (
-                  <>
-                    <Loader2 size={14} className="animate-spin" />
-                    Loading next {PAGE_SIZE}...
-                  </>
-                ) : (
-                  <>
-                    Load More (Next {Math.min(PAGE_SIZE, Math.max(1, totalForCurrentTab - visibleItems.length))})
-                  </>
+          {/* Pagination Footer: Numbered Pagination for Store / Account Material / History tabs, Load More for remaining tabs */}
+          {isNumberedPaginatedTab ? (
+            <div className="flex flex-col sm:flex-row items-center justify-between gap-3 bg-white rounded-2xl border border-slate-200/80 px-5 py-3.5 shadow-xs">
+              <p className="text-xs font-bold text-slate-500 m-0">
+                Showing{' '}
+                <span className="text-slate-900 font-extrabold">
+                  {totalForCurrentTab === 0 ? 0 : (activeTabPage - 1) * PAGE_SIZE + 1}–{Math.min((activeTabPage - 1) * PAGE_SIZE + visibleItems.length, totalForCurrentTab)}
+                </span>{' '}
+                of <span className="text-indigo-700 font-extrabold">{totalForCurrentTab}</span> item{totalForCurrentTab === 1 ? '' : 's'}
+                <span className="text-slate-400 mx-1.5">•</span>
+                Page <span className="text-slate-900 font-extrabold">{activeTabPage}</span> of{' '}
+                <span className="text-slate-900 font-extrabold">{totalPagesForTab}</span>
+              </p>
+
+              <div className="flex items-center gap-1.5 flex-wrap justify-center">
+                {loadingMore && (
+                  <span className="inline-flex items-center gap-1 text-[11px] font-bold text-indigo-600 mr-1">
+                    <Loader2 size={13} className="animate-spin" />
+                    Loading...
+                  </span>
                 )}
-              </button>
-            ) : (
-              <span className="text-[11px] font-bold text-emerald-600">All items loaded</span>
-            )}
-          </div>
+                <button
+                  type="button"
+                  onClick={() => handlePageChange(activeTabPage - 1)}
+                  disabled={activeTabPage <= 1 || loadingMore}
+                  className="px-3 py-1.5 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 disabled:opacity-45 disabled:cursor-not-allowed text-slate-700 text-xs font-extrabold transition-all cursor-pointer"
+                >
+                  Prev
+                </button>
+
+                {getPaginationWindow(activeTabPage, totalPagesForTab).map((p, idx) =>
+                  p === '...' ? (
+                    <span key={`ellipsis-${idx}`} className="px-2 text-xs font-bold text-slate-400">
+                      ...
+                    </span>
+                  ) : (
+                    <button
+                      key={`page-${p}`}
+                      type="button"
+                      onClick={() => handlePageChange(p)}
+                      disabled={loadingMore}
+                      className={`min-w-[32px] h-8 px-2.5 rounded-xl text-xs font-extrabold transition-all cursor-pointer ${
+                        p === activeTabPage
+                          ? 'bg-indigo-600 text-white shadow-sm shadow-indigo-200'
+                          : 'bg-slate-50 hover:bg-indigo-50 text-slate-700 hover:text-indigo-700 border border-slate-200'
+                      }`}
+                    >
+                      {p}
+                    </button>
+                  )
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => handlePageChange(activeTabPage + 1)}
+                  disabled={activeTabPage >= totalPagesForTab || loadingMore}
+                  className="px-3 py-1.5 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 disabled:opacity-45 disabled:cursor-not-allowed text-slate-700 text-xs font-extrabold transition-all cursor-pointer"
+                >
+                  Next
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="flex flex-col sm:flex-row items-center justify-between gap-3 bg-white rounded-2xl border border-slate-200/80 px-5 py-3.5 shadow-xs">
+              <p className="text-xs font-bold text-slate-500 m-0">
+                Showing <span className="text-slate-900 font-extrabold">{visibleItems.length}</span> of{' '}
+                <span className="text-indigo-700 font-extrabold">{totalForCurrentTab}</span> item{totalForCurrentTab === 1 ? '' : 's'}
+              </p>
+              {hasMoreForTab ? (
+                <button
+                  type="button"
+                  onClick={handleLoadMore}
+                  disabled={loadingMore}
+                  className="px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white text-xs font-extrabold shadow-sm shadow-indigo-200 transition-all flex items-center gap-2 active:scale-95 cursor-pointer"
+                >
+                  {loadingMore ? (
+                    <>
+                      <Loader2 size={14} className="animate-spin" />
+                      Loading next {PAGE_SIZE}...
+                    </>
+                  ) : (
+                    <>
+                      Load More (Next {Math.min(PAGE_SIZE, Math.max(1, totalForCurrentTab - visibleItems.length))})
+                    </>
+                  )}
+                </button>
+              ) : (
+                <span className="text-[11px] font-bold text-emerald-600">All items loaded</span>
+              )}
+            </div>
+          )}
         </div>
       )}
 

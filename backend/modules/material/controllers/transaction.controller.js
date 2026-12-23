@@ -658,10 +658,26 @@ exports.getTransactions = async (req, res) => {
       (uRole === 'department_admin' && ['store', 'warehouse'].includes(uAdminType));
     const isStoreUser = isStoreAdminOrTL;
 
-    const isCentral = ['super_admin', 'superadmin', 'admin', 'company_admin'].includes(uRole) ||
+    const uDesig = String(req.user.designation || '').toLowerCase().trim();
+    const isExecRole =
+      !['TCCA1', 'TCSA1', 'COMPANY_ADMIN', 'SUPER_ADMIN'].includes(uRoleCode) && (
+        /^[A-Z]{2,5}[A-Z]{2}\d{1,2}[A-Z]$/i.test(uRoleCode) ||
+        (Number.isFinite(Number(req.user.roleLevel)) && Number(req.user.roleLevel) >= 1) ||
+        uDesig === 'management'
+      );
+
+    const isCentral =
+      req.user.isSuperAdmin === true ||
       req.user.scope === 'GLOBAL' ||
-      (uRole === 'department_admin' && ['management', 'accounts', ''].includes(uAdminType)) ||
-      ['management', 'accounts'].includes(uRole);
+      ['super_admin', 'superadmin', 'company_admin', 'companyadmin'].includes(uRole) ||
+      ['TCSA1', 'TCCA1', 'SUPER_ADMIN', 'COMPANY_ADMIN'].includes(uRoleCode) ||
+      (uRole === 'admin' && !isExecRole);
+
+    const isManagementRole = !isCentral && (
+      uRole === 'management' ||
+      (uRole === 'admin' && isExecRole) ||
+      (uRole === 'department_admin' && uAdminType === 'management')
+    );
 
     let userDeptId = null;
     if (req.user.department) {
@@ -711,9 +727,23 @@ exports.getTransactions = async (req, res) => {
           { assignedTo: String(req.user._id), status: { $in: storePostMgtStatuses } },
           { status: { $in: storeVisibleStatuses } },
         ];
+      } else if (isManagementRole) {
+        filter.$or = [
+          { requester: req.user._id },
+          { receiver: req.user._id },
+          { teamLead: req.user._id },
+          { managementApprover: req.user._id },
+          { 'approvalChain.user': req.user._id },
+          { status: 'tl_approved', managementApprover: null },
+          { handler: req.user._id },
+          { handlerHistory: req.user._id },
+          { 'pendingHandlerTransfer.toHandler': req.user._id, 'pendingHandlerTransfer.status': 'pending' },
+          { 'pendingHandlerTransfer.fromHandler': req.user._id },
+        ];
       } else if (uRole === 'team_lead') {
         filter.$or = [
           { requester: req.user._id },
+          { receiver: req.user._id },
           { handler: req.user._id },
           { handlerHistory: req.user._id },
           { assignedStoreUser: req.user._id },
@@ -721,7 +751,9 @@ exports.getTransactions = async (req, res) => {
           { 'pendingHandlerTransfer.toHandler': req.user._id, 'pendingHandlerTransfer.status': 'pending' },
           { 'pendingHandlerTransfer.fromHandler': req.user._id },
           { teamLead: req.user._id },
-          ...(userDeptId ? [{ status: 'submitted', department: userDeptId }] : [{ status: 'submitted', teamLead: req.user._id }]),
+          { managementApprover: req.user._id },
+          { 'approvalChain.user': req.user._id },
+          ...(userDeptId ? [{ status: 'submitted', teamLead: null, department: userDeptId }] : []),
         ];
       } else if (uRole === 'department_admin') {
         const storePostMgtStatuses = [
@@ -736,15 +768,15 @@ exports.getTransactions = async (req, res) => {
           { assignedTo: req.user._id, status: { $in: storePostMgtStatuses } },
           { assignedTo: String(req.user._id), status: { $in: storePostMgtStatuses } },
           { requester: req.user._id },
+          { receiver: req.user._id },
           { managementApprover: req.user._id },
           { teamLead: req.user._id },
+          { 'approvalChain.user': req.user._id },
           { handler: req.user._id },
           { handlerHistory: req.user._id },
           { 'pendingHandlerTransfer.toHandler': req.user._id, 'pendingHandlerTransfer.status': 'pending' },
           { 'pendingHandlerTransfer.fromHandler': req.user._id },
-          ...(uAdminType === 'store'
-            ? [{ status: { $in: storePostMgtStatuses } }]
-            : (userDeptId ? [{ status: { $in: ['submitted', 'tl_approved'] }, department: userDeptId }] : [{ status: { $in: ['submitted', 'tl_approved'] }, managementApprover: req.user._id }])),
+          ...(uAdminType === 'store' ? [{ status: { $in: storePostMgtStatuses } }] : []),
         ];
       } else {
         const userBarcodes = await Barcode.find({
@@ -795,7 +827,9 @@ exports.getTransactions = async (req, res) => {
           { receiver: req.user._id },
           { sender: req.user._id },
           { createdBy: req.user._id },
+          { teamLead: req.user._id },
           { managementApprover: req.user._id },
+          { 'approvalChain.user': req.user._id },
           { assignedStoreUser: req.user._id },
           { assignedStoreUser: String(req.user._id) },
           { assignedTo: req.user._id },
@@ -812,6 +846,11 @@ exports.getTransactions = async (req, res) => {
           ] : [])
         ];
       }
+      if (companyId && Array.isArray(filter.$or)) {
+        const roleOr = filter.$or;
+        delete filter.$or;
+        filter.$and = [...(filter.$and || []), companyFilter, { $or: roleOr }];
+      }
     }
 
     if (statusQuery && statusQuery !== 'all') {
@@ -819,6 +858,8 @@ exports.getTransactions = async (req, res) => {
         filter.status = { $in: ['submitted', 'tl_approved', 'mgt_approved', 'ready_for_dispatch', 'ready_for_dispatch_checklist', 'ready_for_return_checklist', 'store_accepted', 'handler_assigned', 'dispatched', 'active', 'partially_returned'] };
       } else if (statusQuery === 'pending') {
         filter.status = { $in: ['submitted', 'tl_approved', 'mgt_approved', 'ready_for_dispatch', 'ready_for_dispatch_checklist', 'ready_for_return_checklist', 'store_accepted', 'handler_assigned', 'dispatched'] };
+      } else if (statusQuery === 'history') {
+        filter.status = { $in: ['active', 'partially_returned', 'completed', 'closed', 'approved', 'rejected', 'cancelled'] };
       } else if (statusQuery === 'completed') {
         filter.status = 'closed';
       } else {
@@ -955,6 +996,7 @@ exports.getTransactions = async (req, res) => {
       filteredTransactions = filteredTransactions.filter(txn => {
         const reqId = (txn.requester?._id || txn.requester || txn.sender?._id || txn.sender || txn.createdBy?._id || txn.createdBy)?.toString();
         const isRequester = reqId === uId;
+        const isReceiver = (txn.receiver?._id || txn.receiver)?.toString() === uId;
 
         // 1. Requester ALWAYS sees each and every transaction
         if (isRequester) {
@@ -982,6 +1024,9 @@ exports.getTransactions = async (req, res) => {
         const isAssignedStore = storeId === uId || assignedStoreUserId === uId || assignedToId === uId || isStoreConfigEmployee;
         const isAssignedHandler = handlerId === uId;
         const isPendingToHandler = toHandlerId === uId;
+        const isPastHandler =
+          (Array.isArray(txn.handlerHistory) && txn.handlerHistory.some((h) => String(h?._id || h || '') === uId)) ||
+          String(txn.pendingHandlerTransfer?.fromHandler?._id || txn.pendingHandlerTransfer?.fromHandler || '') === uId;
 
         const txnDeptId = String(txn.department?._id || txn.department || '');
         const isSameDeptTL = uRole === 'team_lead' && Boolean(userDeptId) && Boolean(txnDeptId) && txnDeptId === String(userDeptId);
@@ -1012,7 +1057,7 @@ exports.getTransactions = async (req, res) => {
           // Case 3A: Rejected at Delivery / Receipt Stage (Store sent to requester and then rejected)
           // Show all participants in this process (Requester, TL, Management, Store, Handler)
           if (isDeliveryRejection || hasMgtApproval) {
-            return isTLRole || isMgtRole || isStoreRole || isAssignedHandler || isPendingToHandler;
+            return isTLRole || isMgtRole || isStoreRole || isAssignedHandler || isPendingToHandler || isPastHandler;
           }
 
           // Case 3B: Rejected by Management (TL approved, Management rejected)
@@ -1049,13 +1094,13 @@ exports.getTransactions = async (req, res) => {
         }
 
         if (['store_accepted', 'handler_assigned', 'dispatched'].includes(status)) {
-          // Store dispatch / transit stage: Visible to Requester, TL, Store, Handlers, and the particular MG/TL who approved it (for History)
-          return isTLRole || isStoreRole || isAssignedHandler || isPendingToHandler || isAssignedMgt || hasApprovedByMe;
+          // Store dispatch / transit stage: Visible to Requester, designated Receiver (once dispatched), TL, Store, Handlers, and approving MG/TL
+          return (isReceiver && status === 'dispatched') || isTLRole || isStoreRole || isAssignedHandler || isPendingToHandler || isPastHandler || isAssignedMgt || hasApprovedByMe;
         }
 
         if (['active', 'partially_returned', 'closed', 'completed'].includes(status)) {
           // Visible to all participants
-          return isTLRole || isMgtRole || isStoreRole || isAssignedHandler || isPendingToHandler || hasApprovedByMe;
+          return isReceiver || isTLRole || isMgtRole || isStoreRole || isAssignedHandler || isPendingToHandler || isPastHandler || hasApprovedByMe;
         }
 
         return false;
@@ -1621,19 +1666,34 @@ exports.approveTransaction = async (req, res) => {
     }
 
     const txnTeamLeadId = transaction.teamLead ? String(transaction.teamLead._id || transaction.teamLead) : null;
+    const txnMgtApproverId = transaction.managementApprover ? String(transaction.managementApprover._id || transaction.managementApprover) : null;
     const txnDeptId = transaction.department ? String(transaction.department._id || transaction.department) : null;
     const userDeptId = req.user.department ? String(req.user.department._id || req.user.department) : null;
+    const appRoleCode = String(req.user.roleCode || '').toUpperCase().trim();
+    const appDesig = String(req.user.designation || '').toLowerCase().trim();
+    const appIsExec =
+      !['TCCA1', 'TCSA1', 'COMPANY_ADMIN', 'SUPER_ADMIN'].includes(appRoleCode) && (
+        /^[A-Z]{2,5}[A-Z]{2}\d{1,2}[A-Z]$/i.test(appRoleCode) ||
+        (Number.isFinite(Number(req.user.roleLevel)) && Number(req.user.roleLevel) >= 1) ||
+        appDesig === 'management'
+      );
+    const isTopAdminOverride =
+      req.user.isSuperAdmin === true ||
+      req.user.scope === 'GLOBAL' ||
+      ['super_admin', 'superadmin', 'company_admin', 'companyadmin'].includes(uRole) ||
+      ['TCSA1', 'TCCA1', 'SUPER_ADMIN', 'COMPANY_ADMIN'].includes(appRoleCode) ||
+      (uRole === 'admin' && !appIsExec);
 
     const isAssignedTL = Boolean(txnTeamLeadId && txnTeamLeadId === userIdStr);
-    const isSameDeptTL = uRole === 'team_lead' && Boolean(txnDeptId && userDeptId && txnDeptId === userDeptId);
-    const isTLUser = isAssignedTL || isSameDeptTL || isAdmin;
+    const isSameDeptTL = !txnTeamLeadId && uRole === 'team_lead' && Boolean(txnDeptId && userDeptId && txnDeptId === userDeptId);
+    const isTLUser = isAssignedTL || isSameDeptTL || isTopAdminOverride;
 
-    const isMgtUser = (
-      (uRole === 'department_admin' && (req.user.departmentAdminType === 'management' || req.user.adminType === 'management' || !req.user.departmentAdminType)) ||
+    const isAssignedMgt = Boolean(txnMgtApproverId && txnMgtApproverId === userIdStr);
+    const isGenericMgtRole =
       uRole === 'management' ||
-      isAdmin ||
-      (transaction.managementApprover && String(transaction.managementApprover._id || transaction.managementApprover) === userIdStr)
-    );
+      (uRole === 'admin' && appIsExec) ||
+      (uRole === 'department_admin' && (req.user.departmentAdminType === 'management' || req.user.adminType === 'management'));
+    const isMgtUser = isTopAdminOverride || isAssignedMgt || (!txnMgtApproverId && isGenericMgtRole);
 
     const isStoreUser = await isUserAuthorizedForStore(req.user, companyId, transaction);
 

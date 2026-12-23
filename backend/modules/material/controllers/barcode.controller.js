@@ -103,7 +103,8 @@ const isUserStoreApprover = (user) => {
     user.scope === 'GLOBAL' ||
     ['superadmin', 'companyadmin', 'storeadmin', 'storemanager'].includes(normalizedRole) ||
     ['super_admin', 'company_admin', 'superadmin', 'companyadmin', 'store_admin', 'store', 'store_manager', 'tcsa1', 'tcca1', 'tcstr1'].includes(uRole) ||
-    ['TCSA1', 'TCCA1', 'TCSTR1', 'TCST7A', 'SUPER_ADMIN', 'COMPANY_ADMIN', 'STORE_ADMIN'].includes(roleCode)
+    ['TCSA1', 'TCCA1', 'TCSTR1', 'TCST7A', 'SUPER_ADMIN', 'COMPANY_ADMIN', 'STORE_ADMIN'].includes(roleCode) ||
+    (uRole === 'department_admin' && ['store', 'warehouse'].includes(adminType))
   ) {
     return true;
   }
@@ -230,8 +231,8 @@ exports.getBarcodeDetail = async (req, res) => {
 
     let bc = await buildPopulateQuery(Barcode.findOne({ barcode: normalizedBarcode, ...companyQuery }));
 
-    // Fallback 1: Search exact barcode without company restriction
-    if (!bc) {
+    // Fallback 1: Search exact barcode without company restriction ONLY for global/unscoped requests
+    if (!bc && !req.tenant?.companyId) {
       bc = await buildPopulateQuery(Barcode.findOne({ barcode: normalizedBarcode }));
     }
 
@@ -3689,7 +3690,21 @@ exports.getAllTransfers = async (req, res) => {
         }
       } else {
         const userRole = (req.user.role || '').toLowerCase();
-        if (userQuery && !['admin', 'super_admin', 'superadmin', 'company_admin'].includes(userRole) && req.user.scope !== 'GLOBAL') {
+        const userRoleCode = String(req.user.roleCode || '').toUpperCase().trim();
+        const userDesig = String(req.user.designation || '').toLowerCase().trim();
+        const isExecAdmin =
+          !['TCCA1', 'TCSA1', 'COMPANY_ADMIN', 'SUPER_ADMIN'].includes(userRoleCode) && (
+            /^[A-Z]{2,5}[A-Z]{2}\d{1,2}[A-Z]$/i.test(userRoleCode) ||
+            (Number.isFinite(Number(req.user.roleLevel)) && Number(req.user.roleLevel) >= 1) ||
+            userDesig === 'management'
+          );
+        const isTrueTopAdmin =
+          req.user.isSuperAdmin === true ||
+          req.user.scope === 'GLOBAL' ||
+          ['super_admin', 'superadmin', 'company_admin', 'companyadmin'].includes(userRole) ||
+          ['TCSA1', 'TCCA1', 'SUPER_ADMIN', 'COMPANY_ADMIN'].includes(userRoleCode) ||
+          (userRole === 'admin' && !isExecAdmin);
+        if (userQuery && !isTrueTopAdmin) {
           const roleOr = [
             { fromUser: userQuery },
             { toUser: userQuery },
@@ -3700,12 +3715,30 @@ exports.getAllTransfers = async (req, res) => {
       }
     }
 
-    const transfersRaw = await Transfer.find(filter)
+    const statusScope = String(req.query.statusScope || '').trim().toLowerCase();
+    if (statusScope === 'pending') {
+      const pendingCond = { status: { $in: ['pending', 'approved'] } };
+      filter.$and = filter.$and ? [...filter.$and, pendingCond] : [pendingCond];
+    } else if (statusScope === 'history') {
+      const historyCond = { status: { $in: ['completed', 'rejected', 'cancelled'] } };
+      filter.$and = filter.$and ? [...filter.$and, historyCond] : [historyCond];
+    }
+
+    const parsedLimit = parseInt(req.query.limit, 10);
+    const parsedPage = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const hasPagination = Number.isFinite(parsedLimit) && parsedLimit > 0;
+    const totalCount = hasPagination ? await Transfer.countDocuments(filter) : null;
+
+    let transfersQuery = Transfer.find(filter)
       .populate('fromUser', 'fullName name employeeId employeeIdCode role department designation')
       .populate('toUser', 'fullName name employeeId employeeIdCode role department designation')
       .populate('managementApprover', 'fullName name employeeId employeeIdCode role department designation')
       .populate('approvedBy', 'fullName name employeeId employeeIdCode role department designation')
       .sort({ createdAt: -1 });
+    if (hasPagination) {
+      transfersQuery = transfersQuery.skip((parsedPage - 1) * parsedLimit).limit(parsedLimit);
+    }
+    const transfersRaw = await transfersQuery;
 
     const Department = require('../../../models/Department');
     const allDepts = await Department.find(companyId ? { companyId } : {}).lean();
@@ -3772,7 +3805,17 @@ exports.getAllTransfers = async (req, res) => {
       return tObj;
     });
 
-    res.json({ data: transfers, transfers });
+    res.json({
+      data: transfers,
+      transfers,
+      ...(hasPagination ? {
+        total: totalCount,
+        page: parsedPage,
+        limit: parsedLimit,
+        totalPages: Math.max(1, Math.ceil(totalCount / parsedLimit)),
+        hasMore: parsedPage * parsedLimit < totalCount,
+      } : {}),
+    });
   } catch (error) {
     console.error('Get all transfers error:', error);
     res.status(500).json({ message: 'Server error.', error: error.message });
@@ -3867,7 +3910,21 @@ exports.getAllReturns = async (req, res) => {
       filter.$and = filter.$and ? [...filter.$and, roleScope] : [roleScope];
     }
 
-    const returnsRaw = await Return.find(filter)
+    const statusScope = String(req.query.statusScope || '').trim().toLowerCase();
+    if (statusScope === 'pending') {
+      const pendingCond = { status: { $nin: ['completed', 'accepted', 'approved', 'rejected', 'cancelled'] } };
+      filter.$and = filter.$and ? [...filter.$and, pendingCond] : [pendingCond];
+    } else if (statusScope === 'history') {
+      const historyCond = { status: { $in: ['completed', 'accepted', 'approved', 'rejected', 'cancelled'] } };
+      filter.$and = filter.$and ? [...filter.$and, historyCond] : [historyCond];
+    }
+
+    const parsedLimit = parseInt(req.query.limit, 10);
+    const parsedPage = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const hasPagination = Number.isFinite(parsedLimit) && parsedLimit > 0;
+    const totalCount = hasPagination ? await Return.countDocuments(filter) : null;
+
+    let returnsQuery = Return.find(filter)
       .populate('fromUser', 'fullName name employeeId employeeIdCode role department designation')
       .populate('returnHandler', 'fullName name employeeId employeeIdCode role department designation')
       .populate('previousHandler', 'fullName name employeeId employeeIdCode role department designation')
@@ -3876,6 +3933,10 @@ exports.getAllReturns = async (req, res) => {
       .populate('store', 'fullName name employeeId employeeIdCode role department designation')
       .populate('assignedStoreUser', 'fullName name employeeId employeeIdCode role department designation')
       .sort({ createdAt: -1 });
+    if (hasPagination) {
+      returnsQuery = returnsQuery.skip((parsedPage - 1) * parsedLimit).limit(parsedLimit);
+    }
+    const returnsRaw = await returnsQuery;
 
     const Department = require('../../../models/Department');
     const allDepts = await Department.find(companyId ? { companyId } : {}).lean();
@@ -3950,7 +4011,17 @@ exports.getAllReturns = async (req, res) => {
       return rObj;
     });
 
-    res.json({ data: returns, returns });
+    res.json({
+      data: returns,
+      returns,
+      ...(hasPagination ? {
+        total: totalCount,
+        page: parsedPage,
+        limit: parsedLimit,
+        totalPages: Math.max(1, Math.ceil(totalCount / parsedLimit)),
+        hasMore: parsedPage * parsedLimit < totalCount,
+      } : {}),
+    });
   } catch (error) {
     console.error('Get all returns error:', error);
     res.status(500).json({ message: 'Server error.' });
@@ -4889,7 +4960,7 @@ exports.getPendingCloseRequests = async (req, res) => {
 
     const userRole = (req.user.role || '').toLowerCase();
     const userRoleCode = (req.user.roleCode || '').toUpperCase();
-    const adminType = (req.user.departmentAdminType || '').toLowerCase();
+    const adminType = (req.user.departmentAdminType || req.user.adminType || '').toLowerCase();
 
     const isSuperAdmin = userRole === 'super_admin' || userRole === 'superadmin' || userRoleCode === 'TCSA1' || req.user.scope === 'GLOBAL';
     const isCompanyAdmin = userRole === 'company_admin' || userRoleCode === 'TCCA1';
@@ -4934,7 +5005,7 @@ exports.getPendingCloseRequests = async (req, res) => {
     const hasAssignedClose = assignedCloseReqs.length > 0;
 
     const isStoreAdmin = isUserStoreApprover(req.user) || userRole === 'store' || userRole === 'store_admin' || isWorkflowAssignedStore || (userRole === 'department_admin' && (adminType === 'store' || adminType === 'warehouse'));
-    const isAccountsAdmin = userRole === 'accounts' || userRole === 'account_admin' || userRole === 'account' || userRoleCode === 'TCACC1' || userRoleCode === 'TCACC2' || userRoleCode === 'ACCOUNT_ADMIN' || (userRole === 'department_admin' && (adminType === 'accounts' || adminType === 'account'));
+    const isAccountsAdmin = ['accounts', 'account_admin', 'accounts_admin', 'account', 'finance', 'tcacc1', 'tcacc2'].includes(userRole) || ['TCACC1', 'TCACC2', 'ACCOUNT_ADMIN', 'ACCOUNTS_ADMIN', 'FINANCE'].includes(userRoleCode) || (userRole === 'department_admin' && ['accounts', 'account', 'finance'].includes(adminType));
     const isManagementAdmin = userRole === 'management' || userRole === 'admin' || (userRole === 'department_admin' && adminType === 'management');
     const isTeamLead = userRole === 'team_lead' || userRole === 'tl' || userRole === 'teamlead' || userRoleCode === 'TCTL1' || userRoleCode.includes('TL') || Boolean(req.user.isTeamLead) || subordinateIds.length > 0 || tlTxnIds.length > 0 || hasAssignedClose;
 
@@ -5039,7 +5110,7 @@ exports.handleCloseRequest = async (req, res) => {
 
     const userRole = (req.user.role || '').toLowerCase();
     const userRoleCode = (req.user.roleCode || '').toUpperCase();
-    const adminType = (req.user.departmentAdminType || '').toLowerCase();
+    const adminType = (req.user.departmentAdminType || req.user.adminType || '').toLowerCase();
 
     const isSuperAdmin = userRole === 'super_admin' || userRole === 'superadmin' || userRoleCode === 'TCSA1' || req.user.scope === 'GLOBAL';
     const isCompanyAdmin = userRole === 'company_admin' || userRoleCode === 'TCCA1';
@@ -5064,7 +5135,7 @@ exports.handleCloseRequest = async (req, res) => {
     } catch (e) { }
 
     const isStoreAdmin = isUserStoreApprover(req.user) || userRole === 'store' || userRole === 'store_admin' || isWorkflowAssignedStore || (userRole === 'department_admin' && (adminType === 'store' || adminType === 'warehouse'));
-    const isAccountsAdmin = userRole === 'accounts' || userRole === 'account_admin' || userRole === 'account' || userRoleCode === 'TCACC1' || userRoleCode === 'TCACC2' || userRoleCode === 'ACCOUNT_ADMIN' || (userRole === 'department_admin' && (adminType === 'accounts' || adminType === 'account'));
+    const isAccountsAdmin = ['accounts', 'account_admin', 'accounts_admin', 'account', 'finance', 'tcacc1', 'tcacc2'].includes(userRole) || ['TCACC1', 'TCACC2', 'ACCOUNT_ADMIN', 'ACCOUNTS_ADMIN', 'FINANCE'].includes(userRoleCode) || (userRole === 'department_admin' && ['accounts', 'account', 'finance'].includes(adminType));
     const isManagementAdmin = userRole === 'management' || userRole === 'admin' || (userRole === 'department_admin' && adminType === 'management');
     const isTeamLead = userRole === 'team_lead' || userRole === 'tl' || userRole === 'teamlead' || userRoleCode === 'TCTL1' || userRoleCode.includes('TL') || Boolean(req.user.isTeamLead);
 
@@ -6229,10 +6300,35 @@ exports.getAllSplitRequests = async (req, res) => {
       filter.requester = req.user._id;
     }
     const SplitRequest = require('../models/SplitRequest');
-    const requests = await SplitRequest.find(filter)
+    const statusScope = String(req.query.statusScope || '').trim().toLowerCase();
+    if (statusScope === 'pending') {
+      filter.status = { $in: ['pending', 'store_accepted'] };
+    } else if (statusScope === 'history') {
+      filter.status = { $in: ['approved', 'completed', 'rejected', 'cancelled'] };
+    }
+    const parsedLimit = parseInt(req.query.limit, 10);
+    const parsedPage = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const hasPagination = Number.isFinite(parsedLimit) && parsedLimit > 0;
+    const totalCount = hasPagination ? await SplitRequest.countDocuments(filter) : null;
+
+    let splitsQuery = SplitRequest.find(filter)
       .populate('requester', 'fullName name employeeId')
+      .populate('approvedBy', 'fullName name employeeId')
       .sort({ createdAt: -1 });
-    res.json({ data: requests });
+    if (hasPagination) {
+      splitsQuery = splitsQuery.skip((parsedPage - 1) * parsedLimit).limit(parsedLimit);
+    }
+    const requests = await splitsQuery;
+    res.json({
+      data: requests,
+      ...(hasPagination ? {
+        total: totalCount,
+        page: parsedPage,
+        limit: parsedLimit,
+        totalPages: Math.max(1, Math.ceil(totalCount / parsedLimit)),
+        hasMore: parsedPage * parsedLimit < totalCount,
+      } : {}),
+    });
   } catch (error) {
     console.error('Get all split requests error:', error);
     res.status(500).json({ message: 'Server error.' });
@@ -6248,10 +6344,22 @@ exports.getAllCloseRequests = async (req, res) => {
     const uRole = String(req.user.role || '').toLowerCase();
     const uRoleCode = String(req.user.roleCode || '').toUpperCase().trim().replace(/[-\s]/g, '_');
     const uAdminType = String(req.user.departmentAdminType || req.user.adminType || '').toLowerCase();
-    const isTopAdmin = ['super_admin', 'superadmin', 'company_admin', 'companyadmin', 'admin'].includes(uRole) || ['TCSA1', 'TCCA1', 'SUPER_ADMIN', 'COMPANY_ADMIN'].includes(uRoleCode) || req.user.scope === 'GLOBAL';
+    const uDesig = String(req.user.designation || '').toLowerCase().trim();
+    const isExecRole =
+      !['TCCA1', 'TCSA1', 'COMPANY_ADMIN', 'SUPER_ADMIN'].includes(uRoleCode) && (
+        /^[A-Z]{2,5}[A-Z]{2}\d{1,2}[A-Z]$/i.test(uRoleCode) ||
+        (Number.isFinite(Number(req.user.roleLevel)) && Number(req.user.roleLevel) >= 1) ||
+        uDesig === 'management'
+      );
+    const isTopAdmin =
+      req.user.isSuperAdmin === true ||
+      req.user.scope === 'GLOBAL' ||
+      ['super_admin', 'superadmin', 'company_admin', 'companyadmin'].includes(uRole) ||
+      ['TCSA1', 'TCCA1', 'SUPER_ADMIN', 'COMPANY_ADMIN'].includes(uRoleCode) ||
+      (uRole === 'admin' && !isExecRole);
     const isStore = isUserStoreApprover(req.user) || uRole === 'store' || uRole === 'store_admin' || (uRole === 'department_admin' && ['store', 'warehouse'].includes(uAdminType));
     const isAccounts = ['accounts', 'account_admin', 'accounts_admin', 'account', 'finance', 'tcacc1', 'tcacc2'].includes(uRole) || ['ACCOUNT_ADMIN', 'ACCOUNTS_ADMIN', 'TCACC1', 'TCACC2', 'FINANCE'].includes(uRoleCode) || (uRole === 'department_admin' && ['accounts', 'account', 'finance'].includes(uAdminType));
-    const isMgt = uRole === 'management' || (uRole === 'department_admin' && uAdminType === 'management');
+    const isMgt = uRole === 'management' || (uRole === 'admin' && isExecRole) || (uRole === 'department_admin' && uAdminType === 'management');
 
     const isTeamLead = uRole === 'team_lead' || uRole === 'tl' || uRole === 'teamlead' || uRoleCode === 'TCTL1' || uRoleCode.includes('TL') || Boolean(req.user.isTeamLead);
 
@@ -6284,23 +6392,138 @@ exports.getAllCloseRequests = async (req, res) => {
       filter.$or = [
         { requester: req.user._id },
         { approvedBy: req.user._id },
+        { managementApprover: req.user._id },
         { documentType: 'DC Internal', teamLead: req.user._id },
-        ...(deptUserIds.length > 0 ? [{ documentType: 'DC Internal', requester: { $in: deptUserIds } }] : [])
+        ...(deptUserIds.length > 0 ? [{ documentType: 'DC Internal', teamLead: null, requester: { $in: deptUserIds } }] : [])
       ];
     } else {
       filter.$or = [
         { requester: req.user._id },
         { teamLead: req.user._id },
+        { managementApprover: req.user._id },
         { approvedBy: req.user._id }
       ];
     }
     const CloseRequest = require('../models/CloseRequest');
-    const requestsRaw = await CloseRequest.find(filter)
+    const baseFilter = { ...filter };
+    const statusScope = String(req.query.statusScope || '').trim().toLowerCase();
+    const parsedLimit = parseInt(req.query.limit, 10);
+    const parsedPage = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const hasPagination = Number.isFinite(parsedLimit) && parsedLimit > 0;
+
+    const combineFilter = (base, extra) => {
+      if (!extra || Object.keys(extra).length === 0) return base;
+      if (Object.keys(base).length === 0) return extra;
+      return { $and: [base, extra] };
+    };
+
+    const accountsPendingExtra = {
+      status: 'pending_accounts_approval',
+      ...(!isTopAdmin ? { requester: { $ne: req.user._id } } : {}),
+    };
+    const accountsHistoryExtra = {
+      documentType: { $in: ['DC FOC', 'Invoice'] },
+      status: { $in: ['pending_store_acceptance', 'approved', 'closed', 'rejected', 'cancelled'] },
+    };
+    const storePendingExtra = {
+      status: isTopAdmin ? { $in: ['pending', 'pending_store_acceptance'] } : 'pending_store_acceptance',
+      ...(!isTopAdmin ? { requester: { $ne: req.user._id } } : {}),
+    };
+    const storeHistoryExtra = {
+      status: { $in: ['approved', 'closed', 'rejected', 'cancelled'] },
+    };
+
+    let scopeExtra = null;
+    if (statusScope === 'accounts_pending') scopeExtra = accountsPendingExtra;
+    else if (statusScope === 'accounts_history') scopeExtra = accountsHistoryExtra;
+    else if (statusScope === 'store_pending') scopeExtra = storePendingExtra;
+    else if (statusScope === 'store_history') scopeExtra = storeHistoryExtra;
+
+    let activeFilter = combineFilter(baseFilter, scopeExtra);
+
+    // Optional server-side search & date/status filtering when paginated
+    if (hasPagination) {
+      const searchQ = String(req.query.search || '').trim();
+      const statusF = String(req.query.statusFilter || '').trim().toUpperCase();
+      const dateFrom = String(req.query.dateFrom || '').trim();
+      const dateTo = String(req.query.dateTo || '').trim();
+      const extraFilters = [];
+
+      if (searchQ) {
+        const escaped = searchQ.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const rx = new RegExp(escaped, 'i');
+        const User = require('../../../models/User');
+        const matchedUsers = await User.find({
+          ...(companyId ? { companyId } : {}),
+          $or: [{ fullName: rx }, { name: rx }, { employeeId: rx }, { employeeIdCode: rx }],
+        }).select('_id').limit(100).lean().catch(() => []);
+        const matchedUserIds = matchedUsers.map((u) => u._id);
+        extraFilters.push({
+          $or: [
+            { barcode: rx },
+            { transactionId: rx },
+            { documentType: rx },
+            { customerName: rx },
+            { invoiceNumber: rx },
+            { remarks: rx },
+            { rejectionReason: rx },
+            ...(matchedUserIds.length > 0 ? [{ requester: { $in: matchedUserIds } }] : []),
+          ],
+        });
+      }
+      if (statusF === 'APPROVED' || statusF === 'PAID') {
+        extraFilters.push({ status: { $in: ['pending_store_acceptance', 'approved', 'closed'] } });
+      } else if (statusF === 'REJECTED') {
+        extraFilters.push({ status: { $in: ['rejected', 'cancelled'] } });
+      }
+      if (dateFrom || dateTo) {
+        const dateRange = {};
+        if (dateFrom) {
+          const dStart = new Date(dateFrom);
+          if (!isNaN(dStart.getTime())) { dStart.setHours(0, 0, 0, 0); dateRange.$gte = dStart; }
+        }
+        if (dateTo) {
+          const dEnd = new Date(dateTo);
+          if (!isNaN(dEnd.getTime())) { dEnd.setHours(23, 59, 59, 999); dateRange.$lte = dEnd; }
+        }
+        if (Object.keys(dateRange).length > 0) {
+          extraFilters.push({ $or: [{ updatedAt: dateRange }, { createdAt: dateRange }] });
+        }
+      }
+      if (extraFilters.length > 0) {
+        activeFilter = combineFilter(activeFilter, { $and: extraFilters });
+      }
+    }
+
+    let totalCount = null;
+    let accountsPendingCount = null;
+    let accountsHistoryCount = null;
+    if (hasPagination) {
+      const countPromises = [CloseRequest.countDocuments(activeFilter)];
+      if (statusScope === 'accounts_pending' || statusScope === 'accounts_history') {
+        countPromises.push(
+          CloseRequest.countDocuments(combineFilter(baseFilter, accountsPendingExtra)),
+          CloseRequest.countDocuments(combineFilter(baseFilter, accountsHistoryExtra))
+        );
+      }
+      const counts = await Promise.all(countPromises);
+      totalCount = counts[0];
+      if (counts.length >= 3) {
+        accountsPendingCount = counts[1];
+        accountsHistoryCount = counts[2];
+      }
+    }
+
+    let closeQuery = CloseRequest.find(activeFilter)
       .populate('requester', 'name fullName employeeId employeeIdCode department designation role email phone reportsTo reportingTo')
       .populate('teamLead', 'name fullName employeeId employeeIdCode')
       .populate('approvedBy', 'name fullName employeeId employeeIdCode')
       .populate('managementApprover', 'name fullName employeeId employeeIdCode')
       .sort({ updatedAt: -1, createdAt: -1 });
+    if (hasPagination) {
+      closeQuery = closeQuery.skip((parsedPage - 1) * parsedLimit).limit(parsedLimit);
+    }
+    const requestsRaw = await closeQuery;
 
     // Enrich with resolved department name, barcode details (materialName, unit, price, status), and parent transaction metadata (job cards, purpose, store, dueDate)
     const Department = require('../../../models/Department');
@@ -6414,7 +6637,19 @@ exports.getAllCloseRequests = async (req, res) => {
 
     const allowInvoiceView = canUserViewUploadedInvoice(req.user);
     const safeRequests = allowInvoiceView ? requests : requests.map(stripInvoiceFromCloseDoc);
-    res.json({ data: safeRequests, requests: safeRequests });
+    res.json({
+      data: safeRequests,
+      requests: safeRequests,
+      ...(hasPagination ? {
+        total: totalCount,
+        page: parsedPage,
+        limit: parsedLimit,
+        totalPages: Math.max(1, Math.ceil(totalCount / parsedLimit)),
+        hasMore: parsedPage * parsedLimit < totalCount,
+        ...(accountsPendingCount !== null ? { accountsPendingCount } : {}),
+        ...(accountsHistoryCount !== null ? { accountsHistoryCount } : {}),
+      } : {}),
+    });
   } catch (error) {
     console.error('Get all close requests error:', error);
     res.status(500).json({ message: 'Server error.' });
@@ -6436,11 +6671,35 @@ exports.getAllExchangeRequests = async (req, res) => {
       filter.requester = req.user._id;
     }
     const ExchangeRequest = require('../models/ExchangeRequest');
-    const requests = await ExchangeRequest.find(filter)
+    const statusScope = String(req.query.statusScope || '').trim().toLowerCase();
+    if (statusScope === 'pending') {
+      filter.status = { $in: ['pending', 'store_accepted'] };
+    } else if (statusScope === 'history') {
+      filter.status = { $in: ['approved', 'completed', 'rejected', 'cancelled'] };
+    }
+    const parsedLimit = parseInt(req.query.limit, 10);
+    const parsedPage = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const hasPagination = Number.isFinite(parsedLimit) && parsedLimit > 0;
+    const totalCount = hasPagination ? await ExchangeRequest.countDocuments(filter) : null;
+
+    let exchQuery = ExchangeRequest.find(filter)
       .populate('requester', 'fullName name employeeId email role department designation')
       .populate('approvedBy', 'fullName name employeeId email role department designation')
       .sort({ createdAt: -1 });
-    res.json({ data: requests });
+    if (hasPagination) {
+      exchQuery = exchQuery.skip((parsedPage - 1) * parsedLimit).limit(parsedLimit);
+    }
+    const requests = await exchQuery;
+    res.json({
+      data: requests,
+      ...(hasPagination ? {
+        total: totalCount,
+        page: parsedPage,
+        limit: parsedLimit,
+        totalPages: Math.max(1, Math.ceil(totalCount / parsedLimit)),
+        hasMore: parsedPage * parsedLimit < totalCount,
+      } : {}),
+    });
   } catch (error) {
     console.error('Get all exchange requests error:', error);
     res.status(500).json({ message: 'Server error: ' + error.message });
@@ -6703,12 +6962,37 @@ exports.getAllMergeRequests = async (req, res) => {
       filter.requester = req.user._id;
     }
     const MergeRequest = require('../models/MergeRequest');
-    const requests = await MergeRequest.find(filter)
+    const statusScope = String(req.query.statusScope || '').trim().toLowerCase();
+    if (statusScope === 'pending') {
+      filter.status = { $in: ['pending', 'store_accepted'] };
+    } else if (statusScope === 'history') {
+      filter.status = { $in: ['approved', 'completed', 'rejected', 'cancelled'] };
+    }
+    const parsedLimit = parseInt(req.query.limit, 10);
+    const parsedPage = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const hasPagination = Number.isFinite(parsedLimit) && parsedLimit > 0;
+    const totalCount = hasPagination ? await MergeRequest.countDocuments(filter) : null;
+
+    let mergeQuery = MergeRequest.find(filter)
       .populate('requester', 'fullName employeeId name')
       .populate('approvedBy', 'fullName employeeId name')
       .sort({ createdAt: -1 });
+    if (hasPagination) {
+      mergeQuery = mergeQuery.skip((parsedPage - 1) * parsedLimit).limit(parsedLimit);
+    }
+    const requests = await mergeQuery;
 
-    res.json({ success: true, data: requests });
+    res.json({
+      success: true,
+      data: requests,
+      ...(hasPagination ? {
+        total: totalCount,
+        page: parsedPage,
+        limit: parsedLimit,
+        totalPages: Math.max(1, Math.ceil(totalCount / parsedLimit)),
+        hasMore: parsedPage * parsedLimit < totalCount,
+      } : {}),
+    });
   } catch (error) {
     console.error('Error fetching all merge requests:', error);
     res.status(500).json({ message: 'Server error.' });

@@ -829,12 +829,18 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
     const name = String(user.fullName || user.name || user.user?.fullName || user.user?.name || '').toLowerCase();
     const userRole = String(user.role || user.user?.role || '').toLowerCase();
     const roleCode = String(user.roleCode || user.user?.roleCode || '').toUpperCase();
+    const adminType = String(user.adminType || user.departmentAdminType || user.user?.adminType || user.user?.departmentAdminType || '').toLowerCase();
 
     // Explicit block: Gokul Shirgaon and non-TL store staff are not store approvers
     if (name.includes('gokul')) return false;
 
-    // Super Admin, Company Admin, and Store Admin override (NEVER Management users with role === 'admin')
-    if (isTrueSuperOrCompanyAdmin(user) || ['store_admin', 'store'].includes(userRole) || roleCode === 'TCSTR1') {
+    // Super Admin, Company Admin, and Store Admin / Store TL override (NEVER Management users with role === 'admin')
+    if (
+      isTrueSuperOrCompanyAdmin(user) ||
+      ['store_admin', 'store', 'store_manager', 'store_team_lead', 'warehouse'].includes(userRole) ||
+      ['TCSTR1', 'TCST7A', 'STORE_ADMIN'].includes(roleCode) ||
+      (userRole === 'department_admin' && ['store', 'warehouse'].includes(adminType))
+    ) {
       return true;
     }
 
@@ -843,14 +849,10 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
       return false;
     }
 
-    // Team Lead match: Strictly Team Lead selected in Store Configuration (Ayush Patil)
+    // Team Lead match: Strictly Team Lead selected in Store Configuration
     if (storeTeamLead) {
       const tlId = typeof storeTeamLead === 'object' ? String(storeTeamLead._id || storeTeamLead.id || '') : String(storeTeamLead);
       if (tlId && tlId === userId) return true;
-    }
-
-    if (name.includes('ayush') && (userRole === 'team_lead' || userRole.includes('store'))) {
-      return true;
     }
 
     // Explicitly check if item is assigned to this store employee
@@ -884,9 +886,9 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
     const userRole = String(user.role || user.user?.role || '').toLowerCase();
     const adminType = String(user.adminType || user.departmentAdminType || user.user?.adminType || user.user?.departmentAdminType || '').toLowerCase();
     const roleCode = String(user.roleCode || user.user?.roleCode || '').toUpperCase();
-    if (['accounts', 'account_admin', 'account', 'finance', 'tcacc1', 'tcacc2'].includes(userRole)) return true;
+    if (['accounts', 'account_admin', 'accounts_admin', 'account', 'finance', 'tcacc1', 'tcacc2'].includes(userRole)) return true;
     if (userRole === 'department_admin' && (adminType === 'accounts' || adminType === 'account' || adminType === 'finance')) return true;
-    if (['ACCOUNT_ADMIN', 'TCACC1', 'TCACC2', 'FINANCE'].includes(roleCode)) return true;
+    if (['ACCOUNT_ADMIN', 'ACCOUNTS_ADMIN', 'TCACC1', 'TCACC2', 'FINANCE'].includes(roleCode)) return true;
     if (isTrueSuperOrCompanyAdmin(user)) return true;
     return false;
   };
@@ -898,12 +900,22 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
     const userEmpId = String(currentUser?.employeeId || currentUser?.user?.employeeId || '');
     const adminType = String(currentUser?.adminType || currentUser?.departmentAdminType || currentUser?.user?.adminType || currentUser?.user?.departmentAdminType || '').toLowerCase();
     const roleCode = String(currentUser?.roleCode || currentUser?.user?.roleCode || '').toUpperCase();
-    const currentUserName = String(currentUser?.name || currentUser?.fullName || currentUser?.user?.name || currentUser?.user?.fullName || '').toLowerCase().trim();
-    const isTL = role === 'team_lead' || role === 'tl' || adminType === 'team_lead' || Boolean(currentUser?.isTeamLead || currentUser?.user?.isTeamLead) || roleCode === 'TCTL1' || roleCode.includes('TL') || currentUserName.includes('prathmesh');
+    const isSuperOrCompanyAdmin = isTrueSuperOrCompanyAdmin(currentUser);
+    const isStore = isAssignedStoreUser(currentUser);
+    const storeTlUserId = storeTeamLead
+      ? (typeof storeTeamLead === 'object' ? String(storeTeamLead._id || storeTeamLead.id || '') : String(storeTeamLead))
+      : '';
+    const isStoreTeamLeadUser = Boolean(userId && storeTlUserId && storeTlUserId === userId);
+    const isTL = !isStore && !isStoreTeamLeadUser && (
+      role === 'team_lead' ||
+      role === 'tl' ||
+      adminType === 'team_lead' ||
+      Boolean(currentUser?.isTeamLead || currentUser?.user?.isTeamLead) ||
+      roleCode === 'TCTL1' ||
+      (roleCode.includes('TL') && !roleCode.startsWith('TCST'))
+    );
     const isMgt = isManagementUser(currentUser);
     const isAcc = isAccountsUser(currentUser);
-    const isStore = isAssignedStoreUser(currentUser);
-    const isSuperOrCompanyAdmin = isTrueSuperOrCompanyAdmin(currentUser);
     const isPureMgt = (role === 'management' || role === 'admin' || adminType === 'management' || isMgt) && !isStore && !isSuperOrCompanyAdmin;
 
     // 1. Material Requests
@@ -933,11 +945,18 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
         const isExplicitlyAssignedToSomeoneElse = hasExplicitAssignments && !assignedStoreIds.includes(userId) && !isStoreTeamLead;
 
         if (tabOverride === 'pending') {
-          // 1. If status is 'submitted', ONLY the assigned Team Lead (or TL in same department) can see it for approval action!
-          // Outgoing requests sent by the requester MUST NOT appear in the requester's Pending Actions tab.
+          // 1. If status is 'submitted':
+          // - If teamLead is assigned: ONLY that assigned TL (or Super/Company Admin) sees it.
+          // - If teamLead is NOT assigned (1-step / TL-bypassed): assigned Management Approver sees it, or same-dept TL when dept matches strictly.
           if (status === 'submitted') {
             if (isSender) return false;
-            if (isAssignedTL) return filterBySearch(t, 'transactionId');
+            if (isSuperOrCompanyAdmin) return filterBySearch(t, 'transactionId');
+            if (tlId) {
+              return isAssignedTL ? filterBySearch(t, 'transactionId') : false;
+            }
+            if (mgtId && isAssignedMgt) {
+              return filterBySearch(t, 'transactionId');
+            }
             if (isTL) {
               const userDept = currentUser?.department || currentUser?.user?.department;
               const userDeptId = String(typeof userDept === 'object' ? (userDept?._id || userDept?.id || '') : (userDept || ''));
@@ -946,8 +965,10 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
               const txnDeptId = String(typeof txnDept === 'object' ? (txnDept?._id || txnDept?.id || '') : (txnDept || ''));
               const txnDeptName = String(typeof txnDept === 'object' ? (txnDept?.name || txnDept?.departmentName || '') : '').toLowerCase();
 
-              const sameDept = !txnDeptId || (userDeptId && txnDeptId && userDeptId === txnDeptId) ||
-                (userDeptName && txnDeptName && userDeptName === txnDeptName);
+              const sameDept = Boolean(
+                (userDeptId && txnDeptId && userDeptId === txnDeptId) ||
+                (userDeptName && txnDeptName && userDeptName === txnDeptName)
+              );
 
               if (sameDept) return filterBySearch(t, 'transactionId');
             }
@@ -955,18 +976,28 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
           }
 
           // 2. If status is 'tl_approved':
-          // Strictly visible to Management Approver for management authorization (NOT to outgoing requester).
-          // Store only sees it AFTER management approves ('mgt_approved').
+          // Strictly visible ONLY to the selected Management Approver (or Super/Company Admin), NEVER other Management users or outgoing requester.
           if (status === 'tl_approved') {
             if (isSender) return false;
-            if (isMgt || isAssignedMgt) return filterBySearch(t, 'transactionId');
+            if (isSuperOrCompanyAdmin) return filterBySearch(t, 'transactionId');
+            if (mgtId) {
+              return isAssignedMgt ? filterBySearch(t, 'transactionId') : false;
+            }
+            if (isMgt) return filterBySearch(t, 'transactionId');
             return false;
           }
 
           if (['mgt_approved', 'ready_for_dispatch', 'ready_for_dispatch_checklist', 'ready_for_return_checklist'].includes(status)) {
-            // Strictly visible only to Store Config Team Lead, Store Staff, and Super Admin (NEVER Management or outgoing Requester)
+            // Strictly visible only to Store Config Team Lead, Store Admin, assigned Store Staff (pre-checklist only), and Super/Company Admin
             if (isSender) return false;
             if (isPureMgt) return false;
+            if (['ready_for_dispatch_checklist', 'ready_for_return_checklist'].includes(status)) {
+              // Final checklist is strictly actionable by Store TL / Store Admin / Super or Company Admin (not regular assigned store staff who submitted it)
+              if (isStoreTeamLead || isStore || isSuperOrCompanyAdmin) {
+                return filterBySearch(t, 'transactionId');
+              }
+              return false;
+            }
             if (isStoreTeamLead || isStore || isAssignedStore || isSuperOrCompanyAdmin) {
               return filterBySearch(t, 'transactionId');
             }
@@ -981,7 +1012,8 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
             const isPendingToHandler = t.pendingHandlerTransfer?.status === 'pending' && ((userId && toHandlerId && userId === toHandlerId) || (userEmpId && toHandlerId && userEmpId === toHandlerId) || (userEmpId && toHandlerEmpId && userEmpId === toHandlerEmpId));
 
             if (isPendingToHandler) return filterBySearch(t, 'transactionId');
-            if (isHandler) return filterBySearch(t, 'transactionId');
+            // Handler sees active delivery states only; once delivered ('dispatched'/'in_transit'), only requester/receiver acts on it
+            if (isHandler && ['store_accepted', 'handler_assigned', 'collected'].includes(status)) return filterBySearch(t, 'transactionId');
             if (isPureMgt && !isSender && !isReceiver) return false;
             if ((isSender || isReceiver || isSuperOrCompanyAdmin) && ['dispatched', 'in_transit'].includes(status)) return filterBySearch(t, 'transactionId');
             if ((isAssignedStore || isStore) && (status === 'store_accepted' || t.handlerRejected || t.handlerStatus === 'declined' || t.handlerStatus === 'rejected') && !isHandler) {
@@ -1009,7 +1041,8 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
               (t.pendingHandlerTransfer?.status !== 'pending' && resolvedFromH && userId === resolvedFromH)
             )
           );
-          if (isPastHandler) {
+          const isDeliveredHandler = isHandler && ['dispatched', 'in_transit'].includes(status);
+          if (isPastHandler || isDeliveredHandler) {
             return filterBySearch(t, 'transactionId');
           }
 
@@ -1035,7 +1068,7 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
 
           const isHistory = isHistoryFinalStatus(status);
           if (!isHistory) return false;
-          if (isSuperOrCompanyAdmin || isSender || isAssignedTL || isTL || isAssignedMgt || isAssignedStore || isStore || isHandler) {
+          if (isSuperOrCompanyAdmin || isSender || isReceiver || isAssignedTL || isAssignedMgt || isAssignedStore || isStore || isHandler) {
             return filterBySearch(t, 'transactionId');
           }
           return false;
@@ -1043,7 +1076,31 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
 
         return filterBySearch(t, 'transactionId');
       });
-      list.push(...filteredTxns.map((t) => ({ ...t, _cardType: 'material' })));
+      list.push(...filteredTxns.map((t) => {
+        if (tabOverride !== 'history') return { ...t, _cardType: 'material' };
+        const hId = String(typeof t.handler === 'object' ? (t.handler?._id || t.handler?.id || '') : (t.handler || ''));
+        const hEmpId = String(typeof t.handler === 'object' ? (t.handler?.employeeId || '') : '');
+        const isCurrentHandler = Boolean(
+          (userId && hId && userId === hId) ||
+          (userEmpId && hId && userEmpId === hId) ||
+          (userEmpId && hEmpId && userEmpId === hEmpId)
+        );
+        const hHistIds = Array.isArray(t.handlerHistory)
+          ? t.handlerHistory.map((h) => String(typeof h === 'object' ? (h?._id || h?.id || '') : (h || '')))
+          : [];
+        const fromHId = String(typeof t.pendingHandlerTransfer?.fromHandler === 'object' ? (t.pendingHandlerTransfer?.fromHandler?._id || t.pendingHandlerTransfer?.fromHandler?.id || '') : (t.pendingHandlerTransfer?.fromHandler || ''));
+        const wasPastHandler = Boolean(
+          userId && (
+            hHistIds.includes(userId) ||
+            (t.pendingHandlerTransfer?.status !== 'pending' && fromHId && userId === fromHId)
+          )
+        );
+        return {
+          ...t,
+          _cardType: 'material',
+          ...(isCurrentHandler || wasPastHandler ? { _historyCategory: 'handler' } : {}),
+        };
+      }));
     }
 
     // 2. Barcode Transfers
@@ -1064,8 +1121,8 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
           if (isSender) return false;
           // If cross-department / requires management approval and currently pending management approval (status === 'pending')
           if (tr.requiresApproval && tr.status === 'pending') {
-            // ONLY the designated Management Approver sees it in Pending
-            if (isMgmtApprover || role === 'super_admin') {
+            // ONLY the designated Management Approver (or Super/Company Admin) sees it in Pending
+            if (isMgmtApprover || isSuperOrCompanyAdmin) {
               return filterBySearch(tr, 'barcode');
             }
             return false;
@@ -1168,6 +1225,9 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
           // If return has an internal handler assigned (or is in handler_assigned/collected), Store TL MUST NOT see it until handler delivers to store (store_received / ready_for_return_checklist).
           // External ("Other") non-employee handlers skip handler flow and go straight to Store as 'pending'.
           if (isStoreApprover || isSuperOrCompanyAdmin) {
+            if (r.status === 'ready_for_return_checklist' && !isStore && !isStoreTeamLeadUser && !isSuperOrCompanyAdmin) {
+              return false; // Final return checklist is strictly for Store TL / Store Admin, not regular assigned store staff
+            }
             const isExternalReturnHandler = Boolean(r.otherHandlerName) && !returnHandlerId;
             const isHandlerFlow = !isExternalReturnHandler && (r.returnMethod === 'handler' || (r.returnMethod !== 'direct' && Boolean(returnHandlerId)) || ['handler_assigned', 'collected'].includes(r.status));
             if (isHandlerFlow && !['store_received', 'ready_for_return_checklist'].includes(r.status) && !isReturnHandler && !isPendingReturnToHandler) {
@@ -1179,14 +1239,16 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
           if (isPendingReturnToHandler) {
             return filterBySearch(r, 'barcode');
           }
-          if (isReturnHandler) {
+          // Return handler only acts before delivering to Store; once store_received/ready_for_return_checklist, Store TL owns it
+          if (isReturnHandler && ['pending', 'initiated', 'handler_assigned', 'collected'].includes(r.status)) {
             return filterBySearch(r, 'barcode');
           }
           return false;
         }
 
-        // History tab: completed/rejected returns + any return where this user was a past handler (handed off or declined)
-        if (isPastReturnHandler) {
+        // History tab: completed/rejected returns + delivered returns + any return where this user was a past handler (handed off or declined)
+        const isDeliveredReturnHandler = isReturnHandler && ['store_received', 'ready_for_return_checklist'].includes(r.status);
+        if (isPastReturnHandler || isDeliveredReturnHandler) {
           return filterBySearch(r, 'barcode');
         }
         if (isPending || !isHistoryFinalStatus(r.status)) return false;
@@ -1204,6 +1266,24 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
       filteredReturns.forEach((r) => {
         const fromId = String(typeof (r.fromUser || r.requester) === 'object' ? ((r.fromUser || r.requester)?._id || (r.fromUser || r.requester)?.id || '') : (r.fromUser || r.requester || ''));
         const returnHandlerId = String(typeof r.returnHandler === 'object' ? (r.returnHandler?._id || r.returnHandler?.id || '') : (r.returnHandler || ''));
+        const returnHandlerEmpId = String(typeof r.returnHandler === 'object' ? (r.returnHandler?.employeeId || '') : '');
+        const fromRetHId = String(typeof r.pendingHandlerTransfer?.fromHandler === 'object' ? (r.pendingHandlerTransfer?.fromHandler?._id || r.pendingHandlerTransfer?.fromHandler?.id || '') : (r.pendingHandlerTransfer?.fromHandler || ''));
+        const prevRetHId = String(typeof r.previousHandler === 'object' ? (r.previousHandler?._id || r.previousHandler?.id || '') : (r.previousHandler || ''));
+        const rejById = String(typeof r.rejectedBy === 'object' ? (r.rejectedBy?._id || r.rejectedBy?.id || '') : (r.rejectedBy || ''));
+        const retHistArr = Array.isArray(r.handlerHistory)
+          ? r.handlerHistory.map((h) => String(typeof h === 'object' ? (h?._id || h?.id || '') : (h || '')))
+          : [];
+        const isRetHandlerHistory = tabOverride === 'history' && Boolean(
+          (userId && returnHandlerId && userId === returnHandlerId) ||
+          (userEmpId && returnHandlerId && userEmpId === returnHandlerId) ||
+          (userEmpId && returnHandlerEmpId && userEmpId === returnHandlerEmpId) ||
+          (userId && (
+            retHistArr.includes(userId) ||
+            (prevRetHId && userId === prevRetHId) ||
+            (!isStore && r.returnMethod === 'handler' && rejById && userId === rejById) ||
+            (r.pendingHandlerTransfer?.status !== 'pending' && fromRetHId && userId === fromRetHId)
+          ))
+        );
 
         // Group key uniquely identifies the return batch (separate external handler from direct returns)
         const handlerGroupToken = returnHandlerId || (r.otherHandlerName ? `ext_${String(r.otherHandlerName).trim().toLowerCase()}` : 'direct');
@@ -1215,6 +1295,7 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
           returnGroups[groupKey] = {
             ...r,
             _cardType: 'return',
+            ...(isRetHandlerHistory ? { _historyCategory: 'handler' } : {}),
             isBulkGroup: true,
             returnIds: [r._id || r.id],
             barcodes: r.barcode ? [r.barcode] : [],
@@ -1275,43 +1356,45 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
 
         const tlObj = c.teamLead;
         const tlApproverId = String(typeof tlObj === 'object' ? (tlObj?._id || tlObj?.id || '') : (tlObj || ''));
-        const tlApproverName = String(typeof tlObj === 'object' ? (tlObj?.name || tlObj?.fullName || '') : '').toLowerCase().trim();
         const tlApproverEmpId = String(typeof tlObj === 'object' ? (tlObj?.employeeId || tlObj?.employeeIdCode || '') : '').toUpperCase().trim();
 
         const isAssignedTL = Boolean(
           (userId && tlApproverId && userId === tlApproverId) ||
           (userEmpId && tlApproverEmpId && userEmpId === tlApproverEmpId) ||
-          (currentUserName && tlApproverName && currentUserName === tlApproverName) ||
-          (c.requester && (String(c.requester.reportsTo?._id || c.requester.reportsTo || c.requester.reportingTo?._id || c.requester.reportingTo || '') === userId))
+          (!tlApproverId && c.requester && (String(c.requester.reportsTo?._id || c.requester.reportsTo || c.requester.reportingTo?._id || c.requester.reportingTo || '') === userId))
         );
         const isStoreApprover = isAssignedStoreUser(currentUser, c);
 
         if (tabOverride === 'pending') {
           if (!isPending) return false;
           if (isRequester) return false;
-          // STAGE 1: 'pending' -> Only Team Lead (for DC Internal) or Assigned Management Approver (for DC FOC / Invoice)
+          // STAGE 1: 'pending' -> Only Team Lead (for DC Internal) or Assigned Management Approver (for DC FOC / Invoice), plus Super/Company Admin
           if (c.status === 'pending') {
+            if (isSuperOrCompanyAdmin) return filterBySearch(c, 'barcode');
             if (c.documentType === 'DC Internal') {
+              if (isPureMgt) return false;
+              if (tlApproverId) {
+                return isAssignedTL ? filterBySearch(c, 'barcode') : false;
+              }
               const reqDept = String(typeof c.requester === 'object' ? (c.requester?.department?.name || c.requester?.department?._id || c.requester?.department || '') : (c.requester?.department || '')).toLowerCase().trim();
               const myDept = String(currentUser?.department?.name || currentUser?.department?._id || currentUser?.department || currentUser?.user?.department?.name || currentUser?.user?.department?._id || currentUser?.user?.department || '').toLowerCase().trim();
               const isSameDept = Boolean(reqDept && myDept && reqDept === myDept);
-              const canTLView = (isAssignedTL || ((isTL || currentUserName.includes('prathmesh')) && (isSameDept || !reqDept || !myDept)) || isSuperOrCompanyAdmin) && !isMgt;
-              if (canTLView) return filterBySearch(c, 'barcode');
+              if (isAssignedTL || (isTL && isSameDept)) return filterBySearch(c, 'barcode');
               return false;
             }
-            if (['DC FOC', 'Invoice'].includes(c.documentType) && (isAssignedMgt || (isMgt && !mgtApproverId))) return filterBySearch(c, 'barcode');
+            if (['DC FOC', 'Invoice'].includes(c.documentType) && (isAssignedMgt || (!mgtApproverId && isMgt))) return filterBySearch(c, 'barcode');
             return false;
           }
 
-          // STAGE 2: 'pending_accounts_approval' -> Only Accounts Admin (Management must NOT see)
+          // STAGE 2: 'pending_accounts_approval' -> Only Accounts Admin or Super/Company Admin (Management must NOT see)
           if (c.status === 'pending_accounts_approval') {
-            if (isAcc && !isMgt) return filterBySearch(c, 'barcode');
+            if (isSuperOrCompanyAdmin || (isAcc && !isPureMgt)) return filterBySearch(c, 'barcode');
             return false;
           }
 
-          // STAGE 3: 'pending_store_acceptance' -> ONLY Store User (STRICTLY NOT Management, NOT Requester, NOT Accounts)
+          // STAGE 3: 'pending_store_acceptance' -> ONLY Store Approver or Super/Company Admin (STRICTLY NOT Management, NOT Requester, NOT Accounts)
           if (c.status === 'pending_store_acceptance') {
-            if (isStoreApprover && !isMgt && !isPureMgt) return filterBySearch(c, 'barcode');
+            if (isSuperOrCompanyAdmin || (isStoreApprover && !isPureMgt)) return filterBySearch(c, 'barcode');
             return false;
           }
 
@@ -1554,17 +1637,21 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
   const displayedItems =
     requestType === 'all'
       ? activeTabAllItems
-      : activeTabAllItems.filter((it) => it._cardType === requestType);
+      : activeTabAllItems.filter((it) => {
+          const bucket = statusTab === 'history' ? (it._historyCategory || it._cardType) : it._cardType;
+          return bucket === requestType;
+        });
 
   const categoryCounts = activeTabAllItems.reduce(
     (acc, it) => {
       acc.all += 1;
-      if (it._cardType && acc[it._cardType] !== undefined) {
-        acc[it._cardType] += 1;
+      const bucket = statusTab === 'history' ? (it._historyCategory || it._cardType) : it._cardType;
+      if (bucket && acc[bucket] !== undefined) {
+        acc[bucket] += 1;
       }
       return acc;
     },
-    { all: 0, material: 0, transfer: 0, split: 0, return: 0, exchange: 0, merge: 0, conversion: 0 }
+    { all: 0, handler: 0, material: 0, transfer: 0, split: 0, return: 0, exchange: 0, merge: 0, conversion: 0 }
   );
 
   // Action Handlers
@@ -2764,12 +2851,19 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
     const roleCode = String(currentUser?.roleCode || currentUser?.user?.roleCode || '').toUpperCase();
     const cardType = item._cardType;
 
-    const currentUserName = String(currentUser?.name || currentUser?.fullName || currentUser?.user?.name || currentUser?.user?.fullName || '').toLowerCase().trim();
-    const isTL = role === 'team_lead' || role === 'tl' || adminType === 'team_lead' || Boolean(currentUser?.isTeamLead || currentUser?.user?.isTeamLead) || roleCode === 'TCTL1' || roleCode.includes('TL') || currentUserName.includes('prathmesh');
-    const isMgt = isManagementUser(currentUser, item);
-    const isAcc = isAccountsUser(currentUser);
-    const isStore = isAssignedStoreUser(currentUser, item);
     const isSuperOrCompanyAdmin = isTrueSuperOrCompanyAdmin(currentUser);
+    const isStore = isAssignedStoreUser(currentUser, item);
+    const isTL = !isStore && (
+      role === 'team_lead' ||
+      role === 'tl' ||
+      adminType === 'team_lead' ||
+      Boolean(currentUser?.isTeamLead || currentUser?.user?.isTeamLead) ||
+      roleCode === 'TCTL1' ||
+      (roleCode.includes('TL') && !roleCode.startsWith('TCST'))
+    );
+    const isMgt = isManagementUser(currentUser, item);
+    const isPureMgt = isMgt && !isStore && !isSuperOrCompanyAdmin;
+    const isAcc = isAccountsUser(currentUser);
 
     const handlerId = item.handler ? String(item.handler._id || item.handler.id || item.handler) : '';
     const handlerEmpId = item.handler?.employeeId ? String(item.handler.employeeId) : '';
@@ -2976,9 +3070,13 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
         );
       }
 
-      // Team Lead -> ONLY can approve/reject when status === 'submitted'
-      const isAssignedTL = item.teamLead && String(item.teamLead._id || item.teamLead) === String(userId);
-      if ((role === 'team_lead' || isAssignedTL) && item.status === 'submitted' && !isRequester) {
+      // Team Lead -> ONLY can approve/reject when status === 'submitted' (and if teamLead is assigned, strictly that TL or Super/Company Admin)
+      const itemTlId = item.teamLead ? String(item.teamLead._id || item.teamLead) : '';
+      const itemMgtId = item.managementApprover ? String(item.managementApprover._id || item.managementApprover) : '';
+      const isAssignedTL = Boolean(itemTlId && userId && itemTlId === String(userId));
+      const isAssignedMgtBtn = Boolean(itemMgtId && userId && itemMgtId === String(userId));
+      const canTLActSubmitted = isSuperOrCompanyAdmin || (itemTlId ? isAssignedTL : (isTL || isAssignedMgtBtn));
+      if (canTLActSubmitted && item.status === 'submitted' && !isRequester) {
         return (
           <View style={styles.actionPairRow}>
             <TouchableOpacity
@@ -3006,8 +3104,9 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
         return null;
       }
 
-      // Management -> ONLY can approve/reject when status === 'tl_approved' (AFTER Team Lead approval)
-      if (isManagementUser(currentUser, item) && item.status === 'tl_approved' && !isRequester) {
+      // Management -> ONLY the selected Management Approver (or Super/Company Admin) can approve/reject when status === 'tl_approved'
+      const canMgtActTlApproved = isSuperOrCompanyAdmin || (itemMgtId ? isAssignedMgtBtn : isMgt);
+      if (canMgtActTlApproved && item.status === 'tl_approved' && !isRequester) {
         return (
           <View style={styles.actionPairRow}>
             <TouchableOpacity
@@ -3039,7 +3138,7 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
       const isMgmtApprover = userId && mgmtId && String(mgmtId) === String(userId);
       const isSuperAdmin = isTrueSuperOrCompanyAdmin(currentUser);
 
-      if (item.status === 'pending' && (isMgmtApprover || isSuperAdmin)) {
+      if (item.requiresApproval && item.status === 'pending' && (isMgmtApprover || isSuperAdmin)) {
         return (
           <View style={styles.actionPairRow}>
             <TouchableOpacity
@@ -3373,21 +3472,22 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
 
         const tlObj = item.teamLead;
         const tlApproverId = String(typeof tlObj === 'object' ? (tlObj?._id || tlObj?.id || '') : (tlObj || ''));
-        const tlApproverName = String(typeof tlObj === 'object' ? (tlObj?.name || tlObj?.fullName || '') : '').toLowerCase().trim();
         const tlApproverEmpId = String(typeof tlObj === 'object' ? (tlObj?.employeeId || tlObj?.employeeIdCode || '') : '').toUpperCase().trim();
 
         const isAssignedTL = Boolean(
           (userId && tlApproverId && userId === tlApproverId) ||
           (userEmpId && tlApproverEmpId && userEmpId === tlApproverEmpId) ||
-          (currentUserName && tlApproverName && currentUserName === tlApproverName) ||
-          (item.requester && (String(item.requester.reportsTo?._id || item.requester.reportsTo || item.requester.reportingTo?._id || item.requester.reportingTo || '') === userId))
+          (!tlApproverId && item.requester && (String(item.requester.reportsTo?._id || item.requester.reportsTo || item.requester.reportingTo?._id || item.requester.reportingTo || '') === userId))
         );
 
         const reqDept = String(typeof item.requester === 'object' ? (item.requester?.department?.name || item.requester?.department?._id || item.requester?.department || '') : (item.requester?.department || '')).toLowerCase().trim();
         const myDept = String(currentUser?.department?.name || currentUser?.department?._id || currentUser?.department || currentUser?.user?.department?.name || currentUser?.user?.department?._id || currentUser?.user?.department || '').toLowerCase().trim();
         const isSameDept = Boolean(reqDept && myDept && reqDept === myDept);
-        const canTLApprove = (item.documentType === 'DC Internal' && (isAssignedTL || ((isTL || currentUserName.includes('prathmesh')) && (isSameDept || !reqDept || !myDept)) || isSuperOrCompanyAdmin) && !isMgt);
-        const canMgtApprove = (['DC FOC', 'Invoice'].includes(item.documentType) && (isAssignedMgt || (isMgt && !mgtApproverId)));
+        const canTLApprove = item.documentType === 'DC Internal' && (
+          isSuperOrCompanyAdmin ||
+          (!isPureMgt && (tlApproverId ? isAssignedTL : (isAssignedTL || (isTL && isSameDept))))
+        );
+        const canMgtApprove = ['DC FOC', 'Invoice'].includes(item.documentType) && (isSuperOrCompanyAdmin || isAssignedMgt || (!mgtApproverId && isMgt));
         const canApprovePending = canTLApprove || canMgtApprove;
         if (canApprovePending) {
           return (
@@ -3412,7 +3512,7 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
           );
         }
       } else if (item.status === 'pending_accounts_approval') {
-        if (isAcc && !isMgt) {
+        if (isSuperOrCompanyAdmin || (isAcc && !isPureMgt)) {
           return (
             <View style={styles.actionPairRow}>
               <TouchableOpacity
@@ -3435,7 +3535,7 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
           );
         }
       } else if (item.status === 'pending_store_acceptance') {
-        if (isStoreApprover && !isMgt) {
+        if (isSuperOrCompanyAdmin || (isStoreApprover && !isPureMgt)) {
           return (
             <View style={styles.actionPairRow}>
               <TouchableOpacity
@@ -3694,7 +3794,10 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
         <View style={styles.tabRow}>
           <TouchableOpacity
             style={[styles.tabBtn, statusTab === 'pending' && styles.tabBtnActive]}
-            onPress={() => setStatusTab('pending')}
+            onPress={() => {
+              setStatusTab('pending');
+              if (requestType === 'handler') setRequestType('all');
+            }}
           >
             <View style={styles.tabBtnInner}>
               <Text style={[styles.tabBtnText, statusTab === 'pending' && styles.tabBtnTextActive]}>
@@ -3728,6 +3831,7 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
         <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.chipsScroll}>
           {[
             { id: 'all', label: 'All' },
+            ...(statusTab === 'history' ? [{ id: 'handler', label: 'Handler' }] : []),
             { id: 'material', label: 'Requests' },
             { id: 'transfer', label: 'Transfers' },
             { id: 'split', label: 'Splits' },
@@ -5898,7 +6002,10 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
               {selectedReturnItem?._cardType === 'split' && ['pending', 'submitted', 'initiated', 'store_accepted'].includes(String(selectedReturnItem?.status || '').toLowerCase().trim()) && (() => {
                 const isSuperOrCompanyAdmin = isTrueSuperOrCompanyAdmin(currentUser);
                 const isStore = isAssignedStoreUser(currentUser, selectedReturnItem);
-                if (!isStore && !isSuperOrCompanyAdmin) return null;
+                const curUId = String(currentUser?._id || currentUser?.id || currentUser?.user?._id || currentUser?.user?.id || '');
+                const splitReqId = String(selectedReturnItem?.requester?._id || selectedReturnItem?.requester?.id || selectedReturnItem?.requester || '');
+                const isSplitRequester = Boolean(curUId && splitReqId && curUId === splitReqId);
+                if (isSplitRequester || (!isStore && !isSuperOrCompanyAdmin)) return null;
 
                 const isP2 = String(selectedReturnItem.status || '').toLowerCase().trim() === 'store_accepted';
                 return renderDetailPhaseSection({

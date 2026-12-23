@@ -1005,9 +1005,24 @@ test('062 [Split] Non-store empC blocked from Phase 1 accepting Split (403)', as
   assert.equal(res.status, 403);
 });
 
-test('063 [Split] Store TL Phase 1 accept -> store_accepted, Phase 2 approve -> child barcode created & split approved', async () => {
+test('063 [Split] Store TL Phase 1 accept offline -> Phase 2 blocked while Pending Sync -> after Tally sync, Phase 2 creates child barcode & approves', async () => {
   const p1 = await apiPost(`/api/material/barcodes/split-requests/${ctx.split1._id}/accept`, ctx.storeTL, { storeRemark: 'OK' });
   assert.equal(p1.status, 200, JSON.stringify(p1.body));
+  const p2Blocked = await apiPost('/api/material/barcodes/approve-split', ctx.storeTL, {
+    requestId: String(ctx.split1._id),
+    action: 'approve',
+    newBarcode: 'BC-SPL-1-CHILD',
+    newQuantity: 1,
+  });
+  assert.equal(p2Blocked.status, 400, JSON.stringify(p2Blocked.body));
+  assert.equal(p2Blocked.body.pendingSync, true);
+
+  const { backfillSourceRecord } = require('../services/tallyVoucherQueue.service');
+  await backfillSourceRecord(
+    { sourceModel: 'SplitRequest', sourceId: ctx.split1._id },
+    { voucherNumber: 'SJ/SPLIT/SYNC/001', voucherDate: new Date() }
+  );
+
   const p2 = await apiPost('/api/material/barcodes/approve-split', ctx.storeTL, {
     requestId: String(ctx.split1._id),
     action: 'approve',
@@ -1033,9 +1048,22 @@ test('064 [Exchange] POST /exchange-request creates ExchangeRequest & sets barco
   ctx.ex1 = res.body.data || res.body.exchangeRequest || res.body;
 });
 
-test('065 [Exchange] Store TL Phase 1 accept & Phase 2 approve -> old barcode becomes Exchanged', async () => {
+test('065 [Exchange] Store TL Phase 1 accept offline -> Phase 2 blocked while Pending Sync -> after Tally sync, Phase 2 marks old barcode Exchanged', async () => {
   const p1 = await apiPost(`/api/material/barcodes/exchange-requests/${ctx.ex1._id}/accept`, ctx.storeTL, { newBarcodeMode: 'existing', newBarcode: '99001122' });
   assert.equal(p1.status, 200, JSON.stringify(p1.body));
+  const p2Blocked = await apiPost(`/api/material/barcodes/exchange-requests/${ctx.ex1._id}/respond`, ctx.storeTL, {
+    action: 'approve',
+    newBarcode: '99001122',
+  });
+  assert.equal(p2Blocked.status, 400, JSON.stringify(p2Blocked.body));
+  assert.equal(p2Blocked.body.pendingSync, true);
+
+  const { backfillSourceRecord } = require('../services/tallyVoucherQueue.service');
+  await backfillSourceRecord(
+    { sourceModel: 'ExchangeRequest', sourceId: ctx.ex1._id },
+    { voucherNumber: 'SJ/EXCH/SYNC/001', voucherDate: new Date(), tallyNewBarcode: '99001122' }
+  );
+
   const p2 = await apiPost(`/api/material/barcodes/exchange-requests/${ctx.ex1._id}/respond`, ctx.storeTL, {
     action: 'approve',
     newBarcode: '99001122',
@@ -1402,19 +1430,22 @@ test('092 [Tally XML] Non-dispatch Godown Transfer (Return/Transfer, isDispatch=
   assert.equal(voucherXml.includes('BASICUSERDESCRIPTION'), false, 'Return/Transfer must NEVER emit BASICUSERDESCRIPTION');
 });
 
-test('093 [Tally XML] DC FOC Delivery Note emits Customer Name in <BASICUSERDESCRIPTION.LIST>', async () => {
+test('093 [Tally XML] DC FOC Delivery Note uses selected Customer as Party A/C Name and omits <BASICUSERDESCRIPTION.LIST>', async () => {
   await seedActiveBarcode('BC-XML-FOC', ctx.empA, { customerName: 'Acme Packaging' });
   mockTallyCapturedXml = [];
   await tallyDcFocController.postTallyDeliveryNote(
     'BC-XML-FOC',
-    'Acme Packaging',
+    'Indumati Ultrapure Water',
     'DCFOC-001',
     new Date(),
     ctx.companyA._id
   );
   const dnXml = mockTallyCapturedXml.find((x) => x.includes('VCHTYPE="Delivery Note"'));
   assert.ok(dnXml, 'Expected Delivery Note XML');
-  assert.match(dnXml, /<BASICUSERDESCRIPTION>Acme Packaging<\/BASICUSERDESCRIPTION>/);
+  assert.match(dnXml, /<PARTYLEDGERNAME>Indumati Ultrapure Water<\/PARTYLEDGERNAME>/);
+  assert.match(dnXml, /<BASICBUYERNAME>Indumati Ultrapure Water<\/BASICBUYERNAME>/);
+  assert.equal(dnXml.includes('BASICUSERDESCRIPTION'), false, 'DC FOC Delivery Note must NOT emit BASICUSERDESCRIPTION');
+  assert.equal(dnXml.includes('Acme Packaging'), false, 'Old dispatch customer must NOT appear on DC FOC voucher');
 });
 
 test('094 [Offline Queue] isTallyOfflineError correctly identifies ECONNREFUSED / timeout vs business error', () => {

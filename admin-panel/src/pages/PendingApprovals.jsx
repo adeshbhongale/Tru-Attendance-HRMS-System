@@ -1,5 +1,6 @@
 import { AnimatePresence, motion } from 'framer-motion';
 import {
+  AlertTriangle,
   ArrowRight,
   ArrowRightLeft,
   Barcode,
@@ -741,6 +742,78 @@ const PendingApprovals = () => {
   const [newSplitBarcode, setNewSplitBarcode] = useState('');
   const [splitChildBarcodes, setSplitChildBarcodes] = useState({});
   const [splitPhase, setSplitPhase] = useState(1); // 1 = Accept & Tally Stock Journal, 2 = Scan Barcode & Split Remark
+  const [syncingPhaseTally, setSyncingPhaseTally] = useState(false);
+
+  const isPhase1TallyPendingSync = (raw) =>
+    Boolean(
+      raw && (
+        String(raw.tallyOperationState || '').toLowerCase() === 'pending_sync' ||
+        String(raw.tallyVoucherNumber || '').trim().toUpperCase() === 'PENDING-SYNC'
+      )
+    );
+
+  const handleSyncPhaseTally = async () => {
+    if (syncingPhaseTally) return;
+    setSyncingPhaseTally(true);
+    try {
+      const reqCfg = getReqConfig(selectedCompanyId);
+      const pendingCfg = { ...reqCfg, params: { ...(reqCfg?.params || {}), statusScope: 'pending' } };
+      const res = await api.post('/material/tally/pending-sync/run', { retryFailed: true }, reqCfg)
+        .catch(() => api.post('/tally/pending-sync/run', { retryFailed: true }, reqCfg));
+      const syncedCount = res?.data?.summary?.synced || 0;
+      const stillPending = res?.data?.summary?.stillPending || 0;
+      let unlockedNow = false;
+      if (selectedItem?.type === 'split') {
+        const listRes = await api.get('/barcodes/list/splits', pendingCfg).catch(() => api.get('/material/barcodes/list/splits', pendingCfg));
+        const rows = listRes?.data?.data || listRes?.data?.requests || [];
+        if (Array.isArray(rows)) {
+          setSplits(rows);
+          const fresh = rows.find((r) => String(r._id) === String(selectedItem._id));
+          if (fresh) {
+            setSelectedItem((prev) => prev ? { ...prev, raw: fresh } : prev);
+            unlockedNow = !isPhase1TallyPendingSync(fresh);
+          }
+        }
+      } else if (selectedItem?.type === 'exchange') {
+        const listRes = await api.get('/barcodes/list/exchange-requests', pendingCfg).catch(() => api.get('/material/barcodes/list/exchange-requests', pendingCfg));
+        const rows = listRes?.data?.data || listRes?.data?.requests || [];
+        if (Array.isArray(rows)) {
+          setExchanges(rows);
+          const fresh = rows.find((r) => String(r._id) === String(selectedItem._id));
+          if (fresh) {
+            setSelectedItem((prev) => prev ? { ...prev, raw: fresh } : prev);
+            if (fresh.tallyGeneratedBarcode) setNewSplitBarcode(fresh.tallyGeneratedBarcode);
+            unlockedNow = !isPhase1TallyPendingSync(fresh);
+          }
+        }
+      } else if (selectedItem?.type === 'merge') {
+        const listRes = await api.get('/barcodes/list/merge-requests', pendingCfg).catch(() => api.get('/material/barcodes/list/merge-requests', pendingCfg));
+        const rows = listRes?.data?.data || listRes?.data?.requests || [];
+        if (Array.isArray(rows)) {
+          setMerges(rows);
+          const fresh = rows.find((r) => String(r._id) === String(selectedItem._id));
+          if (fresh) {
+            setSelectedItem((prev) => prev ? { ...prev, raw: fresh } : prev);
+            if (fresh.tallyGeneratedBarcode) setNewSplitBarcode(fresh.tallyGeneratedBarcode);
+            unlockedNow = !isPhase1TallyPendingSync(fresh);
+          }
+        }
+      }
+      if (syncedCount > 0 || unlockedNow) {
+        toast.success(syncedCount > 0
+          ? `${syncedCount} pending voucher(s) synced to Tally. Phase 2 barcode scan unlocked!`
+          : 'Tally voucher is already synced. Phase 2 barcode scan unlocked!');
+      } else if (stillPending > 0) {
+        toast('Tally Prime is still offline or voucher could not sync yet. Open Tally and click Sync Tally Now again.', { icon: '⚠️' });
+      } else {
+        toast('Checked Tally sync queue — verify Tally is open if voucher is still Pending Sync.', { icon: 'ℹ️' });
+      }
+    } catch (err) {
+      toast.error(err?.response?.data?.message || err?.message || 'Failed to sync pending Tally voucher.');
+    } finally {
+      setSyncingPhaseTally(false);
+    }
+  };
   const [returnCondition, setReturnCondition] = useState('good');
   const [storeDispatchModal, setStoreDispatchModal] = useState(null);
   const [finalChecklistModal, setFinalChecklistModal] = useState(null);
@@ -2156,13 +2229,19 @@ const PendingApprovals = () => {
             }
 
             const voucherNum = res.data?.tallyVoucherNumber || res.data?.splitReq?.tallyVoucherNumber || 'Posted';
-            toast.success(`Phase 1 Complete: Autofill Stock Journal (${voucherNum}) created in Tally! Opening Phase 2...`);
+            const isSplitOffline = Boolean(res.data?.pendingSync || String(voucherNum).trim().toUpperCase() === 'PENDING-SYNC');
+            if (isSplitOffline) {
+              toast('Phase 1 Accepted Offline — Tally voucher queued as Pending Sync. Sync Tally first to unlock Phase 2 barcode scan.', { icon: '⚠️', duration: 5000 });
+            } else {
+              toast.success(`Phase 1 Complete: Autofill Stock Journal (${voucherNum}) created in Tally! Opening Phase 2...`);
+            }
 
             // Update local splits list
             setSplits(prev => prev.map(s => (s._id === selectedItem._id ? {
               ...s,
               status: 'store_accepted',
               tallyVoucherNumber: voucherNum,
+              tallyOperationState: isSplitOffline ? 'pending_sync' : 'posted',
               storeRemark: adminNote || s.storeRemark
             } : s)));
 
@@ -2173,9 +2252,12 @@ const PendingApprovals = () => {
                 ...prev.raw,
                 status: 'store_accepted',
                 tallyVoucherNumber: voucherNum,
+                tallyOperationState: isSplitOffline ? 'pending_sync' : 'posted',
                 storeRemark: adminNote || prev.raw?.storeRemark
               },
-              details: `Phase 2: Barcode Scan Required • Tally Voucher: ${voucherNum}`
+              details: isSplitOffline
+                ? 'Phase 2 Locked: Sync Tally Voucher First (Pending Sync)'
+                : `Phase 2: Barcode Scan Required • Tally Voucher: ${voucherNum}`
             }));
             setSplitPhase(2);
             setNewSplitBarcode('');
@@ -2227,10 +2309,16 @@ const PendingApprovals = () => {
               p1Res?.data?.exchangeReq?.tallyGeneratedBarcode ||
               p1Res?.data?.tallyGeneratedBarcode ||
               p1Res?.data?.data?.tallyGeneratedBarcode || '';
-            setExchanges(prev => prev.map(e => e._id === selectedItem._id ? { ...e, status: 'store_accepted', tallyGeneratedBarcode: generatedBc } : e));
-            setSelectedItem(prev => prev ? { ...prev, raw: { ...prev.raw, status: 'store_accepted', tallyGeneratedBarcode: generatedBc } } : prev);
+            const exVNum = p1Res?.data?.tallyVoucherNumber || p1Res?.data?.exchangeReq?.tallyVoucherNumber || '';
+            const isExOffline = Boolean(p1Res?.data?.pendingSync || String(exVNum).trim().toUpperCase() === 'PENDING-SYNC');
+            setExchanges(prev => prev.map(e => e._id === selectedItem._id ? { ...e, status: 'store_accepted', tallyVoucherNumber: exVNum, tallyOperationState: isExOffline ? 'pending_sync' : 'posted', tallyGeneratedBarcode: generatedBc } : e));
+            setSelectedItem(prev => prev ? { ...prev, raw: { ...prev.raw, status: 'store_accepted', tallyVoucherNumber: exVNum, tallyOperationState: isExOffline ? 'pending_sync' : 'posted', tallyGeneratedBarcode: generatedBc } } : prev);
             if (generatedBc) setNewSplitBarcode(generatedBc);
-            toast.success('Phase 1 complete (Tally Stock Journal posted). Now scan/confirm the replacement numeric barcode to complete Phase 2.');
+            if (isExOffline) {
+              toast('Phase 1 Accepted Offline — Tally voucher queued as Pending Sync. Sync Tally first to unlock Phase 2 barcode scan.', { icon: '⚠️', duration: 5000 });
+            } else {
+              toast.success('Phase 1 complete (Tally Stock Journal posted). Now scan/confirm the replacement numeric barcode to complete Phase 2.');
+            }
             return;
           }
           const finalNewBc = (newSplitBarcode || rawEx.newBarcode || rawEx.tallyGeneratedBarcode || '').trim();
@@ -2262,10 +2350,15 @@ const PendingApprovals = () => {
             }));
             const generatedBc = p1Res?.data?.tallyNewBarcode || p1Res?.data?.mergeReq?.tallyGeneratedBarcode || '';
             const vNum = p1Res?.data?.tallyVoucherNumber || p1Res?.data?.mergeReq?.tallyVoucherNumber || '';
-            setMerges(prev => prev.map(m => m._id === selectedItem._id ? { ...m, status: 'store_accepted', tallyGeneratedBarcode: generatedBc, tallyVoucherNumber: vNum } : m));
-            setSelectedItem(prev => prev ? { ...prev, raw: { ...prev.raw, status: 'store_accepted', tallyGeneratedBarcode: generatedBc, tallyVoucherNumber: vNum } } : prev);
+            const isMergeOffline = Boolean(p1Res?.data?.pendingSync || String(vNum).trim().toUpperCase() === 'PENDING-SYNC');
+            setMerges(prev => prev.map(m => m._id === selectedItem._id ? { ...m, status: 'store_accepted', tallyGeneratedBarcode: generatedBc, tallyVoucherNumber: vNum, tallyOperationState: isMergeOffline ? 'pending_sync' : 'posted' } : m));
+            setSelectedItem(prev => prev ? { ...prev, raw: { ...prev.raw, status: 'store_accepted', tallyGeneratedBarcode: generatedBc, tallyVoucherNumber: vNum, tallyOperationState: isMergeOffline ? 'pending_sync' : 'posted' } } : prev);
             if (generatedBc) setNewSplitBarcode(generatedBc);
-            toast.success('Phase 1 complete (Tally posted). Now scan/enter the new master barcode to complete Phase 2.');
+            if (isMergeOffline) {
+              toast('Phase 1 Accepted Offline — Tally voucher queued as Pending Sync. Sync Tally first to unlock Phase 2 barcode scan.', { icon: '⚠️', duration: 5000 });
+            } else {
+              toast.success('Phase 1 complete (Tally posted). Now scan/enter the new master barcode to complete Phase 2.');
+            }
             return;
           }
           const isPhase2Merge = rawMerge.status === 'store_accepted';
@@ -6378,8 +6471,38 @@ const PendingApprovals = () => {
                   </div>
                 )}
 
+                {/* Phase 2 Tally Pending Sync Gate for Split, Exchange (2-phase), and Merge (2-phase) */}
+                {actionType === 'approve' && (
+                  (selectedItem.type === 'split' && splitPhase === 2) ||
+                  (selectedItem.type === 'exchange' && selectedItem.raw?.status === 'store_accepted' && selectedItem.raw?.newBarcodeMode !== 'existing') ||
+                  (selectedItem.type === 'merge' && selectedItem.raw?.status === 'store_accepted')
+                ) && isPhase1TallyPendingSync(selectedItem.raw) && (
+                  <div className="p-4 bg-amber-50 border border-amber-300 rounded-2xl space-y-3 text-xs">
+                    <div className="flex items-start gap-2.5">
+                      <AlertTriangle size={18} className="text-amber-600 shrink-0 mt-0.5" />
+                      <div>
+                        <p className="text-xs font-extrabold text-amber-900 m-0">
+                          Tally Voucher Pending Sync — Sync Required Before Phase 2
+                        </p>
+                        <p className="text-[11px] font-medium text-amber-800 mt-1 mb-0">
+                          Phase 1 was accepted while Tally was offline. Sync Tally first to create the Stock Journal voucher and generate the new barcode, then barcode scanning will unlock automatically.
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={syncingPhaseTally}
+                      onClick={handleSyncPhaseTally}
+                      className="w-full py-2.5 px-4 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-extrabold text-xs flex items-center justify-center gap-2 transition-colors disabled:opacity-50"
+                    >
+                      <RefreshCw size={14} className={syncingPhaseTally ? 'animate-spin' : ''} />
+                      {syncingPhaseTally ? 'Syncing Tally Voucher...' : 'Sync Tally Now'}
+                    </button>
+                  </div>
+                )}
+
                 {/* Split Phase 2 Form: STRICTLY 2 FIELDS (1. Barcode Scan Only, 2. Split Remark) */}
-                {selectedItem.type === 'split' && actionType === 'approve' && splitPhase === 2 && (
+                {selectedItem.type === 'split' && actionType === 'approve' && splitPhase === 2 && !isPhase1TallyPendingSync(selectedItem.raw) && (
                   <div className="space-y-4">
                     <div className="p-3.5 bg-indigo-50/80 border border-indigo-200 rounded-2xl flex items-center justify-between">
                       <div>
@@ -6466,7 +6589,7 @@ const PendingApprovals = () => {
                 )}
 
                 {/* Warranty Exchange Phase 2 Replacement Barcode Scan */}
-                {selectedItem.type === 'exchange' && actionType === 'approve' && (selectedItem.raw?.status === 'store_accepted' || selectedItem.raw?.newBarcodeMode === 'existing') && (
+                {selectedItem.type === 'exchange' && actionType === 'approve' && ((selectedItem.raw?.status === 'store_accepted' && !isPhase1TallyPendingSync(selectedItem.raw)) || selectedItem.raw?.newBarcodeMode === 'existing') && (
                   <div className="p-4 bg-emerald-50/70 rounded-2xl border border-emerald-200 space-y-2.5 text-xs">
                     <label className="text-xs font-extrabold text-emerald-900 flex items-center gap-1.5">
                       <Barcode size={15} className="text-emerald-600" />
@@ -6486,7 +6609,7 @@ const PendingApprovals = () => {
                 )}
 
                 {/* Merge Phase 2 Master Barcode Scan */}
-                {selectedItem.type === 'merge' && actionType === 'approve' && selectedItem.raw?.status === 'store_accepted' && (
+                {selectedItem.type === 'merge' && actionType === 'approve' && selectedItem.raw?.status === 'store_accepted' && !isPhase1TallyPendingSync(selectedItem.raw) && (
                   <div className="p-4 bg-indigo-50/70 rounded-2xl border border-indigo-200 space-y-2.5 text-xs">
                     <label className="text-xs font-extrabold text-indigo-900 flex items-center gap-1.5">
                       <Barcode size={15} className="text-indigo-600" />
@@ -6835,6 +6958,11 @@ const PendingApprovals = () => {
                       processing ||
                       uploadingInvoice ||
                       uploadingPaymentProof ||
+                      (actionType === 'approve' && (
+                        (selectedItem.type === 'split' && splitPhase === 2) ||
+                        (selectedItem.type === 'exchange' && selectedItem.raw?.status === 'store_accepted' && selectedItem.raw?.newBarcodeMode !== 'existing') ||
+                        (selectedItem.type === 'merge' && selectedItem.raw?.status === 'store_accepted')
+                      ) && isPhase1TallyPendingSync(selectedItem.raw)) ||
                       (selectedItem.type === 'split' && actionType === 'approve' && splitPhase === 2 && getSplitChildren(selectedItem.raw).some((_, idx) => !String(splitChildBarcodes[idx] ?? (idx === 0 ? newSplitBarcode : '')).trim())) ||
                       (selectedItem.type === 'merge' && actionType === 'approve' && selectedItem.raw?.status === 'store_accepted' && !newSplitBarcode.trim()) ||
                       (selectedItem.type === 'accounts_expense' && actionType === 'approve' && !adminNote.trim()) ||

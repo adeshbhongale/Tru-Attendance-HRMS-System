@@ -217,6 +217,43 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
   const [splitTallyVoucherNumber, setSplitTallyVoucherNumber] = useState('');
   const [childScannedBarcodes, setChildScannedBarcodes] = useState({});
   const [activeScanningChildIndex, setActiveScanningChildIndex] = useState(null);
+  const [syncingPhaseTally, setSyncingPhaseTally] = useState(false);
+
+  const isPhase1PendingSync = (item) =>
+    Boolean(
+      item && (
+        String(item.tallyOperationState || '').toLowerCase() === 'pending_sync' ||
+        String(item.tallyVoucherNumber || '').trim().toUpperCase() === 'PENDING-SYNC'
+      )
+    );
+
+  const handleSyncPhaseTally = async () => {
+    if (syncingPhaseTally) return;
+    setSyncingPhaseTally(true);
+    try {
+      const res = await materialApi.runPendingTallySync();
+      if (res?.success === false) {
+        Alert.alert('Sync Failed', res?.message || 'Could not reach Tally sync service.');
+        return;
+      }
+      await fetchApprovals();
+      const synced = res?.summary?.synced || 0;
+      const stillPending = res?.summary?.stillPending || 0;
+      if (synced > 0) {
+        setReturnDetailModalVisible(false);
+        Alert.alert('Tally Synced', `${synced} pending voucher(s) synced to Tally. Phase 2 barcode scanning is now unlocked!`);
+      } else if (stillPending > 0) {
+        Alert.alert('Tally Still Offline', 'Tally Prime is currently offline or voucher could not sync yet. Open Tally and tap Sync Tally again to unlock Phase 2.');
+      } else {
+        setReturnDetailModalVisible(false);
+        Alert.alert('Tally Sync Checked', 'Pending sync queue is clear. If this voucher was synced automatically, Phase 2 barcode scanning is now unlocked.');
+      }
+    } catch (err) {
+      Alert.alert('Sync Failed', err?.message || 'Could not reach Tally sync service.');
+    } finally {
+      setSyncingPhaseTally(false);
+    }
+  };
 
   // Helper to parse each individual child material lot for split approvals
   const getSplitChildItems = (item) => {
@@ -1896,26 +1933,34 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
 
             if (res && res.success !== false) {
               const vNum = res.tallyVoucherNumber || res.splitReq?.tallyVoucherNumber || res.data?.tallyVoucherNumber || '';
+              const isOfflineQueued = Boolean(res.pendingSync || String(vNum).trim().toUpperCase() === 'PENDING-SYNC');
 
-              setSplits(prev => prev.map(s => (s._id === itemId || s.id === itemId) ? {
-                ...s,
-                status: 'store_accepted',
-                tallyVoucherNumber: vNum,
-                storeRemark: actionRemarks.trim() || s.storeRemark
-              } : s));
-
-              setSplitPhase(2);
-              setSplitTallyVoucherNumber(vNum);
               const updatedItem = {
                 ...modalItem,
                 status: 'store_accepted',
                 tallyVoucherNumber: vNum,
+                tallyOperationState: isOfflineQueued ? 'pending_sync' : 'posted',
                 storeRemark: actionRemarks.trim() || modalItem?.storeRemark,
               };
-              setModalItem(updatedItem);
               setSplits((prev) =>
                 prev.map((sp) => (String(sp._id || sp.id) === String(itemId) ? { ...sp, ...updatedItem } : sp))
               );
+
+              if (isOfflineQueued) {
+                setModalVisible(false);
+                setActionRemarks('');
+                setActionSubmitting(false);
+                fetchApprovals();
+                Alert.alert(
+                  'Phase 1 Accepted (Pending Tally Sync)',
+                  'Tally is offline — Split voucher is queued in Pending Sync.\n\nSync Tally first to create the voucher and barcode, then Phase 2 barcode scanning will unlock.'
+                );
+                return;
+              }
+
+              setSplitPhase(2);
+              setSplitTallyVoucherNumber(vNum);
+              setModalItem(updatedItem);
               setModalTitle('Phase 2: Barcode Assignment');
               const children = getSplitChildItems(updatedItem);
               const initialBarcodes = {};
@@ -2112,19 +2157,34 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
             });
             if (res && res.success !== false) {
               const vNum = res.tallyVoucherNumber || res.voucherNumber || res.exchangeReq?.tallyVoucherNumber || 'Auto-generated';
+              const isOfflineQueued = Boolean(res.pendingSync || String(vNum).trim().toUpperCase() === 'PENDING-SYNC');
               const rawRepBc = String(res.newBarcode || res.exchangeReq?.newBarcode || modalItem?.newBarcode || '').trim();
               const repBc = rawRepBc && rawRepBc !== String(modalItem?.oldBarcode || '').trim() ? rawRepBc : '';
               const updatedItem = {
                 ...modalItem,
                 status: 'store_accepted',
                 tallyVoucherNumber: vNum,
+                tallyOperationState: isOfflineQueued ? 'pending_sync' : 'posted',
                 newBarcode: repBc,
                 storeRemark: actionRemarks.trim() || modalItem?.storeRemark,
               };
-              setModalItem(updatedItem);
               setExchanges((prev) =>
                 prev.map((ex) => (String(ex._id || ex.id) === String(itemId) ? { ...ex, ...updatedItem } : ex))
               );
+
+              if (isOfflineQueued) {
+                setModalVisible(false);
+                setActionRemarks('');
+                setActionSubmitting(false);
+                fetchApprovals();
+                Alert.alert(
+                  'Phase 1 Accepted (Pending Tally Sync)',
+                  'Tally is offline — Exchange voucher is queued in Pending Sync.\n\nSync Tally first to create the voucher and replacement barcode, then Phase 2 scanning will unlock.'
+                );
+                return;
+              }
+
+              setModalItem(updatedItem);
               setSplitPhase(2);
               setSplitTallyVoucherNumber(vNum);
               setActionNewBarcode(repBc);
@@ -2192,13 +2252,33 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
                 godown: actionGodown || 'Main Store',
               });
               if (res && res.success !== false) {
+                const vNum = res.tallyVoucherNumber || res.mergeReq?.tallyVoucherNumber || '';
+                const isOfflineQueued = Boolean(res.pendingSync || String(vNum).trim().toUpperCase() === 'PENDING-SYNC');
                 const autoBc = res.newBarcode || res.autoBarcode || res.mergeReq?.newBarcode || res.mergeReq?.tallyGeneratedBarcode || '';
                 const updatedItem = {
                   ...modalItem,
                   status: 'store_accepted',
+                  tallyVoucherNumber: vNum,
+                  tallyOperationState: isOfflineQueued ? 'pending_sync' : 'posted',
                   newBarcode: autoBc,
                   storeRemark: actionRemarks.trim() || modalItem?.storeRemark,
                 };
+                setMerges((prev) =>
+                  prev.map((mg) => (String(mg._id || mg.id) === String(itemId) ? { ...mg, ...updatedItem } : mg))
+                );
+
+                if (isOfflineQueued) {
+                  setModalVisible(false);
+                  setActionRemarks('');
+                  setActionSubmitting(false);
+                  fetchApprovals();
+                  Alert.alert(
+                    'Phase 1 Accepted (Pending Tally Sync)',
+                    'Tally is offline — Merge voucher is queued in Pending Sync.\n\nSync Tally first to create the voucher and master barcode, then Phase 2 scanning will unlock.'
+                  );
+                  return;
+                }
+
                 setModalItem(updatedItem);
                 setSplitPhase(2);
                 if (autoBc) setActionNewBarcode(autoBc);
@@ -2611,21 +2691,25 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
   // Pure UI helper: Clean 2-column Phase 1 & Phase 2 action button grid on Cards
   const renderPhaseCardButtons = ({
     isPhase1Done,
+    isPendingTallySync = false,
     phase1Label,
     phase2Label,
     phase2LockedLabel,
     onPhase1,
     onPhase2,
     onPhase2Locked,
+    onSyncTally,
     onReject,
   }) => (
     <View style={styles.phaseActionWrap}>
       <View style={styles.phaseBtnGrid}>
         {/* Phase 1 Button / Completed Pill */}
         {isPhase1Done ? (
-          <View style={styles.phaseBtnDone}>
-            <CheckCircle2 size={15} color="#059669" />
-            <Text style={styles.phaseBtnDoneText} numberOfLines={1}>Phase 1 Done</Text>
+          <View style={[styles.phaseBtnDone, isPendingTallySync && { backgroundColor: '#fef3c7', borderColor: '#fcd34d' }]}>
+            {isPendingTallySync ? <AlertTriangle size={14} color="#b45309" /> : <CheckCircle2 size={15} color="#059669" />}
+            <Text style={[styles.phaseBtnDoneText, isPendingTallySync && { color: '#92400e' }]} numberOfLines={1}>
+              {isPendingTallySync ? 'Tally Pending' : 'Phase 1 Done'}
+            </Text>
           </View>
         ) : (
           <TouchableOpacity
@@ -2640,8 +2724,20 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
           </TouchableOpacity>
         )}
 
-        {/* Phase 2 Button (Active Violet or Locked Slate) */}
-        {isPhase1Done ? (
+        {/* Phase 2 Button (Sync Tally First when Pending Sync, Active Violet when synced, Locked Slate before Phase 1) */}
+        {isPhase1Done && isPendingTallySync ? (
+          <TouchableOpacity
+            style={[styles.phaseBtnViolet, { backgroundColor: '#d97706' }]}
+            activeOpacity={0.82}
+            disabled={syncingPhaseTally}
+            onPress={onSyncTally || handleSyncPhaseTally}
+          >
+            <RefreshCw size={14} color="#ffffff" />
+            <Text style={styles.phaseBtnPrimaryText} numberOfLines={1}>
+              {syncingPhaseTally ? 'Syncing...' : 'Sync Tally First'}
+            </Text>
+          </TouchableOpacity>
+        ) : isPhase1Done ? (
           <TouchableOpacity
             style={styles.phaseBtnViolet}
             activeOpacity={0.82}
@@ -2681,6 +2777,7 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
   // Pure UI helper: Structured 2-Phase Workflow Panel inside Request Details Modal
   const renderDetailPhaseSection = ({
     isP2,
+    isPendingTallySync = false,
     completedHeadline,
     completedSubtext,
     phase1Title,
@@ -2692,14 +2789,15 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
     onPhase1,
     onPhase2,
     onPhase2Locked,
+    onSyncTally,
     onReject,
   }) => (
     <View style={[styles.detailPhaseCard, isP2 && styles.detailPhaseCardPhase2]}>
       <View style={styles.detailPhaseHeader}>
         <Text style={styles.detailPhaseHeaderTitle}>2-PHASE STORE WORKFLOW</Text>
-        <View style={[styles.phaseStatusPill, isP2 ? styles.phaseStatusPillViolet : styles.phaseStatusPillGreen]}>
-          <Text style={[styles.phaseStatusPillText, isP2 ? styles.phaseStatusPillTextViolet : styles.phaseStatusPillTextGreen]}>
-            {isP2 ? 'PHASE 2 ACTIVE' : 'PHASE 1 PENDING'}
+        <View style={[styles.phaseStatusPill, isP2 && isPendingTallySync ? { backgroundColor: '#fef3c7' } : isP2 ? styles.phaseStatusPillViolet : styles.phaseStatusPillGreen]}>
+          <Text style={[styles.phaseStatusPillText, isP2 && isPendingTallySync ? { color: '#b45309' } : isP2 ? styles.phaseStatusPillTextViolet : styles.phaseStatusPillTextGreen]}>
+            {isP2 && isPendingTallySync ? 'TALLY SYNC REQUIRED' : isP2 ? 'PHASE 2 ACTIVE' : 'PHASE 1 PENDING'}
           </Text>
         </View>
       </View>
@@ -2714,18 +2812,56 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
             Phase 1: Store & Tally
           </Text>
         </View>
-        <View style={[styles.phaseStepConnector, isP2 && styles.phaseStepConnectorDone]} />
+        <View style={[styles.phaseStepConnector, isP2 && !isPendingTallySync && styles.phaseStepConnectorDone]} />
         <View style={styles.phaseStepItem}>
-          <View style={[styles.phaseStepCircle, isP2 ? styles.phaseStepCircleActiveViolet : styles.phaseStepCircleLocked]}>
-            <Text style={[styles.phaseStepNum, !isP2 && styles.phaseStepNumLocked]}>2</Text>
+          <View style={[styles.phaseStepCircle, isP2 && !isPendingTallySync ? styles.phaseStepCircleActiveViolet : styles.phaseStepCircleLocked]}>
+            <Text style={[styles.phaseStepNum, (!isP2 || isPendingTallySync) && styles.phaseStepNumLocked]}>2</Text>
           </View>
-          <Text style={[styles.phaseStepLabel, isP2 ? styles.phaseStepLabelActiveViolet : styles.phaseStepLabelLocked]}>
+          <Text style={[styles.phaseStepLabel, isP2 && !isPendingTallySync ? styles.phaseStepLabelActiveViolet : styles.phaseStepLabelLocked]}>
             Phase 2: Barcode Scan
           </Text>
         </View>
       </View>
 
-      {isP2 ? (
+      {isP2 && isPendingTallySync ? (
+        <>
+          <View style={[styles.detailPhaseDoneBanner, { backgroundColor: '#fffbeb', borderColor: '#fde68a' }]}>
+            <AlertTriangle size={16} color="#d97706" />
+            <View style={{ flex: 1 }}>
+              <Text style={[styles.detailPhaseDoneTitle, { color: '#92400e' }]}>Tally Voucher Pending Sync</Text>
+              <Text style={[styles.detailPhaseDoneSub, { color: '#b45309' }]}>
+                Sync Tally first to create the Stock Journal voucher and generate the new barcode before scanning in Phase 2.
+              </Text>
+            </View>
+          </View>
+
+          <TouchableOpacity
+            style={[styles.detailPhaseBtnViolet, { backgroundColor: '#d97706' }]}
+            activeOpacity={0.85}
+            disabled={syncingPhaseTally}
+            onPress={onSyncTally || handleSyncPhaseTally}
+          >
+            <View style={styles.detailPhaseBtnIconWrap}>
+              <RefreshCw size={18} color="#ffffff" />
+            </View>
+            <View style={{ flex: 1 }}>
+              <Text style={styles.detailPhaseBtnTitle}>{syncingPhaseTally ? 'Syncing Tally...' : 'Sync Tally Now'}</Text>
+              <Text style={styles.detailPhaseBtnSub}>Push pending voucher to Tally to unlock Phase 2</Text>
+            </View>
+            <Text style={styles.detailPhaseBtnArrow}>➔</Text>
+          </TouchableOpacity>
+
+          <View style={styles.detailPhaseBtnLocked}>
+            <View style={styles.detailPhaseBtnIconLocked}>
+              <QrCode size={16} color="#94a3b8" />
+            </View>
+            <View style={{ flex: 1 }}>
+              <Text style={styles.detailPhaseBtnTitleLocked}>{phase2LockedTitle}</Text>
+              <Text style={styles.detailPhaseBtnSubLocked}>Unlocks automatically once Tally voucher is synced</Text>
+            </View>
+          </View>
+        </>
+      ) : isP2 ? (
         <>
           <View style={styles.detailPhaseDoneBanner}>
             <CheckCircle2 size={16} color="#059669" />
@@ -3199,6 +3335,7 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
       if (isSplitPending && (isStore || isSuperOrCompanyAdmin) && !isRequester) {
         return renderPhaseCardButtons({
           isPhase1Done,
+          isPendingTallySync: isPhase1PendingSync(item),
           phase1Label: 'Phase 1 · Approve',
           phase2Label: 'Phase 2 · Scan',
           phase2LockedLabel: 'Phase 2 · Barcode',
@@ -3384,6 +3521,7 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
       if (isExchangePending && (isStore || isSuperOrCompanyAdmin) && !isRequester) {
         return renderPhaseCardButtons({
           isPhase1Done,
+          isPendingTallySync: isPhase1PendingSync(item),
           phase1Label: 'Phase 1 · Accept',
           phase2Label: 'Phase 2 · Scan',
           phase2LockedLabel: 'Phase 2 · Barcode',
@@ -3440,6 +3578,7 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
 
         return renderPhaseCardButtons({
           isPhase1Done,
+          isPendingTallySync: isPhase1PendingSync(item),
           phase1Label: 'Phase 1 · Accept',
           phase2Label: 'Phase 2 · Scan',
           phase2LockedLabel: 'Phase 2 · Barcode',
@@ -6010,6 +6149,7 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
                 const isP2 = String(selectedReturnItem.status || '').toLowerCase().trim() === 'store_accepted';
                 return renderDetailPhaseSection({
                   isP2,
+                  isPendingTallySync: isPhase1PendingSync(selectedReturnItem),
                   completedHeadline: `Phase 1 Completed · Tally Voucher ${selectedReturnItem.tallyVoucherNumber || 'Generated'}`,
                   completedSubtext: 'Proceed to Phase 2 to scan the printed barcode sticker and finalize custody.',
                   phase1Title: 'Phase 1: Approve Split & Post Journal',
@@ -6067,6 +6207,7 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
                 const isP2 = String(selectedReturnItem.status || '').toLowerCase().trim() === 'store_accepted';
                 return renderDetailPhaseSection({
                   isP2,
+                  isPendingTallySync: isPhase1PendingSync(selectedReturnItem),
                   completedHeadline: `Phase 1 Completed · Tally Voucher ${selectedReturnItem.tallyVoucherNumber || 'Generated'}`,
                   completedSubtext: 'Proceed to Phase 2 to scan the replacement barcode and finalize exchange.',
                   phase1Title: 'Phase 1: Accept Exchange & Post Voucher',
@@ -6162,6 +6303,7 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
                 const isP2 = String(selectedReturnItem.status || '').toLowerCase().trim() === 'store_accepted';
                 return renderDetailPhaseSection({
                   isP2,
+                  isPendingTallySync: isPhase1PendingSync(selectedReturnItem),
                   completedHeadline: 'Phase 1 Completed · Stock Journal Registered',
                   completedSubtext: 'Proceed to Phase 2 to assign the master barcode sticker.',
                   phase1Title: 'Phase 1: Accept Merge & Post Voucher',

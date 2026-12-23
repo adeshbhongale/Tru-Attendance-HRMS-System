@@ -10,6 +10,7 @@ const Department = require('../../../models/Department');
 const { emitToUser } = require('../../../config/socket');
 const {
   PENDING_SYNC_VOUCHER_MARKER,
+  enqueuePendingVoucher,
   executeOrQueueVoucher,
   updatePendingQueuePayload,
 } = require('../services/tallyVoucherQueue.service');
@@ -2680,14 +2681,28 @@ exports.acceptSplitRequest = async (req, res) => {
       });
 
       if (!queueRes.ok) {
-        await SplitRequest.updateOne({ _id: splitReq._id }, { $set: { tallyOperationState: 'failed' } });
-        return res.status(400).json({
-          message: `Tally Stock Journal creation failed for split. ${queueRes.error}`
-        });
+        console.warn('Tally split voucher creation failed — queuing as Pending Sync and proceeding forward:', queueRes.error);
+        try {
+          await enqueuePendingVoucher({
+            companyId,
+            idempotencyKey: `split:${splitReq._id}`,
+            voucherType: 'BARCODE_SPLIT',
+            flowLabel: `Barcode Split (${splitReq.barcode})`,
+            payload: splitPayload,
+            sourceModel: 'SplitRequest',
+            sourceId: splitReq._id,
+            queuedBy: req.user?._id,
+            reason: queueRes.error || 'Tally split voucher failed — queued as Pending Sync',
+          });
+        } catch (qErr) {
+          console.warn('Could not enqueue fallback split voucher:', qErr.message);
+        }
+        tallyVoucherNumber = PENDING_SYNC_VOUCHER_MARKER;
+        tallyVoucherDate = new Date();
+      } else {
+        tallyVoucherNumber = queueRes.voucherNumber;
+        tallyVoucherDate = queueRes.voucherDate || new Date();
       }
-
-      tallyVoucherNumber = queueRes.voucherNumber;
-      tallyVoucherDate = queueRes.voucherDate || new Date();
       postedVoucherForRecovery = tallyVoucherNumber;
       await SplitRequest.updateOne(
         { _id: splitReq._id },
@@ -2695,7 +2710,7 @@ exports.acceptSplitRequest = async (req, res) => {
           $set: {
             tallyVoucherNumber,
             tallyVoucherDate,
-            tallyOperationState: queueRes.pendingSync ? 'pending_sync' : 'posted',
+            tallyOperationState: (tallyVoucherNumber === PENDING_SYNC_VOUCHER_MARKER || queueRes.pendingSync) ? 'pending_sync' : 'posted',
           },
         }
       );
@@ -2820,6 +2835,12 @@ exports.approveSplitRequest = async (req, res) => {
     if (splitReq.status !== 'store_accepted') {
       return res.status(400).json({
         message: 'Phase 1 (Store acceptance and Tally Stock Journal posting) must be completed before Phase 2 barcode activation.'
+      });
+    }
+    if (splitReq.tallyOperationState === 'pending_sync' || String(splitReq.tallyVoucherNumber || '').trim().toUpperCase() === PENDING_SYNC_VOUCHER_MARKER) {
+      return res.status(400).json({
+        message: 'Phase 1 Tally voucher is still Pending Sync. Please sync Tally first to create the voucher and generate the new barcode before scanning in Phase 2.',
+        pendingSync: true,
       });
     }
 
@@ -5444,14 +5465,36 @@ exports.handleCloseRequest = async (req, res) => {
               ),
           });
           if (!queueRes.ok) {
-            await CloseRequest.updateOne({ _id: claimedClose._id }, { $set: { tallyOperationState: 'failed' } });
-            return res.status(400).json({ message: `Tally Delivery Note creation failed: ${queueRes.error}. Barcode was not closed.` });
+            console.warn('Tally DC FOC Delivery Note creation failed — queuing as Pending Sync and proceeding forward:', queueRes.error);
+            try {
+              await enqueuePendingVoucher({
+                companyId,
+                idempotencyKey: `dc_foc:${claimedClose._id}`,
+                voucherType: 'DELIVERY_NOTE',
+                flowLabel: `DC FOC Delivery Note (${claimedClose.barcode})`,
+                payload: {
+                  barcodeStr: claimedClose.barcode,
+                  customerName: dcFocCustomer,
+                  documentNumber: dcFocDocNumber,
+                  voucherDate: dcFocDate,
+                  companyId,
+                },
+                sourceModel: 'CloseRequest',
+                sourceId: claimedClose._id,
+                queuedBy: req.user?._id,
+                reason: queueRes.error || 'Tally Delivery Note failed — queued as Pending Sync',
+              });
+            } catch (qErr) {
+              console.warn('Could not enqueue fallback DC FOC voucher:', qErr.message);
+            }
+            tallyVoucherNum = PENDING_SYNC_VOUCHER_MARKER;
+          } else {
+            tallyVoucherNum = queueRes.voucherNumber;
           }
-          tallyVoucherNum = queueRes.voucherNumber;
           postedVoucherForRecovery = tallyVoucherNum;
           await CloseRequest.updateOne(
             { _id: claimedClose._id },
-            { $set: { tallyVoucherNumber: tallyVoucherNum, tallyOperationState: queueRes.pendingSync ? 'pending_sync' : 'posted' } }
+            { $set: { tallyVoucherNumber: tallyVoucherNum, tallyOperationState: (tallyVoucherNum === PENDING_SYNC_VOUCHER_MARKER || queueRes.pendingSync) ? 'pending_sync' : 'posted' } }
           );
         } else if (!tallyVoucherNum && claimedClose.documentType === 'DC Internal') {
           const tallyController = require('./tally.controller');
@@ -5515,14 +5558,38 @@ exports.handleCloseRequest = async (req, res) => {
               ),
           });
           if (!queueRes.ok) {
-            await CloseRequest.updateOne({ _id: claimedClose._id }, { $set: { tallyOperationState: 'failed' } });
-            return res.status(400).json({ message: `Tally DC Internal voucher failed: ${queueRes.error}. Barcode was not closed.` });
+            console.warn('Tally DC Internal voucher failed — queuing as Pending Sync and proceeding forward:', queueRes.error);
+            try {
+              await enqueuePendingVoucher({
+                companyId,
+                idempotencyKey: `dc_internal:${claimedClose._id}`,
+                voucherType: 'GODOWN_TRANSFER',
+                flowLabel: `DC Internal (${claimedClose.barcode})`,
+                payload: {
+                  narrationId: 'DC Internal',
+                  flowType: 'return',
+                  sourceGodown: employeeGodown,
+                  destinationGodown: employeeGodown,
+                  materials: materialForTally,
+                  voucherDate: dcInternalDate,
+                  companyId,
+                },
+                sourceModel: 'CloseRequest',
+                sourceId: claimedClose._id,
+                queuedBy: req.user?._id,
+                reason: queueRes.error || 'Tally DC Internal voucher failed — queued as Pending Sync',
+              });
+            } catch (qErr) {
+              console.warn('Could not enqueue fallback DC Internal voucher:', qErr.message);
+            }
+            tallyVoucherNum = PENDING_SYNC_VOUCHER_MARKER;
+          } else {
+            tallyVoucherNum = queueRes.voucherNumber;
           }
-          tallyVoucherNum = queueRes.voucherNumber;
           postedVoucherForRecovery = tallyVoucherNum;
           await CloseRequest.updateOne(
             { _id: claimedClose._id },
-            { $set: { tallyVoucherNumber: tallyVoucherNum, tallyOperationState: queueRes.pendingSync ? 'pending_sync' : 'posted' } }
+            { $set: { tallyVoucherNumber: tallyVoucherNum, tallyOperationState: (tallyVoucherNum === PENDING_SYNC_VOUCHER_MARKER || queueRes.pendingSync) ? 'pending_sync' : 'posted' } }
           );
         }
 
@@ -5848,15 +5915,30 @@ exports.acceptExchangeRequest = async (req, res) => {
       });
 
       if (!queueRes.ok) {
-        await ExchangeRequest.updateOne({ _id: exchangeReq._id }, { $set: { tallyOperationState: 'failed' } });
-        return res.status(400).json({
-          message: `Tally Stock Journal creation failed for exchange. ${queueRes.error}`
-        });
+        console.warn('Tally exchange Phase 1 voucher failed — queuing as Pending Sync and proceeding forward:', queueRes.error);
+        try {
+          await enqueuePendingVoucher({
+            companyId,
+            idempotencyKey: `exchange:${exchangeReq._id}`,
+            voucherType: 'BARCODE_EXCHANGE',
+            flowLabel: `Barcode Exchange (${exchangeReq.oldBarcode})`,
+            payload: exchangePayload,
+            sourceModel: 'ExchangeRequest',
+            sourceId: exchangeReq._id,
+            queuedBy: req.user?._id,
+            reason: queueRes.error || 'Tally exchange voucher failed — queued as Pending Sync',
+          });
+        } catch (qErr) {
+          console.warn('Could not enqueue fallback exchange voucher:', qErr.message);
+        }
+        tallyVoucherNumber = PENDING_SYNC_VOUCHER_MARKER;
+        tallyVoucherDate = new Date();
+        tallyNewBarcode = null;
+      } else {
+        tallyVoucherNumber = queueRes.voucherNumber;
+        tallyVoucherDate = queueRes.voucherDate || new Date();
+        tallyNewBarcode = queueRes.tallyNewBarcode || null;
       }
-
-      tallyVoucherNumber = queueRes.voucherNumber;
-      tallyVoucherDate = queueRes.voucherDate || new Date();
-      tallyNewBarcode = queueRes.tallyNewBarcode || null;
       postedVoucherForRecovery = tallyVoucherNumber;
       await ExchangeRequest.updateOne(
         { _id: exchangeReq._id },
@@ -5865,7 +5947,7 @@ exports.acceptExchangeRequest = async (req, res) => {
             tallyVoucherNumber,
             tallyVoucherDate,
             tallyGeneratedBarcode: tallyNewBarcode,
-            tallyOperationState: queueRes.pendingSync ? 'pending_sync' : 'posted',
+            tallyOperationState: (tallyVoucherNumber === PENDING_SYNC_VOUCHER_MARKER || queueRes.pendingSync) ? 'pending_sync' : 'posted',
           },
         }
       );
@@ -5985,6 +6067,15 @@ exports.handleExchangeRequest = async (req, res) => {
           message: 'Phase 1 (Store acceptance and Tally Stock Journal posting) must be completed before Phase 2 replacement barcode activation.'
         });
       }
+      if (
+        exchangeReq.newBarcodeMode !== 'existing' &&
+        (exchangeReq.tallyOperationState === 'pending_sync' || String(exchangeReq.tallyVoucherNumber || '').trim().toUpperCase() === PENDING_SYNC_VOUCHER_MARKER)
+      ) {
+        return res.status(400).json({
+          message: 'Phase 1 Tally voucher is still Pending Sync. Please sync Tally first to create the voucher and generate the replacement barcode before scanning in Phase 2.',
+          pendingSync: true,
+        });
+      }
 
       const inputBarcode = (req.body.newBarcode || exchangeReq.newBarcode || '').trim().toUpperCase();
       if (!inputBarcode) {
@@ -6036,20 +6127,35 @@ exports.handleExchangeRequest = async (req, res) => {
         });
 
         if (!queueRes.ok) {
-          await ExchangeRequest.updateOne({ _id: exchangeReq._id }, { $set: { tallyOperationState: 'failed' } });
-          return res.status(400).json({
-            message: `Tally Stock Journal creation failed for exchange. ${queueRes.error}`
-          });
+          console.warn('Tally exchange voucher failed — queuing as Pending Sync and proceeding forward:', queueRes.error);
+          try {
+            await enqueuePendingVoucher({
+              companyId,
+              idempotencyKey: `exchange:${exchangeReq._id}`,
+              voucherType: 'BARCODE_EXCHANGE',
+              flowLabel: `Barcode Exchange (${exchangeReq.oldBarcode} -> ${inputBarcode})`,
+              payload: exchangePayload,
+              sourceModel: 'ExchangeRequest',
+              sourceId: exchangeReq._id,
+              queuedBy: req.user?._id,
+              reason: queueRes.error || 'Tally exchange voucher failed — queued as Pending Sync',
+            });
+          } catch (qErr) {
+            console.warn('Could not enqueue fallback exchange voucher:', qErr.message);
+          }
+          voucherNum = PENDING_SYNC_VOUCHER_MARKER;
+          voucherDate = new Date();
+        } else {
+          voucherNum = queueRes.voucherNumber;
+          voucherDate = queueRes.voucherDate || new Date();
         }
-        voucherNum = queueRes.voucherNumber;
-        voucherDate = queueRes.voucherDate || new Date();
         await ExchangeRequest.updateOne(
           { _id: exchangeReq._id },
           {
             $set: {
               tallyVoucherNumber: voucherNum,
               tallyVoucherDate: voucherDate,
-              tallyOperationState: queueRes.pendingSync ? 'pending_sync' : 'posted',
+              tallyOperationState: (voucherNum === PENDING_SYNC_VOUCHER_MARKER || queueRes.pendingSync) ? 'pending_sync' : 'posted',
             },
           }
         );
@@ -7088,15 +7194,30 @@ exports.acceptMergeRequest = async (req, res) => {
       });
 
       if (!queueRes.ok) {
-        await MergeRequest.updateOne({ _id: mergeReq._id }, { $set: { tallyOperationState: 'failed' } });
-        return res.status(400).json({
-          message: `Tally voucher creation failed. Cannot proceed without Tally entry. ${queueRes.error}`,
-        });
+        console.warn('Tally merge Phase 1 voucher failed — queuing as Pending Sync and proceeding forward:', queueRes.error);
+        try {
+          await enqueuePendingVoucher({
+            companyId,
+            idempotencyKey: `merge:${mergeReq._id}`,
+            voucherType: 'BARCODE_MERGE',
+            flowLabel: `Barcode Merge (${(mergeReq.mergeBarcodes || []).join(', ')})`,
+            payload: mergePayload,
+            sourceModel: 'MergeRequest',
+            sourceId: mergeReq._id,
+            queuedBy: req.user?._id,
+            reason: queueRes.error || 'Tally merge voucher failed — queued as Pending Sync',
+          });
+        } catch (qErr) {
+          console.warn('Could not enqueue fallback merge voucher:', qErr.message);
+        }
+        tallyVoucherNumber = PENDING_SYNC_VOUCHER_MARKER;
+        tallyVoucherDate = new Date();
+        tallyNewBarcode = null;
+      } else {
+        tallyVoucherNumber = queueRes.voucherNumber;
+        tallyVoucherDate = queueRes.voucherDate || new Date();
+        tallyNewBarcode = queueRes.tallyNewBarcode || null;
       }
-
-      tallyVoucherNumber = queueRes.voucherNumber;
-      tallyVoucherDate = queueRes.voucherDate || new Date();
-      tallyNewBarcode = queueRes.tallyNewBarcode || null;
       postedVoucherForRecovery = tallyVoucherNumber;
       await MergeRequest.updateOne(
         { _id: mergeReq._id },
@@ -7105,7 +7226,7 @@ exports.acceptMergeRequest = async (req, res) => {
             tallyVoucherNumber,
             tallyVoucherDate,
             tallyGeneratedBarcode: tallyNewBarcode,
-            tallyOperationState: queueRes.pendingSync ? 'pending_sync' : 'posted',
+            tallyOperationState: (tallyVoucherNumber === PENDING_SYNC_VOUCHER_MARKER || queueRes.pendingSync) ? 'pending_sync' : 'posted',
           },
         }
       );
@@ -7255,6 +7376,12 @@ exports.approveMergeRequest = async (req, res) => {
     if (mergeReq.parentBarcodeMode === 'new' && (phase == 2 || mergeReq.status === 'store_accepted')) {
       if (mergeReq.status !== 'store_accepted') {
         return res.status(400).json({ message: 'Phase 1 must be completed before Phase 2. Current status: ' + mergeReq.status });
+      }
+      if (mergeReq.tallyOperationState === 'pending_sync' || String(mergeReq.tallyVoucherNumber || '').trim().toUpperCase() === PENDING_SYNC_VOUCHER_MARKER) {
+        return res.status(400).json({
+          message: 'Phase 1 Tally voucher is still Pending Sync. Please sync Tally first to create the voucher and generate the new master barcode before scanning in Phase 2.',
+          pendingSync: true,
+        });
       }
 
       const inputBarcode = (newBarcode || mergeReq.tallyGeneratedBarcode || '').trim().toUpperCase();
@@ -7519,20 +7646,33 @@ exports.approveMergeRequest = async (req, res) => {
         });
 
         if (!queueRes.ok) {
-          await MergeRequest.updateOne({ _id: claimedMerge._id }, { $set: { tallyOperationState: 'failed' } });
-          return res.status(400).json({
-            message: `Tally voucher creation failed. Cannot proceed without Tally entry. ${queueRes.error}`,
-          });
+          console.warn('Tally merge voucher failed — queuing as Pending Sync and proceeding forward:', queueRes.error);
+          try {
+            await enqueuePendingVoucher({
+              companyId,
+              idempotencyKey: `merge:${claimedMerge._id}`,
+              voucherType: 'BARCODE_MERGE',
+              flowLabel: `Barcode Merge (${claimedMerge.mergeBarcodes.join(', ')} -> ${finalParent})`,
+              payload: mergePayload,
+              sourceModel: 'MergeRequest',
+              sourceId: claimedMerge._id,
+              queuedBy: req.user?._id,
+              reason: queueRes.error || 'Tally merge voucher failed — queued as Pending Sync',
+            });
+          } catch (qErr) {
+            console.warn('Could not enqueue fallback merge voucher:', qErr.message);
+          }
+          voucherNum = PENDING_SYNC_VOUCHER_MARKER;
+        } else {
+          voucherNum = queueRes.voucherNumber;
         }
-
-        voucherNum = queueRes.voucherNumber;
         postedVoucherForRecovery = voucherNum;
         await MergeRequest.updateOne(
           { _id: claimedMerge._id },
           {
             $set: {
               tallyVoucherNumber: voucherNum,
-              tallyOperationState: queueRes.pendingSync ? 'pending_sync' : 'posted',
+              tallyOperationState: (voucherNum === PENDING_SYNC_VOUCHER_MARKER || queueRes.pendingSync) ? 'pending_sync' : 'posted',
             },
           }
         );

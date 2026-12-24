@@ -56,7 +56,7 @@ async function resolveEmployeeUsers(companyId, employees = []) {
       companyId,
       employeeIdCode: { $in: uniqueCodes },
     })
-      .select('_id employeeIdCode department designation gender employmentStatus shift')
+      .select('_id employeeIdCode department designation gender employmentStatus shift salarySlab bankDetails')
       .populate('shift', 'name startTime endTime firstSession secondSession halfDayAfter payrollLateStartTime payrollHalfDayTime')
       .lean();
 

@@ -29,6 +29,7 @@ const DEFAULT_SETTINGS = {
   approvedLeaveMultiplier: 1,
   uninformedAbsentMultiplier: 2,
   rejectedLeaveAbsentMultiplier: 2.5,
+  retentionPercentage: 10,
   enableSundayWorkPay: true,
   enableBreakDeduction: true,
   enableSameDayLeavePenalty: true,
@@ -74,6 +75,10 @@ function resolveSettings(settings = {}) {
     settings?.rejectedLeaveAbsentMultiplier,
     DEFAULT_SETTINGS.rejectedLeaveAbsentMultiplier
   );
+  const retentionPercentage = pickNonNeg(
+    settings?.retentionPercentage,
+    DEFAULT_SETTINGS.retentionPercentage
+  );
   const enableSundayWorkPay =
     typeof settings?.enableSundayWorkPay === 'boolean'
       ? settings.enableSundayWorkPay
@@ -105,6 +110,7 @@ function resolveSettings(settings = {}) {
     approvedLeaveMultiplier,
     uninformedAbsentMultiplier,
     rejectedLeaveAbsentMultiplier,
+    retentionPercentage,
     enableSundayWorkPay,
     enableBreakDeduction,
     enableSameDayLeavePenalty,
@@ -284,6 +290,7 @@ function calculateMaharashtraPT({ salary = 0, gender = 'Male', month = 1 } = {})
  * @param {Object} [params.settings={}] - Optional late-mark threshold overrides
  */
 function calculateRow({
+  grossSalary = null,
   basicPay = 0,
   daysOfMonth,
   countedDays = 0,
@@ -309,10 +316,12 @@ function calculateRow({
   retentionOverride = null,
   advance = 0,
   loan = 0,
+  incentive = 0,
   settings = {},
 } = {}) {
-  const safeBasicPay = Number.isFinite(Number(basicPay)) && Number(basicPay) > 0
-    ? roundUpRupee(Number(basicPay))
+  const rawGrossInput = grossSalary !== null && grossSalary !== undefined ? grossSalary : basicPay;
+  const safeBasicPay = Number.isFinite(Number(rawGrossInput)) && Number(rawGrossInput) > 0
+    ? roundUpRupee(Number(rawGrossInput))
     : 0;
   const safeDaysOfMonth = Number.isFinite(Number(daysOfMonth)) && Number(daysOfMonth) > 0
     ? Math.round(Number(daysOfMonth))
@@ -355,6 +364,7 @@ function calculateRow({
     allowedLateMarks,
     enableSundayWorkPay,
     enableBreakDeduction,
+    retentionPercentage,
   } = resolveSettings(settings);
 
   const effectiveSundayPayDays = enableSundayWorkPay ? safeSundayPayDays : 0;
@@ -473,9 +483,10 @@ function calculateRow({
   // Final Pay = Net Pay - Statutory Total
   const finalPay = netPay - statutoryTotal;
 
-  // Retention (only applicable for Training / Probation employees: 5% of Basic Pay, editable)
+  // Retention (only applicable for Training / Probation employees: configured % of Basic Pay, editable)
+  const retentionRate = Math.max(0, Number(retentionPercentage ?? 10)) / 100;
   const retentionComputed =
-    isPermanent || workingDays <= 0 ? 0 : roundUpRupee(safeBasicPay * 0.05);
+    isPermanent || workingDays <= 0 ? 0 : roundUpRupee(safeBasicPay * retentionRate);
   const retentionOverridden =
     !isPermanent &&
     retentionOverride !== null &&
@@ -488,18 +499,22 @@ function calculateRow({
     ? roundUpRupee(Number(retentionOverride))
     : retentionComputed;
 
-  // Advance & Loan
+  // Advance, Loan & Incentive
   const safeAdvance = Number.isFinite(Number(advance)) && Number(advance) > 0
     ? roundUpRupee(Number(advance))
     : 0;
   const safeLoan = Number.isFinite(Number(loan)) && Number(loan) > 0
     ? roundUpRupee(Number(loan))
     : 0;
+  const safeIncentive = Number.isFinite(Number(incentive)) && Number(incentive) > 0
+    ? roundUpRupee(Number(incentive))
+    : 0;
 
-  // Bank Pay = Final Pay - Retention - Advance - Loan
-  const bankPay = finalPay - retention - safeAdvance - safeLoan;
+  // Bank Pay = Final Pay - Retention - Advance - Loan + Incentive
+  const bankPay = finalPay - retention - safeAdvance - safeLoan + safeIncentive;
 
   return {
+    grossSalary: safeBasicPay,
     basicPay: safeBasicPay,
     daysOfMonth: safeDaysOfMonth,
     payPerDay,
@@ -541,6 +556,7 @@ function calculateRow({
     retentionOverridden,
     advance: safeAdvance,
     loan: safeLoan,
+    incentive: safeIncentive,
     bankPay,
   };
 }

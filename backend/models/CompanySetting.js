@@ -109,6 +109,10 @@ const CompanySettingSchema = new mongoose.Schema({
       type: Number,
       default: 2.5
     },
+    retentionPercentage: {
+      type: Number,
+      default: 10
+    },
     policyHistory: {
       type: [{
         effectiveFromYear: { type: Number, required: true },
@@ -120,6 +124,7 @@ const CompanySettingSchema = new mongoose.Schema({
         approvedLeaveMultiplier: { type: Number, default: 1 },
         uninformedAbsentMultiplier: { type: Number, default: 2 },
         rejectedLeaveAbsentMultiplier: { type: Number, default: 2.5 },
+        retentionPercentage: { type: Number, default: 10 },
         enableSundayWorkPay: { type: Boolean, default: true },
         enableBreakDeduction: { type: Boolean, default: true },
         enableSameDayLeavePenalty: { type: Boolean, default: true },

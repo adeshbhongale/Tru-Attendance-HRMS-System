@@ -3,7 +3,9 @@ import { useMemo, useState } from 'react';
 
 const DAY_NAMES = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 
-const CalendarPicker = ({ selectedDate, onSelect, onSelectDate, onClose, allowFutureOnly = false, allowAll = false, allowedDays = [] }) => {
+const MONTH_LABELS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+const CalendarPicker = ({ selectedDate, onSelect, onSelectDate, onClose, allowFutureOnly = false, allowAll = false, allowedDays = [], mode = 'date' }) => {
   const validAllowedDays = useMemo(() => {
     if (!Array.isArray(allowedDays)) return [];
     return allowedDays.filter(d => d && d !== 'All');
@@ -55,6 +57,70 @@ const CalendarPicker = ({ selectedDate, onSelect, onSelectDate, onClose, allowFu
     const newDate = new Date(currentMonth.getFullYear(), currentMonth.getMonth() + offset, 1);
     setCurrentMonth(newDate);
   };
+
+  if (mode === 'month') {
+    const displayYear = currentMonth.getFullYear();
+    const selectedYm = typeof selectedDate === 'string' ? selectedDate.slice(0, 7) : '';
+    const now = new Date();
+    const currentYm = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+
+    return (
+      <div className="w-[260px] p-4">
+        <div className="flex justify-between items-center mb-3.5">
+          <h4 className="text-sm font-bold text-slate-900 tracking-tight">{displayYear}</h4>
+          <div className="flex gap-1.5">
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                setCurrentMonth(new Date(displayYear - 1, currentMonth.getMonth(), 1));
+              }}
+              className="p-1.5 hover:bg-slate-100 text-slate-500 hover:text-indigo-600 rounded-xl transition-all cursor-pointer"
+            >
+              <ChevronLeft size={16} />
+            </button>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                setCurrentMonth(new Date(displayYear + 1, currentMonth.getMonth(), 1));
+              }}
+              className="p-1.5 hover:bg-slate-100 text-slate-500 hover:text-indigo-600 rounded-xl transition-all cursor-pointer"
+            >
+              <ChevronRight size={16} />
+            </button>
+          </div>
+        </div>
+        <div className="grid grid-cols-3 gap-2">
+          {MONTH_LABELS.map((label, idx) => {
+            const ym = `${displayYear}-${String(idx + 1).padStart(2, '0')}`;
+            const isSelected = selectedYm === ym;
+            const isCurrent = currentYm === ym;
+            return (
+              <button
+                key={ym}
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  handleSelect(ym);
+                }}
+                className={`h-9 rounded-xl text-xs font-bold transition-all relative cursor-pointer ${
+                  isSelected
+                    ? 'bg-indigo-600 text-white shadow-md shadow-indigo-200'
+                    : 'text-slate-700 hover:bg-indigo-50 hover:text-indigo-600'
+                }`}
+              >
+                {label}
+                {isCurrent && !isSelected && (
+                  <div className="absolute bottom-1 left-1/2 -translate-x-1/2 w-1 h-1 rounded-full bg-indigo-600" />
+                )}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="w-[280px] sm:w-80 p-4">

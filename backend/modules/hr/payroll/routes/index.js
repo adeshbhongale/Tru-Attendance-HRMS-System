@@ -39,6 +39,10 @@ const requirePayrollRole = (req, res, next) =>
         message: 'Forbidden: Payroll access is restricted to Super Admin, Company Admin, and HR Admin only.',
       });
 
+// Accounts Payroll Payment Queue (accessible to Accounts / Finance / Company Admin / Super Admin)
+router.get('/accounts/pending', payrollController.getAccountsPendingPayroll);
+router.post('/accounts/mark-paid', payrollController.markPayrollEmployeePaid);
+
 router.use(requirePayrollRole);
 
 router.get('/', payrollController.getPayroll);
@@ -49,6 +53,10 @@ router.post('/settings', payrollController.updatePayrollSettings);
 router.put('/settings', payrollController.updatePayrollSettings);
 router.patch('/settings', payrollController.updatePayrollSettings);
 router.get('/export', payrollController.exportPayroll);
+router.post('/payslip/generate', payrollController.generatePayslip);
+router.get('/payslip/pdf', payrollController.downloadPayslipPdf);
+router.post('/payslip/bulk-generate', payrollController.bulkGeneratePayslips);
+router.post('/payslip/bulk-pdf', payrollController.downloadBulkPayslipPdf);
 
 router.canAccessPayroll = canAccessPayroll;
 router.requirePayrollRole = requirePayrollRole;

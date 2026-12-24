@@ -390,10 +390,18 @@ function resolvePayrollSettingsForMonth(policyHistory = [], fallbackPayroll = {}
       Number(matched.effectiveFromYear) === 1970 &&
       Number(matched.effectiveFromMonth) === 1
   );
-  // Safe fallback for existing 1970-01 history docs created before the 2 new flags were added
+  const defaultRetentionForMonth = compareYearMonth(year, month, 2026, 12) < 0 ? 5 : 10;
+  // Safe fallback for existing 1970-01 history docs created before the new flags / retention % were added
   const matchedWithDefaults = matched
     ? {
         ...matched,
+        retentionPercentage:
+          !isLegacyBaseline &&
+          matched.retentionPercentage !== undefined &&
+          matched.retentionPercentage !== null &&
+          Number.isFinite(Number(matched.retentionPercentage))
+            ? Number(matched.retentionPercentage)
+            : defaultRetentionForMonth,
         enableHolidayPolicyFilter:
           typeof matched.enableHolidayPolicyFilter === 'boolean'
             ? matched.enableHolidayPolicyFilter
@@ -403,7 +411,10 @@ function resolvePayrollSettingsForMonth(policyHistory = [], fallbackPayroll = {}
             ? matched.useLiveLeaveTypePaidFlag
             : !isLegacyBaseline,
       }
-    : fallbackPayroll || {};
+    : {
+        ...(fallbackPayroll || {}),
+        retentionPercentage: defaultRetentionForMonth,
+      };
 
   const resolved = resolveSettings(matchedWithDefaults);
   const settings = {
@@ -414,6 +425,7 @@ function resolvePayrollSettingsForMonth(policyHistory = [], fallbackPayroll = {}
     approvedLeaveMultiplier: resolved.approvedLeaveMultiplier,
     uninformedAbsentMultiplier: resolved.uninformedAbsentMultiplier,
     rejectedLeaveAbsentMultiplier: resolved.rejectedLeaveAbsentMultiplier,
+    retentionPercentage: resolved.retentionPercentage,
     enableSundayWorkPay: resolved.enableSundayWorkPay,
     enableBreakDeduction: resolved.enableBreakDeduction,
     enableSameDayLeavePenalty: resolved.enableSameDayLeavePenalty,
@@ -454,6 +466,9 @@ function extractRowSnapshot(row) {
     dateOfJoining: row.dateOfJoining || null,
     gender: row.gender || 'Male',
     uan: row.uan || '',
+    esicNo: row.esicNo || '',
+    panNo: row.panNo || '',
+    grossSalary: row.grossSalary ?? row.basicPay ?? 0,
     basicPay: row.basicPay ?? 0,
     daysOfMonth: row.daysOfMonth ?? 0,
     payPerDay: row.payPerDay ?? 0,
@@ -512,6 +527,8 @@ function extractRowSnapshot(row) {
     retentionOverridden: Boolean(row.retentionOverridden),
     advance: row.advance ?? 0,
     loan: row.loan ?? 0,
+    incentive: row.incentive ?? 0,
+    salarySlab: row.salarySlab || '',
     bankPay: row.bankPay ?? 0,
   };
 }
@@ -522,11 +539,16 @@ function extractRowSnapshot(row) {
  */
 function hydrateRowFromSnapshot(snapshot, emp, entry, { month, userDoc = null, isPrevMonth = true }) {
   const empKey = String(emp._id);
+  const linkedUserId = String(userDoc?._id || emp?.userId?._id || emp?.userId || '') || null;
   return {
     ...snapshot,
     employeeObjectId: empKey,
+    userId: linkedUserId,
     employeeId: emp.employeeId || userDoc?.employeeIdCode || '',
     name: emp.name || userDoc?.name || '',
+    esicNo: emp.esicNo || snapshot.esicNo || '',
+    panNo: emp.panNo || snapshot.panNo || '',
+    grossSalary: snapshot.grossSalary ?? snapshot.basicPay ?? 0,
     month,
     verified: Boolean(entry?.verified),
     locked: Boolean(isPrevMonth && entry?.verified),
@@ -593,6 +615,7 @@ function recalculateRowFromSnapshot(snapshot, emp, entry, payrollSettings, { mon
     retentionOverride: entry?.retentionOverride ?? null,
     advance: entry?.advance ?? 0,
     loan: entry?.loan ?? 0,
+    incentive: entry?.incentive ?? 0,
     settings: payrollSettings,
   });
 
@@ -605,6 +628,7 @@ function recalculateRowFromSnapshot(snapshot, emp, entry, payrollSettings, { mon
 
   return {
     employeeObjectId: empKey,
+    userId: String(userDoc?._id || emp?.userId?._id || emp?.userId || '') || null,
     employeeId: emp.employeeId || userDoc?.employeeIdCode || '',
     name: emp.name || userDoc?.name || '',
     designation: snapshot.designation || '',
@@ -613,6 +637,8 @@ function recalculateRowFromSnapshot(snapshot, emp, entry, payrollSettings, { mon
     gender,
     month,
     uan: effectiveUan,
+    esicNo: emp.esicNo || snapshot.esicNo || '',
+    panNo: emp.panNo || snapshot.panNo || '',
     ...rowCalc,
     leavesComputed,
     leavesComputedExact,
@@ -685,6 +711,7 @@ async function buildRowsForEmployees({
         retention: 0,
         advance: 0,
         loan: 0,
+        incentive: 0,
         bankPay: 0,
       },
     };
@@ -773,6 +800,7 @@ async function buildRowsForEmployees({
   const rows = [];
   const snapshotBackfillOps = [];
   const totals = {
+    grossSalary: 0,
     basicPay: 0,
     total: 0,
     leaveDeduction: 0,
@@ -788,7 +816,14 @@ async function buildRowsForEmployees({
     retention: 0,
     advance: 0,
     loan: 0,
+    loanDeferment: 0,
+    incentive: 0,
     bankPay: 0,
+    basicSalary: 0,
+    da: 0,
+    hra: 0,
+    washingAllowance: 0,
+    otherAllowance: 0,
   };
 
   for (const emp of employees) {
@@ -871,6 +906,7 @@ async function buildRowsForEmployees({
         retentionOverride: entry?.retentionOverride ?? null,
         advance: entry?.advance ?? 0,
         loan: entry?.loan ?? 0,
+        incentive: entry?.incentive ?? 0,
         settings: payrollSettings,
       });
 
@@ -904,6 +940,7 @@ async function buildRowsForEmployees({
       const isLockedRow = Boolean(isPrevMonth && entry?.verified);
       row = {
         employeeObjectId: empKey,
+        userId: String(userDoc?._id || emp?.userId?._id || emp?.userId || '') || null,
         employeeId: emp.employeeId || userDoc?.employeeIdCode || '',
         name: emp.name || userDoc?.name || '',
         designation,
@@ -912,6 +949,8 @@ async function buildRowsForEmployees({
         gender,
         month,
         uan: effectiveUan,
+        esicNo: emp.esicNo || '',
+        panNo: emp.panNo || '',
         ...rowCalc,
         leavesComputed,
         leavesComputedExact,
@@ -955,8 +994,43 @@ async function buildRowsForEmployees({
       }
     }
 
+    const isPermanentRow =
+      String(row.employmentStatus || userDoc?.employmentStatus || emp.employmentStatus || 'Training')
+        .trim()
+        .toLowerCase() === 'permanent';
+    const rawBasicSalary =
+      entry?.basicSalary !== undefined && entry?.basicSalary !== null && entry.basicSalary > 0
+        ? entry.basicSalary
+        : (entry?.basicDA ?? 0);
+    const basicSalary = isPermanentRow ? rawBasicSalary : 0;
+    const da = isPermanentRow ? (entry?.da ?? 0) : 0;
+    const hra = isPermanentRow ? (entry?.hra ?? 0) : 0;
+    const washingAllowance = isPermanentRow ? (entry?.washingAllowance ?? 0) : 0;
+    const otherAllowance = isPermanentRow ? (entry?.otherAllowance ?? 0) : 0;
+    const loanDeferment = 0;
+
+    row.accountsPaid = Boolean(entry?.accountsPaid);
+    row.accountsPaidAt = entry?.accountsPaidAt || null;
+    row.payslipGenerated = Boolean(entry?.payslipGenerated);
+    row.payslipGeneratedAt = entry?.payslipGeneratedAt || null;
+    row.basicSalary = basicSalary;
+    row.da = da;
+    row.hra = hra;
+    row.washingAllowance = washingAllowance;
+    row.otherAllowance = otherAllowance;
+    row.loanDeferment = loanDeferment;
+    row.loanDeferredThisMonth = false;
+    row.incentive = row.incentive ?? entry?.incentive ?? 0;
+    row.salaryOnHold = Boolean(entry?.salaryOnHold);
+    row.salarySlab =
+      (entry?.salarySlabOverride !== null && entry?.salarySlabOverride !== undefined && entry?.salarySlabOverride !== '')
+        ? entry.salarySlabOverride
+        : (row.salarySlab || userDoc?.salarySlab || emp.salarySlab || '');
+    row.bankDetails = userDoc?.bankDetails || emp.bankDetails || { personal: {}, salary: {} };
+
     rows.push(row);
 
+    totals.grossSalary += row.grossSalary ?? row.basicPay ?? 0;
     totals.basicPay += row.basicPay ?? 0;
     totals.total += row.total ?? 0;
     totals.leaveDeduction += row.leaveDeduction ?? 0;
@@ -972,7 +1046,14 @@ async function buildRowsForEmployees({
     totals.retention += row.retention ?? 0;
     totals.advance += row.advance ?? 0;
     totals.loan += row.loan ?? 0;
+    totals.loanDeferment += loanDeferment;
+    totals.incentive += row.incentive ?? 0;
     totals.bankPay += row.bankPay ?? 0;
+    totals.basicSalary += basicSalary;
+    totals.da += da;
+    totals.hra += hra;
+    totals.washingAllowance += washingAllowance;
+    totals.otherAllowance += otherAllowance;
   }
 
   if (snapshotBackfillOps.length > 0) {

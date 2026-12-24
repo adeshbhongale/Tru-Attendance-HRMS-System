@@ -2,6 +2,7 @@ const mongoose = require('mongoose');
 const ExcelJS = require('exceljs');
 const { z } = require('zod');
 const Employee = require('../../../../models/Employee');
+const Company = require('../../../../models/Company');
 const CompanySetting = require('../../../../models/CompanySetting');
 const PayrollEntry = require('../models/PayrollEntry');
 const {
@@ -14,6 +15,13 @@ const {
   resolvePayrollSettingsForMonth,
   extractRowSnapshot,
 } = require('../services/payrollService');
+const {
+  buildPayslipData,
+  generatePayslipPdfBuffer,
+  generateBulkPayslipPdfBuffer,
+  formatPeriodLabel,
+} = require('../services/payslipPdfService');
+const access = require('../../expense/services/expenseAccess');
 const { formatDateDDMMYYYY } = require('../services/calendarService');
 const { PAY_PER_DAY_DIVISOR, parseTime, roundUpRupee } = require('../services/payrollCalculator');
 
@@ -58,6 +66,11 @@ const patchEntrySchema = z.object({
     .min(0, 'otherDeduction must be >= 0')
     .refine(Number.isFinite, 'otherDeduction must be finite')
     .optional(),
+  grossSalary: z
+    .number()
+    .min(0, 'grossSalary must be >= 0')
+    .refine(Number.isFinite, 'grossSalary must be a finite number')
+    .optional(),
   basicPay: z
     .number()
     .min(0, 'basicPay must be >= 0')
@@ -82,6 +95,23 @@ const patchEntrySchema = z.object({
     .optional(),
   advance: z.number().min(0, 'advance must be >= 0').refine(Number.isFinite, 'advance must be finite').optional(),
   loan: z.number().min(0, 'loan must be >= 0').refine(Number.isFinite, 'loan must be finite').optional(),
+  incentive: z.number().min(0, 'incentive must be >= 0').refine(Number.isFinite, 'incentive must be finite').optional(),
+  salaryOnHold: z.boolean().optional(),
+  salarySlab: z.enum(['7-10', '11-13', '14-16', '']).optional(),
+  basicSalary: z.number().min(0, 'basicSalary must be >= 0').refine(Number.isFinite, 'basicSalary must be finite').optional(),
+  da: z.number().min(0, 'da must be >= 0').refine(Number.isFinite, 'da must be finite').optional(),
+  basicDA: z.number().min(0, 'basicDA must be >= 0').refine(Number.isFinite, 'basicDA must be finite').optional(),
+  hra: z.number().min(0, 'hra must be >= 0').refine(Number.isFinite, 'hra must be finite').optional(),
+  washingAllowance: z
+    .number()
+    .min(0, 'washingAllowance must be >= 0')
+    .refine(Number.isFinite, 'washingAllowance must be finite')
+    .optional(),
+  otherAllowance: z
+    .number()
+    .min(0, 'otherAllowance must be >= 0')
+    .refine(Number.isFinite, 'otherAllowance must be finite')
+    .optional(),
   verified: z.boolean().optional(),
   confirmLockedEdit: z.boolean().optional(),
 });
@@ -126,6 +156,12 @@ const payrollSettingsSchema = z
       .number()
       .min(0, 'rejectedLeaveAbsentMultiplier must be >= 0')
       .refine(Number.isFinite, 'rejectedLeaveAbsentMultiplier must be finite')
+      .optional(),
+    retentionPercentage: z
+      .number()
+      .min(0, 'retentionPercentage must be >= 0')
+      .max(100, 'retentionPercentage must be <= 100')
+      .refine(Number.isFinite, 'retentionPercentage must be finite')
       .optional(),
   })
   .refine(
@@ -245,6 +281,7 @@ exports.updatePayrollEntry = async (req, res) => {
       lateDeductionOverride,
       halfDayDeductionOverride,
       otherDeduction,
+      grossSalary,
       basicPay,
       uan,
       pf,
@@ -255,6 +292,15 @@ exports.updatePayrollEntry = async (req, res) => {
       retentionOverride,
       advance,
       loan,
+      incentive,
+      salaryOnHold,
+      salarySlab,
+      basicSalary,
+      da,
+      basicDA,
+      hra,
+      washingAllowance,
+      otherAllowance,
       verified,
       confirmLockedEdit,
     } = parsed.data;
@@ -320,9 +366,10 @@ exports.updatePayrollEntry = async (req, res) => {
 
     // Persist salary master fields on Employee (for current/future months; on previous months store per-month override
     // so editing a locked/previous month does not overwrite newer salary master changes, except populating missing basicPay=0)
+    const effectiveBasicPay = grossSalary !== undefined ? grossSalary : basicPay;
     let employeeModified = false;
-    if (basicPay !== undefined) {
-      const roundedBasic = roundUpRupee(basicPay);
+    if (effectiveBasicPay !== undefined) {
+      const roundedBasic = roundUpRupee(effectiveBasicPay);
       if (!isPrevMonth || !(Number(employee.basicPay) > 0)) {
         employee.basicPay = roundedBasic;
         employee.payPerDay = roundUpRupee(roundedBasic / PAY_PER_DAY_DIVISOR);
@@ -333,6 +380,16 @@ exports.updatePayrollEntry = async (req, res) => {
       if (!isPrevMonth || !employee.uan) {
         employee.uan = trimmedUan;
         employeeModified = true;
+      }
+    }
+    if (salarySlab !== undefined) {
+      if (!isPrevMonth || !employee.salarySlab) {
+        employee.salarySlab = salarySlab;
+        employeeModified = true;
+        if (employee.userId) {
+          const User = require('../../../../models/User');
+          await User.updateOne({ _id: employee.userId._id || employee.userId }, { $set: { salarySlab } }).catch(() => {});
+        }
       }
     }
     if (employeeModified) {
@@ -353,15 +410,24 @@ exports.updatePayrollEntry = async (req, res) => {
       retentionOverride !== undefined ||
       advance !== undefined ||
       loan !== undefined ||
+      incentive !== undefined ||
+      salaryOnHold !== undefined ||
+      salarySlab !== undefined ||
+      basicSalary !== undefined ||
+      da !== undefined ||
+      basicDA !== undefined ||
+      hra !== undefined ||
+      washingAllowance !== undefined ||
+      otherAllowance !== undefined ||
       verified !== undefined ||
-      (isPrevMonth && (basicPay !== undefined || uan !== undefined));
+      (isPrevMonth && (effectiveBasicPay !== undefined || uan !== undefined));
 
     if (hasMonthlyChange) {
       const setFields = {
         updatedBy: req.user?._id || req.user?.id || null,
       };
-      if (isPrevMonth && basicPay !== undefined) {
-        setFields.basicPayOverride = roundUpRupee(basicPay);
+      if (isPrevMonth && effectiveBasicPay !== undefined) {
+        setFields.basicPayOverride = roundUpRupee(effectiveBasicPay);
       }
       if (isPrevMonth && uan !== undefined) {
         setFields.uanOverride = trimmedUan;
@@ -422,6 +488,33 @@ exports.updatePayrollEntry = async (req, res) => {
       if (loan !== undefined) {
         setFields.loan = loan > 0 ? roundUpRupee(loan) : 0;
       }
+      if (incentive !== undefined) {
+        setFields.incentive = incentive > 0 ? roundUpRupee(incentive) : 0;
+      }
+      if (salaryOnHold !== undefined) {
+        setFields.salaryOnHold = Boolean(salaryOnHold);
+      }
+      if (salarySlab !== undefined) {
+        setFields.salarySlabOverride = salarySlab;
+      }
+      if (basicSalary !== undefined) {
+        setFields.basicSalary = isPermanent && basicSalary > 0 ? roundUpRupee(basicSalary) : 0;
+      }
+      if (da !== undefined) {
+        setFields.da = isPermanent && da > 0 ? roundUpRupee(da) : 0;
+      }
+      if (basicDA !== undefined) {
+        setFields.basicDA = isPermanent && basicDA > 0 ? roundUpRupee(basicDA) : 0;
+      }
+      if (hra !== undefined) {
+        setFields.hra = isPermanent && hra > 0 ? roundUpRupee(hra) : 0;
+      }
+      if (washingAllowance !== undefined) {
+        setFields.washingAllowance = isPermanent && washingAllowance > 0 ? roundUpRupee(washingAllowance) : 0;
+      }
+      if (otherAllowance !== undefined) {
+        setFields.otherAllowance = isPermanent && otherAllowance > 0 ? roundUpRupee(otherAllowance) : 0;
+      }
       if (verified !== undefined) {
         setFields.verified = Boolean(verified);
         if (!verified) {
@@ -429,7 +522,7 @@ exports.updatePayrollEntry = async (req, res) => {
           // so unverifying a previous-month row never jumps to next month's Employee master values
           if (isPrevMonth && existingEntry?.lockedSnapshot) {
             if (
-              basicPay === undefined &&
+              effectiveBasicPay === undefined &&
               (existingEntry.basicPayOverride === null || existingEntry.basicPayOverride === undefined) &&
               existingEntry.lockedSnapshot.basicPay !== undefined
             ) {
@@ -573,7 +666,7 @@ exports.exportPayroll = async (req, res) => {
       'Department',
       'Date of Joining',
       'UAN No.',
-      'Basic Pay',
+      'Gross Salary',
       'Days of Month',
       'Sunday',
       'Working Days',
@@ -587,6 +680,11 @@ exports.exportPayroll = async (req, res) => {
       '',
       '',
       'Net Pay',
+      'Basic Salary',
+      'DA',
+      'Allowance',
+      '',
+      '',
       'Statutory',
       '',
       '',
@@ -595,7 +693,12 @@ exports.exportPayroll = async (req, res) => {
       'Retention',
       'Advance',
       'Loan',
+      '',
+      'Incentive',
       'Bank Pay',
+      'Hold / Release',
+      'Salary Slab',
+      'Bank Details',
     ];
 
     const subHeaders = [
@@ -620,10 +723,20 @@ exports.exportPayroll = async (req, res) => {
       'Late Marks',
       'Other',
       '',
+      '',
+      '',
+      'HRA',
+      'Washing Allowance',
+      'Other Allowance',
       'PF',
       'ESIC',
       'PT',
       'Total',
+      '',
+      '',
+      '',
+      'EMI',
+      'Deferment',
       '',
       '',
       '',
@@ -634,16 +747,25 @@ exports.exportPayroll = async (req, res) => {
     sheet.addRow(topHeaders);
     sheet.addRow(subHeaders);
 
-    // Merge vertical headers for non-grouped columns and horizontal headers for Deduction & Statutory
+    // Merge vertical headers for non-grouped columns and horizontal headers for Deduction, Allowance, Statutory & Loan
     for (let col = 1; col <= 16; col += 1) {
       sheet.mergeCells(1, col, 2, col);
     }
     sheet.mergeCells(1, 17, 1, 20); // Deduction -> Leave + Half Day + Late Marks + Other
     sheet.mergeCells(1, 21, 2, 21); // Net Pay
-    sheet.mergeCells(1, 22, 1, 25); // Statutory -> PF + ESIC + PT + Total
-    for (let col = 26; col <= 30; col += 1) {
-      sheet.mergeCells(1, col, 2, col); // Final Pay, Retention, Advance, Loan, Bank Pay
+    sheet.mergeCells(1, 22, 2, 22); // Basic Salary
+    sheet.mergeCells(1, 23, 2, 23); // DA
+    sheet.mergeCells(1, 24, 1, 26); // Allowance -> HRA + Washing Allowance + Other Allowance
+    sheet.mergeCells(1, 27, 1, 30); // Statutory -> PF + ESIC + PT + Total
+    for (let col = 31; col <= 33; col += 1) {
+      sheet.mergeCells(1, col, 2, col); // Final Pay, Retention, Advance
     }
+    sheet.mergeCells(1, 34, 1, 35); // Loan -> EMI + Deferment
+    sheet.mergeCells(1, 36, 2, 36); // Incentive
+    sheet.mergeCells(1, 37, 2, 37); // Bank Pay
+    sheet.mergeCells(1, 38, 2, 38); // Hold / Release
+    sheet.mergeCells(1, 39, 2, 39); // Salary Slab
+    sheet.mergeCells(1, 40, 2, 40); // Bank Details
 
     const headerBorder = {
       top: { style: 'thin', color: { argb: 'FFCBD5E1' } },
@@ -715,6 +837,16 @@ exports.exportPayroll = async (req, res) => {
           ? `${flatDays}\n${lateMarkDetails.join('\n')}`
           : 0;
 
+      const isPermRow = String(row.employmentStatus || '').trim().toLowerCase() === 'permanent';
+      const salBank = row.bankDetails?.salary || {};
+      const perBank = row.bankDetails?.personal || {};
+      const activeBank = isPermRow && (salBank.accountNumber || salBank.bankName)
+        ? { label: 'Salary', ...salBank }
+        : (perBank.accountNumber || perBank.bankName ? { label: 'Personal', ...perBank } : null);
+      const bankCellText = activeBank
+        ? `${activeBank.label}: ${activeBank.bankName || '-'} | A/C ${activeBank.accountNumber || '-'} | IFSC ${activeBank.ifscCode || '-'}`
+        : '-';
+
       const dataRow = sheet.addRow([
         idx + 1,
         row.employeeId || '',
@@ -739,6 +871,11 @@ exports.exportPayroll = async (req, res) => {
         row.lateDeduction,
         row.otherDeduction ?? 0,
         row.netPay,
+        row.basicSalary ?? 0,
+        row.da ?? 0,
+        row.hra ?? 0,
+        row.washingAllowance ?? 0,
+        row.otherAllowance ?? 0,
         row.pf ?? 0,
         row.esic ?? 0,
         row.pt ?? 0,
@@ -747,7 +884,12 @@ exports.exportPayroll = async (req, res) => {
         row.retention ?? 0,
         row.advance ?? 0,
         row.loan ?? 0,
+        row.loanDeferment ?? 0,
+        row.incentive ?? 0,
         row.bankPay ?? 0,
+        row.salaryOnHold ? 'On Hold' : 'Released',
+        row.salarySlab || '-',
+        bankCellText,
       ]);
 
       const maxLines = Math.max(
@@ -770,7 +912,7 @@ exports.exportPayroll = async (req, res) => {
       if (typeof leavesCellValue === 'number') dataRow.getCell(14).numFmt = '0';
       if (typeof halfDaysCellValue === 'number') dataRow.getCell(15).numFmt = '0';
       if (typeof lateMarksCellValue === 'number') dataRow.getCell(16).numFmt = '0';
-      [17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30].forEach((colIdx) => {
+      [17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36].forEach((colIdx) => {
         dataRow.getCell(colIdx).numFmt = '#,##0';
       });
 
@@ -778,17 +920,17 @@ exports.exportPayroll = async (req, res) => {
         dataRow.getCell(21).font = { bold: true, color: { argb: 'FFDC2626' } };
       }
       if ((row.finalPay ?? 0) < 0) {
-        dataRow.getCell(26).font = { bold: true, color: { argb: 'FFDC2626' } };
+        dataRow.getCell(30).font = { bold: true, color: { argb: 'FFDC2626' } };
       }
       if ((row.bankPay ?? 0) < 0) {
-        dataRow.getCell(30).font = { bold: true, color: { argb: 'FFDC2626' } };
+        dataRow.getCell(36).font = { bold: true, color: { argb: 'FFDC2626' } };
       }
 
       dataRow.eachCell({ includeEmpty: true }, (cell, colNumber) => {
         cell.border = headerBorder;
-        if ([8, 12, 13, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30].includes(colNumber)) {
+        if ([8, 12, 13, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36].includes(colNumber)) {
           cell.alignment = { vertical: 'middle', horizontal: 'right' };
-        } else if ([14, 15, 16].includes(colNumber)) {
+        } else if ([14, 15, 16, 37, 38].includes(colNumber)) {
           cell.alignment = { vertical: 'middle', horizontal: 'center', wrapText: true };
         } else if ([1, 6, 9, 10, 11].includes(colNumber)) {
           cell.alignment = { vertical: 'middle', horizontal: 'center' };
@@ -821,6 +963,11 @@ exports.exportPayroll = async (req, res) => {
       totals.lateDeduction,
       totals.otherDeduction ?? 0,
       totals.netPay,
+      totals.basicSalary ?? 0,
+      totals.da ?? 0,
+      totals.hra ?? 0,
+      totals.washingAllowance ?? 0,
+      totals.otherAllowance ?? 0,
       totals.pf ?? 0,
       totals.esic ?? 0,
       totals.pt ?? 0,
@@ -829,19 +976,24 @@ exports.exportPayroll = async (req, res) => {
       totals.retention ?? 0,
       totals.advance ?? 0,
       totals.loan ?? 0,
+      totals.loanDeferment ?? 0,
+      totals.incentive ?? 0,
       totals.bankPay ?? 0,
+      '',
+      '',
+      '',
     ]);
 
     totalsRow.height = 24;
-    const currencyTotalCols = [8, 13, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30];
+    const currencyTotalCols = [8, 13, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36];
     currencyTotalCols.forEach((colIdx) => {
       totalsRow.getCell(colIdx).numFmt = '#,##0';
     });
     totalsRow.eachCell({ includeEmpty: true }, (cell, colNumber) => {
       const isNegativeHighlight =
         (colNumber === 21 && totals.netPay < 0) ||
-        (colNumber === 26 && (totals.finalPay ?? 0) < 0) ||
-        (colNumber === 30 && (totals.bankPay ?? 0) < 0);
+        (colNumber === 30 && (totals.finalPay ?? 0) < 0) ||
+        (colNumber === 36 && (totals.bankPay ?? 0) < 0);
       cell.font = {
         bold: true,
         size: 10,
@@ -861,7 +1013,7 @@ exports.exportPayroll = async (req, res) => {
     // Column widths
     const widths = [
       10, 15, 24, 20, 18, 15, 16, 14, 14, 10, 14, 14, 14, 26, 24, 22, 14, 14, 14, 12, 15,
-      12, 12, 12, 14, 15, 14, 14, 14, 15,
+      14, 12, 18, 16, 12, 12, 12, 14, 15, 14, 14, 12, 14, 15,
     ];
     widths.forEach((w, i) => {
       sheet.getColumn(i + 1).width = w;
@@ -910,6 +1062,7 @@ exports.updatePayrollSettings = async (req, res) => {
       approvedLeaveMultiplier: toOptNum(req.body?.approvedLeaveMultiplier),
       uninformedAbsentMultiplier: toOptNum(req.body?.uninformedAbsentMultiplier),
       rejectedLeaveAbsentMultiplier: toOptNum(req.body?.rejectedLeaveAbsentMultiplier),
+      retentionPercentage: toOptNum(req.body?.retentionPercentage),
     });
 
     if (!parsed.success) {
@@ -930,6 +1083,7 @@ exports.updatePayrollSettings = async (req, res) => {
       approvedLeaveMultiplier,
       uninformedAbsentMultiplier,
       rejectedLeaveAbsentMultiplier,
+      retentionPercentage,
     } = parsed.data;
 
     const now = new Date();
@@ -976,6 +1130,10 @@ exports.updatePayrollSettings = async (req, res) => {
           rejectedLeaveAbsentMultiplier !== undefined
             ? Math.round(rejectedLeaveAbsentMultiplier * 100) / 100
             : (targetCur.rejectedLeaveAbsentMultiplier ?? 2.5),
+        retentionPercentage:
+          retentionPercentage !== undefined
+            ? Math.round(retentionPercentage * 100) / 100
+            : (targetCur.retentionPercentage ?? (compareYearMonth(targetYear, targetMonth, 2026, 12) < 0 ? 5 : 10)),
         enableSundayWorkPay: Boolean(targetCur.enableSundayWorkPay),
         enableBreakDeduction: Boolean(targetCur.enableBreakDeduction),
         enableSameDayLeavePenalty: Boolean(targetCur.enableSameDayLeavePenalty),
@@ -1045,6 +1203,7 @@ exports.updatePayrollSettings = async (req, res) => {
           approvedLeaveMultiplier: targetPolicy.approvedLeaveMultiplier,
           uninformedAbsentMultiplier: targetPolicy.uninformedAbsentMultiplier,
           rejectedLeaveAbsentMultiplier: targetPolicy.rejectedLeaveAbsentMultiplier,
+          retentionPercentage: targetPolicy.retentionPercentage,
           effectiveFrom: { year: targetYear, month: targetMonth },
         },
       });
@@ -1070,6 +1229,10 @@ exports.updatePayrollSettings = async (req, res) => {
         rejectedLeaveAbsentMultiplier !== undefined
           ? Math.round(rejectedLeaveAbsentMultiplier * 100) / 100
           : (cur.rejectedLeaveAbsentMultiplier ?? 2.5),
+      retentionPercentage:
+        retentionPercentage !== undefined
+          ? Math.round(retentionPercentage * 100) / 100
+          : (cur.retentionPercentage ?? 10),
       enableSundayWorkPay: true,
       enableBreakDeduction: true,
       enableSameDayLeavePenalty: true,
@@ -1097,6 +1260,7 @@ exports.updatePayrollSettings = async (req, res) => {
       'payroll.approvedLeaveMultiplier': nextPolicy.approvedLeaveMultiplier,
       'payroll.uninformedAbsentMultiplier': nextPolicy.uninformedAbsentMultiplier,
       'payroll.rejectedLeaveAbsentMultiplier': nextPolicy.rejectedLeaveAbsentMultiplier,
+      'payroll.retentionPercentage': nextPolicy.retentionPercentage,
       'payroll.policyHistory': nextHistory,
     };
 
@@ -1125,6 +1289,7 @@ exports.updatePayrollSettings = async (req, res) => {
         approvedLeaveMultiplier: updated?.payroll?.approvedLeaveMultiplier ?? 1,
         uninformedAbsentMultiplier: updated?.payroll?.uninformedAbsentMultiplier ?? 2,
         rejectedLeaveAbsentMultiplier: updated?.payroll?.rejectedLeaveAbsentMultiplier ?? 2.5,
+        retentionPercentage: updated?.payroll?.retentionPercentage ?? 10,
         effectiveFrom: { year: nowIST.year, month: nowIST.month },
       },
     });
@@ -1133,5 +1298,493 @@ exports.updatePayrollSettings = async (req, res) => {
       success: false,
       message: err.message || 'Failed to update payroll late-mark settings.',
     });
+  }
+};
+
+/**
+ * GET /api/payroll/accounts/pending?month=<1-12>&year=<yyyy>
+ * Returns HR-verified payroll rows for Accounts payment verification.
+ */
+exports.getAccountsPendingPayroll = async (req, res) => {
+  try {
+    if (!access.isAccounts(req.user)) {
+      return res.status(403).json({
+        success: false,
+        message: 'Only Accounts / Finance Admin can view payroll payments.',
+      });
+    }
+    const companyId = resolveTenantCompany(req);
+    if (!companyId) {
+      return res.status(400).json({
+        success: false,
+        message: 'Company context is required.',
+      });
+    }
+
+    const istNow = new Date(Date.now() + 5.5 * 60 * 60 * 1000);
+    const month = req.query.month ? Number(req.query.month) : istNow.getUTCMonth() + 1;
+    const year = req.query.year ? Number(req.query.year) : istNow.getUTCFullYear();
+    if (!Number.isInteger(month) || month < 1 || month > 12 || !Number.isInteger(year)) {
+      return res.status(400).json({ success: false, message: 'Invalid month or year.' });
+    }
+
+    const { rows } = await getPayrollData({ companyId, month, year });
+    const totalEmployees = rows.length;
+    const verifiedCount = rows.filter((r) => Boolean(r.verified)).length;
+    const allVerified = totalEmployees > 0 && verifiedCount === totalEmployees;
+
+    if (!allVerified) {
+      return res.json({
+        success: true,
+        month,
+        year,
+        data: [],
+        pendingCount: 0,
+        allVerified: false,
+        verifiedCount,
+        totalEmployees,
+      });
+    }
+
+    const empIds = rows.map((r) => r.employeeObjectId).filter(Boolean);
+
+    const entries = await PayrollEntry.find({
+      companyId,
+      employee: { $in: empIds },
+      month,
+      year,
+    })
+      .select('employee accountsPaid accountsPaidAt accountsPaymentProofUrl accountsPaymentRemark loanEmiDeducted')
+      .lean();
+
+    const entryByEmp = new Map(entries.map((e) => [String(e.employee), e]));
+    const data = rows.map((r) => {
+      const entry = entryByEmp.get(String(r.employeeObjectId)) || {};
+      return {
+        ...r,
+        accountsPaid: Boolean(entry.accountsPaid),
+        accountsPaidAt: entry.accountsPaidAt || null,
+        accountsPaymentProofUrl: entry.accountsPaymentProofUrl || '',
+        accountsPaymentRemark: entry.accountsPaymentRemark || '',
+        loanEmiDeducted: entry.loanEmiDeducted ?? r.loan ?? 0,
+      };
+    });
+
+    const pendingCount = data.filter((r) => !r.accountsPaid).length;
+    return res.json({
+      success: true,
+      month,
+      year,
+      data,
+      pendingCount,
+      allVerified: true,
+      verifiedCount,
+      totalEmployees,
+    });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: err.message || 'Failed to fetch payroll payments.' });
+  }
+};
+
+/**
+ * POST /api/payroll/accounts/mark-paid
+ * Accounts marks an HR-verified employee payroll row as Paid with screenshot,
+ * and clears that month's loan EMI on the employee's active loan.
+ */
+exports.markPayrollEmployeePaid = async (req, res) => {
+  try {
+    if (!access.isAccounts(req.user)) {
+      return res.status(403).json({
+        success: false,
+        message: 'Only Accounts / Finance Admin can mark payroll as paid.',
+      });
+    }
+    const companyId = resolveTenantCompany(req);
+    if (!companyId) {
+      return res.status(400).json({ success: false, message: 'Company context is required.' });
+    }
+
+    const { employeeObjectId, month, year, paymentProofUrl, paymentProof, remark } = req.body || {};
+    if (!employeeObjectId || !mongoose.Types.ObjectId.isValid(String(employeeObjectId))) {
+      return res.status(400).json({ success: false, message: 'Valid employeeObjectId is required.' });
+    }
+    const m = Number(month);
+    const y = Number(year);
+    if (!Number.isInteger(m) || m < 1 || m > 12 || !Number.isInteger(y)) {
+      return res.status(400).json({ success: false, message: 'Valid month and year are required.' });
+    }
+
+    const proofUrl = String(paymentProofUrl || paymentProof?.url || '').trim();
+    if (!proofUrl) {
+      return res.status(422).json({ success: false, message: 'Payment screenshot is required.' });
+    }
+    const cleanRemark = String(remark || '').trim().slice(0, 500);
+    if (cleanRemark.length < 3) {
+      return res.status(422).json({ success: false, message: 'Payment remark is required (at least 3 characters).' });
+    }
+
+    const employee = await Employee.findOne({ _id: employeeObjectId, companyId }).lean();
+    if (!employee) {
+      return res.status(404).json({ success: false, message: 'Employee not found.' });
+    }
+
+    const { rows: allMonthRows } = await getPayrollData({ companyId, month: m, year: y });
+    const allMonthVerified =
+      allMonthRows.length > 0 && allMonthRows.every((r) => Boolean(r.verified));
+    if (!allMonthVerified) {
+      return res.status(409).json({
+        success: false,
+        message: 'All employees in payroll must be verified by HR before Accounts can mark payments.',
+      });
+    }
+
+    const entry = await PayrollEntry.findOne({
+      companyId,
+      employee: employee._id,
+      month: m,
+      year: y,
+    });
+    if (!entry || !entry.verified) {
+      return res.status(409).json({
+        success: false,
+        message: 'Payroll must be verified by HR before Accounts can mark it as paid.',
+      });
+    }
+    if (entry.salaryOnHold) {
+      return res.status(409).json({
+        success: false,
+        message: 'Salary for this employee is currently On Hold by HR. Release it before marking as paid.',
+      });
+    }
+    if (entry.accountsPaid) {
+      return res.status(409).json({
+        success: false,
+        message: 'Payroll for this employee and month is already marked Paid.',
+      });
+    }
+
+    const row = await recalculateSingleRow({
+      companyId,
+      employeeId: employee._id,
+      month: m,
+      year: y,
+    });
+
+    const now = new Date();
+    entry.accountsPaid = true;
+    entry.accountsPaidAt = now;
+    entry.accountsPaidBy = req.user._id;
+    entry.accountsPaymentProofUrl = proofUrl;
+    entry.accountsPaymentProof = {
+      name: String(paymentProof?.name || 'Payroll Payment Screenshot').trim(),
+      url: proofUrl,
+      type: String(paymentProof?.type || '').trim(),
+      size: Number(paymentProof?.size) || 0,
+    };
+    entry.accountsPaymentRemark = cleanRemark;
+    entry.loanEmiDeducted = Math.round(Number(row?.loan) || 0);
+    await entry.save();
+
+    return res.json({
+      success: true,
+      message: `Salary marked Paid for ${employee.name} for ${m}/${y}.`,
+      data: {
+        employeeObjectId: employee._id,
+        accountsPaid: true,
+        accountsPaidAt: now,
+        accountsPaymentProofUrl: proofUrl,
+        accountsPaymentRemark: cleanRemark,
+        loanEmiDeducted: entry.loanEmiDeducted,
+      },
+    });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: err.message || 'Failed to mark payroll paid.' });
+  }
+};
+
+const payslipTargetSchema = z.object({
+  employeeObjectId: z
+    .string({ required_error: 'employeeObjectId is required' })
+    .trim()
+    .refine((v) => mongoose.Types.ObjectId.isValid(v), 'Invalid employeeObjectId'),
+  month: z.coerce.number().int().min(1).max(12),
+  year: z.coerce.number().int().min(1970).max(2100),
+});
+
+/**
+ * POST /api/payroll/payslip/generate
+ * Marks an employee's payslip as generated (only allowed once Accounts has marked Paid)
+ * and returns the view-only payslip payload + updated row.
+ */
+exports.generatePayslip = async (req, res) => {
+  try {
+    const companyId = resolveTenantCompany(req);
+    if (!companyId) {
+      return res.status(400).json({ success: false, message: 'Unable to determine company for request.' });
+    }
+
+    const parsed = payslipTargetSchema.safeParse(req.body || {});
+    if (!parsed.success) {
+      const msg = parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ');
+      return res.status(400).json({ success: false, message: msg });
+    }
+
+    const { employeeObjectId, month, year } = parsed.data;
+    const employee = await Employee.findOne({ _id: employeeObjectId, companyId }).lean();
+    if (!employee) {
+      return res.status(404).json({ success: false, message: 'Employee not found in this company.' });
+    }
+
+    const entry = await PayrollEntry.findOne({
+      companyId,
+      employee: employee._id,
+      month,
+      year,
+    });
+
+    if (!entry || !entry.accountsPaid) {
+      return res.status(409).json({
+        success: false,
+        message: 'Payslip can only be generated after Accounts marks this salary as Paid.',
+      });
+    }
+
+    if (!entry.payslipGenerated) {
+      entry.payslipGenerated = true;
+      entry.payslipGeneratedAt = new Date();
+      entry.payslipGeneratedBy = req.user?._id || req.user?.id || null;
+      await entry.save();
+    }
+
+    const [company, updatedRow] = await Promise.all([
+      Company.findById(companyId).select('name companyName legalName').lean(),
+      recalculateSingleRow({ companyId, employeeId: employee._id, month, year }),
+    ]);
+
+    if (!updatedRow) {
+      return res.status(404).json({ success: false, message: 'Payroll row not found.' });
+    }
+
+    const payslip = buildPayslipData({ company, row: updatedRow, month, year });
+
+    return res.status(200).json({
+      success: true,
+      data: {
+        row: updatedRow,
+        payslip,
+      },
+    });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: err.message || 'Failed to generate payslip.' });
+  }
+};
+
+/**
+ * GET /api/payroll/payslip/pdf?employeeObjectId=...&month=...&year=...
+ * Streams the generated payslip as an A4 PDF download.
+ */
+exports.downloadPayslipPdf = async (req, res) => {
+  try {
+    const companyId = resolveTenantCompany(req);
+    if (!companyId) {
+      return res.status(400).json({ success: false, message: 'Unable to determine company for request.' });
+    }
+
+    const parsed = payslipTargetSchema.safeParse(req.query || {});
+    if (!parsed.success) {
+      const msg = parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ');
+      return res.status(400).json({ success: false, message: msg });
+    }
+
+    const { employeeObjectId, month, year } = parsed.data;
+    const employee = await Employee.findOne({ _id: employeeObjectId, companyId }).lean();
+    if (!employee) {
+      return res.status(404).json({ success: false, message: 'Employee not found in this company.' });
+    }
+
+    const entry = await PayrollEntry.findOne({
+      companyId,
+      employee: employee._id,
+      month,
+      year,
+    });
+
+    if (!entry || !entry.accountsPaid) {
+      return res.status(409).json({
+        success: false,
+        message: 'Payslip PDF is only available after Accounts marks this salary as Paid.',
+      });
+    }
+
+    if (!entry.payslipGenerated) {
+      entry.payslipGenerated = true;
+      entry.payslipGeneratedAt = new Date();
+      entry.payslipGeneratedBy = req.user?._id || req.user?.id || null;
+      await entry.save();
+    }
+
+    const [company, row] = await Promise.all([
+      Company.findById(companyId).select('name companyName legalName').lean(),
+      recalculateSingleRow({ companyId, employeeId: employee._id, month, year }),
+    ]);
+
+    if (!row) {
+      return res.status(404).json({ success: false, message: 'Payroll row not found.' });
+    }
+
+    const pdfBuffer = await generatePayslipPdfBuffer({ company, row, month, year });
+    const empName =
+      String(row.name || row.employeeId || 'Employee')
+        .trim()
+        .replace(/[^a-zA-Z0-9_-]+/g, '_')
+        .replace(/^_+|_+$/g, '') || 'Employee';
+    const period = formatPeriodLabel(month, year);
+    const filename = `Payslip_${empName}_${period}.pdf`;
+
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    return res.send(pdfBuffer);
+  } catch (err) {
+    return res.status(500).json({ success: false, message: err.message || 'Failed to generate payslip PDF.' });
+  }
+};
+
+const bulkPayslipSchema = z.object({
+  employeeObjectIds: z
+    .array(
+      z.string().trim().refine((v) => mongoose.Types.ObjectId.isValid(v), 'Invalid employeeObjectId')
+    )
+    .min(1, 'Select at least one paid employee'),
+  month: z.coerce.number().int().min(1).max(12),
+  year: z.coerce.number().int().min(1970).max(2100),
+});
+
+async function resolveBulkPaidPayslips({ companyId, employeeObjectIds, month, year, userId }) {
+  const uniqueIds = [...new Set(employeeObjectIds.map(String))];
+  const paidEntries = await PayrollEntry.find({
+    companyId,
+    employee: { $in: uniqueIds },
+    month,
+    year,
+    accountsPaid: true,
+  });
+
+  if (!paidEntries.length) {
+    return { errorStatus: 409, errorMessage: 'None of the selected employees have been marked Paid by Accounts.' };
+  }
+
+  const now = new Date();
+  const toMarkIds = paidEntries.filter((e) => !e.payslipGenerated).map((e) => e._id);
+  if (toMarkIds.length > 0) {
+    await PayrollEntry.updateMany(
+      { _id: { $in: toMarkIds } },
+      { $set: { payslipGenerated: true, payslipGeneratedAt: now, payslipGeneratedBy: userId || null } }
+    );
+  }
+
+  const paidEmpIdSet = new Set(paidEntries.map((e) => String(e.employee)));
+  const orderedPaidIds = uniqueIds.filter((id) => paidEmpIdSet.has(id));
+
+  const [company, payrollData] = await Promise.all([
+    Company.findById(companyId).select('name companyName legalName').lean(),
+    getPayrollData({ companyId, month, year }),
+  ]);
+
+  const rowMap = new Map((payrollData.rows || []).map((r) => [String(r.employeeObjectId), r]));
+  const rows = orderedPaidIds.map((id) => rowMap.get(id)).filter(Boolean);
+  if (!rows.length) {
+    return { errorStatus: 404, errorMessage: 'Payroll rows not found for selected employees.' };
+  }
+
+  const payslips = rows.map((row) => buildPayslipData({ company, row, month, year }));
+  return { company, rows, payslips };
+}
+
+/**
+ * POST /api/payroll/payslip/bulk-generate
+ * Marks selected Paid employees' payslips as generated and returns all updated rows & payslip payloads.
+ */
+exports.bulkGeneratePayslips = async (req, res) => {
+  try {
+    const companyId = resolveTenantCompany(req);
+    if (!companyId) {
+      return res.status(400).json({ success: false, message: 'Unable to determine company for request.' });
+    }
+
+    const parsed = bulkPayslipSchema.safeParse(req.body || {});
+    if (!parsed.success) {
+      const msg = parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ');
+      return res.status(400).json({ success: false, message: msg });
+    }
+
+    const { employeeObjectIds, month, year } = parsed.data;
+    const result = await resolveBulkPaidPayslips({
+      companyId,
+      employeeObjectIds,
+      month,
+      year,
+      userId: req.user?._id || req.user?.id || null,
+    });
+
+    if (result.errorStatus) {
+      return res.status(result.errorStatus).json({ success: false, message: result.errorMessage });
+    }
+
+    return res.status(200).json({
+      success: true,
+      data: {
+        rows: result.rows,
+        payslips: result.payslips,
+      },
+    });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: err.message || 'Failed to generate payslips.' });
+  }
+};
+
+/**
+ * POST /api/payroll/payslip/bulk-pdf
+ * Generates and streams a single multi-page A4 PDF containing payslips for all selected Paid employees.
+ */
+exports.downloadBulkPayslipPdf = async (req, res) => {
+  try {
+    const companyId = resolveTenantCompany(req);
+    if (!companyId) {
+      return res.status(400).json({ success: false, message: 'Unable to determine company for request.' });
+    }
+
+    const parsed = bulkPayslipSchema.safeParse(req.body || {});
+    if (!parsed.success) {
+      const msg = parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ');
+      return res.status(400).json({ success: false, message: msg });
+    }
+
+    const { employeeObjectIds, month, year } = parsed.data;
+    const result = await resolveBulkPaidPayslips({
+      companyId,
+      employeeObjectIds,
+      month,
+      year,
+      userId: req.user?._id || req.user?.id || null,
+    });
+
+    if (result.errorStatus) {
+      return res.status(result.errorStatus).json({ success: false, message: result.errorMessage });
+    }
+
+    const pdfBuffer = await generateBulkPayslipPdfBuffer({
+      company: result.company,
+      rows: result.rows,
+      month,
+      year,
+    });
+    const period = formatPeriodLabel(month, year);
+    const filename = `Payslips_${period}_${result.rows.length}.pdf`;
+
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    return res.send(pdfBuffer);
+  } catch (err) {
+    return res.status(500).json({ success: false, message: err.message || 'Failed to download bulk payslip PDF.' });
   }
 };

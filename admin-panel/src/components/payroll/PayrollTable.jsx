@@ -1,5 +1,6 @@
-import { AlertCircle, Info, Loader2, Lock, RotateCcw, Unlock } from 'lucide-react';
+import { AlertCircle, CheckCircle2, FileText, Info, Loader2, Lock, RotateCcw, Unlock } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
+import { Link } from 'react-router-dom';
 import {
   PAYROLL_COLUMNS,
   buildLateTooltip,
@@ -137,17 +138,18 @@ const UanCell = ({ row, savedUan, disabled = false, disabledTitle = '', locked =
  * Editable Basic Pay input cell (integer >= 0).
  * Missing/zero basic pay shows placeholder '0' when empty; never saves if unchanged.
  */
-const BasicPayCell = ({ row, savedBasicPay, locked = false, onLockedClick, onPreview, onCommit }) => {
+const GrossSalaryCell = ({ row, savedGrossSalary, locked = false, onLockedClick, onPreview, onCommit }) => {
   const toDisplay = (n) => (Number(n) > 0 ? String(Math.round(Number(n))) : '');
+  const currentGross = row.grossSalary ?? row.basicPay;
   const [focused, setFocused] = useState(false);
-  const [draft, setDraft] = useState(() => toDisplay(row.basicPay));
+  const [draft, setDraft] = useState(() => toDisplay(currentGross));
   const [dirty, setDirty] = useState(false);
   const timerRef = useRef(null);
-  const lastCommittedRef = useRef(Math.round(Number(savedBasicPay) || 0));
+  const lastCommittedRef = useRef(Math.round(Number(savedGrossSalary) || 0));
 
   useEffect(() => {
-    lastCommittedRef.current = Math.round(Number(savedBasicPay) || 0);
-  }, [savedBasicPay]);
+    lastCommittedRef.current = Math.round(Number(savedGrossSalary) || 0);
+  }, [savedGrossSalary]);
 
   useEffect(() => () => clearTimeout(timerRef.current), []);
 
@@ -164,7 +166,7 @@ const BasicPayCell = ({ row, savedBasicPay, locked = false, onLockedClick, onPre
     const nextVal = parseIntVal(rawVal);
     if (nextVal === lastCommittedRef.current) return;
     lastCommittedRef.current = nextVal;
-    onCommit({ basicPay: nextVal });
+    onCommit({ grossSalary: nextVal });
   };
 
   const handleChange = (e) => {
@@ -172,7 +174,7 @@ const BasicPayCell = ({ row, savedBasicPay, locked = false, onLockedClick, onPre
     setDraft(raw);
     setDirty(true);
     const num = raw === '' ? 0 : parseInt(raw, 10);
-    onPreview({ basicPay: num });
+    onPreview({ grossSalary: num });
     clearTimeout(timerRef.current);
     timerRef.current = setTimeout(() => flush(raw, true), DEBOUNCE_MS);
   };
@@ -185,7 +187,7 @@ const BasicPayCell = ({ row, savedBasicPay, locked = false, onLockedClick, onPre
       const rev = lastCommittedRef.current;
       setDraft(toDisplay(rev));
       setDirty(false);
-      onPreview({ basicPay: rev });
+      onPreview({ grossSalary: rev });
       e.currentTarget.blur();
     }
   };
@@ -205,25 +207,25 @@ const BasicPayCell = ({ row, savedBasicPay, locked = false, onLockedClick, onPre
         title="Verified & locked for previous month — click to confirm edit"
         className="w-full px-2.5 py-1.5 text-xs font-semibold text-right text-slate-800 bg-emerald-50/60 hover:bg-amber-50 border border-emerald-300/70 hover:border-amber-400 rounded-lg tabular-nums cursor-pointer select-none"
       >
-        {Number(row.basicPay) > 0 ? formatRupees(row.basicPay) : '0'}
+        {Number(currentGross) > 0 ? formatRupees(currentGross) : '0'}
       </div>
     );
   }
 
-  const isMissingBasic = !(Number(row.basicPay) > 0);
+  const isMissingBasic = !(Number(currentGross) > 0);
   const shownValue = focused
     ? draft
-    : (Number(row.basicPay) > 0 ? formatRupees(row.basicPay) : '');
+    : (Number(currentGross) > 0 ? formatRupees(currentGross) : '');
 
   return (
     <input
       type="text"
       inputMode="numeric"
       value={shownValue}
-      placeholder="Enter Basic Pay"
-      aria-label={`Basic Pay for ${row.name}`}
+      placeholder="Enter Gross Salary"
+      aria-label={`Gross Salary for ${row.name}`}
       onFocus={() => {
-        setDraft(toDisplay(row.basicPay));
+        setDraft(toDisplay(currentGross));
         setDirty(false);
         setFocused(true);
       }}
@@ -903,16 +905,35 @@ const PayrollTable = ({
   onRelockRow,
   onPreviewChange,
   onCommitPatch,
+  onGeneratePayslip,
+  generatingPayslipId,
+  selectedPayslipIds = [],
+  onTogglePayslipSelect,
+  onToggleSelectAllPaid,
 }) => {
   const totals = computeTotals(rows);
+  const selectedSet = new Set(selectedPayslipIds);
+  const paidRowIds = rows.filter((r) => Boolean(r.accountsPaid)).map((r) => r.employeeObjectId);
+  const allPaidSelected = paidRowIds.length > 0 && paidRowIds.every((id) => selectedSet.has(id));
 
   const topSingleBeforeGroup = PAYROLL_COLUMNS.slice(0, 16);
   const deductionCols = PAYROLL_COLUMNS.slice(16, 20);
   const netPayCol = PAYROLL_COLUMNS[20];
-  const statutoryCols = PAYROLL_COLUMNS.slice(21, 25);
-  const postStatutoryCols = PAYROLL_COLUMNS.slice(25, 30); // Final Pay, Retention, Advance, Loan, Bank Pay
-  const verifiedCol = PAYROLL_COLUMNS[30];
+  const basicSalaryCol = PAYROLL_COLUMNS[21];
+  const daCol = PAYROLL_COLUMNS[22];
+  const allowanceCols = PAYROLL_COLUMNS.slice(23, 26); // HRA, Washing Allowance, Other Allowance
+  const statutoryCols = PAYROLL_COLUMNS.slice(26, 30);
+  const postBeforeLoanCols = PAYROLL_COLUMNS.slice(30, 33); // Final Pay, Retention, Advance
+  const loanCols = PAYROLL_COLUMNS.slice(33, 35); // EMI, Deferment
+  const incentiveCol = PAYROLL_COLUMNS[35];
+  const bankPayCol = PAYROLL_COLUMNS[36];
+  const holdReleaseCol = PAYROLL_COLUMNS[37];
+  const slabCol = PAYROLL_COLUMNS[38];
+  const bankDetailsCol = PAYROLL_COLUMNS[39];
+  const verifiedCol = PAYROLL_COLUMNS[40];
+  const payslipCol = PAYROLL_COLUMNS[41];
   const verifiedCount = rows.filter((r) => Boolean(r.verified)).length;
+  const payslipGeneratedCount = rows.filter((r) => Boolean(r.payslipGenerated)).length;
   const allDisplayedVerified = rows.length > 0 && verifiedCount === rows.length;
 
   return (
@@ -965,22 +986,52 @@ const PayrollTable = ({
               </th>
 
               <th
+                rowSpan={2}
+                className={`px-2 py-2.5 font-bold uppercase tracking-wide text-xs text-right border-b border-r border-slate-200 bg-violet-50/70 text-violet-950 ${basicSalaryCol.widthClass}`}
+              >
+                <div className="flex flex-col items-end gap-0.5">
+                  <span>{basicSalaryCol.label}</span>
+                  <span className="text-[10px] font-semibold text-indigo-600 normal-case tracking-normal">
+                    Editable
+                  </span>
+                </div>
+              </th>
+
+              <th
+                rowSpan={2}
+                className={`px-2 py-2.5 font-bold uppercase tracking-wide text-xs text-right border-b border-r border-slate-200 bg-violet-50/70 text-violet-950 ${daCol.widthClass}`}
+              >
+                <div className="flex flex-col items-end gap-0.5">
+                  <span>{daCol.label}</span>
+                  <span className="text-[10px] font-semibold text-indigo-600 normal-case tracking-normal">
+                    Editable
+                  </span>
+                </div>
+              </th>
+
+              <th
+                colSpan={3}
+                className="px-2 py-2 font-bold uppercase tracking-wide text-xs text-center border-b border-r border-slate-200 bg-violet-50/80 text-violet-900"
+              >
+                Allowance
+              </th>
+
+              <th
                 colSpan={4}
                 className="px-2 py-2 font-bold tracking-wide text-xs text-center border-b border-r border-slate-200 bg-sky-50/80 text-sky-900"
               >
                 Statutory
               </th>
 
-              {postStatutoryCols.map((col) => (
+              {postBeforeLoanCols.map((col) => (
                 <th
                   key={col.key}
                   rowSpan={2}
-                  className={`px-2 py-2.5 font-bold tracking-wide text-xs text-right border-b border-r border-slate-200 ${col.key === 'bankPay'
-                      ? 'bg-emerald-100/70 text-emerald-950'
-                      : col.key === 'finalPay'
-                        ? 'bg-indigo-50/70 text-indigo-950'
-                        : 'bg-slate-100 text-slate-700'
-                    } ${col.widthClass}`}
+                  className={`px-2 py-2.5 font-bold uppercase tracking-wide text-xs text-right border-b border-r border-slate-200 ${
+                    col.key === 'finalPay'
+                      ? 'bg-indigo-50/70 text-indigo-950'
+                      : 'bg-slate-100 text-slate-700'
+                  } ${col.widthClass}`}
                 >
                   <div className="flex flex-col items-end gap-0.5">
                     <span>{col.label}</span>
@@ -994,8 +1045,65 @@ const PayrollTable = ({
               ))}
 
               <th
+                colSpan={2}
+                className="px-2 py-2 font-bold uppercase tracking-wide text-xs text-center border-b border-r border-slate-200 bg-amber-50/70 text-amber-950"
+              >
+                Loan
+              </th>
+
+              <th
                 rowSpan={2}
-                className={`px-2 py-2.5 font-bold tracking-wide text-xs text-center border-b border-slate-200 bg-slate-100 text-slate-700 ${verifiedCol.widthClass}`}
+                className={`px-2 py-2.5 font-bold uppercase tracking-wide text-xs text-right border-b border-r border-slate-200 bg-emerald-50/60 text-emerald-900 ${incentiveCol.widthClass}`}
+              >
+                <div className="flex flex-col items-end gap-0.5">
+                  <span>{incentiveCol.label}</span>
+                  <span className="text-[10px] font-semibold text-indigo-600 normal-case tracking-normal">
+                    Editable
+                  </span>
+                </div>
+              </th>
+
+              <th
+                rowSpan={2}
+                className={`px-2 py-2.5 font-bold uppercase tracking-wide text-xs text-right border-b border-r border-slate-200 bg-emerald-100/70 text-emerald-950 ${bankPayCol.widthClass}`}
+              >
+                {bankPayCol.label}
+              </th>
+
+              <th
+                rowSpan={2}
+                className={`px-2 py-2.5 font-bold uppercase tracking-wide text-xs text-center border-b border-r border-slate-200 bg-amber-50/70 text-amber-950 ${holdReleaseCol.widthClass}`}
+              >
+                <div className="flex flex-col items-center gap-0.5">
+                  <span>{holdReleaseCol.label}</span>
+                  <span className="text-[10px] font-semibold text-indigo-600 normal-case tracking-normal">
+                    Editable
+                  </span>
+                </div>
+              </th>
+
+              <th
+                rowSpan={2}
+                className={`px-2 py-2.5 font-bold uppercase tracking-wide text-xs text-center border-b border-r border-slate-200 bg-indigo-50/70 text-indigo-950 ${slabCol.widthClass}`}
+              >
+                <div className="flex flex-col items-center gap-0.5">
+                  <span>{slabCol.label}</span>
+                  <span className="text-[10px] font-semibold text-indigo-600 normal-case tracking-normal">
+                    Editable
+                  </span>
+                </div>
+              </th>
+
+              <th
+                rowSpan={2}
+                className={`px-2 py-2.5 font-bold uppercase tracking-wide text-xs text-left border-b border-r border-slate-200 bg-slate-100 text-slate-700 ${bankDetailsCol.widthClass}`}
+              >
+                {bankDetailsCol.label}
+              </th>
+
+              <th
+                rowSpan={2}
+                className={`px-2 py-2.5 font-bold uppercase tracking-wide text-xs text-center border-b border-r border-slate-200 bg-slate-100 text-slate-700 ${verifiedCol.widthClass}`}
               >
                 <div className="flex flex-col items-center gap-0.5">
                   <span>{verifiedCol.label}</span>
@@ -1004,6 +1112,35 @@ const PayrollTable = ({
                       }`}
                   >
                     {verifiedCount}/{rows.length}
+                  </span>
+                </div>
+              </th>
+
+              <th
+                rowSpan={2}
+                className={`px-2 py-2.5 font-bold uppercase tracking-wide text-xs text-center border-b border-slate-200 bg-indigo-50/60 text-indigo-950 ${payslipCol.widthClass}`}
+              >
+                <div className="flex flex-col items-center gap-0.5">
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="checkbox"
+                      checked={allPaidSelected}
+                      disabled={paidRowIds.length === 0}
+                      onChange={() => onToggleSelectAllPaid?.(paidRowIds)}
+                      title={
+                        paidRowIds.length === 0
+                          ? 'No Paid employees available to select'
+                          : allPaidSelected
+                          ? 'Deselect all Paid employees'
+                          : `Select all ${paidRowIds.length} Paid employees`
+                      }
+                      aria-label="Select all paid employees for payslip"
+                      className="w-3.5 h-3.5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                    />
+                    <span>{payslipCol.label}</span>
+                  </div>
+                  <span className="text-[10px] font-bold normal-case tracking-normal text-indigo-600">
+                    {payslipGeneratedCount}/{rows.length}
                   </span>
                 </div>
               </th>
@@ -1026,10 +1163,40 @@ const PayrollTable = ({
                   </div>
                 </th>
               ))}
+              {allowanceCols.map((col) => (
+                <th
+                  key={col.key}
+                  className={`px-2 py-2 font-bold uppercase tracking-wide text-[11px] text-right border-b border-r border-slate-200 bg-violet-50/50 text-violet-900 ${col.widthClass}`}
+                >
+                  <div className="flex flex-col items-end gap-0.5">
+                    <span>{col.label}</span>
+                    {col.editable && (
+                      <span className="text-[10px] font-semibold text-indigo-600 normal-case tracking-normal">
+                        Editable
+                      </span>
+                    )}
+                  </div>
+                </th>
+              ))}
               {statutoryCols.map((col) => (
                 <th
                   key={col.key}
                   className={`px-2 py-2 font-bold tracking-wide text-[11px] text-right border-b border-r border-slate-200 bg-sky-50/50 text-sky-900 ${col.widthClass}`}
+                >
+                  <div className="flex flex-col items-end gap-0.5">
+                    <span>{col.label}</span>
+                    {col.editable && (
+                      <span className="text-[10px] font-semibold text-indigo-600 normal-case tracking-normal">
+                        Editable
+                      </span>
+                    )}
+                  </div>
+                </th>
+              ))}
+              {loanCols.map((col) => (
+                <th
+                  key={col.key}
+                  className={`px-2 py-2 font-bold uppercase tracking-wide text-[11px] text-right border-b border-r border-slate-200 bg-amber-50/50 text-amber-950 ${col.widthClass}`}
                 >
                   <div className="flex flex-col items-end gap-0.5">
                     <span>{col.label}</span>
@@ -1053,7 +1220,7 @@ const PayrollTable = ({
               const isVerified = Boolean(row.verified);
               const isRowLocked = Boolean(row.locked && !unlockedRowIds?.has(id));
               const isRowUnlocked = Boolean(row.locked && unlockedRowIds?.has(id));
-              const isMissingBasic = !(Number(row.basicPay) > 0);
+              const isMissingBasic = !(Number(row.grossSalary ?? row.basicPay) > 0);
               const empStatus = row.employmentStatus || 'Training';
               const isPermanent = empStatus.toLowerCase() === 'permanent';
               const rowBg = isVerified
@@ -1116,9 +1283,19 @@ const PayrollTable = ({
                     className={`sticky z-20 w-[145px] min-w-[145px] max-w-[145px] px-2 py-2 font-bold text-slate-900 border-b border-r border-slate-200 ${rowBg} ${stickyHoverBg} shadow-[4px_0_8px_-2px_rgba(15,23,42,0.10)]`}
                   >
                     <div className="flex flex-col gap-0.5">
-                      <div className="truncate max-w-[130px]" title={row.name}>
-                        {row.name || '-'}
-                      </div>
+                      {row.userId || row.employeeObjectId ? (
+                        <Link
+                          to={`/employee/${row.userId || row.employeeObjectId}`}
+                          className="truncate max-w-[130px] text-slate-900 hover:text-indigo-600 hover:underline transition-colors"
+                          title={`View ${row.name || 'employee'} details`}
+                        >
+                          {row.name || '-'}
+                        </Link>
+                      ) : (
+                        <div className="truncate max-w-[130px]" title={row.name}>
+                          {row.name || '-'}
+                        </div>
+                      )}
                       <span
                         className={`self-start px-1.5 py-0.25 rounded text-[9px] font-bold leading-tight border ${isPermanent
                             ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
@@ -1168,12 +1345,12 @@ const PayrollTable = ({
 
                   {/* 8. Basic Pay (Editable) */}
                   <td className="px-1.5 py-1.5 border-r border-slate-100">
-                    <BasicPayCell
+                    <GrossSalaryCell
                       key={`bp-${id}-${revCount}`}
                       row={row}
-                      savedBasicPay={saved.basicPay}
+                      savedGrossSalary={saved.grossSalary ?? saved.basicPay}
                       locked={isRowLocked}
-                      onLockedClick={() => onRequestUnlockRow?.(row, 'Basic Pay')}
+                      onLockedClick={() => onRequestUnlockRow?.(row, 'Gross Salary')}
                       onPreview={(patch) => onPreviewChange(id, patch)}
                       onCommit={(patch) => onCommitPatch(id, patch)}
                     />
@@ -1419,6 +1596,81 @@ const PayrollTable = ({
                     {formatRupees(row.netPay)}
                   </td>
 
+                  {/* Basic Salary (Permanent only, Editable, informational for payslip) */}
+                  <td className="px-1.5 py-1.5 border-r border-slate-100">
+                    <EditableAmountCell
+                      key={`bsal-${id}-${revCount}`}
+                      value={row.basicSalary ?? 0}
+                      savedValue={saved.basicSalary ?? 0}
+                      field="basicSalary"
+                      ariaLabel={`Basic Salary for ${row.name}`}
+                      disabled={!isPermanent}
+                      disabledTitle={`Not applicable in ${empStatus} phase (Permanent employees only)`}
+                      onPreview={(patch) => onPreviewChange(id, patch)}
+                      onCommit={(patch) => onCommitPatch(id, patch)}
+                    />
+                  </td>
+
+                  {/* DA (Permanent only, Editable, informational for payslip) */}
+                  <td className="px-1.5 py-1.5 border-r border-slate-100">
+                    <EditableAmountCell
+                      key={`da-${id}-${revCount}`}
+                      value={row.da ?? 0}
+                      savedValue={saved.da ?? 0}
+                      field="da"
+                      ariaLabel={`DA for ${row.name}`}
+                      disabled={!isPermanent}
+                      disabledTitle={`Not applicable in ${empStatus} phase (Permanent employees only)`}
+                      onPreview={(patch) => onPreviewChange(id, patch)}
+                      onCommit={(patch) => onCommitPatch(id, patch)}
+                    />
+                  </td>
+
+                  {/* Allowance: HRA (Permanent only, Editable, informational for payslip) */}
+                  <td className="px-1.5 py-1.5 border-r border-slate-100">
+                    <EditableAmountCell
+                      key={`hra-${id}-${revCount}`}
+                      value={row.hra ?? 0}
+                      savedValue={saved.hra ?? 0}
+                      field="hra"
+                      ariaLabel={`HRA for ${row.name}`}
+                      disabled={!isPermanent}
+                      disabledTitle={`Not applicable in ${empStatus} phase (Permanent employees only)`}
+                      onPreview={(patch) => onPreviewChange(id, patch)}
+                      onCommit={(patch) => onCommitPatch(id, patch)}
+                    />
+                  </td>
+
+                  {/* Allowance: Washing Allowance (Permanent only, Editable, informational for payslip) */}
+                  <td className="px-1.5 py-1.5 border-r border-slate-100">
+                    <EditableAmountCell
+                      key={`wash-${id}-${revCount}`}
+                      value={row.washingAllowance ?? 0}
+                      savedValue={saved.washingAllowance ?? 0}
+                      field="washingAllowance"
+                      ariaLabel={`Washing Allowance for ${row.name}`}
+                      disabled={!isPermanent}
+                      disabledTitle={`Not applicable in ${empStatus} phase (Permanent employees only)`}
+                      onPreview={(patch) => onPreviewChange(id, patch)}
+                      onCommit={(patch) => onCommitPatch(id, patch)}
+                    />
+                  </td>
+
+                  {/* Allowance: Other Allowance (Permanent only, Editable, informational for payslip) */}
+                  <td className="px-1.5 py-1.5 border-r border-slate-100">
+                    <EditableAmountCell
+                      key={`oalw-${id}-${revCount}`}
+                      value={row.otherAllowance ?? 0}
+                      savedValue={saved.otherAllowance ?? 0}
+                      field="otherAllowance"
+                      ariaLabel={`Other Allowance for ${row.name}`}
+                      disabled={!isPermanent}
+                      disabledTitle={`Not applicable in ${empStatus} phase (Permanent employees only)`}
+                      onPreview={(patch) => onPreviewChange(id, patch)}
+                      onCommit={(patch) => onCommitPatch(id, patch)}
+                    />
+                  </td>
+
                   {/* 20. Statutory: PF (Permanent only) */}
                   <td className="px-1.5 py-1.5 border-r border-slate-100">
                     <EditableAmountCell
@@ -1520,7 +1772,7 @@ const PayrollTable = ({
                       savedOverridden={Boolean(saved.retentionOverridden)}
                       patchKey="retentionOverride"
                       ariaLabel={`Retention for ${row.name}`}
-                      tooltip={`5% of Basic Pay = ₹${formatRupees(row.retentionComputed ?? 0)} (${empStatus})`}
+                      tooltip={`${Number(lateSettings?.retentionPercentage ?? 10)}% of Basic Pay = ₹${formatRupees(row.retentionComputed ?? 0)} (${empStatus})`}
                       disabled={isPermanent}
                       disabledTitle="Not applicable for Permanent employees (only PF, ESIC, PT apply)"
                       locked={isRowLocked}
@@ -1545,14 +1797,14 @@ const PayrollTable = ({
                     />
                   </td>
 
-                  {/* 27. Loan (Editable) */}
+                  {/* 27a. Loan: EMI (Editable) */}
                   <td className="px-1.5 py-1.5 border-r border-slate-100">
                     <EditableAmountCell
                       key={`loan-${id}-${revCount}`}
                       value={row.loan ?? 0}
                       savedValue={saved.loan ?? 0}
                       field="loan"
-                      ariaLabel={`Loan for ${row.name}`}
+                      ariaLabel={`Loan EMI for ${row.name}`}
                       locked={isRowLocked}
                       onLockedClick={() => onRequestUnlockRow?.(row, 'Loan')}
                       onPreview={(patch) => onPreviewChange(id, patch)}
@@ -1560,7 +1812,43 @@ const PayrollTable = ({
                     />
                   </td>
 
-                  {/* 28. Bank Pay (Final Pay - Retention - Advance - Loan) */}
+                  {/* 27b. Loan: Deferment */}
+                  <td
+                    title={
+                      row.loanDeferredThisMonth
+                        ? 'EMI deferred for this month (₹500 charge applies next month)'
+                        : (row.loanDeferment ?? 0) > 0
+                        ? 'Deferment charge from previous deferred month'
+                        : 'No loan deferment'
+                    }
+                    className="px-2 py-2 text-right font-semibold border-r border-slate-100 tabular-nums text-amber-900"
+                  >
+                    <div className="flex flex-col items-end gap-0.5">
+                      <span>{formatRupees(row.loanDeferment ?? 0)}</span>
+                      {row.loanDeferredThisMonth && (
+                        <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 border border-amber-200 text-[9.5px] font-bold leading-tight whitespace-nowrap">
+                          Deferred
+                        </span>
+                      )}
+                    </div>
+                  </td>
+
+                  {/* 27c. Incentive (Editable, Added to Bank Pay) */}
+                  <td className="px-1.5 py-1.5 border-r border-slate-100">
+                    <EditableAmountCell
+                      key={`incentive-${id}-${revCount}`}
+                      value={row.incentive ?? 0}
+                      savedValue={saved.incentive ?? 0}
+                      field="incentive"
+                      ariaLabel={`Incentive for ${row.name}`}
+                      locked={isRowLocked}
+                      onLockedClick={() => onRequestUnlockRow?.(row, 'Incentive')}
+                      onPreview={(patch) => onPreviewChange(id, patch)}
+                      onCommit={(patch) => onCommitPatch(id, patch)}
+                    />
+                  </td>
+
+                  {/* 28. Bank Pay (Final Pay - Retention - Advance - Loan + Incentive) */}
                   <td
                     className={`px-2 py-2 text-right font-extrabold border-r border-slate-100 tabular-nums ${(row.bankPay ?? 0) < 0
                         ? isVerified
@@ -1574,8 +1862,91 @@ const PayrollTable = ({
                     {formatRupees(row.bankPay ?? 0)}
                   </td>
 
+                  {/* 28a. Hold / Release Pay */}
+                  <td className="px-2 py-1.5 text-center border-r border-slate-100">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (isRowLocked) {
+                          onRequestUnlockRow?.(row, 'Hold / Release Pay');
+                          return;
+                        }
+                        const nextHold = !row.salaryOnHold;
+                        onPreviewChange(id, { salaryOnHold: nextHold });
+                        onCommitPatch(id, { salaryOnHold: nextHold });
+                      }}
+                      className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border cursor-pointer transition-all whitespace-nowrap ${
+                        row.salaryOnHold
+                          ? 'bg-rose-50 text-rose-700 border-rose-200 hover:bg-rose-100'
+                          : 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100'
+                      }`}
+                      title={row.salaryOnHold ? 'Click to Release salary' : 'Click to put salary On Hold'}
+                    >
+                      {row.salaryOnHold ? 'On Hold' : 'Release'}
+                    </button>
+                  </td>
+
+                  {/* 28b. Salary Slab (Editable) */}
+                  <td className="px-1.5 py-1.5 text-center border-r border-slate-100">
+                    <select
+                      value={row.salarySlab || ''}
+                      aria-label={`Salary slab for ${row.name}`}
+                      onChange={(e) => {
+                        if (isRowLocked) {
+                          onRequestUnlockRow?.(row, 'Slab');
+                          return;
+                        }
+                        const nextSlab = e.target.value;
+                        onPreviewChange(id, { salarySlab: nextSlab });
+                        onCommitPatch(id, { salarySlab: nextSlab });
+                      }}
+                      className="w-full px-1.5 py-1 rounded-lg border border-slate-200 bg-white text-[11px] font-bold text-slate-800 outline-none focus:border-indigo-500 cursor-pointer"
+                    >
+                      <option value="">Select Slab</option>
+                      <option value="7-10">7-10 (TL/Mgr)</option>
+                      <option value="11-13">11-13 (Perm/Jr/Sr)</option>
+                      <option value="14-16">14-16 (Trainee/Prob/NP)</option>
+                    </select>
+                  </td>
+
+                  {/* 28c. Bank Details (Fetched from Employee Master) */}
+                  <td className="px-2 py-1.5 text-left border-r border-slate-100 text-[10.5px] leading-snug text-slate-700">
+                    {(() => {
+                      const isPerm = String(row.employmentStatus || '').trim().toLowerCase() === 'permanent';
+                      const sal = row.bankDetails?.salary || {};
+                      const per = row.bankDetails?.personal || {};
+                      const hasSal = Boolean(sal.accountNumber || sal.bankName);
+                      const hasPer = Boolean(per.accountNumber || per.bankName);
+                      const active = isPerm && hasSal
+                        ? { tag: 'Salary', ...sal }
+                        : hasPer
+                          ? { tag: 'Personal', ...per }
+                          : null;
+                      if (!active) {
+                        return <span className="text-slate-400 font-medium">Not Added</span>;
+                      }
+                      return (
+                        <div className="min-w-[175px]">
+                          <div className="flex items-center gap-1.5">
+                            <span className={`px-1.5 py-0.2 rounded text-[9px] font-extrabold ${
+                              active.tag === 'Salary'
+                                ? 'bg-emerald-100 text-emerald-800'
+                                : 'bg-slate-100 text-slate-700'
+                            }`}>
+                              {active.tag}
+                            </span>
+                            <span className="font-bold text-slate-900 truncate">{active.bankName || '-'}</span>
+                          </div>
+                          <div className="text-[10px] font-semibold text-slate-600 tabular-nums mt-0.5">
+                            A/C: {active.accountNumber || '-'} • {active.ifscCode || '-'}
+                          </div>
+                        </div>
+                      );
+                    })()}
+                  </td>
+
                   {/* 29. Verification Status Select */}
-                  <td className="px-2 py-1.5 text-center">
+                  <td className="px-2 py-1.5 text-center border-r border-slate-100">
                     <div className="flex flex-col items-center gap-1">
                       <select
                         value={row.verified ? 'verified' : 'needs_review'}
@@ -1626,6 +1997,56 @@ const PayrollTable = ({
                       )}
                     </div>
                   </td>
+
+                  {/* 30. Generate Payslip (checkbox + button enabled once Accounts marks Paid) */}
+                  <td className="px-2 py-1.5 text-center">
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        type="checkbox"
+                        checked={row.accountsPaid ? selectedSet.has(id) : false}
+                        disabled={!row.accountsPaid}
+                        onChange={() => onTogglePayslipSelect?.(id)}
+                        title={
+                          row.accountsPaid
+                            ? `Select ${row.name} for bulk payslip`
+                            : 'Enabled after Accounts marks this salary as Paid'
+                        }
+                        aria-label={`Select ${row.name} for bulk payslip`}
+                        className="w-3.5 h-3.5 shrink-0 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed"
+                      />
+                      {!row.accountsPaid ? (
+                        <button
+                          type="button"
+                          disabled
+                          title="Enabled after Accounts marks this salary as Paid"
+                          className="flex-1 inline-flex items-center justify-center gap-1 px-2 py-1.5 rounded-lg text-[11px] font-semibold bg-slate-100 text-slate-400 border border-slate-200/80 cursor-not-allowed whitespace-nowrap"
+                        >
+                          <FileText size={12} />
+                          Pending Paid
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => onGeneratePayslip?.(row)}
+                          disabled={generatingPayslipId === id}
+                          className={`flex-1 inline-flex items-center justify-center gap-1 px-2 py-1.5 rounded-lg text-[11px] font-bold border transition-all cursor-pointer whitespace-nowrap disabled:opacity-60 ${
+                            row.payslipGenerated
+                              ? 'bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border-emerald-300'
+                              : 'bg-indigo-600 hover:bg-indigo-700 text-white border-indigo-600 shadow-xs'
+                          }`}
+                        >
+                          {generatingPayslipId === id ? (
+                            <Loader2 size={12} className="animate-spin" />
+                          ) : row.payslipGenerated ? (
+                            <CheckCircle2 size={12} className="text-emerald-600" />
+                          ) : (
+                            <FileText size={12} />
+                          )}
+                          {row.payslipGenerated ? 'View Payslip' : 'Generate Payslip'}
+                        </button>
+                      )}
+                    </div>
+                  </td>
                 </tr>
               );
             })}
@@ -1647,7 +2068,7 @@ const PayrollTable = ({
               <td className="px-2 py-2.5 border-r border-slate-200" />
               {/* 8. Basic Pay Sum */}
               <td className="px-2 py-2.5 text-right border-r border-slate-200 tabular-nums">
-                ₹{formatRupees(totals.basicPay)}
+                ₹{formatRupees(totals.grossSalary ?? totals.basicPay)}
               </td>
               <td className="px-1.5 py-2.5 border-r border-slate-200" />
               <td className="px-1.5 py-2.5 border-r border-slate-200" />
@@ -1683,6 +2104,26 @@ const PayrollTable = ({
               >
                 ₹{formatRupees(totals.netPay)}
               </td>
+              {/* Basic Salary Sum */}
+              <td className="px-2 py-2.5 text-right text-violet-950 border-r border-slate-200 tabular-nums">
+                ₹{formatRupees(totals.basicSalary)}
+              </td>
+              {/* DA Sum */}
+              <td className="px-2 py-2.5 text-right text-violet-950 border-r border-slate-200 tabular-nums">
+                ₹{formatRupees(totals.da)}
+              </td>
+              {/* HRA Sum */}
+              <td className="px-2 py-2.5 text-right text-violet-900 border-r border-slate-200 tabular-nums">
+                ₹{formatRupees(totals.hra)}
+              </td>
+              {/* Washing Allowance Sum */}
+              <td className="px-2 py-2.5 text-right text-violet-900 border-r border-slate-200 tabular-nums">
+                ₹{formatRupees(totals.washingAllowance)}
+              </td>
+              {/* Other Allowance Sum */}
+              <td className="px-2 py-2.5 text-right text-violet-900 border-r border-slate-200 tabular-nums">
+                ₹{formatRupees(totals.otherAllowance)}
+              </td>
               {/* 20. PF Sum */}
               <td className="px-2 py-2.5 text-right text-sky-900 border-r border-slate-200 tabular-nums">
                 ₹{formatRupees(totals.pf)}
@@ -1714,9 +2155,17 @@ const PayrollTable = ({
               <td className="px-2 py-2.5 text-right border-r border-slate-200 tabular-nums">
                 ₹{formatRupees(totals.advance)}
               </td>
-              {/* 27. Loan Sum */}
+              {/* 27a. Loan EMI Sum */}
               <td className="px-2 py-2.5 text-right border-r border-slate-200 tabular-nums">
                 ₹{formatRupees(totals.loan)}
+              </td>
+              {/* 27b. Loan Deferment Sum */}
+              <td className="px-2 py-2.5 text-right text-amber-900 border-r border-slate-200 tabular-nums">
+                ₹{formatRupees(totals.loanDeferment)}
+              </td>
+              {/* 27c. Incentive Sum */}
+              <td className="px-2 py-2.5 text-right text-emerald-800 border-r border-slate-200 tabular-nums">
+                ₹{formatRupees(totals.incentive)}
               </td>
               {/* 28. Bank Pay Sum */}
               <td
@@ -1725,12 +2174,25 @@ const PayrollTable = ({
               >
                 ₹{formatRupees(totals.bankPay)}
               </td>
+              {/* 28a. Hold/Release Placeholder */}
+              <td className="px-2 py-2.5 text-center text-[10px] font-bold text-slate-400 border-r border-slate-200">
+                {rows.filter((r) => Boolean(r.salaryOnHold)).length} Hold
+              </td>
+              {/* 28b. Slab Placeholder */}
+              <td className="px-2 py-2.5 text-center text-slate-400 border-r border-slate-200">—</td>
+              {/* 28c. Bank Details Placeholder */}
+              <td className="px-2 py-2.5 text-left text-slate-400 border-r border-slate-200">—</td>
               {/* 29. Verified Progress */}
               <td
-                className={`px-2 py-2.5 text-center text-xs font-bold tabular-nums ${allDisplayedVerified ? 'text-emerald-700' : 'text-amber-700'
-                  }`}
+                className={`px-2 py-2.5 text-center text-xs font-bold border-r border-slate-200 tabular-nums ${
+                  allDisplayedVerified ? 'text-emerald-700' : 'text-amber-700'
+                }`}
               >
                 {verifiedCount}/{rows.length}
+              </td>
+              {/* 30. Payslip Generated Progress */}
+              <td className="px-2 py-2.5 text-center text-xs font-bold text-indigo-700 tabular-nums">
+                {payslipGeneratedCount}/{rows.length}
               </td>
             </tr>
           </tfoot>

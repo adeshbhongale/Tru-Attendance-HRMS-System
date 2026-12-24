@@ -3,8 +3,10 @@ import {
   Building2,
   Calendar,
   CalendarOff,
+  ChevronDown,
   Clock,
   Download,
+  Filter,
   IndianRupee,
   Lock,
   Pencil,
@@ -19,7 +21,10 @@ import { createPortal } from 'react-dom';
 import toast from 'react-hot-toast';
 import { useSelector } from 'react-redux';
 import api from '../api/axios';
+import CalendarPicker from '../components/CalendarPicker';
+import SearchableDropdown from '../components/SearchableDropdown';
 import PayrollTable from '../components/payroll/PayrollTable';
+import PayslipPreviewModal from '../components/payroll/PayslipPreviewModal';
 import {
   computeTotals,
   formatRupees,
@@ -61,7 +66,19 @@ const PayrollPage = () => {
 
   const [searchTerm, setSearchTerm] = useState('');
   const [departmentFilter, setDepartmentFilter] = useState('ALL');
-  const [statusFilter, setStatusFilter] = useState('ALL'); // 'ALL' | 'VERIFIED' | 'NEEDS_REVIEW' | 'MISSING_BASIC'
+  const [statusFilter, setStatusFilter] = useState('ALL'); // 'ALL' | 'VERIFIED' | 'NEEDS_REVIEW' | 'MISSING_BASIC' | 'PAID' | 'PAYSLIP_GENERATED'
+  const [isFilterMenuOpen, setIsFilterMenuOpen] = useState(false);
+  const [showMonthPicker, setShowMonthPicker] = useState(false);
+  const filterMenuRef = useRef(null);
+  const [generatingPayslipId, setGeneratingPayslipId] = useState(null);
+  const [bulkGeneratingPayslips, setBulkGeneratingPayslips] = useState(false);
+  const [downloadingPayslip, setDownloadingPayslip] = useState(false);
+  const [selectedPayslipIds, setSelectedPayslipIds] = useState([]);
+  const [payslipModal, setPayslipModal] = useState({
+    open: false,
+    payslips: [],
+    employeeObjectIds: [],
+  });
 
   const [lateSettings, setLateSettings] = useState({
     lateStartTime: '09:30',
@@ -71,6 +88,7 @@ const PayrollPage = () => {
     approvedLeaveMultiplier: 1,
     uninformedAbsentMultiplier: 2,
     rejectedLeaveAbsentMultiplier: 2.5,
+    retentionPercentage: 10,
     enableSundayWorkPay: true,
     enableBreakDeduction: true,
     enableSameDayLeavePenalty: true,
@@ -94,6 +112,10 @@ const PayrollPage = () => {
     rejectedLeaveAbsentMultiplier: '2.5',
   });
   const [savingLeaveRules, setSavingLeaveRules] = useState(false);
+
+  const [isRetentionRuleModalOpen, setIsRetentionRuleModalOpen] = useState(false);
+  const [retentionRulePct, setRetentionRulePct] = useState('10');
+  const [savingRetentionRule, setSavingRetentionRule] = useState(false);
 
   // Per-row saving/error status & revert counters
   const [rowStates, setRowStates] = useState({});
@@ -158,6 +180,10 @@ const PayrollPage = () => {
               payload.settings.rejectedLeaveAbsentMultiplier !== undefined
                 ? Number(payload.settings.rejectedLeaveAbsentMultiplier)
                 : 2.5,
+            retentionPercentage:
+              payload.settings.retentionPercentage !== undefined
+                ? Number(payload.settings.retentionPercentage)
+                : (year < 2026 || (year === 2026 && month < 12) ? 5 : 10),
             enableSundayWorkPay: payload.settings.enableSundayWorkPay !== false,
             enableBreakDeduction: payload.settings.enableBreakDeduction !== false,
             enableSameDayLeavePenalty: payload.settings.enableSameDayLeavePenalty !== false,
@@ -235,6 +261,12 @@ const PayrollPage = () => {
       if (statusFilter === 'MISSING_BASIC' && Number(r.basicPay) > 0) {
         return false;
       }
+      if (statusFilter === 'PAID' && !r.accountsPaid) {
+        return false;
+      }
+      if (statusFilter === 'PAYSLIP_GENERATED' && !r.payslipGenerated) {
+        return false;
+      }
       if (q) {
         const nameMatch = String(r.name || '').toLowerCase().includes(q);
         const idMatch = String(r.employeeId || '').toLowerCase().includes(q);
@@ -251,6 +283,14 @@ const PayrollPage = () => {
   const allRowsVerified = rows.length > 0 && verifiedCount === rows.length;
   const missingBasicPayCount = useMemo(
     () => rows.filter((r) => !(Number(r.basicPay) > 0)).length,
+    [rows]
+  );
+  const payslipGeneratedCount = useMemo(
+    () => rows.filter((r) => Boolean(r.payslipGenerated)).length,
+    [rows]
+  );
+  const paidCount = useMemo(
+    () => rows.filter((r) => Boolean(r.accountsPaid)).length,
     [rows]
   );
   const summaryTotals = useMemo(() => computeTotals(filteredRows), [filteredRows]);
@@ -424,6 +464,170 @@ const PayrollPage = () => {
     }
   }, [lockConfirmTarget, handlePreviewChange, handleCommitPatch]);
 
+  const handleGeneratePayslip = useCallback(
+    async (row) => {
+      const id = row?.employeeObjectId;
+      if (!id) return;
+      try {
+        setGeneratingPayslipId(id);
+        const res = await api.post('/payroll/payslip/generate', {
+          employeeObjectId: id,
+          month,
+          year,
+        });
+        const updatedRow = res.data?.data?.row;
+        const payslip = res.data?.data?.payslip;
+        if (updatedRow) {
+          setRows((prev) =>
+            prev.map((r) => (r.employeeObjectId === id ? updatedRow : r))
+          );
+          setSavedRowsSnapshot((prev) => ({
+            ...prev,
+            [id]: updatedRow,
+          }));
+        }
+        if (payslip) {
+          setPayslipModal({
+            open: true,
+            payslips: [payslip],
+            employeeObjectIds: [id],
+          });
+        }
+      } catch (err) {
+        toast.error(err?.response?.data?.message || 'Failed to generate payslip.');
+      } finally {
+        setGeneratingPayslipId(null);
+      }
+    },
+    [month, year]
+  );
+
+  const handleTogglePayslipSelect = useCallback((id) => {
+    setSelectedPayslipIds((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
+    );
+  }, []);
+
+  const handleToggleSelectAllPaid = useCallback((paidIds) => {
+    setSelectedPayslipIds((prev) => {
+      const prevSet = new Set(prev);
+      const allSelected = paidIds.length > 0 && paidIds.every((id) => prevSet.has(id));
+      if (allSelected) {
+        const paidSet = new Set(paidIds);
+        return prev.filter((id) => !paidSet.has(id));
+      }
+      return [...new Set([...prev, ...paidIds])];
+    });
+  }, []);
+
+  const handleBulkGeneratePayslips = useCallback(async () => {
+    if (selectedPayslipIds.length === 0) return;
+    try {
+      setBulkGeneratingPayslips(true);
+      const res = await api.post('/payroll/payslip/bulk-generate', {
+        employeeObjectIds: selectedPayslipIds,
+        month,
+        year,
+      });
+      const updatedRows = res.data?.data?.rows || [];
+      const payslips = res.data?.data?.payslips || [];
+      if (updatedRows.length > 0) {
+        const byId = new Map(updatedRows.map((r) => [r.employeeObjectId, r]));
+        setRows((prev) => prev.map((r) => byId.get(r.employeeObjectId) || r));
+        setSavedRowsSnapshot((prev) => {
+          const next = { ...prev };
+          updatedRows.forEach((r) => {
+            next[r.employeeObjectId] = r;
+          });
+          return next;
+        });
+      }
+      if (payslips.length > 0) {
+        setPayslipModal({
+          open: true,
+          payslips,
+          employeeObjectIds: updatedRows.map((r) => r.employeeObjectId),
+        });
+      }
+    } catch (err) {
+      toast.error(err?.response?.data?.message || 'Failed to generate selected payslips.');
+    } finally {
+      setBulkGeneratingPayslips(false);
+    }
+  }, [selectedPayslipIds, month, year]);
+
+  const handleDownloadPayslipPdf = useCallback(
+    async (explicitIds = null) => {
+      const ids = Array.isArray(explicitIds) && explicitIds.length > 0
+        ? explicitIds
+        : payslipModal.employeeObjectIds;
+      if (!ids || ids.length === 0) return;
+      try {
+        setDownloadingPayslip(true);
+        const rowMap = new Map(rows.map((r) => [r.employeeObjectId, r]));
+        const modalPayslipMap = new Map(
+          (payslipModal.payslips || []).map((p, i) => [payslipModal.employeeObjectIds?.[i], p])
+        );
+        const monthShort = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][
+          Math.max(0, Math.min(11, Number(month) - 1))
+        ];
+        const fallbackPeriod = `${monthShort}-${String(year).slice(-2).padStart(2, '0')}`;
+
+        for (let i = 0; i < ids.length; i += 1) {
+          const id = ids[i];
+          const res = await api.get('/payroll/payslip/pdf', {
+            params: { employeeObjectId: id, month, year },
+            responseType: 'blob',
+          });
+          const blob = new Blob([res.data], { type: 'application/pdf' });
+          const rowInfo = rowMap.get(id);
+          const slipInfo = modalPayslipMap.get(id);
+          const empName =
+            String(
+              slipInfo?.employee?.name ||
+                rowInfo?.name ||
+                slipInfo?.employee?.employeeId ||
+                rowInfo?.employeeId ||
+                'Employee'
+            )
+              .trim()
+              .replace(/[^a-zA-Z0-9_-]+/g, '_')
+              .replace(/^_+|_+$/g, '') || 'Employee';
+          const period = slipInfo?.periodLabel || fallbackPeriod;
+          const filename = `Payslip_${empName}_${period}.pdf`;
+
+          const url = window.URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = filename;
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          setTimeout(() => window.URL.revokeObjectURL(url), 1000);
+
+          if (i < ids.length - 1) {
+            await new Promise((r) => setTimeout(r, 200));
+          }
+        }
+
+        const idSet = new Set(ids);
+        setRows((prev) =>
+          prev.map((r) => (idSet.has(r.employeeObjectId) ? { ...r, payslipGenerated: true } : r))
+        );
+        toast.success(
+          ids.length > 1
+            ? `Downloaded ${ids.length} separate payslip PDFs.`
+            : 'Payslip PDF downloaded.'
+        );
+      } catch (err) {
+        toast.error(err?.response?.data?.message || 'Failed to download payslip PDF.');
+      } finally {
+        setDownloadingPayslip(false);
+      }
+    },
+    [payslipModal, rows, month, year]
+  );
+
   const handleExportExcel = async () => {
     if (!allRowsVerified) {
       toast.error(
@@ -550,6 +754,38 @@ const PayrollPage = () => {
     }
   };
 
+  const openRetentionRuleModal = () => {
+    setRetentionRulePct(String(lateSettings.retentionPercentage ?? 10));
+    setIsRetentionRuleModalOpen(true);
+  };
+
+  const handleSaveRetentionRule = async (e) => {
+    e.preventDefault();
+    const pct = Number(retentionRulePct);
+    if (!Number.isFinite(pct) || pct < 0 || pct > 100) {
+      toast.error('Retention percentage must be between 0 and 100.');
+      return;
+    }
+
+    try {
+      setSavingRetentionRule(true);
+      const res = await api.post('/payroll/settings', {
+        retentionPercentage: pct,
+        ...(isPreviousMonth ? { month, year } : {}),
+      });
+      const saved = res.data?.data || { retentionPercentage: pct };
+      setLateSettings((prev) => ({ ...prev, ...saved }));
+      setIsRetentionRuleModalOpen(false);
+      toast.success(`Retention rule updated to ${saved.retentionPercentage ?? pct}%.`);
+      setLoading(true);
+      setReloadTick((t) => t + 1);
+    } catch (err) {
+      toast.error(err.response?.data?.message || 'Failed to update retention rule.');
+    } finally {
+      setSavingRetentionRule(false);
+    }
+  };
+
   const monthDisplayLabel = useMemo(() => {
     const d = new Date(Date.UTC(year, month - 1, 1));
     return d.toLocaleDateString('en-IN', {
@@ -608,7 +844,7 @@ const PayrollPage = () => {
       </div>
 
       {/* 2. KPI Summary Cards */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3.5">
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5 gap-3.5">
         {/* Total Net Pay */}
         <div className="bg-white rounded-2xl border border-slate-200/90 px-4 py-3.5 shadow-xs">
           <p className="text-[11px] font-semibold text-slate-500">Total net pay</p>
@@ -704,6 +940,33 @@ const PayrollPage = () => {
               : 'All employees have Basic Pay'}
           </p>
         </button>
+
+        {/* Payslips Generated */}
+        <button
+          type="button"
+          onClick={() =>
+            setStatusFilter((prev) =>
+              prev === 'PAYSLIP_GENERATED' ? 'ALL' : 'PAYSLIP_GENERATED'
+            )
+          }
+          className={`text-left rounded-2xl border px-4 py-3.5 shadow-xs transition-all cursor-pointer ${
+            statusFilter === 'PAYSLIP_GENERATED'
+              ? 'bg-indigo-100/80 border-indigo-400 ring-2 ring-indigo-300/60'
+              : 'bg-indigo-50/50 border-indigo-200/80 hover:border-indigo-300'
+          }`}
+        >
+          <p className="text-[11px] font-semibold text-indigo-700">
+            Payslips generated
+          </p>
+          <p className="text-2xl font-extrabold tracking-tight mt-1 tabular-nums text-indigo-900">
+            {payslipGeneratedCount} / {rows.length}
+          </p>
+          <p className="text-[11px] font-medium mt-1 text-indigo-600">
+            {paidCount === 0
+              ? 'Waiting for Accounts payment'
+              : `${paidCount} paid by Accounts`}
+          </p>
+        </button>
       </div>
 
       {/* Previous Month Policy Preservation & Verified Salary Lock Notice */}
@@ -720,8 +983,8 @@ const PayrollPage = () => {
         </div>
       )}
 
-      {/* 3. Rules Banners (both in color) */}
-      <div className="grid grid-cols-1 xl:grid-cols-2 gap-3">
+      {/* 3. Rules Banners */}
+      <div className="grid grid-cols-1 xl:grid-cols-3 gap-3">
         <div className="flex items-center justify-between gap-3 px-4 py-2.5 rounded-2xl bg-amber-50/85 border border-amber-200/85 text-amber-950 text-xs font-medium shadow-xs">
           <div className="flex items-start sm:items-center gap-2.5 min-w-0 flex-1">
             <Clock size={15} className="text-amber-600 shrink-0 mt-0.5 sm:mt-0" />
@@ -787,24 +1050,73 @@ const PayrollPage = () => {
             </button>
           )}
         </div>
+
+        <div className="flex items-center justify-between gap-3 px-4 py-2.5 rounded-2xl bg-emerald-50/80 border border-emerald-200/85 text-emerald-950 text-xs font-medium shadow-xs">
+          <div className="flex items-start sm:items-center gap-2.5 min-w-0 flex-1">
+            <ShieldCheck size={15} className="text-emerald-600 shrink-0 mt-0.5 sm:mt-0" />
+            <span className="leading-relaxed">
+              <strong className="font-bold">Retention rule:</strong>{' '}
+              <strong className="font-bold">{lateSettings.retentionPercentage ?? 10}%</strong> of Basic Pay (Training &amp; Probation only)
+            </span>
+          </div>
+          {isPreviousMonth && !canEditPreviousMonthRules ? (
+            <span
+              title="Previous month rules can only be changed by Super Admin or Company Admin."
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-emerald-100/80 text-emerald-900 border border-emerald-300/80 text-[11px] font-bold shrink-0 select-none"
+            >
+              <Lock size={11} />
+              Previous rules
+            </span>
+          ) : (
+            <button
+              type="button"
+              onClick={openRetentionRuleModal}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white hover:bg-emerald-100 text-emerald-900 border border-emerald-300 text-[11px] font-bold transition-colors cursor-pointer shrink-0 shadow-2xs"
+            >
+              <Pencil size={12} />
+              Edit
+            </button>
+          )}
+        </div>
       </div>
 
       {/* 4. Filter & Quick-Status Toolbar */}
       <div className="bg-white rounded-2xl border border-slate-200/90 px-4 py-3 shadow-xs flex flex-col xl:flex-row xl:items-center justify-between gap-3">
         <div className="flex flex-col sm:flex-row sm:items-center gap-2.5 flex-1 min-w-0">
-          {/* Month + Year Picker */}
-          <div className="relative flex items-center shrink-0">
-            <Calendar
-              size={15}
-              className="absolute left-3 text-indigo-600 pointer-events-none"
-            />
-            <input
-              type="month"
-              value={monthValue}
+          {/* Month + Year Picker (Custom CalendarPicker) */}
+          <div className="relative shrink-0">
+            <button
+              type="button"
+              onClick={() => setShowMonthPicker((o) => !o)}
               aria-label="Select payroll month and year"
-              onChange={handleMonthChange}
-              className="w-full sm:w-auto h-9 pl-9 pr-3 text-xs font-bold text-slate-800 bg-slate-50 hover:bg-white focus:bg-white border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500 cursor-pointer"
-            />
+              className="w-full sm:w-44 h-9 px-3 flex items-center justify-between gap-2 text-xs font-bold text-slate-800 bg-slate-50 hover:bg-white border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500 cursor-pointer"
+            >
+              <span className="flex items-center gap-2 truncate">
+                <Calendar size={15} className="text-indigo-600 shrink-0" />
+                <span className="truncate">{monthDisplayLabel}</span>
+              </span>
+              <ChevronDown size={13} className={`text-slate-400 shrink-0 transition-transform ${showMonthPicker ? 'rotate-180' : ''}`} />
+            </button>
+
+            {showMonthPicker && (
+              <>
+                <div
+                  className="fixed inset-0 z-40"
+                  onClick={() => setShowMonthPicker(false)}
+                />
+                <div className="absolute top-full left-0 mt-1.5 z-50 bg-white rounded-3xl shadow-2xl border border-slate-200">
+                  <CalendarPicker
+                    mode="month"
+                    selectedDate={`${monthValue}-01`}
+                    onSelect={(ym) => {
+                      handleMonthChange({ target: { value: ym } });
+                      setShowMonthPicker(false);
+                    }}
+                    onClose={() => setShowMonthPicker(false)}
+                  />
+                </div>
+              </>
+            )}
           </div>
 
           {/* Search Box */}
@@ -832,75 +1144,93 @@ const PayrollPage = () => {
             )}
           </div>
 
-          {/* Department Filter */}
-          <div className="relative w-full sm:w-48">
-            <Building2
-              size={15}
-              className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none"
-            />
-            <select
+          {/* Department Filter (SearchableDropdown) */}
+          <div className="w-full sm:w-52">
+            <SearchableDropdown
+              options={departments}
               value={effectiveDepartmentFilter}
-              onChange={(e) => setDepartmentFilter(e.target.value)}
-              aria-label="Filter by department"
-              className="w-full h-9 pl-9 pr-7 text-xs font-semibold text-slate-700 bg-slate-50 focus:bg-white border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-indigo-500 cursor-pointer"
-            >
-              <option value="ALL">All Departments</option>
-              {departments.map((dept) => (
-                <option key={dept} value={dept}>
-                  {dept}
-                </option>
-              ))}
-            </select>
+              onChange={setDepartmentFilter}
+              placeholder="All Departments"
+              searchPlaceholder="Search department..."
+              allOption={{ label: 'All Departments', value: 'ALL' }}
+              icon={Building2}
+            />
           </div>
         </div>
 
-        {/* Status Filter Pills + Showing Count */}
+        {/* Status Filter Dropdown + Active Chip + Showing Count */}
         <div className="flex flex-wrap items-center gap-2 shrink-0">
-          <button
-            type="button"
-            onClick={() =>
-              setStatusFilter((prev) => (prev === 'VERIFIED' ? 'ALL' : 'VERIFIED'))
-            }
-            className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-bold border transition-all cursor-pointer ${
-              statusFilter === 'VERIFIED'
-                ? 'bg-emerald-600 text-white border-emerald-600 shadow-xs'
-                : 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100'
-            }`}
-          >
-            ✓ Verified
-          </button>
+          <div className="relative" ref={filterMenuRef}>
+            <button
+              type="button"
+              onClick={() => setIsFilterMenuOpen((o) => !o)}
+              className={`inline-flex items-center gap-1.5 h-9 px-3 rounded-xl text-xs font-bold border transition-all cursor-pointer ${
+                statusFilter !== 'ALL'
+                  ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
+                  : 'bg-slate-50 hover:bg-white text-slate-700 border-slate-200'
+              }`}
+            >
+              <Filter size={13} />
+              <span>
+                {statusFilter === 'VERIFIED'
+                  ? '✓ Verified'
+                  : statusFilter === 'NEEDS_REVIEW'
+                  ? '• Needs review'
+                  : statusFilter === 'MISSING_BASIC'
+                  ? '! Basic Pay missing'
+                  : statusFilter === 'PAID'
+                  ? '₹ Paid'
+                  : statusFilter === 'PAYSLIP_GENERATED'
+                  ? '✓ Payslip generated'
+                  : 'Filters'}
+              </span>
+              <ChevronDown size={13} className={`transition-transform ${isFilterMenuOpen ? 'rotate-180' : ''}`} />
+            </button>
 
-          <button
-            type="button"
-            onClick={() =>
-              setStatusFilter((prev) =>
-                prev === 'NEEDS_REVIEW' ? 'ALL' : 'NEEDS_REVIEW'
-              )
-            }
-            className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-bold border transition-all cursor-pointer ${
-              statusFilter === 'NEEDS_REVIEW'
-                ? 'bg-amber-500 text-white border-amber-500 shadow-xs'
-                : 'bg-amber-50 text-amber-800 border-amber-200 hover:bg-amber-100'
-            }`}
-          >
-            • Needs review
-          </button>
-
-          <button
-            type="button"
-            onClick={() =>
-              setStatusFilter((prev) =>
-                prev === 'MISSING_BASIC' ? 'ALL' : 'MISSING_BASIC'
-              )
-            }
-            className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-bold border transition-all cursor-pointer ${
-              statusFilter === 'MISSING_BASIC'
-                ? 'bg-rose-600 text-white border-rose-600 shadow-xs'
-                : 'bg-rose-50 text-rose-700 border-rose-200 hover:bg-rose-100'
-            }`}
-          >
-            ! Basic Pay missing
-          </button>
+            {isFilterMenuOpen && (
+              <>
+                <div
+                  className="fixed inset-0 z-40"
+                  onClick={() => setIsFilterMenuOpen(false)}
+                />
+                <div className="absolute right-0 mt-1.5 w-60 bg-white rounded-2xl border border-slate-200 shadow-xl py-1.5 z-50">
+                  {[
+                    { key: 'ALL', label: 'All employees', count: rows.length, dot: 'bg-slate-400' },
+                    { key: 'VERIFIED', label: '✓ Verified', count: verifiedCount, dot: 'bg-emerald-500' },
+                    { key: 'NEEDS_REVIEW', label: '• Needs review', count: rows.length - verifiedCount, dot: 'bg-amber-500' },
+                    { key: 'MISSING_BASIC', label: '! Basic Pay missing', count: missingBasicPayCount, dot: 'bg-rose-500' },
+                    { key: 'PAID', label: '₹ Paid (ready for payslip)', count: paidCount, dot: 'bg-teal-500' },
+                    { key: 'PAYSLIP_GENERATED', label: '✓ Payslip generated', count: payslipGeneratedCount, dot: 'bg-indigo-500' },
+                  ].map((opt) => {
+                    const active = statusFilter === opt.key;
+                    return (
+                      <button
+                        key={opt.key}
+                        type="button"
+                        onClick={() => {
+                          setStatusFilter(opt.key);
+                          setIsFilterMenuOpen(false);
+                        }}
+                        className={`w-full flex items-center justify-between gap-2 px-3.5 py-2 text-left text-xs transition-colors cursor-pointer ${
+                          active
+                            ? 'bg-indigo-50 text-indigo-900 font-bold'
+                            : 'text-slate-700 hover:bg-slate-50 font-semibold'
+                        }`}
+                      >
+                        <span className="flex items-center gap-2">
+                          <span className={`w-2 h-2 rounded-full ${opt.dot}`} />
+                          <span>{opt.label}</span>
+                        </span>
+                        <span className="px-1.5 py-0.5 rounded-md bg-slate-100 text-slate-600 text-[10.5px] font-bold tabular-nums">
+                          {opt.count}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </>
+            )}
+          </div>
 
           {(searchTerm || effectiveDepartmentFilter !== 'ALL' || statusFilter !== 'ALL') && (
             <button
@@ -910,7 +1240,7 @@ const PayrollPage = () => {
                 setDepartmentFilter('ALL');
                 setStatusFilter('ALL');
               }}
-              className="inline-flex items-center gap-1 px-2 py-1 rounded-full text-[11px] font-semibold text-slate-600 hover:text-slate-900 bg-slate-100 hover:bg-slate-200/80 transition-colors cursor-pointer"
+              className="inline-flex items-center gap-1 h-9 px-2.5 rounded-xl text-[11px] font-semibold text-slate-600 hover:text-slate-900 bg-slate-100 hover:bg-slate-200/80 transition-colors cursor-pointer"
             >
               <X size={12} />
               Clear
@@ -978,6 +1308,40 @@ const PayrollPage = () => {
         </Card>
       ) : (
         <>
+          {selectedPayslipIds.length > 0 && (
+            <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 rounded-2xl bg-indigo-50 border border-indigo-200 text-indigo-950 shadow-xs">
+              <div className="text-xs font-bold">
+                {selectedPayslipIds.length} paid {selectedPayslipIds.length === 1 ? 'employee' : 'employees'} selected for payslip
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleBulkGeneratePayslips}
+                  disabled={bulkGeneratingPayslips || downloadingPayslip}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold bg-indigo-600 hover:bg-indigo-700 text-white shadow-xs transition-all cursor-pointer disabled:opacity-60"
+                >
+                  {bulkGeneratingPayslips ? 'Generating...' : `Generate & View (${selectedPayslipIds.length})`}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleDownloadPayslipPdf(selectedPayslipIds)}
+                  disabled={bulkGeneratingPayslips || downloadingPayslip}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white shadow-xs transition-all cursor-pointer disabled:opacity-60"
+                >
+                  <Download size={13} />
+                  {downloadingPayslip ? 'Downloading...' : `Download PDF (${selectedPayslipIds.length})`}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSelectedPayslipIds([])}
+                  className="px-2.5 py-1.5 rounded-xl text-xs font-semibold text-slate-600 hover:text-slate-900 hover:bg-indigo-100 transition-colors cursor-pointer"
+                >
+                  Clear
+                </button>
+              </div>
+            </div>
+          )}
+
           <PayrollTable
             rows={filteredRows}
             lateSettings={lateSettings}
@@ -989,12 +1353,26 @@ const PayrollPage = () => {
             onRelockRow={handleRelockRow}
             onPreviewChange={handlePreviewChange}
             onCommitPatch={handleCommitPatch}
+            onGeneratePayslip={handleGeneratePayslip}
+            generatingPayslipId={generatingPayslipId}
+            selectedPayslipIds={selectedPayslipIds}
+            onTogglePayslipSelect={handleTogglePayslipSelect}
+            onToggleSelectAllPaid={handleToggleSelectAllPaid}
           />
           <p className="text-[11px] font-medium text-slate-500 px-1">
             Edits save automatically per row. Set every employee&apos;s <strong className="font-semibold text-slate-700">Status</strong> to <strong className="font-semibold text-emerald-700">✓ Verified</strong> to unlock Excel export.
           </p>
         </>
       )}
+
+      {/* Payslip View-Only Preview & PDF Download Modal */}
+      <PayslipPreviewModal
+        open={payslipModal.open}
+        payslips={payslipModal.payslips}
+        downloading={downloadingPayslip}
+        onDownload={() => handleDownloadPayslipPdf()}
+        onClose={() => setPayslipModal({ open: false, payslips: [], employeeObjectIds: [] })}
+      />
 
       {/* Edit Late-Mark Rules Modal */}
       {isRuleModalOpen && createPortal(
@@ -1202,6 +1580,78 @@ const PayrollPage = () => {
         </div>,
         document.body
       )}
+      {/* Edit Retention Rule Modal */}
+      {isRetentionRuleModalOpen && createPortal(
+        <div className="fixed inset-0 z-[9999] flex items-center justify-center bg-slate-900/50 backdrop-blur-xs p-4">
+          <div className="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-md max-h-[90vh] overflow-y-auto animate-fade-up">
+            <div className="flex items-center justify-between px-6 py-4 border-b border-slate-100">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-xl bg-emerald-50 text-emerald-600 flex items-center justify-center">
+                  <ShieldCheck size={18} />
+                </div>
+                <div>
+                  <h2 className="text-sm font-extrabold text-slate-900">
+                    Edit Retention Rule
+                  </h2>
+                  <p className="text-[11px] text-slate-500">
+                    {isPreviousMonth
+                      ? `Applies to ${monthDisplayLabel} only (Super Admin / Company Admin)`
+                      : 'Applies from current month onward (previous months keep previous rules)'}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsRetentionRuleModalOpen(false)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 transition-colors cursor-pointer"
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveRetentionRule} noValidate className="p-6 space-y-4">
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1.5">
+                  Retention Percentage (% of Basic Pay)
+                </label>
+                <input
+                  type="number"
+                  step="any"
+                  min="0"
+                  max="100"
+                  value={retentionRulePct}
+                  onChange={(e) => setRetentionRulePct(e.target.value)}
+                  className="w-full px-3 py-2 text-xs font-semibold text-slate-800 bg-slate-50 focus:bg-white border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-emerald-500 tabular-nums"
+                />
+                <p className="text-[11px] text-slate-500 mt-1">
+                  Applies to Training &amp; Probation employees when Working Days &gt; 0. Permanent employees have ₹0 retention.
+                </p>
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => setIsRetentionRuleModalOpen(false)}
+                >
+                  Cancel
+                </Button>
+                <Button
+                  type="submit"
+                  variant="primary"
+                  size="sm"
+                  loading={savingRetentionRule}
+                >
+                  Save Rule
+                </Button>
+              </div>
+            </form>
+          </div>
+        </div>,
+        document.body
+      )}
+
       {/* Small HR Admin Confirmation Box before editing a Locked Previous-Month Salary */}
       {lockConfirmTarget && createPortal(
         <div

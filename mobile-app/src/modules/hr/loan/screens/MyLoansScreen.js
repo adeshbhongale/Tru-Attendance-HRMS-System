@@ -1,14 +1,19 @@
 import { useFocusEffect } from '@react-navigation/native';
-import { ExternalLink, History } from 'lucide-react-native';
+import { Eye, ExternalLink, History } from 'lucide-react-native';
 import React, { useCallback, useState } from 'react';
 import {
   ActivityIndicator,
+  Alert,
+  KeyboardAvoidingView,
   Linking,
+  Modal,
+  Platform,
   RefreshControl,
   ScrollView,
   StatusBar,
   StyleSheet,
   Text,
+  TextInput,
   TouchableOpacity,
   View,
 } from 'react-native';
@@ -19,6 +24,7 @@ import loanApi from '../api/loanApi';
 import LoanJourneyCard from '../components/LoanJourneyCard';
 import LoanRepayModal from '../components/LoanRepayModal';
 import LoanScheduleTable from '../components/LoanScheduleTable';
+import SanctionLetterModal from '../components/SanctionLetterModal';
 import { formatIndianNumber, formatShortDate, getExistingLoanSummary } from '../utils/loanCalculator';
 
 const STATUS_BADGE = {
@@ -35,6 +41,10 @@ const MyLoansScreen = ({ navigation }) => {
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [repayTarget, setRepayTarget] = useState(null);
+  const [viewSanctionLoan, setViewSanctionLoan] = useState(null);
+  const [deferTarget, setDeferTarget] = useState(null);
+  const [deferReason, setDeferReason] = useState('');
+  const [deferSubmitting, setDeferSubmitting] = useState(false);
 
   const loadLoans = useCallback(async (spinner = true) => {
     if (spinner) setLoading(true);
@@ -162,6 +172,19 @@ const MyLoansScreen = ({ navigation }) => {
                     </View>
                   ) : null}
 
+                  {st === 'PAID' && loan.resignation?.isResigned ? (
+                    <View style={[styles.pendingVerifyBanner, { backgroundColor: '#fef2f2', borderColor: '#fecaca' }]}>
+                      <Text style={[styles.pendingVerifyText, { color: '#991b1b' }]}>
+                        Resignation Recorded • Immediate Full Repayment / FnF Settlement Due
+                        {(loan.resignation?.extendedNoticeCharges || []).length > 0
+                          ? ` (incl. Rs. ${formatIndianNumber(
+                              loan.resignation.extendedNoticeCharges.reduce((s, c) => s + (Number(c.amount) || 0), 0)
+                            )} extended notice charge)`
+                          : ''}
+                      </Text>
+                    </View>
+                  ) : null}
+
                   {st === 'PAID' ? (
                     String(loan.fullRepaymentRequest?.status || '').toUpperCase() === 'PENDING_VERIFICATION' ||
                     (loan.partialRepayments || []).some((p) => String(p.status || '').toUpperCase() === 'PENDING_VERIFICATION') ? (
@@ -178,6 +201,77 @@ const MyLoansScreen = ({ navigation }) => {
                         <Text style={styles.repayBtnText}>Repay</Text>
                       </TouchableOpacity>
                     )
+                  ) : null}
+
+                  {st === 'PAID' && progress?.prevMonthRejectedDeferment ? (
+                    <View style={[styles.pendingVerifyBanner, { backgroundColor: '#fef2f2', borderColor: '#fecaca' }]}>
+                      <Text style={[styles.pendingVerifyText, { color: '#991b1b' }]}>
+                        {progress.prevMonthLabel} Deferment Rejected by HR
+                        {progress.prevMonthRejectedDeferment.decisionRemark
+                          ? `: ${progress.prevMonthRejectedDeferment.decisionRemark}`
+                          : ''}
+                      </Text>
+                    </View>
+                  ) : null}
+
+                  {st === 'PAID' ? (
+                    progress?.isPrevMonthPendingDeferment ? (
+                      <View style={[styles.pendingVerifyBanner, { backgroundColor: '#fffbeb', borderColor: '#fcd34d' }]}>
+                        <Text style={[styles.pendingVerifyText, { color: '#92400e' }]}>
+                          EMI Deferment Requested ({progress.prevMonthLabel}) • Awaiting HR Approval
+                        </Text>
+                      </View>
+                    ) : progress?.isPrevMonthAlreadyDeferred ? (
+                      <View style={[styles.pendingVerifyBanner, { backgroundColor: '#ecfdf5', borderColor: '#6ee7b7' }]}>
+                        <Text style={[styles.pendingVerifyText, { color: '#065f46' }]}>
+                          EMI Deferred for {progress.prevMonthLabel} (Approved by HR)
+                        </Text>
+                      </View>
+                    ) : (() => {
+                      const isDeferDisabled =
+                        !progress?.withinDefermentWindow ||
+                        (progress?.remainingDeferments ?? 0) <= 0 ||
+                        progress?.isPrevMonthPaid;
+                      const deferBtnLabel = !progress?.withinDefermentWindow
+                        ? `Deferment Closed (Allowed 1st–${progress?.defermentMaxDay ?? 15}th${progress?.salarySlab ? ` • Slab ${progress.salarySlab}` : ''})`
+                        : (progress?.remainingDeferments ?? 0) <= 0
+                          ? `Deferment Limit Reached (${progress?.usedDeferments ?? 0}/${progress?.maxDeferments ?? 2})`
+                          : progress?.isPrevMonthPaid
+                            ? `EMI Paid (${progress?.prevMonthLabel}) • Deferment N/A`
+                            : `Request EMI Deferment (${progress?.prevMonthLabel}) • ${progress?.usedDeferments ?? 0}/${progress?.maxDeferments ?? 2} Used`;
+                      return (
+                        <TouchableOpacity
+                          disabled={isDeferDisabled}
+                          style={[
+                            styles.deferBtn,
+                            isDeferDisabled && styles.deferBtnDisabled,
+                          ]}
+                          onPress={() => {
+                            setDeferTarget({ loan, progress });
+                            setDeferReason('');
+                          }}
+                        >
+                          <Text
+                            style={[
+                              styles.deferBtnText,
+                              isDeferDisabled && { color: '#64748b' },
+                            ]}
+                          >
+                            {deferBtnLabel}
+                          </Text>
+                        </TouchableOpacity>
+                      );
+                    })()
+                  ) : null}
+
+                  {(st === 'PAID' || st === 'CLOSED') ? (
+                    <TouchableOpacity
+                      style={styles.sanctionBtn}
+                      onPress={() => setViewSanctionLoan(loan)}
+                    >
+                      <Eye size={14} color="#ffffff" />
+                      <Text style={styles.sanctionBtnText}>View Sanction Letter</Text>
+                    </TouchableOpacity>
                   ) : null}
 
                   {loan.accountsApproval?.paymentProofUrl ? (
@@ -202,6 +296,84 @@ const MyLoansScreen = ({ navigation }) => {
         onClose={() => setRepayTarget(null)}
         onSubmitted={() => loadLoans(false)}
       />
+
+      <SanctionLetterModal
+        visible={Boolean(viewSanctionLoan)}
+        loan={viewSanctionLoan}
+        onClose={() => setViewSanctionLoan(null)}
+      />
+
+      <Modal
+        visible={Boolean(deferTarget)}
+        transparent
+        animationType="fade"
+        onRequestClose={() => !deferSubmitting && setDeferTarget(null)}
+      >
+        <KeyboardAvoidingView
+          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+          style={styles.modalBackdrop}
+        >
+          <View style={styles.modalCard}>
+            <Text style={styles.modalTitle}>Request EMI Deferment</Text>
+            <Text style={styles.modalSub}>
+              {deferTarget?.loan?.applicationNo} • {deferTarget?.progress?.prevMonthLabel} ({deferTarget?.progress?.usedDeferments ?? 0}/{deferTarget?.progress?.maxDeferments ?? 2} used)
+            </Text>
+
+            <View style={styles.deferNoticeBox}>
+              <Text style={styles.deferNoticeText}>
+                • Your request will be sent to HR for approval.{'\n'}
+                • If approved, {deferTarget?.progress?.prevMonthLabel} EMI will be skipped in Payroll and tenure will extend by 1 month.{'\n'}
+                • Interest continues to accrue and a Rs. 500 deferment charge will be added to next month&apos;s EMI.
+              </Text>
+            </View>
+
+            <TextInput
+              style={styles.deferInput}
+              multiline
+              placeholder="Enter reason for deferment (min 3 characters)..."
+              placeholderTextColor="#94a3b8"
+              value={deferReason}
+              onChangeText={setDeferReason}
+              editable={!deferSubmitting}
+            />
+
+            <View style={styles.modalBtnRow}>
+              <TouchableOpacity
+                style={styles.modalCancelBtn}
+                disabled={deferSubmitting}
+                onPress={() => setDeferTarget(null)}
+              >
+                <Text style={styles.modalCancelText}>Cancel</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[styles.modalSubmitBtn, deferSubmitting && { opacity: 0.65 }]}
+                disabled={deferSubmitting}
+                onPress={async () => {
+                  const trimmed = deferReason.trim();
+                  if (trimmed.length < 3) {
+                    Alert.alert('Reason Required', 'Please enter a deferment reason (at least 3 characters).');
+                    return;
+                  }
+                  setDeferSubmitting(true);
+                  const res = await loanApi.requestDeferment(deferTarget.loan._id, trimmed);
+                  setDeferSubmitting(false);
+                  if (res?.success) {
+                    Alert.alert('Request Submitted', res.message || 'EMI deferment request sent to HR.');
+                    setDeferTarget(null);
+                    loadLoans(false);
+                  } else {
+                    Alert.alert('Request Failed', res?.message || 'Could not submit deferment request.');
+                  }
+                }}
+              >
+                <Text style={styles.modalSubmitText}>
+                  {deferSubmitting ? 'Submitting...' : 'Submit Request'}
+                </Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </KeyboardAvoidingView>
+      </Modal>
     </SafeAreaView>
   );
 };
@@ -296,6 +468,87 @@ const styles = StyleSheet.create({
     alignItems: 'center',
   },
   pendingVerifyText: { fontSize: 12, fontWeight: '700', color: '#0369a1' },
+  sanctionBtn: {
+    marginTop: 12,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    paddingVertical: 11,
+    borderRadius: 10,
+    backgroundColor: '#1e1b4b',
+  },
+  sanctionBtnText: { fontSize: 12, fontWeight: '700', color: '#ffffff' },
+  deferBtn: {
+    marginTop: 10,
+    paddingVertical: 10,
+    paddingHorizontal: 12,
+    borderRadius: 10,
+    backgroundColor: '#fffbeb',
+    borderWidth: 1,
+    borderColor: '#fcd34d',
+    alignItems: 'center',
+  },
+  deferBtnDisabled: {
+    backgroundColor: '#f1f5f9',
+    borderColor: '#cbd5e1',
+  },
+  deferBtnText: { fontSize: 12, fontWeight: '700', color: '#92400e' },
+  modalBackdrop: {
+    flex: 1,
+    backgroundColor: 'rgba(15, 23, 42, 0.55)',
+    justifyContent: 'center',
+    padding: 20,
+  },
+  modalCard: {
+    backgroundColor: '#ffffff',
+    borderRadius: 18,
+    padding: 18,
+    borderWidth: 1,
+    borderColor: '#e2e8f0',
+  },
+  modalTitle: { fontSize: 16, fontWeight: '800', color: '#0f172a' },
+  modalSub: { fontSize: 12, fontWeight: '600', color: '#64748b', marginTop: 3, marginBottom: 10 },
+  deferNoticeBox: {
+    backgroundColor: '#fffbeb',
+    borderWidth: 1,
+    borderColor: '#fde68a',
+    borderRadius: 10,
+    padding: 10,
+    marginBottom: 12,
+  },
+  deferNoticeText: { fontSize: 11, lineHeight: 17, color: '#92400e', fontWeight: '600' },
+  deferInput: {
+    borderWidth: 1,
+    borderColor: '#cbd5e1',
+    borderRadius: 12,
+    padding: 10,
+    minHeight: 72,
+    textAlignVertical: 'top',
+    fontSize: 13,
+    color: '#0f172a',
+    backgroundColor: '#f8fafc',
+    marginBottom: 14,
+  },
+  modalBtnRow: { flexDirection: 'row', gap: 10 },
+  modalCancelBtn: {
+    flex: 1,
+    paddingVertical: 11,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: '#cbd5e1',
+    backgroundColor: '#f8fafc',
+    alignItems: 'center',
+  },
+  modalCancelText: { fontSize: 13, fontWeight: '700', color: '#475569' },
+  modalSubmitBtn: {
+    flex: 1.4,
+    paddingVertical: 11,
+    borderRadius: 10,
+    backgroundColor: '#b45309',
+    alignItems: 'center',
+  },
+  modalSubmitText: { fontSize: 13, fontWeight: '700', color: '#ffffff' },
 });
 
 export default MyLoansScreen;

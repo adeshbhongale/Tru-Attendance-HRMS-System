@@ -102,6 +102,15 @@ const loanApi = {
       return fail(err, 'Failed to verify partial repayment.');
     }
   },
+
+  async requestDeferment(id, reason) {
+    try {
+      const res = await api.post(`/loans/${id}/defer`, { reason });
+      return unwrap(res);
+    } catch (err) {
+      return fail(err, 'Failed to request EMI deferment.');
+    }
+  },
 };
 
 export default loanApi;

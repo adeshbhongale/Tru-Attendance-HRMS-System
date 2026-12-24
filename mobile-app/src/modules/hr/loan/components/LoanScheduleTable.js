@@ -39,8 +39,8 @@ const LoanScheduleTable = ({ schedule = [], showStatus = false, title = 'Repayme
               <View style={styles.tableHeaderRow}>
                 <Text style={[styles.headerCell, showStatus ? styles.colMonthWide : styles.colMonth]}>Month</Text>
                 <Text style={[styles.headerCell, styles.colAmount]}>Opening</Text>
-                <Text style={[styles.headerCell, styles.colSmall]}>Interest</Text>
                 <Text style={[styles.headerCell, styles.colAmount]}>EMI</Text>
+                <Text style={[styles.headerCell, styles.colSmall]}>Interest</Text>
                 <Text style={[styles.headerCell, styles.colAmount]}>Principal</Text>
                 <Text style={[styles.headerCell, styles.colAmount]}>Closing</Text>
                 {showStatus && <Text style={[styles.headerCell, styles.colStatus]}>Status</Text>}
@@ -62,6 +62,7 @@ const LoanScheduleTable = ({ schedule = [], showStatus = false, title = 'Repayme
                         idx % 2 === 1 && styles.dataRowAlt,
                         isLast && styles.dataRowLast,
                         showStatus && row.paid && styles.dataRowPaid,
+                        showStatus && row.deferred && styles.dataRowDeferred,
                       ]}
                     >
                       <Text style={[styles.dataCell, showStatus ? styles.colMonthWide : styles.colMonth, styles.monthText]}>
@@ -70,11 +71,11 @@ const LoanScheduleTable = ({ schedule = [], showStatus = false, title = 'Repayme
                       <Text style={[styles.dataCell, styles.colAmount]}>
                         {formatIndianNumber(row.opening)}
                       </Text>
-                      <Text style={[styles.dataCell, styles.colSmall]}>
-                        {formatIndianNumber(row.interest)}
-                      </Text>
                       <Text style={[styles.dataCell, styles.colAmount, showStatus && row.paid ? styles.emiPaidText : styles.emiText]}>
                         {formatIndianNumber(row.emi)}
+                      </Text>
+                      <Text style={[styles.dataCell, styles.colSmall]}>
+                        {formatIndianNumber(row.interest)}
                       </Text>
                       <Text style={[styles.dataCell, styles.colAmount]}>
                         {formatIndianNumber(row.principalPart)}
@@ -83,15 +84,24 @@ const LoanScheduleTable = ({ schedule = [], showStatus = false, title = 'Repayme
                         {formatIndianNumber(row.closing)}
                       </Text>
                       {showStatus && (
-                        <Text
-                          style={[
-                            styles.dataCell,
-                            styles.colStatus,
-                            row.paid ? styles.statusPaid : styles.statusPending,
-                          ]}
-                        >
-                          {row.paid ? 'Paid' : 'Pending'}
-                        </Text>
+                        <View style={styles.colStatusWrap}>
+                          <Text
+                            style={[
+                              styles.dataCell,
+                              styles.colStatus,
+                              row.deferred
+                                ? styles.statusDeferred
+                                : row.paid
+                                  ? styles.statusPaid
+                                  : styles.statusPending,
+                            ]}
+                          >
+                            {row.deferred ? 'Deferred' : row.paid ? 'Paid' : 'Pending'}
+                          </Text>
+                          {row.repaymentTag ? (
+                            <Text style={styles.repayTagText}>{row.repaymentTag}</Text>
+                          ) : null}
+                        </View>
                       )}
                     </View>
                   );
@@ -190,6 +200,12 @@ const styles = StyleSheet.create({
   dataRowPaid: {
     backgroundColor: '#dcfce7',
   },
+  dataRowDeferred: {
+    backgroundColor: '#fef3c7',
+  },
+  statusDeferred: {
+    color: '#b45309',
+  },
   emiPaidText: {
     fontWeight: '800',
     color: '#047857',
@@ -217,9 +233,19 @@ const styles = StyleSheet.create({
     textAlign: 'left',
   },
   colStatus: {
-    width: 68,
+    width: 110,
     textAlign: 'right',
     fontWeight: '700',
+  },
+  colStatusWrap: {
+    width: 110,
+    alignItems: 'flex-end',
+  },
+  repayTagText: {
+    fontSize: 9,
+    fontWeight: '700',
+    color: '#4338ca',
+    marginTop: 2,
   },
   statusPaid: {
     color: '#047857',

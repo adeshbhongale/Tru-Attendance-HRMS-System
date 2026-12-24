@@ -1,6 +1,6 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useFocusEffect } from '@react-navigation/native';
-import { AlertCircle, ArrowRight, CalendarClock, History } from 'lucide-react-native';
+import { AlertCircle, ArrowRight, CalendarClock, ChevronDown, ChevronUp, History } from 'lucide-react-native';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
@@ -49,6 +49,7 @@ const LoanCalculatorScreen = ({ navigation }) => {
   const [basicPay, setBasicPay] = useState(0);
   const [activeLoan, setActiveLoan] = useState(null);
   const [repayModalVisible, setRepayModalVisible] = useState(false);
+  const [calculatorExpanded, setCalculatorExpanded] = useState(false);
 
   useFocusEffect(
     useCallback(() => {
@@ -258,12 +259,12 @@ const LoanCalculatorScreen = ({ navigation }) => {
                   </Text>
                 </View>
                 <View style={styles.existingLoanCol}>
-                  <Text style={styles.existingLoanLabel}>EMI Outstanding</Text>
+                  <Text style={styles.existingLoanLabel}>EMI Remaining</Text>
                   <Text style={styles.existingLoanValue}>
-                    {existingLoanSummary.remainingEmis} / {existingLoanSummary.tenureMonths} Mo
+                    {existingLoanSummary.remainingEmis} Remaining
                   </Text>
                   <Text style={styles.existingLoanSubValue}>
-                    Rs. {formatIndianNumber(existingLoanSummary.monthlyEmi)}/mo
+                    {existingLoanSummary.paidMonthsCount}/{existingLoanSummary.tenureMonths} Paid • Rs. {formatIndianNumber(existingLoanSummary.monthlyEmi)}/mo
                   </Text>
                 </View>
                 <View style={[styles.existingLoanCol, styles.existingLoanColLast]}>
@@ -294,8 +295,30 @@ const LoanCalculatorScreen = ({ navigation }) => {
             </View>
           ) : null}
 
-          {/* Inputs Card */}
-          <View style={styles.inputCard}>
+          {activeLoan ? (
+            <TouchableOpacity
+              activeOpacity={0.8}
+              onPress={() => setCalculatorExpanded((prev) => !prev)}
+              style={styles.calcToggleCard}
+            >
+              <View style={{ flex: 1 }}>
+                <Text style={styles.calcToggleTitle}>Loan Calculator &amp; Preview</Text>
+                <Text style={styles.calcToggleSub}>
+                  {calculatorExpanded ? 'Tap to hide calculator' : 'Tap to view EMI calculator & chart'}
+                </Text>
+              </View>
+              {calculatorExpanded ? (
+                <ChevronUp size={20} color={theme.colors.primary} />
+              ) : (
+                <ChevronDown size={20} color={theme.colors.primary} />
+              )}
+            </TouchableOpacity>
+          ) : null}
+
+          {(!activeLoan || calculatorExpanded) ? (
+            <>
+              {/* Inputs Card */}
+              <View style={styles.inputCard}>
             <LoanSliderInput
               label="Loan Amount"
               prefix="Rs."
@@ -400,10 +423,12 @@ const LoanCalculatorScreen = ({ navigation }) => {
             <ArrowRight size={18} color="#ffffff" />
           </TouchableOpacity>
 
-          {/* Indicative Disclaimer */}
-          <Text style={styles.disclaimer}>
-            This is an indicative calculation. The final amount, interest rate and tenure are decided at the time of loan sanction.
-          </Text>
+              {/* Indicative Disclaimer */}
+              <Text style={styles.disclaimer}>
+                This is an indicative calculation. The final amount, interest rate and tenure are decided at the time of loan sanction.
+              </Text>
+            </>
+          ) : null}
         </ScrollView>
       </KeyboardAvoidingView>
       )}
@@ -744,6 +769,29 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: '700',
     color: '#0369a1',
+  },
+  calcToggleCard: {
+    backgroundColor: '#ffffff',
+    borderRadius: 16,
+    borderWidth: 1,
+    borderColor: '#e2e8f0',
+    paddingHorizontal: 16,
+    paddingVertical: 14,
+    marginBottom: 14,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 12,
+  },
+  calcToggleTitle: {
+    fontSize: 14,
+    fontWeight: '700',
+    color: '#0f172a',
+  },
+  calcToggleSub: {
+    fontSize: 12,
+    color: '#64748b',
+    marginTop: 2,
   },
 });
 

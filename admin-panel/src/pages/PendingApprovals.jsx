@@ -479,6 +479,7 @@ const PendingApprovals = () => {
   const [loanHistory, setLoanHistory] = useState([]);
   const [loanHistoryStatus, setLoanHistoryStatus] = useState('ALL');
   const [loanJourneyModal, setLoanJourneyModal] = useState(null);
+  const [sanctionLetterModal, setSanctionLetterModal] = useState(null);
   const [loanPayModal, setLoanPayModal] = useState(null);
   const [loanPayRef, setLoanPayRef] = useState('');
   const [loanPayRemark, setLoanPayRemark] = useState('');
@@ -536,6 +537,22 @@ const PendingApprovals = () => {
     account_materials: PAGE_SIZE,
     expense_history: PAGE_SIZE,
   });
+  const [cancelDeferModal, setCancelDeferModal] = useState(null);
+  const [cancelDeferRemark, setCancelDeferRemark] = useState('');
+  const [cancelDeferBusy, setCancelDeferBusy] = useState(false);
+  const [decideDeferModal, setDecideDeferModal] = useState(null);
+  const [decideDeferRemark, setDecideDeferRemark] = useState('');
+  const [decideDeferBusy, setDecideDeferBusy] = useState(false);
+  const [resignModal, setResignModal] = useState(null);
+  const [resignDate, setResignDate] = useState('');
+  const [resignLwd, setResignLwd] = useState('');
+  const [resignRemark, setResignRemark] = useState('');
+  const [resignBusy, setResignBusy] = useState(false);
+  const [extendNoticeModal, setExtendNoticeModal] = useState(null);
+  const [extendMonths, setExtendMonths] = useState('1');
+  const [extendLwd, setExtendLwd] = useState('');
+  const [extendRemark, setExtendRemark] = useState('');
+  const [extendBusy, setExtendBusy] = useState(false);
 
   // Advanced Filter States for Claims and Approvals
   const [showAdvancedFilters, setShowAdvancedFilters] = useState(true);
@@ -3123,15 +3140,25 @@ const PendingApprovals = () => {
             </button>
           )}
 
-          {canViewLoanHistoryTab && (
-            <button
-              onClick={() => setActiveTab('loan_history')}
-              className={`px-5 py-2.5 rounded-2xl font-bold text-xs transition-all flex items-center gap-2 whitespace-nowrap cursor-pointer ${activeTab === 'loan_history' ? 'bg-indigo-600 text-white shadow-lg shadow-indigo-100' : 'bg-slate-50 text-slate-600 hover:bg-slate-100'}`}
-            >
-              <History size={15} />
-              Loan History ({loanHistory.length})
-            </button>
-          )}
+          {canViewLoanHistoryTab && (() => {
+            const pendingDeferCount = loanHistory.filter((l) =>
+              (l.deferments || []).some((d) => String(d.status || '').toUpperCase() === 'PENDING')
+            ).length;
+            return (
+              <button
+                onClick={() => setActiveTab('loan_history')}
+                className={`px-5 py-2.5 rounded-2xl font-bold text-xs transition-all flex items-center gap-2 whitespace-nowrap cursor-pointer ${activeTab === 'loan_history' ? 'bg-indigo-600 text-white shadow-lg shadow-indigo-100' : 'bg-slate-50 text-slate-600 hover:bg-slate-100'}`}
+              >
+                <History size={15} />
+                Loan History ({loanHistory.length})
+                {pendingDeferCount > 0 && (
+                  <span className="px-1.5 py-0.5 rounded-full text-[10px] font-extrabold bg-amber-500 text-white">
+                    {pendingDeferCount} Defer
+                  </span>
+                )}
+              </button>
+            );
+          })()}
         </div>
 
         {/* Search Field & Advanced Filter Toggle */}
@@ -3430,7 +3457,16 @@ const PendingApprovals = () => {
                   ? (loan.partialRepayments || []).find((p) => String(p.status || '').toUpperCase() === 'PENDING_VERIFICATION')
                   : null;
                 const isPartialRepayVerify = Boolean(pendingPartial);
+                const isResignedFnf =
+                  String(loan.status || '').toUpperCase() === 'PAID' &&
+                  Boolean(loan.resignation?.isResigned) &&
+                  !isFullRepayVerify &&
+                  !isPartialRepayVerify;
                 const fullReq = loan.fullRepaymentRequest || {};
+                const extNoticeTotal = (loan.resignation?.extendedNoticeCharges || []).reduce(
+                  (s, c) => s + (Number(c.amount) || 0),
+                  0
+                );
                 return (
                 <div key={loan._id} className="bg-white rounded-3xl border border-slate-200 p-5 shadow-sm flex flex-col justify-between gap-4">
                   <div className="space-y-3">
@@ -3438,12 +3474,14 @@ const PendingApprovals = () => {
                       <span className="px-3 py-1 rounded-full text-[11px] font-extrabold bg-cyan-50 text-cyan-700 border border-cyan-200">
                         {loan.applicationNo}
                       </span>
-                      <span className={`px-2.5 py-1 rounded-full text-[11px] font-bold ${isFullRepayVerify || isPartialRepayVerify ? 'bg-indigo-50 text-indigo-700' : 'bg-amber-50 text-amber-700'}`}>
+                      <span className={`px-2.5 py-1 rounded-full text-[11px] font-bold ${isResignedFnf ? 'bg-rose-50 text-rose-700' : isFullRepayVerify || isPartialRepayVerify ? 'bg-indigo-50 text-indigo-700' : 'bg-amber-50 text-amber-700'}`}>
                         {isFullRepayVerify
                           ? 'Full Repay • Verify & Close'
                           : isPartialRepayVerify
                             ? 'Partial Repay • Revise EMI'
-                            : 'CEO Approved • Payment Pending'}
+                            : isResignedFnf
+                              ? 'Resigned • FnF Settlement Due'
+                              : 'CEO Approved • Payment Pending'}
                       </span>
                     </div>
                     <div>
@@ -3518,6 +3556,19 @@ const PendingApprovals = () => {
                             <FileText size={14} />
                             View Employee Payment Screenshot
                           </a>
+                        )}
+                      </div>
+                    ) : isResignedFnf ? (
+                      <div className="space-y-1.5 bg-rose-50/70 rounded-2xl p-3 border border-rose-200 text-xs">
+                        <p className="font-extrabold text-rose-900 m-0">Resignation FnF Recovery Required</p>
+                        <p className="text-slate-700 font-semibold m-0">
+                          LWD: {loan.resignation?.extendedLastWorkingDay || loan.resignation?.lastWorkingDay
+                            ? new Date(loan.resignation.extendedLastWorkingDay || loan.resignation.lastWorkingDay).toLocaleDateString('en-IN')
+                            : 'Not set'}
+                          {extNoticeTotal > 0 ? ` • Notice Ext. Charge: ₹${extNoticeTotal.toLocaleString('en-IN')}` : ''}
+                        </p>
+                        {loan.resignation?.remark && (
+                          <p className="text-slate-500 m-0">HR Remark: &quot;{loan.resignation.remark}&quot;</p>
                         )}
                       </div>
                     ) : (
@@ -3608,6 +3659,18 @@ const PendingApprovals = () => {
                           Verify &amp; Revise EMI
                         </button>
                       </>
+                    ) : isResignedFnf ? (
+                      <button
+                        onClick={() => {
+                          setLoanPayModal({ mode: 'fnf_settle', loan });
+                          setLoanPayRef('Full & Final Settlement / Salary / Leave Encashment');
+                          setLoanPayRemark('');
+                          setLoanPayProof(null);
+                        }}
+                        className="flex-1 py-2.5 rounded-xl bg-rose-600 text-white font-bold text-xs hover:bg-rose-700 cursor-pointer"
+                      >
+                        Settle via FnF &amp; Close
+                      </button>
                     ) : (
                       <button
                         onClick={() => {
@@ -3632,6 +3695,10 @@ const PendingApprovals = () => {
           <div className="flex flex-wrap items-center gap-2 bg-white p-3 rounded-2xl border border-slate-200">
             {[
               { id: 'ALL', label: 'All' },
+              {
+                id: 'DEFER_PENDING',
+                label: `Deferment Requests (${loanHistory.filter((l) => (l.deferments || []).some((d) => String(d.status || '').toUpperCase() === 'PENDING')).length})`,
+              },
               { id: 'VP_PENDING', label: 'VP Pending' },
               { id: 'CEO_PENDING', label: 'CEO Pending' },
               { id: 'ACCOUNTS_PENDING', label: 'Accounts Pending' },
@@ -3655,7 +3722,14 @@ const PendingApprovals = () => {
           {(() => {
             const q = searchTerm.trim().toLowerCase();
             const filteredLoans = loanHistory.filter((l) => {
-              if (loanHistoryStatus !== 'ALL' && String(l.status || '').toUpperCase() !== loanHistoryStatus) return false;
+              if (loanHistoryStatus === 'DEFER_PENDING') {
+                const hasPendingDefer = (l.deferments || []).some(
+                  (d) => String(d.status || '').toUpperCase() === 'PENDING'
+                );
+                if (!hasPendingDefer) return false;
+              } else if (loanHistoryStatus !== 'ALL' && String(l.status || '').toUpperCase() !== loanHistoryStatus) {
+                return false;
+              }
               if (!q) return true;
               return (
                 String(l.applicationNo || '').toLowerCase().includes(q) ||
@@ -3739,17 +3813,225 @@ const PendingApprovals = () => {
                       </div>
                       <LoanJourneyTimeline loan={loan} />
                       <LoanRepaymentScheduleTable loan={loan} />
-                      {loan.accountsApproval?.paymentProofUrl && (
-                        <a
-                          href={loan.accountsApproval.paymentProofUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1.5 text-xs font-bold text-indigo-600 hover:underline"
-                        >
-                          <FileText size={14} />
-                          View Payment Screenshot
-                        </a>
-                      )}
+                      {(() => {
+                        const pendingDeferments = (loan.deferments || []).filter(
+                          (d) => String(d.status || '').toUpperCase() === 'PENDING'
+                        );
+                        if (!pendingDeferments.length) return null;
+                        const shortMonths = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+                        const empSlab = String(loan.user?.salarySlab || '').trim();
+                        const slabMaxDay = empSlab === '7-10' ? 6 : empSlab === '11-13' ? 10 : empSlab === '14-16' ? 13 : 15;
+                        return (
+                          <div className="rounded-2xl border border-indigo-200 bg-indigo-50/70 p-3 space-y-2">
+                            <div className="flex items-center justify-between gap-2 flex-wrap">
+                              <p className="text-[11px] font-extrabold text-indigo-900 uppercase tracking-wide m-0">
+                                Pending EMI Deferment Request ({pendingDeferments.length})
+                              </p>
+                              <span className="px-2 py-0.5 rounded-full bg-white border border-indigo-200 text-[10px] font-bold text-indigo-700">
+                                {empSlab ? `Slab ${empSlab} • Window 1st–${slabMaxDay}th` : 'Window 1st–15th'}
+                              </span>
+                            </div>
+                            <div className="space-y-1.5">
+                              {pendingDeferments.map((d) => {
+                                const mLabel = `${shortMonths[(Number(d.month) || 1) - 1] || d.month} ${d.year}`;
+                                return (
+                                  <div
+                                    key={d._id || `${d.year}-${d.month}`}
+                                    className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 bg-white rounded-xl border border-indigo-200 px-3 py-2.5"
+                                  >
+                                    <div className="min-w-0">
+                                      <p className="text-xs font-bold text-slate-900 m-0">
+                                        {mLabel} • ₹{Number(d.chargeAmount || 500).toLocaleString('en-IN')} Charge on Approval
+                                      </p>
+                                      {d.reason && (
+                                        <p className="text-[11px] font-medium text-slate-600 m-0 mt-0.5">
+                                          Reason: {d.reason}
+                                        </p>
+                                      )}
+                                    </div>
+                                    {(isHRAdmin || isCompanyAdmin || isSuperAdmin) && st === 'PAID' && (
+                                      <div className="flex items-center gap-1.5 shrink-0">
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            setDecideDeferModal({ loan, deferment: d, mLabel, action: 'APPROVE' });
+                                            setDecideDeferRemark('');
+                                          }}
+                                          className="px-2.5 py-1.5 rounded-lg bg-emerald-600 text-white text-[11px] font-bold hover:bg-emerald-700 cursor-pointer"
+                                        >
+                                          Accept
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            setDecideDeferModal({ loan, deferment: d, mLabel, action: 'REJECT' });
+                                            setDecideDeferRemark('');
+                                          }}
+                                          className="px-2.5 py-1.5 rounded-lg bg-rose-600 text-white text-[11px] font-bold hover:bg-rose-700 cursor-pointer"
+                                        >
+                                          Reject
+                                        </button>
+                                      </div>
+                                    )}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        );
+                      })()}
+                      {(() => {
+                        const activeDeferments = (loan.deferments || []).filter(
+                          (d) => String(d.status || '').toUpperCase() === 'ACTIVE'
+                        );
+                        if (!activeDeferments.length) return null;
+                        const shortMonths = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+                        return (
+                          <div className="rounded-2xl border border-amber-200 bg-amber-50/70 p-3 space-y-2">
+                            <p className="text-[11px] font-extrabold text-amber-900 uppercase tracking-wide m-0">
+                              Active EMI Deferments ({activeDeferments.length})
+                            </p>
+                            <div className="space-y-1.5">
+                              {activeDeferments.map((d) => {
+                                const mLabel = `${shortMonths[(Number(d.month) || 1) - 1] || d.month} ${d.year}`;
+                                return (
+                                  <div
+                                    key={`${d.year}-${d.month}`}
+                                    className="flex items-center justify-between gap-2 bg-white rounded-xl border border-amber-200 px-3 py-2"
+                                  >
+                                    <div className="min-w-0">
+                                      <p className="text-xs font-bold text-slate-900 m-0">
+                                        {mLabel} • Charge ₹{Number(d.chargeAmount || 500).toLocaleString('en-IN')}
+                                      </p>
+                                      {d.reason && (
+                                        <p className="text-[11px] font-medium text-slate-500 m-0 truncate">
+                                          Reason: {d.reason}
+                                        </p>
+                                      )}
+                                    </div>
+                                    {(isHRAdmin || isCompanyAdmin || isSuperAdmin) && st === 'PAID' && (
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setCancelDeferModal({ loan, deferment: d, mLabel });
+                                          setCancelDeferRemark('');
+                                        }}
+                                        className="shrink-0 px-2.5 py-1.5 rounded-lg bg-rose-600 text-white text-[11px] font-bold hover:bg-rose-700 cursor-pointer"
+                                      >
+                                        Cancel Deferment
+                                      </button>
+                                    )}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        );
+                      })()}
+                      <div className="flex flex-wrap items-center gap-3">
+                        {(st === 'PAID' || st === 'CLOSED') && (
+                          <button
+                            type="button"
+                            onClick={() => setSanctionLetterModal(loan)}
+                            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-indigo-950 text-white text-xs font-bold hover:bg-indigo-900 cursor-pointer"
+                          >
+                            <Eye size={14} />
+                            View Sanction Letter
+                          </button>
+                        )}
+                        {(isHRAdmin || isCompanyAdmin || isSuperAdmin) && st === 'PAID' && !loan.resignation?.isResigned && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const todayIso = new Date().toISOString().slice(0, 10);
+                              setResignModal(loan);
+                              setResignDate(todayIso);
+                              setResignLwd('');
+                              setResignRemark('');
+                            }}
+                            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold border bg-rose-50 text-rose-700 border-rose-200 hover:bg-rose-100 cursor-pointer"
+                          >
+                            Mark Resigned
+                          </button>
+                        )}
+                        {loan.resignation?.isResigned && (
+                          <div className="w-full rounded-2xl border border-rose-200 bg-rose-50/70 p-3 space-y-2">
+                            <div className="flex items-center justify-between gap-2 flex-wrap">
+                              <p className="text-[11px] font-extrabold text-rose-900 uppercase tracking-wide m-0">
+                                Resignation During Loan Tenure
+                              </p>
+                              <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-100 text-rose-800">
+                                {loan.resignation.fnfSettlement?.status === 'SETTLED' ? 'FnF Settled' : 'Repayment Due'}
+                              </span>
+                            </div>
+                            <p className="text-xs font-semibold text-slate-700 m-0">
+                              Resigned: {loan.resignation.resignationDate ? new Date(loan.resignation.resignationDate).toLocaleDateString('en-IN') : '-'}
+                              {' • '}LWD: {loan.resignation.lastWorkingDay ? new Date(loan.resignation.lastWorkingDay).toLocaleDateString('en-IN') : '-'}
+                              {loan.resignation.extendedLastWorkingDay
+                                ? ` • Extended LWD: ${new Date(loan.resignation.extendedLastWorkingDay).toLocaleDateString('en-IN')}`
+                                : ''}
+                            </p>
+                            {Array.isArray(loan.resignation.extendedNoticeCharges) && loan.resignation.extendedNoticeCharges.length > 0 && (
+                              <p className="text-[11px] font-bold text-amber-800 m-0">
+                                Extended Notice Charges: ₹
+                                {loan.resignation.extendedNoticeCharges
+                                  .reduce((s, c) => s + (Number(c.amount) || 0), 0)
+                                  .toLocaleString('en-IN')}{' '}
+                                ({loan.resignation.extendedNoticeCharges.reduce((s, c) => s + (Number(c.months) || 1), 0)} mo × ₹2,000/mo)
+                              </p>
+                            )}
+                            {loan.resignation.fnfSettlement?.status === 'SETTLED' && (
+                              <p className="text-[11px] font-bold text-emerald-700 m-0">
+                                Settled via {loan.resignation.fnfSettlement.recoverySource} (₹
+                                {Number(loan.resignation.fnfSettlement.totalAmount || 0).toLocaleString('en-IN')})
+                              </p>
+                            )}
+                            {st === 'PAID' && (
+                              <div className="flex flex-wrap items-center gap-2 pt-1">
+                                {(isHRAdmin || isCompanyAdmin || isSuperAdmin) && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setExtendNoticeModal(loan);
+                                      setExtendMonths('1');
+                                      setExtendLwd('');
+                                      setExtendRemark('');
+                                    }}
+                                    className="px-3 py-1.5 rounded-xl bg-amber-600 text-white text-[11px] font-bold hover:bg-amber-700 cursor-pointer"
+                                  >
+                                    Extend Notice (+₹2,000/mo)
+                                  </button>
+                                )}
+                                {(isAccountAdmin || isCompanyAdmin || isSuperAdmin) && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setLoanPayModal({ mode: 'fnf_settle', loan });
+                                      setLoanPayRef('Full & Final Settlement / Salary / Leave Encashment');
+                                      setLoanPayRemark('');
+                                      setLoanPayProof(null);
+                                    }}
+                                    className="px-3 py-1.5 rounded-xl bg-rose-600 text-white text-[11px] font-bold hover:bg-rose-700 cursor-pointer"
+                                  >
+                                    Settle via FnF (Accounts)
+                                  </button>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        )}
+                        {loan.accountsApproval?.paymentProofUrl && (
+                          <a
+                            href={loan.accountsApproval.paymentProofUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1.5 text-xs font-bold text-indigo-600 hover:underline"
+                          >
+                            <FileText size={14} />
+                            View Payment Screenshot
+                          </a>
+                        )}
+                      </div>
                     </div>
                   );
                 })}
@@ -5516,7 +5798,9 @@ const PendingApprovals = () => {
                       ? 'Verify Partial Repayment & Revise EMI'
                       : loanPayModal.mode === 'reject_partial_repay'
                         ? 'Reject Partial Repayment Proof'
-                        : 'Mark Loan as Paid'}
+                        : loanPayModal.mode === 'fnf_settle'
+                          ? 'Settle Resigned Employee Loan (FnF)'
+                          : 'Mark Loan as Paid'}
             </h3>
             <p className="text-xs font-semibold text-slate-500 m-0">
               {loanPayModal.loan.applicationNo} • {loanPayModal.loan.employeeName} (₹
@@ -5550,13 +5834,17 @@ const PendingApprovals = () => {
                 View Employee Payment Screenshot
               </a>
             )}
-            {loanPayModal.mode === 'pay' && (
+            {(loanPayModal.mode === 'pay' || loanPayModal.mode === 'fnf_settle') && (
               <>
                 <input
                   type="text"
                   value={loanPayRef}
                   onChange={(e) => setLoanPayRef(e.target.value)}
-                  placeholder="Payment Reference / UTR (optional)"
+                  placeholder={
+                    loanPayModal.mode === 'fnf_settle'
+                      ? 'Recovery Source (e.g. FnF Settlement / Salary / Leave Encashment)'
+                      : 'Payment Reference / UTR (optional)'
+                  }
                   className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 text-xs font-semibold text-slate-800 outline-none focus:border-indigo-500"
                 />
                 <div className="space-y-1.5">
@@ -5673,8 +5961,8 @@ const PendingApprovals = () => {
                     toast.error('Please enter a remark (at least 3 characters).');
                     return;
                   }
-                  if (loanPayModal.mode === 'pay' && !loanPayProof?.url) {
-                    toast.error('Please upload a payment screenshot before confirming.');
+                  if ((loanPayModal.mode === 'pay' || loanPayModal.mode === 'fnf_settle') && !loanPayProof?.url) {
+                    toast.error('Please upload a payment/settlement screenshot before confirming.');
                     return;
                   }
                   setLoanPayBusy(true);
@@ -5689,7 +5977,13 @@ const PendingApprovals = () => {
                             ? await api.post(`/loans/${loanPayModal.loan._id}/verify-partial-repay`, { action: 'VERIFY', repayId: loanPayModal.partial?._id, remark: text })
                             : loanPayModal.mode === 'reject_partial_repay'
                               ? await api.post(`/loans/${loanPayModal.loan._id}/verify-partial-repay`, { action: 'REJECT', repayId: loanPayModal.partial?._id, remark: text })
-                              : await api.post(`/loans/${loanPayModal.loan._id}/payment`, {
+                              : loanPayModal.mode === 'fnf_settle'
+                                ? await api.post(`/loans/${loanPayModal.loan._id}/accounts-fnf-settle`, {
+                                    recoverySource: loanPayRef.trim() || 'Full & Final Settlement',
+                                    proofUrl: loanPayProof.url,
+                                    remark: text,
+                                  })
+                                : await api.post(`/loans/${loanPayModal.loan._id}/payment`, {
                                   paymentReference: loanPayRef.trim(),
                                   paymentProofUrl: loanPayProof.url,
                                   paymentProof: loanPayProof,
@@ -5751,8 +6045,544 @@ const PendingApprovals = () => {
                 <X size={16} />
               </button>
             </div>
-            <LoanJourneyTimeline loan={loanJourneyModal} />
+            <LoanJourneyTimeline loan={loanJourneyModal} defaultExpanded />
             <LoanRepaymentScheduleTable loan={loanJourneyModal} defaultExpanded />
+            {['PAID', 'CLOSED'].includes(String(loanJourneyModal.status || '').toUpperCase()) && (
+              <button
+                type="button"
+                onClick={() => setSanctionLetterModal(loanJourneyModal)}
+                className="w-full inline-flex items-center justify-center gap-2 py-2.5 rounded-xl bg-indigo-950 text-white text-xs font-bold hover:bg-indigo-900 cursor-pointer"
+              >
+                <Eye size={15} />
+                View Sanction Letter
+              </button>
+            )}
+          </div>
+        </div>,
+        document.body
+      )}
+      {sanctionLetterModal && createPortal(
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-3xl border border-slate-200 shadow-2xl max-w-2xl w-full p-6 space-y-4 max-h-[88vh] overflow-y-auto">
+            <div className="flex items-center justify-between gap-2 pb-3 border-b border-slate-200">
+              <div>
+                <h3 className="text-lg font-extrabold text-slate-900 m-0">Employee Loan Sanction &amp; Allotment Letter</h3>
+                <p className="text-xs font-semibold text-slate-500 m-0">
+                  {sanctionLetterModal.applicationNo} • {sanctionLetterModal.employeeName}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSanctionLetterModal(null)}
+                className="p-2 rounded-xl bg-slate-100 text-slate-600 hover:bg-slate-200 cursor-pointer"
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            {(() => {
+              const l = sanctionLetterModal;
+              const disbDate = l.accountsApproval?.paidAt || l.sanctionLetterIssuedAt || l.createdAt;
+              const fmtD = (v) => {
+                if (!v) return '-';
+                const d = new Date(new Date(v).getTime() + 5.5 * 60 * 60 * 1000);
+                return `${String(d.getUTCDate()).padStart(2, '0')}/${String(d.getUTCMonth() + 1).padStart(2, '0')}/${d.getUTCFullYear()}`;
+              };
+              const addMo = (v, m) => {
+                if (!v) return '-';
+                const ist = new Date(new Date(v).getTime() + 5.5 * 60 * 60 * 1000);
+                const idx = ist.getUTCMonth() + m;
+                const y = ist.getUTCFullYear() + Math.floor(idx / 12);
+                const mo = ((idx % 12) + 12) % 12;
+                const last = new Date(Date.UTC(y, mo + 1, 0)).getUTCDate();
+                return `${String(Math.min(ist.getUTCDate(), last)).padStart(2, '0')}/${String(mo + 1).padStart(2, '0')}/${y}`;
+              };
+              const tenure = Math.max(1, Number(l.tenureMonths) || 1);
+              const istYear = disbDate ? new Date(new Date(disbDate).getTime() + 5.5 * 60 * 60 * 1000).getUTCFullYear() : new Date().getFullYear();
+              const refNo = l.sanctionLetterRefNo || `TCL/EL/${l.applicationNo}/${istYear}`;
+              const principal = Math.round(Number(l.sanctionedAmount || l.requestedAmount) || 0);
+              return (
+                <div className="space-y-4 text-xs text-slate-700">
+                  <div className="border-b-2 border-slate-900 pb-2">
+                    <p className="text-sm font-extrabold text-slate-900 m-0">TRUCODE CODING SYSTEMS LIMITED</p>
+                    <p className="text-xs text-slate-500 m-0">Kolhapur</p>
+                  </div>
+                  <p className="text-center font-extrabold text-slate-900 m-0">EMPLOYEE LOAN SANCTION AND ALLOTMENT LETTER</p>
+                  <div>
+                    <p className="m-0"><strong>Ref. No.:</strong> {refNo}</p>
+                    <p className="m-0"><strong>Date:</strong> {fmtD(disbDate)}</p>
+                  </div>
+                  <div>
+                    <p className="font-bold m-0">To, Mr./Ms. {l.employeeName}</p>
+                    <p className="m-0">Employee ID: {l.employeeCode || '-'} • Designation: {l.designation || '-'} • Department: {l.department || '-'}</p>
+                  </div>
+                  <p className="font-bold m-0">Subject: Sanction of Employee Loan</p>
+                  <p className="m-0">
+                    Dear <strong>Mr./Ms. {l.employeeName}</strong>, We are pleased to inform you that your application for an Employee Loan has been approved by the Management of TRUCODE CODING SYSTEMS LIMITED in accordance with the Company&apos;s Employee Loan Policy.
+                  </p>
+                  <table className="w-full border-collapse border border-slate-300 text-xs">
+                    <tbody>
+                      {[
+                        ['Name of Employee', l.employeeName],
+                        ['Employee ID', l.employeeCode || '-'],
+                        ['Loan A/c No.', l.applicationNo],
+                        ['Sanctioned Loan Amount', `Rs. ${principal.toLocaleString('en-IN')}`],
+                        ['Date of Disbursal', fmtD(disbDate)],
+                        ['Rate of Interest', `${l.interestRate || 14}% p.a.`],
+                        ['Tenure of Loan', `${tenure} Months`],
+                        ['No. of Instalments', `${tenure} EMIs`],
+                        ['EMI Amount', `Rs. ${Number(l.monthlyEmi || 0).toLocaleString('en-IN')}`],
+                        ['EMI Start Date', fmtD(disbDate)],
+                        ['Last EMI Date', addMo(disbDate, tenure - 1)],
+                      ].map(([k, v]) => (
+                        <tr key={k} className="border-b border-slate-200">
+                          <td className="p-2 bg-slate-50 font-semibold border-r border-slate-200 w-2/5">{k}</td>
+                          <td className="p-2 font-bold text-slate-900">{v}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                  <div className="space-y-1.5 pt-2">
+                    <p className="font-extrabold text-slate-900 m-0">Terms and Conditions:</p>
+                    {[
+                      '1. The loan has been sanctioned under the Employee Loan Policy of TRUCODE CODING SYSTEMS LIMITED as amended from time to time.',
+                      '2. The Employee shall repay the loan together with applicable interest through monthly salary deductions as per the repayment schedule attached as Annexure A.',
+                      '3. In the event of any approved EMI deferment, interest shall continue to accrue on the outstanding principal amount and a deferment charge of Rs. 500 per deferred EMI shall be applicable.',
+                      '4. The Employee shall not be eligible for any Salary Advance during the period in which the loan remains outstanding.',
+                      '5. If the salary payable in any month prior to EMI deduction is insufficient to recover the scheduled EMI, the EMI shall be carried forward and charges shall be levied in accordance with the Employee Loan Policy.',
+                      '6. If the Employee resigns before full repayment of the loan, the entire outstanding principal, accrued interest and all other applicable charges shall become immediately due and payable.',
+                      '7. The Company shall be entitled to recover any outstanding loan amount, interest, charges, penalties and costs from salary, bonus, leave encashment, full and final settlement dues and any other amounts payable to the Employee, to the extent permitted by law.',
+                      '8. The Employee confirms that he/she has read, understood and agreed to comply with the Employee Loan Policy and all terms governing the loan.',
+                    ].map((term) => (
+                      <p key={term} className="m-0 text-slate-600 leading-relaxed">{term}</p>
+                    ))}
+                    <p className="m-0 pt-1">Kindly sign and return the duplicate copy of this letter as a token of acceptance. We wish you all the best.</p>
+                  </div>
+                  <LoanRepaymentScheduleTable loan={l} defaultExpanded />
+                </div>
+              );
+            })()}
+          </div>
+        </div>,
+        document.body
+      )}
+      {cancelDeferModal && createPortal(
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-3xl border border-slate-200 shadow-2xl max-w-md w-full p-6 space-y-4">
+            <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-100">
+              <div>
+                <h3 className="text-base font-extrabold text-slate-900 m-0">Cancel EMI Deferment</h3>
+                <p className="text-xs font-semibold text-slate-500 m-0">
+                  {cancelDeferModal.loan.employeeName} • {cancelDeferModal.mLabel}
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={cancelDeferBusy}
+                onClick={() => setCancelDeferModal(null)}
+                className="p-1.5 rounded-xl bg-slate-100 text-slate-600 hover:bg-slate-200 cursor-pointer"
+              >
+                <X size={16} />
+              </button>
+            </div>
+            <p className="text-xs font-medium text-slate-600 m-0 leading-relaxed">
+              Cancelling this deferment will remove the ₹{Number(cancelDeferModal.deferment.chargeAmount || 500).toLocaleString('en-IN')} fee and restore normal EMI deduction in Payroll and the Repayment Schedule.
+            </p>
+            <div>
+              <label className="block text-[11px] font-bold text-slate-700 uppercase mb-1">
+                HR Remark (Required)
+              </label>
+              <textarea
+                rows={3}
+                value={cancelDeferRemark}
+                onChange={(e) => setCancelDeferRemark(e.target.value)}
+                placeholder="Enter reason for cancelling this deferment..."
+                className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs font-medium text-slate-800 focus:outline-none focus:border-indigo-500"
+              />
+            </div>
+            <div className="flex items-center gap-2 pt-1">
+              <button
+                type="button"
+                disabled={cancelDeferBusy}
+                onClick={() => setCancelDeferModal(null)}
+                className="px-4 py-2.5 rounded-xl border border-slate-200 text-slate-600 text-xs font-bold hover:bg-slate-50 cursor-pointer"
+              >
+                Keep Deferment
+              </button>
+              <button
+                type="button"
+                disabled={cancelDeferBusy}
+                onClick={async () => {
+                  const text = cancelDeferRemark.trim();
+                  if (!text) {
+                    toast.error('Please enter a remark to cancel the deferment.');
+                    return;
+                  }
+                  setCancelDeferBusy(true);
+                  try {
+                    const res = await api.post(
+                      `/loans/${cancelDeferModal.loan._id}/cancel-deferment`,
+                      {
+                        month: cancelDeferModal.deferment.month,
+                        year: cancelDeferModal.deferment.year,
+                        remark: text,
+                      },
+                      getReqConfig(selectedCompanyId)
+                    );
+                    if (res.data?.success) {
+                      toast.success(res.data.message || 'EMI deferment cancelled');
+                      setCancelDeferModal(null);
+                      await fetchLoanHistoryData(getReqConfig(selectedCompanyId));
+                    } else {
+                      toast.error(res.data?.message || 'Failed to cancel deferment');
+                    }
+                  } catch (err) {
+                    toast.error(err?.response?.data?.message || 'Failed to cancel deferment');
+                  } finally {
+                    setCancelDeferBusy(false);
+                  }
+                }}
+                className="flex-1 py-2.5 rounded-xl bg-rose-600 text-white text-xs font-bold hover:bg-rose-700 cursor-pointer disabled:opacity-60"
+              >
+                {cancelDeferBusy ? 'Cancelling...' : 'Confirm Cancellation'}
+              </button>
+            </div>
+          </div>
+        </div>,
+        document.body
+      )}
+      {decideDeferModal && createPortal(
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-3xl border border-slate-200 shadow-2xl max-w-md w-full p-6 space-y-4">
+            <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-100">
+              <div>
+                <h3 className="text-base font-extrabold text-slate-900 m-0">
+                  {decideDeferModal.action === 'APPROVE' ? 'Accept EMI Deferment' : 'Reject EMI Deferment'}
+                </h3>
+                <p className="text-xs font-semibold text-slate-500 m-0">
+                  {decideDeferModal.loan.employeeName} • {decideDeferModal.mLabel}
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={decideDeferBusy}
+                onClick={() => setDecideDeferModal(null)}
+                className="p-1.5 rounded-xl bg-slate-100 text-slate-600 hover:bg-slate-200 cursor-pointer"
+              >
+                <X size={16} />
+              </button>
+            </div>
+            {decideDeferModal.deferment.reason && (
+              <div className="rounded-2xl border border-slate-200 bg-slate-50 p-3 text-xs text-slate-700">
+                <span className="font-bold text-slate-900">Employee Reason: </span>
+                {decideDeferModal.deferment.reason}
+              </div>
+            )}
+            <div
+              className={`rounded-2xl border p-3 text-xs font-medium space-y-1 ${
+                decideDeferModal.action === 'APPROVE'
+                  ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
+                  : 'border-rose-200 bg-rose-50 text-rose-900'
+              }`}
+            >
+              {decideDeferModal.action === 'APPROVE' ? (
+                <>
+                  <p className="m-0">• {decideDeferModal.mLabel} EMI will be skipped (₹0) in Payroll and marked Deferred in the schedule.</p>
+                  <p className="m-0">• A ₹{Number(decideDeferModal.deferment.chargeAmount || 500).toLocaleString('en-IN')} deferment penalty will be added to next month&apos;s EMI, and tenure extends by 1 month.</p>
+                </>
+              ) : (
+                <p className="m-0">• Rejecting this request will leave the loan schedule and Payroll unchanged (normal EMI applies).</p>
+              )}
+            </div>
+            <div>
+              <label className="block text-[11px] font-bold text-slate-700 uppercase mb-1">
+                {decideDeferModal.action === 'REJECT' ? 'Rejection Remark (Required)' : 'HR Remark (Optional)'}
+              </label>
+              <textarea
+                rows={3}
+                value={decideDeferRemark}
+                onChange={(e) => setDecideDeferRemark(e.target.value)}
+                placeholder={
+                  decideDeferModal.action === 'REJECT'
+                    ? 'Enter reason for rejecting this deferment (min 3 characters)...'
+                    : 'Optional note for employee...'
+                }
+                className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs font-medium text-slate-800 focus:outline-none focus:border-indigo-500"
+              />
+            </div>
+            <div className="flex items-center gap-2 pt-1">
+              <button
+                type="button"
+                disabled={decideDeferBusy}
+                onClick={() => setDecideDeferModal(null)}
+                className="px-4 py-2.5 rounded-xl border border-slate-200 text-slate-600 text-xs font-bold hover:bg-slate-50 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={decideDeferBusy}
+                onClick={async () => {
+                  const text = decideDeferRemark.trim();
+                  if (decideDeferModal.action === 'REJECT' && text.length < 3) {
+                    toast.error('Please enter a rejection remark (at least 3 characters).');
+                    return;
+                  }
+                  setDecideDeferBusy(true);
+                  try {
+                    const res = await api.post(
+                      `/loans/${decideDeferModal.loan._id}/decide-deferment`,
+                      {
+                        defermentId: decideDeferModal.deferment._id,
+                        month: decideDeferModal.deferment.month,
+                        year: decideDeferModal.deferment.year,
+                        action: decideDeferModal.action,
+                        remark: text,
+                      },
+                      getReqConfig(selectedCompanyId)
+                    );
+                    if (res.data?.success) {
+                      toast.success(
+                        res.data.message ||
+                          (decideDeferModal.action === 'APPROVE'
+                            ? 'EMI deferment approved'
+                            : 'EMI deferment rejected')
+                      );
+                      setDecideDeferModal(null);
+                      await fetchLoanHistoryData(getReqConfig(selectedCompanyId));
+                    } else {
+                      toast.error(res.data?.message || 'Failed to process deferment request');
+                    }
+                  } catch (err) {
+                    toast.error(err?.response?.data?.message || 'Failed to process deferment request');
+                  } finally {
+                    setDecideDeferBusy(false);
+                  }
+                }}
+                className={`flex-1 py-2.5 rounded-xl text-white text-xs font-bold cursor-pointer disabled:opacity-60 ${
+                  decideDeferModal.action === 'APPROVE'
+                    ? 'bg-emerald-600 hover:bg-emerald-700'
+                    : 'bg-rose-600 hover:bg-rose-700'
+                }`}
+              >
+                {decideDeferBusy
+                  ? 'Processing...'
+                  : decideDeferModal.action === 'APPROVE'
+                    ? 'Confirm Accept'
+                    : 'Confirm Reject'}
+              </button>
+            </div>
+          </div>
+        </div>,
+        document.body
+      )}
+      {resignModal && createPortal(
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-3xl border border-slate-200 shadow-2xl max-w-md w-full p-6 space-y-4">
+            <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-100">
+              <div>
+                <h3 className="text-base font-extrabold text-slate-900 m-0">Mark Employee Resigned</h3>
+                <p className="text-xs font-semibold text-slate-500 m-0">
+                  {resignModal.applicationNo} • {resignModal.employeeName}
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={resignBusy}
+                onClick={() => setResignModal(null)}
+                className="p-1.5 rounded-xl bg-slate-100 text-slate-600 hover:bg-slate-200 cursor-pointer"
+              >
+                <X size={16} />
+              </button>
+            </div>
+            <div className="rounded-2xl border border-rose-200 bg-rose-50 p-3 text-xs font-medium text-rose-900 space-y-1">
+              <p className="m-0">• Outstanding principal, accrued interest, pending charges, and foreclosure charge (if before lock-in) become immediately due.</p>
+              <p className="m-0">• Accounts can settle &amp; close the loan via FnF / Salary / Leave Encashment.</p>
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-[11px] font-bold text-slate-700 uppercase mb-1">Resignation Date</label>
+                <input
+                  type="date"
+                  value={resignDate}
+                  onChange={(e) => setResignDate(e.target.value)}
+                  className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs font-semibold text-slate-800"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-bold text-slate-700 uppercase mb-1">Last Working Day</label>
+                <input
+                  type="date"
+                  value={resignLwd}
+                  onChange={(e) => setResignLwd(e.target.value)}
+                  className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs font-semibold text-slate-800"
+                />
+              </div>
+            </div>
+            <div>
+              <label className="block text-[11px] font-bold text-slate-700 uppercase mb-1">HR Remark (Required)</label>
+              <textarea
+                rows={3}
+                value={resignRemark}
+                onChange={(e) => setResignRemark(e.target.value)}
+                placeholder="Enter resignation & settlement note (min 3 chars)..."
+                className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs font-medium text-slate-800 focus:outline-none focus:border-indigo-500"
+              />
+            </div>
+            <div className="flex items-center gap-2 pt-1">
+              <button
+                type="button"
+                disabled={resignBusy}
+                onClick={() => setResignModal(null)}
+                className="px-4 py-2.5 rounded-xl border border-slate-200 text-slate-600 text-xs font-bold hover:bg-slate-50 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={resignBusy}
+                onClick={async () => {
+                  const text = resignRemark.trim();
+                  if (text.length < 3) {
+                    toast.error('Please enter an HR remark (at least 3 characters).');
+                    return;
+                  }
+                  setResignBusy(true);
+                  try {
+                    const res = await api.post(
+                      `/loans/${resignModal._id}/mark-resigned`,
+                      { resignationDate: resignDate || undefined, lastWorkingDay: resignLwd || undefined, remark: text },
+                      getReqConfig(selectedCompanyId)
+                    );
+                    if (res.data?.success) {
+                      toast.success(res.data.message || 'Resignation marked');
+                      setResignModal(null);
+                      await Promise.all([
+                        fetchLoanHistoryData(getReqConfig(selectedCompanyId)),
+                        fetchLoanPaymentsData(getReqConfig(selectedCompanyId)),
+                      ]);
+                    } else {
+                      toast.error(res.data?.message || 'Failed to mark resignation');
+                    }
+                  } catch (err) {
+                    toast.error(err?.response?.data?.message || 'Failed to mark resignation');
+                  } finally {
+                    setResignBusy(false);
+                  }
+                }}
+                className="flex-1 py-2.5 rounded-xl bg-rose-600 text-white text-xs font-bold hover:bg-rose-700 cursor-pointer disabled:opacity-60"
+              >
+                {resignBusy ? 'Saving...' : 'Confirm Resignation'}
+              </button>
+            </div>
+          </div>
+        </div>,
+        document.body
+      )}
+      {extendNoticeModal && createPortal(
+        <div className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-3xl border border-slate-200 shadow-2xl max-w-md w-full p-6 space-y-4">
+            <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-100">
+              <div>
+                <h3 className="text-base font-extrabold text-slate-900 m-0">Extend Notice Period (+₹2,000/mo)</h3>
+                <p className="text-xs font-semibold text-slate-500 m-0">
+                  {extendNoticeModal.applicationNo} • {extendNoticeModal.employeeName}
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={extendBusy}
+                onClick={() => setExtendNoticeModal(null)}
+                className="p-1.5 rounded-xl bg-slate-100 text-slate-600 hover:bg-slate-200 cursor-pointer"
+              >
+                <X size={16} />
+              </button>
+            </div>
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-[11px] font-bold text-slate-700 uppercase mb-1">Extension Months</label>
+                <input
+                  type="number"
+                  min={1}
+                  max={12}
+                  value={extendMonths}
+                  onChange={(e) => setExtendMonths(e.target.value)}
+                  className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs font-semibold text-slate-800"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-bold text-slate-700 uppercase mb-1">Extended LWD (optional)</label>
+                <input
+                  type="date"
+                  value={extendLwd}
+                  onChange={(e) => setExtendLwd(e.target.value)}
+                  className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs font-semibold text-slate-800"
+                />
+              </div>
+            </div>
+            <p className="text-xs font-bold text-amber-800 bg-amber-50 border border-amber-200 rounded-xl px-3 py-2 m-0">
+              Charge to levy: ₹{(Math.max(1, Number(extendMonths) || 1) * 2000).toLocaleString('en-IN')}
+            </p>
+            <div>
+              <label className="block text-[11px] font-bold text-slate-700 uppercase mb-1">HR Remark (Required)</label>
+              <textarea
+                rows={3}
+                value={extendRemark}
+                onChange={(e) => setExtendRemark(e.target.value)}
+                placeholder="Reason for notice extension (min 3 chars)..."
+                className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs font-medium text-slate-800 focus:outline-none focus:border-indigo-500"
+              />
+            </div>
+            <div className="flex items-center gap-2 pt-1">
+              <button
+                type="button"
+                disabled={extendBusy}
+                onClick={() => setExtendNoticeModal(null)}
+                className="px-4 py-2.5 rounded-xl border border-slate-200 text-slate-600 text-xs font-bold hover:bg-slate-50 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={extendBusy}
+                onClick={async () => {
+                  const text = extendRemark.trim();
+                  if (text.length < 3) {
+                    toast.error('Please enter an HR remark (at least 3 characters).');
+                    return;
+                  }
+                  setExtendBusy(true);
+                  try {
+                    const res = await api.post(
+                      `/loans/${extendNoticeModal._id}/extend-notice-charge`,
+                      {
+                        months: Math.max(1, Math.min(12, Math.round(Number(extendMonths) || 1))),
+                        extendedLastWorkingDay: extendLwd || undefined,
+                        remark: text,
+                      },
+                      getReqConfig(selectedCompanyId)
+                    );
+                    if (res.data?.success) {
+                      toast.success(res.data.message || 'Notice extended');
+                      setExtendNoticeModal(null);
+                      await Promise.all([
+                        fetchLoanHistoryData(getReqConfig(selectedCompanyId)),
+                        fetchLoanPaymentsData(getReqConfig(selectedCompanyId)),
+                      ]);
+                    } else {
+                      toast.error(res.data?.message || 'Failed to extend notice');
+                    }
+                  } catch (err) {
+                    toast.error(err?.response?.data?.message || 'Failed to extend notice');
+                  } finally {
+                    setExtendBusy(false);
+                  }
+                }}
+                className="flex-1 py-2.5 rounded-xl bg-amber-600 text-white text-xs font-bold hover:bg-amber-700 cursor-pointer disabled:opacity-60"
+              >
+                {extendBusy ? 'Applying...' : 'Confirm Extension'}
+              </button>
+            </div>
           </div>
         </div>,
         document.body

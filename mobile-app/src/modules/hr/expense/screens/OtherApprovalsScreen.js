@@ -2003,15 +2003,26 @@ const OtherApprovalsScreen = ({ navigation }) => {
               const st = String(loan.status || '').toUpperCase();
               const isPending = tab === 'PENDING';
               const isAccountsStage = st === 'ACCOUNTS_PENDING';
-              const stageLabel = st === 'VP_PENDING'
-                ? '1st Approval • Dept VP'
-                : st === 'CEO_PENDING'
-                  ? '2nd Approval • CEO'
-                  : st === 'ACCOUNTS_PENDING'
-                    ? 'Accounts Payment'
-                    : st === 'PAID'
-                      ? 'Paid'
-                      : 'Rejected';
+              const isFullRepayVerify =
+                st === 'PAID' &&
+                String(loan.fullRepaymentRequest?.status || '').toUpperCase() === 'PENDING_VERIFICATION';
+              const pendingPartial = st === 'PAID'
+                ? (loan.partialRepayments || []).find((p) => String(p.status || '').toUpperCase() === 'PENDING_VERIFICATION')
+                : null;
+              const isPartialRepayVerify = Boolean(pendingPartial);
+              const stageLabel = isFullRepayVerify
+                ? 'Full Repay • Verify & Close'
+                : isPartialRepayVerify
+                  ? 'Partial Repay • Revise EMI'
+                  : st === 'VP_PENDING'
+                    ? '1st Approval • Dept VP'
+                    : st === 'CEO_PENDING'
+                      ? '2nd Approval • CEO'
+                      : st === 'ACCOUNTS_PENDING'
+                        ? 'Accounts Payment'
+                        : st === 'PAID'
+                          ? 'Paid'
+                          : 'Rejected';
               const stageColor = st === 'PAID'
                 ? '#059669'
                 : st === 'REJECTED'
@@ -2067,24 +2078,66 @@ const OtherApprovalsScreen = ({ navigation }) => {
                       </View>
                     </View>
                     <LoanJourneyCard loan={loan} />
+                    {(isFullRepayVerify || isPartialRepayVerify) && (
+                      <View style={{ marginTop: 10, padding: 10, borderRadius: 10, backgroundColor: '#eef2ff', borderWidth: 1, borderColor: '#c7d2fe', gap: 4 }}>
+                        <Text style={{ fontSize: 12, fontWeight: '800', color: '#3730a3' }}>
+                          {isFullRepayVerify
+                            ? `Full Repayment: ${inr(loan.fullRepaymentRequest?.totalAmount)}`
+                            : `Partial Repayment: ${inr(pendingPartial?.amount)} → Revised EMI: ${inr(pendingPartial?.revisedEmi)}/mo`}
+                        </Text>
+                        {(isFullRepayVerify ? loan.fullRepaymentRequest?.proofUrl : pendingPartial?.proofUrl) ? (
+                          <TouchableOpacity
+                            onPress={() =>
+                              Linking.openURL(
+                                isFullRepayVerify ? loan.fullRepaymentRequest.proofUrl : pendingPartial.proofUrl
+                              ).catch(() => {})
+                            }
+                          >
+                            <Text style={{ fontSize: 12, fontWeight: '700', color: '#4f46e5', textDecorationLine: 'underline' }}>
+                              View Payment Screenshot
+                            </Text>
+                          </TouchableOpacity>
+                        ) : null}
+                      </View>
+                    )}
                     {isPending && (
                       <View style={styles.actionRow}>
-                        {!isAccountsStage && (
+                        {(!isAccountsStage || isFullRepayVerify || isPartialRepayVerify) && (
                           <TouchableOpacity
                             style={[styles.actionBtn, styles.rejectBtn]}
                             onPress={() => {
-                              setLoanModal({ mode: 'reject', loan });
+                              setLoanModal({
+                                mode: isFullRepayVerify
+                                  ? 'reject_full_repay'
+                                  : isPartialRepayVerify
+                                    ? 'reject_partial_repay'
+                                    : 'reject',
+                                loan,
+                                partial: pendingPartial,
+                              });
                               setLoanRemark('');
                             }}
                           >
                             <XCircle size={15} color="#dc2626" />
-                            <Text style={[styles.actionText, { color: '#dc2626' }]}>Reject</Text>
+                            <Text style={[styles.actionText, { color: '#dc2626' }]}>
+                              {isFullRepayVerify || isPartialRepayVerify ? 'Reject Proof' : 'Reject'}
+                            </Text>
                           </TouchableOpacity>
                         )}
                         <TouchableOpacity
                           style={[styles.actionBtn, styles.approveBtn]}
                           onPress={() => {
-                            setLoanModal({ mode: isAccountsStage ? 'payment' : 'approve', loan });
+                            setLoanModal({
+                              mode: isFullRepayVerify
+                                ? 'verify_full_repay'
+                                : isPartialRepayVerify
+                                  ? 'verify_partial_repay'
+                                  : isAccountsStage
+                                    ? 'payment'
+                                    : 'approve',
+                              loan,
+                              partial: pendingPartial,
+                            });
                             setLoanAmount(String(loan.vpApproval?.amount || loan.requestedAmount || ''));
                             setLoanRemark('');
                             setLoanPayRef('');
@@ -2092,7 +2145,13 @@ const OtherApprovalsScreen = ({ navigation }) => {
                         >
                           <CheckCircle2 size={15} color="#fff" />
                           <Text style={[styles.actionText, { color: '#fff' }]}>
-                            {isAccountsStage ? 'Mark Paid' : 'Approve'}
+                            {isFullRepayVerify
+                              ? 'Verify & Close'
+                              : isPartialRepayVerify
+                                ? 'Verify & Revise EMI'
+                                : isAccountsStage
+                                  ? 'Mark Paid'
+                                  : 'Approve'}
                           </Text>
                         </TouchableOpacity>
                       </View>
@@ -2177,9 +2236,17 @@ const OtherApprovalsScreen = ({ navigation }) => {
             <Text style={styles.modalTitle}>
               {loanModal?.mode === 'reject'
                 ? 'Reject Loan Application'
-                : loanModal?.mode === 'payment'
-                  ? 'Mark Loan as Paid'
-                  : 'Approve Loan Application'}
+                : loanModal?.mode === 'verify_full_repay'
+                  ? 'Verify Full Repayment & Close'
+                  : loanModal?.mode === 'reject_full_repay'
+                    ? 'Reject Full Repayment Proof'
+                    : loanModal?.mode === 'verify_partial_repay'
+                      ? 'Verify Partial Repayment & Revise EMI'
+                      : loanModal?.mode === 'reject_partial_repay'
+                        ? 'Reject Partial Repayment Proof'
+                        : loanModal?.mode === 'payment'
+                          ? 'Mark Loan as Paid'
+                          : 'Approve Loan Application'}
             </Text>
             <Text style={styles.modalSub}>
               {loanModal?.loan?.applicationNo} • {loanModal?.loan?.employeeName} ({inr(loanModal?.loan?.requestedAmount)})
@@ -2235,9 +2302,17 @@ const OtherApprovalsScreen = ({ navigation }) => {
                   try {
                     const res = loanModal.mode === 'reject'
                       ? await loanApi.rejectLoan(loanModal.loan._id, text)
-                      : loanModal.mode === 'payment'
-                        ? await loanApi.markLoanPaid(loanModal.loan._id, { paymentReference: loanPayRef.trim(), remark: text })
-                        : await loanApi.approveLoan(loanModal.loan._id, text, loanAmount);
+                      : loanModal.mode === 'verify_full_repay'
+                        ? await loanApi.verifyFullRepayment(loanModal.loan._id, { action: 'VERIFY', remark: text })
+                        : loanModal.mode === 'reject_full_repay'
+                          ? await loanApi.verifyFullRepayment(loanModal.loan._id, { action: 'REJECT', remark: text })
+                          : loanModal.mode === 'verify_partial_repay'
+                            ? await loanApi.verifyPartialRepayment(loanModal.loan._id, { action: 'VERIFY', repayId: loanModal.partial?._id, remark: text })
+                            : loanModal.mode === 'reject_partial_repay'
+                              ? await loanApi.verifyPartialRepayment(loanModal.loan._id, { action: 'REJECT', repayId: loanModal.partial?._id, remark: text })
+                              : loanModal.mode === 'payment'
+                                ? await loanApi.markLoanPaid(loanModal.loan._id, { paymentReference: loanPayRef.trim(), remark: text })
+                                : await loanApi.approveLoan(loanModal.loan._id, text, loanAmount);
                     if (!res?.success) {
                       Alert.alert('Failed', res?.message || 'Unable to process loan action.');
                       return;
@@ -2254,7 +2329,15 @@ const OtherApprovalsScreen = ({ navigation }) => {
                   <ActivityIndicator size="small" color="#fff" />
                 ) : (
                   <Text style={[styles.actionText, { color: '#fff' }]}>
-                    {loanModal?.mode === 'reject' ? 'Reject' : loanModal?.mode === 'payment' ? 'Confirm Paid' : 'Approve'}
+                    {loanModal?.mode === 'reject' || loanModal?.mode === 'reject_full_repay' || loanModal?.mode === 'reject_partial_repay'
+                      ? 'Reject'
+                      : loanModal?.mode === 'verify_full_repay'
+                        ? 'Verify & Close'
+                        : loanModal?.mode === 'verify_partial_repay'
+                          ? 'Verify & Revise EMI'
+                          : loanModal?.mode === 'payment'
+                            ? 'Confirm Paid'
+                            : 'Approve'}
                   </Text>
                 )}
               </TouchableOpacity>

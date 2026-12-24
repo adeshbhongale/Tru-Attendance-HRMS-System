@@ -1,5 +1,6 @@
-import React from 'react';
-import { StyleSheet, Text, View } from 'react-native';
+import { ChevronDown, ChevronUp } from 'lucide-react-native';
+import React, { useState } from 'react';
+import { StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import { formatIndianNumber } from '../utils/loanCalculator';
 
 function fmtDateTime(value) {
@@ -207,39 +208,62 @@ export function buildLoanJourneySteps(loan) {
   return [step1, step2, step3, step4, step5];
 }
 
-const LoanJourneyCard = ({ loan }) => {
+const LoanJourneyCard = ({ loan, defaultExpanded = false }) => {
+  const [expanded, setExpanded] = useState(defaultExpanded);
   const steps = buildLoanJourneySteps(loan);
   if (!steps.length) return null;
 
+  const doneCount = steps.filter((s) => s.state === 'done').length;
+
   return (
     <View style={styles.container}>
-      <Text style={styles.heading}>Loan Journey</Text>
-      {steps.map((s, idx) => {
-        const isLast = idx === steps.length - 1;
-        const badgeStyle = BADGE_MAP[s.badge] || BADGE_MAP.Pending;
-        const circleBg = CIRCLE_BG[s.state] || CIRCLE_BG.pending;
-        return (
-          <View key={s.step} style={styles.stepRow}>
-            <View style={styles.leftCol}>
-              <View style={[styles.circle, { backgroundColor: circleBg }]}>
-                <Text style={[styles.circleText, s.state === 'cancelled' && { color: '#475569' }]}>
-                  {s.step}
-                </Text>
-              </View>
-              {!isLast && <View style={styles.connector} />}
-            </View>
-            <View style={[styles.rightCol, !isLast && styles.rightColSpaced]}>
-              <View style={styles.titleRow}>
-                <Text style={styles.stepTitle}>{s.title}</Text>
-                <View style={[styles.badge, { backgroundColor: badgeStyle.bg, borderColor: badgeStyle.border }]}>
-                  <Text style={[styles.badgeText, { color: badgeStyle.text }]}>{s.badge}</Text>
+      <TouchableOpacity
+        activeOpacity={0.75}
+        onPress={() => setExpanded((p) => !p)}
+        style={styles.headerRow}
+      >
+        <View style={styles.headerLeft}>
+          <Text style={styles.heading}>Loan Journey</Text>
+          <View style={styles.countPill}>
+            <Text style={styles.countText}>{doneCount}/{steps.length} Steps</Text>
+          </View>
+        </View>
+        {expanded ? (
+          <ChevronUp size={18} color="#64748b" />
+        ) : (
+          <ChevronDown size={18} color="#64748b" />
+        )}
+      </TouchableOpacity>
+      {expanded && (
+        <View style={styles.stepsWrap}>
+          {steps.map((s, idx) => {
+            const isLast = idx === steps.length - 1;
+            const badgeStyle = BADGE_MAP[s.badge] || BADGE_MAP.Pending;
+            const circleBg = CIRCLE_BG[s.state] || CIRCLE_BG.pending;
+            return (
+              <View key={s.step} style={styles.stepRow}>
+                <View style={styles.leftCol}>
+                  <View style={[styles.circle, { backgroundColor: circleBg }]}>
+                    <Text style={[styles.circleText, s.state === 'cancelled' && { color: '#475569' }]}>
+                      {s.step}
+                    </Text>
+                  </View>
+                  {!isLast && <View style={styles.connector} />}
+                </View>
+                <View style={[styles.rightCol, !isLast && styles.rightColSpaced]}>
+                  <View style={styles.titleRow}>
+                    <Text style={styles.stepTitle}>{s.title}</Text>
+                    <View style={[styles.badge, { backgroundColor: badgeStyle.bg, borderColor: badgeStyle.border }]}>
+                      <Text style={[styles.badgeText, { color: badgeStyle.text }]}>{s.badge}</Text>
+                    </View>
+                  </View>
+                  <Text style={styles.stepDesc}>{s.description}</Text>
                 </View>
               </View>
-              <Text style={styles.stepDesc}>{s.description}</Text>
-            </View>
-          </View>
-        );
-      })}
+            );
+          })}
+        </View>
+      )}
     </View>
   );
 };
@@ -247,17 +271,47 @@ const LoanJourneyCard = ({ loan }) => {
 const styles = StyleSheet.create({
   container: {
     marginTop: 12,
-    padding: 12,
     backgroundColor: '#f8fafc',
     borderRadius: 12,
     borderWidth: 1,
     borderColor: '#e2e8f0',
+    overflow: 'hidden',
+  },
+  headerRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 12,
+    paddingVertical: 11,
+    backgroundColor: '#ffffff',
+  },
+  headerLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
   },
   heading: {
     fontSize: 13,
     fontWeight: '800',
     color: '#0f172a',
-    marginBottom: 10,
+  },
+  countPill: {
+    backgroundColor: '#ecfdf5',
+    borderWidth: 1,
+    borderColor: '#a7f3d0',
+    borderRadius: 999,
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+  },
+  countText: {
+    fontSize: 10,
+    fontWeight: '700',
+    color: '#047857',
+  },
+  stepsWrap: {
+    padding: 12,
+    borderTopWidth: 1,
+    borderTopColor: '#e2e8f0',
   },
   stepRow: {
     flexDirection: 'row',

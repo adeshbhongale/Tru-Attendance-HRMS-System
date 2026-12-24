@@ -146,8 +146,10 @@ export function checkLoanServiceEligibility(joiningDateInput, referenceDate = ne
     };
   }
 
+  const parsedRef = referenceDate instanceof Date ? referenceDate : new Date(referenceDate);
+  const safeRef = isNaN(parsedRef.getTime()) ? new Date() : parsedRef;
   const doj = new Date(parsedDoj.getFullYear(), parsedDoj.getMonth(), parsedDoj.getDate());
-  const today = new Date(referenceDate.getFullYear(), referenceDate.getMonth(), referenceDate.getDate());
+  const today = new Date(safeRef.getFullYear(), safeRef.getMonth(), safeRef.getDate());
   const eligibilityDate = new Date(doj.getFullYear() + 1, doj.getMonth(), doj.getDate());
 
   if (today >= eligibilityDate) {
@@ -221,8 +223,10 @@ export function getLoanTenureBoundsByService(joiningDateInput, referenceDate = n
     };
   }
 
+  const parsedRef = referenceDate instanceof Date ? referenceDate : new Date(referenceDate);
+  const safeRef = isNaN(parsedRef.getTime()) ? new Date() : parsedRef;
   const doj = new Date(parsedDoj.getFullYear(), parsedDoj.getMonth(), parsedDoj.getDate());
-  const today = new Date(referenceDate.getFullYear(), referenceDate.getMonth(), referenceDate.getDate());
+  const today = new Date(safeRef.getFullYear(), safeRef.getMonth(), safeRef.getDate());
   const eighteenMonthsDate = addMonthsClamped(doj, LOAN_TENURE_RULES.serviceMonthsThreshold);
   const hasAtLeast18Months = today >= eighteenMonthsDate;
 
@@ -389,33 +393,68 @@ export function getExistingLoanSummary(loan, referenceDate = new Date()) {
   const nowIst = new Date(referenceDate.getTime() + istOffsetMs);
   const nowYear = nowIst.getUTCFullYear();
   const nowMonth = nowIst.getUTCMonth() + 1;
+  const dayOfMonth = nowIst.getUTCDate();
 
   // Previous month label (e.g. "Nov 2026")
   const prevMonthDate = new Date(Date.UTC(nowYear, nowMonth - 2, 1));
-  const prevMonthLabel = `${SHORT_MONTHS[prevMonthDate.getUTCMonth()]} ${prevMonthDate.getUTCFullYear()}`;
+  const prevYear = prevMonthDate.getUTCFullYear();
+  const prevMonthNum = prevMonthDate.getUTCMonth() + 1;
+  const prevMonthLabel = `${SHORT_MONTHS[prevMonthDate.getUTCMonth()]} ${prevYear}`;
+
+  const activeDeferments = (loan.deferments || [])
+    .filter((d) => String(d.status || '').toUpperCase() === 'ACTIVE');
+  const pendingDeferments = (loan.deferments || [])
+    .filter((d) => String(d.status || '').toUpperCase() === 'PENDING');
+  const rejectedDeferments = (loan.deferments || [])
+    .filter((d) => String(d.status || '').toUpperCase() === 'REJECTED');
+  const deferredByMonthKey = new Map();
+  for (const d of activeDeferments) {
+    deferredByMonthKey.set(`${Number(d.year)}-${Number(d.month)}`, d);
+  }
+  const { hasAtLeast18Months } = getLoanTenureBoundsByService(loan.employeeJoiningDate, referenceDate);
+  const maxDeferments = hasAtLeast18Months ? 3 : 2;
+  const usedDeferments = activeDeferments.length;
+  const remainingDeferments = Math.max(0, maxDeferments - usedDeferments);
+  const salarySlab = String(loan.user?.salarySlab || loan.salarySlab || '').trim();
+  const defermentMaxDay =
+    salarySlab === '7-10'
+      ? 6
+      : salarySlab === '11-13'
+        ? 10
+        : salarySlab === '14-16'
+          ? 13
+          : 15;
+  const withinDefermentWindow = dayOfMonth <= defermentMaxDay;
+  const isPrevMonthAlreadyDeferred = deferredByMonthKey.has(`${prevYear}-${prevMonthNum}`);
+  const isPrevMonthPendingDeferment = pendingDeferments.some(
+    (d) => Number(d.year) === prevYear && Number(d.month) === prevMonthNum
+  );
+  const prevMonthRejectedDeferment = rejectedDeferments
+    .filter((d) => Number(d.year) === prevYear && Number(d.month) === prevMonthNum)
+    .slice(-1)[0] || null;
+  const isPrevMonthPaid = (loan.paidInstallments || []).some(
+    (p) => Number(p.year) === prevYear && Number(p.month) === prevMonthNum
+  );
 
   let paidMonthsCount = 0;
   if (status === 'CLOSED') {
     paidMonthsCount = tenureMonths;
   } else if (status === 'PAID') {
-    const paidDate = loan.accountsApproval?.paidAt || loan.applicationDate || loan.createdAt;
-    if (paidDate) {
-      const paidIst = new Date(new Date(paidDate).getTime() + istOffsetMs);
-      const monthsElapsed =
-        (nowYear - paidIst.getUTCFullYear()) * 12 +
-        (nowMonth - (paidIst.getUTCMonth() + 1));
-      paidMonthsCount = Math.min(tenureMonths, Math.max(0, monthsElapsed));
-    }
+    paidMonthsCount = Array.isArray(loan.paidInstallments)
+      ? Math.min(tenureMonths, loan.paidInstallments.length)
+      : 0;
   }
 
   let startYear = null;
   let startMonth = null;
+  let waiveFirstMonthInterest = false;
   if (status === 'PAID' || status === 'CLOSED') {
     const paidDate = loan.accountsApproval?.paidAt || loan.applicationDate || loan.createdAt;
     if (paidDate) {
       const paidIst = new Date(new Date(paidDate).getTime() + istOffsetMs);
       startYear = paidIst.getUTCFullYear();
       startMonth = paidIst.getUTCMonth() + 1;
+      waiveFirstMonthInterest = paidIst.getUTCDate() > 20;
     }
   }
 
@@ -443,27 +482,124 @@ export function getExistingLoanSummary(loan, referenceDate = new Date()) {
     currentStdEmi = calcEmi(opening, tenureMonths);
   }
 
+  const carryForwards = loan.insufficientSalaryCarryForwards || [];
+  const carryByMonthKey = new Map();
+  for (const c of carryForwards) {
+    carryByMonthKey.set(`${Number(c.year)}-${Number(c.month)}`, c);
+  }
+
   let currentOutstanding = opening;
   const schedule = [];
-  for (let m = 1; m <= tenureMonths; m += 1) {
-    const isLast = m === tenureMonths;
-    const interest = monthlyRate > 0 ? Math.round(opening * monthlyRate) : 0;
-    let emi;
+  let nonDeferredCount = 0;
+  let m = 0;
+  let pendingDefermentPenalty = 0;
+  let pendingCarryForwardEmi = 0;
+  let pendingCarryForwardFee = 0;
+  let pendingCarryForwardCount = 0;
+  const maxLoopMonths = tenureMonths + activeDeferments.length + carryForwards.length + 12;
+
+  while (nonDeferredCount < tenureMonths && m < maxLoopMonths) {
+    m += 1;
+    let monthLabel = `Mo ${m}`;
+    let monthKey = '';
+    if (startYear !== null && startMonth !== null) {
+      const d = new Date(Date.UTC(startYear, startMonth - 1 + (m - 1), 1));
+      const calYear = d.getUTCFullYear();
+      const calMonth = d.getUTCMonth() + 1;
+      monthLabel = `${SHORT_MONTHS[d.getUTCMonth()]} ${calYear}`;
+      monthKey = `${calYear}-${calMonth}`;
+    }
+
+    const deferObj = monthKey ? deferredByMonthKey.get(monthKey) : null;
+    const isDeferred = Boolean(deferObj);
+    const carryObj = monthKey ? carryByMonthKey.get(monthKey) : null;
+    const isInsufficient = Boolean(carryObj);
+    const interest = (m === 1 && waiveFirstMonthInterest)
+      ? 0
+      : (monthlyRate > 0 ? Math.round(opening * monthlyRate) : 0);
+
+    if (isDeferred) {
+      const defermentFee = Number(deferObj.chargeAmount) || 500;
+      const closing = Math.max(0, opening + interest);
+      pendingDefermentPenalty += defermentFee;
+      schedule.push({
+        month: m,
+        monthLabel,
+        opening,
+        interest,
+        emi: 0,
+        principalPart: 0,
+        closing,
+        paid: false,
+        deferred: true,
+        repaymentTag: 'Deferred (EMI shifted)',
+      });
+      opening = closing;
+      continue;
+    }
+
+    if (isInsufficient) {
+      const carryFee = Number(carryObj.chargeAmount) || 1000;
+      const unpaidEmi = Number(carryObj.unpaidEmi) || currentStdEmi;
+      const closing = Math.max(0, opening + interest);
+      pendingCarryForwardEmi += unpaidEmi;
+      pendingCarryForwardFee += carryFee;
+      pendingCarryForwardCount += 1;
+      schedule.push({
+        month: m,
+        monthLabel,
+        opening,
+        interest,
+        emi: 0,
+        principalPart: 0,
+        closing,
+        paid: false,
+        deferred: true,
+        repaymentTag: `Insufficient Salary (+Rs. ${formatIndianNumber(carryFee)} carried forward)`,
+      });
+      opening = closing;
+      continue;
+    }
+
+    const recoveredCount = pendingCarryForwardCount;
+    const carryEmiThisMonth = pendingCarryForwardEmi;
+    const carryFeeThisMonth = pendingCarryForwardFee;
+    pendingCarryForwardCount = 0;
+    pendingCarryForwardEmi = 0;
+    pendingCarryForwardFee = 0;
+
+    nonDeferredCount = Math.min(tenureMonths, nonDeferredCount + 1 + recoveredCount);
+    const isLast = nonDeferredCount === tenureMonths;
+    let baseEmi;
     let principalPart;
     if (isLast) {
       principalPart = opening;
-      emi = opening + interest;
+      baseEmi = opening + interest;
     } else {
-      emi = Math.min(currentStdEmi, opening + interest);
-      principalPart = Math.max(0, emi - interest);
+      baseEmi = Math.min(currentStdEmi + carryEmiThisMonth, opening + interest);
+      principalPart = Math.max(0, baseEmi - interest);
     }
+    const penaltyThisMonth = pendingDefermentPenalty;
+    pendingDefermentPenalty = 0;
+    const emi = baseEmi + penaltyThisMonth + carryFeeThisMonth;
     const closing = Math.max(0, opening - principalPart);
 
-    let monthLabel = `Mo ${m}`;
-    if (startYear !== null && startMonth !== null) {
-      const d = new Date(Date.UTC(startYear, startMonth - 1 + (m - 1), 1));
-      monthLabel = `${SHORT_MONTHS[d.getUTCMonth()]} ${d.getUTCFullYear()}`;
-    }
+    const partialAmtAtM = partialByMonth.get(nonDeferredCount) || 0;
+    const isFullPayDone = Boolean(loan.closedByFullRepayment) && status === 'CLOSED' && nonDeferredCount === Math.max(1, paidMonthsCount);
+    const baseTag = isFullPayDone
+      ? `Full Pay Rs. ${formatIndianNumber(loan.fullRepaymentRequest?.totalAmount || 0)}`
+      : partialAmtAtM > 0
+        ? `Partial Pay Rs. ${formatIndianNumber(partialAmtAtM)}`
+        : (nonDeferredCount === 1 && partialByMonth.has(0))
+          ? `Partial Pay Rs. ${formatIndianNumber(partialByMonth.get(0))}`
+          : '';
+    const penaltyTag = penaltyThisMonth > 0
+      ? `+Rs. ${formatIndianNumber(penaltyThisMonth)} Deferment Penalty`
+      : '';
+    const carryTag = (carryEmiThisMonth + carryFeeThisMonth) > 0
+      ? `+Rs. ${formatIndianNumber(carryEmiThisMonth + carryFeeThisMonth)} Carried Forward`
+      : '';
+    const repaymentTag = [penaltyTag, carryTag, baseTag].filter(Boolean).join(' • ');
 
     schedule.push({
       month: m,
@@ -473,15 +609,17 @@ export function getExistingLoanSummary(loan, referenceDate = new Date()) {
       emi,
       principalPart,
       closing,
-      paid: m <= paidMonthsCount,
+      paid: nonDeferredCount <= paidMonthsCount,
+      deferred: false,
+      repaymentTag,
     });
 
     opening = closing;
-    if (partialByMonth.has(m) && m < tenureMonths) {
-      opening = Math.max(0, opening - partialByMonth.get(m));
-      currentStdEmi = calcEmi(opening, tenureMonths - m);
+    if (partialByMonth.has(nonDeferredCount) && nonDeferredCount < tenureMonths) {
+      opening = Math.max(0, opening - partialByMonth.get(nonDeferredCount));
+      currentStdEmi = calcEmi(opening, tenureMonths - nonDeferredCount);
     }
-    if (m === paidMonthsCount) {
+    if (nonDeferredCount === paidMonthsCount) {
       currentOutstanding = opening;
     }
   }
@@ -501,6 +639,17 @@ export function getExistingLoanSummary(loan, referenceDate = new Date()) {
     monthlyEmi,
     currentOutstanding,
     prevMonthLabel,
+    maxDeferments,
+    usedDeferments,
+    remainingDeferments,
+    dayOfMonth,
+    salarySlab,
+    defermentMaxDay,
+    withinDefermentWindow,
+    isPrevMonthAlreadyDeferred,
+    isPrevMonthPendingDeferment,
+    prevMonthRejectedDeferment,
+    isPrevMonthPaid,
     schedule,
   };
 }
@@ -521,16 +670,57 @@ export function getFullRepaymentQuote(loan, referenceDate = new Date()) {
   const interestApplied = dayOfMonth > 10 && monthlyRate > 0
     ? Math.round(summary.currentOutstanding * monthlyRate)
     : 0;
-  const totalAmount = summary.currentOutstanding + interestApplied;
+
+  // Clause 8: Early Repayment & Foreclosure before minimum lock-in period (8 mo for >=18m service, 6 mo for <18m) -> Rs. 1,000
+  const appRefRaw = loan.applicationDate || loan.createdAt;
+  const appRefDate = appRefRaw ? new Date(appRefRaw) : referenceDate;
+  const { hasAtLeast18Months } = getLoanTenureBoundsByService(
+    loan.joiningDate || loan.employeeJoiningDate,
+    isNaN(appRefDate.getTime()) ? referenceDate : appRefDate
+  );
+  const lockInMonths = hasAtLeast18Months ? 8 : 6;
+  const paidDate = loan.accountsApproval?.paidAt || loan.applicationDate || loan.createdAt;
+  let monthsElapsed = summary.paidMonthsCount;
+  if (paidDate) {
+    const pIst = new Date(new Date(paidDate).getTime() + istOffsetMs);
+    monthsElapsed = Math.max(
+      0,
+      (nowIst.getUTCFullYear() - pIst.getUTCFullYear()) * 12 +
+        (nowIst.getUTCMonth() - pIst.getUTCMonth())
+    );
+  }
+  const foreclosureCharge = monthsElapsed < lockInMonths ? 1000 : 0;
+
+  const pendingCarryCharges = (loan.insufficientSalaryCarryForwards || [])
+    .filter((c) => String(c.status || '').toUpperCase() === 'PENDING')
+    .reduce((sum, c) => sum + (Number(c.chargeAmount) || 0), 0);
+
+  const extendedNoticeCharge = (loan.resignation?.extendedNoticeCharges || [])
+    .reduce((sum, c) => sum + (Number(c.amount) || 0), 0);
+
+  const totalAmount =
+    summary.currentOutstanding +
+    interestApplied +
+    foreclosureCharge +
+    pendingCarryCharges +
+    extendedNoticeCharge;
 
   return {
     dayOfMonth,
     outstandingAmount: summary.currentOutstanding,
     interestApplied,
+    lockInMonths,
+    monthsElapsed,
+    foreclosureCharge,
+    pendingCarryCharges,
+    extendedNoticeCharge,
     totalAmount,
     hasInterest: interestApplied > 0,
     interestNote: dayOfMonth > 10
       ? `After 10th (${dayOfMonth}th): full month interest (${summary.annualRate}% p.a.) applied`
       : `On/before 10th (${dayOfMonth}th): no interest applied for this month`,
+    foreclosureNote: foreclosureCharge > 0
+      ? `Foreclosure before ${lockInMonths}-month lock-in period (${monthsElapsed}/${lockInMonths} mo): Rs. 1,000 charge applied`
+      : `Lock-in period (${lockInMonths} months) completed: no foreclosure charge`,
   };
 }

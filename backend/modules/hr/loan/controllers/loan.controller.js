@@ -1,8 +1,11 @@
 const mongoose = require('mongoose');
 const LoanApplication = require('../models/LoanApplication');
 const Employee = require('../../../../models/Employee');
+const User = require('../../../../models/User');
+const Company = require('../../../../models/Company');
 const access = require('../../expense/services/expenseAccess');
 const { formatINR } = require('../../expense/services/claimRules');
+const { generateSanctionLetterPdf } = require('../services/sanctionLetterPdfGenerator');
 const {
   isCeoUser,
   resolveDepartmentVp,
@@ -15,7 +18,7 @@ const loanNotifications = require('../services/loanNotifications');
 const fail = (res, status, message) => res.status(status).json({ success: false, message });
 
 const POPULATE = [
-  { path: 'user', select: 'name fullName employeeIdCode department designation role roleCode' },
+  { path: 'user', select: 'name fullName employeeIdCode department designation role roleCode salarySlab' },
   { path: 'vpApproval.approver', select: 'name fullName employeeIdCode department designation role roleCode' },
   { path: 'vpApproval.decidedBy', select: 'name fullName employeeIdCode' },
   { path: 'ceoApproval.approver', select: 'name fullName employeeIdCode department designation role roleCode' },
@@ -23,6 +26,11 @@ const POPULATE = [
   { path: 'accountsApproval.paidBy', select: 'name fullName employeeIdCode' },
   { path: 'fullRepaymentRequest.verifiedBy', select: 'name fullName employeeIdCode' },
   { path: 'partialRepayments.verifiedBy', select: 'name fullName employeeIdCode' },
+  { path: 'deferments.decidedBy', select: 'name fullName employeeIdCode' },
+  { path: 'deferments.cancelledBy', select: 'name fullName employeeIdCode' },
+  { path: 'resignation.markedBy', select: 'name fullName employeeIdCode' },
+  { path: 'resignation.extendedNoticeCharges.addedBy', select: 'name fullName employeeIdCode' },
+  { path: 'resignation.fnfSettlement.settledBy', select: 'name fullName employeeIdCode' },
 ];
 
 function computePartialRepaymentPreview(loan, partialAmount, referenceDate = new Date()) {
@@ -36,13 +44,19 @@ function computePartialRepaymentPreview(loan, partialAmount, referenceDate = new
   const nowMonth = nowIst.getUTCMonth() + 1;
 
   let paidMonthsCount = 0;
+  let waiveFirstMonthInterest = false;
+  const stUpper = String(loan.status || '').toUpperCase();
+  if (stUpper === 'CLOSED') {
+    paidMonthsCount = tenureMonths;
+  } else if (Array.isArray(loan.paidInstallments)) {
+    paidMonthsCount = Math.min(tenureMonths, loan.paidInstallments.length);
+  }
   const paidDate = loan.accountsApproval?.paidAt || loan.applicationDate || loan.createdAt;
   if (paidDate) {
     const paidIst = new Date(new Date(paidDate).getTime() + istOffsetMs);
-    const monthsElapsed =
-      (nowYear - paidIst.getUTCFullYear()) * 12 +
-      (nowMonth - (paidIst.getUTCMonth() + 1));
-    paidMonthsCount = Math.min(tenureMonths, Math.max(0, monthsElapsed));
+    if (stUpper === 'PAID' || stUpper === 'CLOSED') {
+      waiveFirstMonthInterest = paidIst.getUTCDate() > 20;
+    }
   }
 
   const monthlyRate = annualRate / 12 / 100;
@@ -71,7 +85,9 @@ function computePartialRepaymentPreview(loan, partialAmount, referenceDate = new
 
   for (let m = 1; m <= paidMonthsCount; m += 1) {
     const isLast = m === tenureMonths;
-    const interest = monthlyRate > 0 ? Math.round(opening * monthlyRate) : 0;
+    const interest = (m === 1 && waiveFirstMonthInterest)
+      ? 0
+      : (monthlyRate > 0 ? Math.round(opening * monthlyRate) : 0);
     const emi = isLast ? opening + interest : Math.min(currentEmi, opening + interest);
     const principalPart = isLast ? opening : Math.max(0, emi - interest);
     opening = Math.max(0, opening - principalPart);
@@ -110,17 +126,48 @@ function computeFullRepaymentQuote(loan, referenceDate = new Date()) {
   const interestApplied = dayOfMonth > 10 && monthlyRate > 0
     ? Math.round(outstandingAmount * monthlyRate)
     : 0;
-  const totalAmount = outstandingAmount + interestApplied;
+
+  // Clause 8: Early Repayment & Foreclosure before minimum lock-in period (8 mo for >=18m service, 6 mo for <18m) -> Rs. 1,000
+  const has18Months = getMaxDefermentsByJoiningDate(
+    loan.joiningDate,
+    loan.applicationDate || loan.createdAt || referenceDate
+  ) === 3;
+  const lockInMonths = has18Months ? 8 : 6;
+  const paidDate = loan.accountsApproval?.paidAt || loan.applicationDate || loan.createdAt;
+  let monthsElapsed = Array.isArray(loan.paidInstallments) ? loan.paidInstallments.length : 0;
+  if (paidDate) {
+    const pIst = new Date(new Date(paidDate).getTime() + istOffsetMs);
+    monthsElapsed = Math.max(
+      0,
+      (nowIst.getUTCFullYear() - pIst.getUTCFullYear()) * 12 +
+        (nowIst.getUTCMonth() - pIst.getUTCMonth())
+    );
+  }
+  const foreclosureCharge = monthsElapsed < lockInMonths ? 1000 : 0;
+
+  const pendingCarryCharges = (loan.insufficientSalaryCarryForwards || [])
+    .filter((c) => String(c.status || '').toUpperCase() === 'PENDING')
+    .reduce((sum, c) => sum + (Number(c.chargeAmount) || 0), 0);
+
+  const extendedNoticeCharge = (loan.resignation?.extendedNoticeCharges || [])
+    .reduce((sum, c) => sum + (Number(c.amount) || 0), 0);
+
+  const totalAmount = outstandingAmount + interestApplied + foreclosureCharge + pendingCarryCharges + extendedNoticeCharge;
 
   return {
     dayOfMonth,
     outstandingAmount,
     interestApplied,
+    lockInMonths,
+    monthsElapsed,
+    foreclosureCharge,
+    pendingCarryCharges,
+    extendedNoticeCharge,
     totalAmount,
   };
 }
 
-function isLoanStillActive(loan, referenceDate = new Date()) {
+function isLoanStillActive(loan) {
   if (!loan) return false;
   const st = String(loan.status || '').toUpperCase();
   if (['VP_PENDING', 'CEO_PENDING', 'ACCOUNTS_PENDING'].includes(st)) {
@@ -129,15 +176,8 @@ function isLoanStillActive(loan, referenceDate = new Date()) {
   if (st === 'PAID') {
     const tenure = Number(loan.tenureMonths) || 0;
     if (tenure <= 0) return false;
-    const paidDate = loan.accountsApproval?.paidAt || loan.applicationDate || loan.createdAt;
-    if (!paidDate) return true;
-    const istOffsetMs = 5.5 * 60 * 60 * 1000;
-    const nowIst = new Date(referenceDate.getTime() + istOffsetMs);
-    const paidIst = new Date(new Date(paidDate).getTime() + istOffsetMs);
-    const monthsElapsed =
-      (nowIst.getUTCFullYear() - paidIst.getUTCFullYear()) * 12 +
-      (nowIst.getUTCMonth() - paidIst.getUTCMonth());
-    return monthsElapsed >= 0 && monthsElapsed < tenure;
+    const paidCount = Array.isArray(loan.paidInstallments) ? loan.paidInstallments.length : 0;
+    return paidCount < tenure;
   }
   return false;
 }
@@ -329,6 +369,7 @@ exports.myLoanApprovals = async (req, res) => {
         orConds.push({ status: 'ACCOUNTS_PENDING' });
         orConds.push({ status: 'PAID', 'fullRepaymentRequest.status': 'PENDING_VERIFICATION' });
         orConds.push({ status: 'PAID', 'partialRepayments.status': 'PENDING_VERIFICATION' });
+        orConds.push({ status: 'PAID', 'resignation.isResigned': true });
       }
       query = { ...baseCompany, $or: orConds };
     }
@@ -342,6 +383,7 @@ exports.myLoanApprovals = async (req, res) => {
             { status: 'ACCOUNTS_PENDING' },
             { status: 'PAID', 'fullRepaymentRequest.status': 'PENDING_VERIFICATION' },
             { status: 'PAID', 'partialRepayments.status': 'PENDING_VERIFICATION' },
+            { status: 'PAID', 'resignation.isResigned': true },
           ]
         : []),
     ];
@@ -373,6 +415,7 @@ exports.accountsPendingLoans = async (req, res) => {
               { status: 'ACCOUNTS_PENDING' },
               { status: 'PAID', 'fullRepaymentRequest.status': 'PENDING_VERIFICATION' },
               { status: 'PAID', 'partialRepayments.status': 'PENDING_VERIFICATION' },
+              { status: 'PAID', 'resignation.isResigned': true },
             ],
           }
         : {
@@ -629,10 +672,12 @@ exports.markLoanPaid = async (req, res) => {
           size: Number(req.body?.paymentProofSize) || 0,
         };
 
+    const now = new Date();
+    const istYear = new Date(now.getTime() + 5.5 * 60 * 60 * 1000).getUTCFullYear();
     loan.accountsApproval = {
       status: 'PAID',
       paidBy: req.user._id,
-      paidAt: new Date(),
+      paidAt: now,
       paymentReference: String(req.body?.paymentReference || '').trim().slice(0, 120),
       paymentMode: String(req.body?.paymentMode || 'Bank Transfer').trim().slice(0, 60),
       paymentProofUrl: proofUrl,
@@ -640,16 +685,18 @@ exports.markLoanPaid = async (req, res) => {
       remark: payRemark,
     };
     loan.status = 'PAID';
+    loan.sanctionLetterIssuedAt = now;
+    loan.sanctionLetterRefNo = `TCL/EL/${loan.applicationNo}/${istYear}`;
     await loan.save();
 
     const populated = await LoanApplication.findById(loan._id).populate(POPULATE).lean();
     await loanNotifications.notifyApplicantStatus(req, populated, {
-      title: 'Loan Amount Disbursed 💰',
-      description: `Your loan ${populated.applicationNo} of ${formatINR(populated.sanctionedAmount || populated.requestedAmount)} has been marked as paid by Accounts.`,
+      title: 'Loan Disbursed & Sanction Letter Issued 🎉',
+      description: `Your loan ${populated.applicationNo} of ${formatINR(populated.sanctionedAmount || populated.requestedAmount)} has been disbursed by Accounts. Your EMI starts this month and your Sanction Letter is ready to download in My Loans.`,
       stage: 'PAID',
     });
 
-    res.json({ success: true, message: 'Loan marked as paid.', data: populated });
+    res.json({ success: true, message: 'Loan marked as paid and Sanction Letter issued.', data: populated });
   } catch (err) {
     res.status(err.status || 500).json({ success: false, message: err.message });
   }
@@ -958,5 +1005,546 @@ exports.verifyPartialRepayment = async (req, res) => {
     });
   } catch (err) {
     res.status(err.status || 500).json({ success: false, message: err.message });
+  }
+};
+
+/** GET /api/loans/:id/sanction-letter — Download 3-page Loan Sanction & Allotment Letter PDF */
+exports.downloadSanctionLetterPdf = async (req, res) => {
+  try {
+    const { id } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(id)) return fail(res, 400, 'Invalid loan application id.');
+
+    const loan = await LoanApplication.findById(id).populate(POPULATE).lean();
+    if (!loan) return fail(res, 404, 'Loan application not found.');
+
+    const isOwner = String(loan.user?._id || loan.user) === String(req.user._id);
+    const isAuthorizedStaff =
+      access.isHR(req.user) ||
+      access.isAccounts(req.user) ||
+      access.isCompanyAdmin(req.user) ||
+      access.isSuperAdmin(req.user);
+
+    if (!isOwner && !isAuthorizedStaff) {
+      return fail(res, 403, 'You are not authorized to download this sanction letter.');
+    }
+
+    const st = String(loan.status || '').toUpperCase();
+    if (!['PAID', 'CLOSED'].includes(st)) {
+      return fail(res, 409, 'Sanction letter is issued only after Accounts completes loan disbursement.');
+    }
+
+    const companyDoc = loan.companyId
+      ? await Company.findById(loan.companyId).select('companyName name city address').lean()
+      : null;
+
+    const pdfBuffer = await generateSanctionLetterPdf(loan, companyDoc);
+    const filename = `Sanction_Letter_${loan.applicationNo || loan._id}.pdf`;
+
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    res.setHeader('Content-Length', pdfBuffer.length);
+    return res.send(pdfBuffer);
+  } catch (err) {
+    return res.status(err.status || 500).json({ success: false, message: err.message });
+  }
+};
+
+function getDefermentMaxDayBySlab(salarySlab) {
+  const slab = String(salarySlab || '').trim();
+  if (slab === '7-10') return 6;
+  if (slab === '11-13') return 10;
+  if (slab === '14-16') return 13;
+  return 15;
+}
+
+function getMaxDefermentsByJoiningDate(joiningDateInput, referenceDate = new Date()) {
+  if (!joiningDateInput) return 2;
+  const doj = new Date(joiningDateInput);
+  if (Number.isNaN(doj.getTime())) return 2;
+  const targetIdx = doj.getMonth() + 18;
+  const targetYear = doj.getFullYear() + Math.floor(targetIdx / 12);
+  const targetMonth = ((targetIdx % 12) + 12) % 12;
+  const lastDay = new Date(targetYear, targetMonth + 1, 0).getDate();
+  const eighteenMonthsDate = new Date(targetYear, targetMonth, Math.min(doj.getDate(), lastDay));
+  const today = new Date(referenceDate.getFullYear(), referenceDate.getMonth(), referenceDate.getDate());
+  return today >= eighteenMonthsDate ? 3 : 2;
+}
+
+/** POST /api/loans/:id/defer — Employee requests EMI deferment for previous salary month (allowed on/before 15th of current month); requires HR approval */
+exports.requestLoanDeferment = async (req, res) => {
+  try {
+    const { id } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(id)) return fail(res, 400, 'Invalid loan application id.');
+
+    const loan = await LoanApplication.findById(id);
+    if (!loan) return fail(res, 404, 'Loan application not found.');
+
+    if (String(loan.user) !== String(req.user._id)) {
+      return fail(res, 403, 'You can only request an EMI deferment for your own loan.');
+    }
+
+    if (loan.status !== 'PAID') {
+      return fail(res, 409, `Only active disbursed loans can be deferred (current: ${loan.status}).`);
+    }
+
+    const reason = String(req.body?.reason || '').trim().slice(0, 500);
+    if (reason.length < 3) {
+      return fail(res, 422, 'Please enter a deferment reason (at least 3 characters).');
+    }
+
+    let salarySlab = '';
+    if (loan.user) {
+      const userDoc = await User.findById(loan.user).select('salarySlab').lean();
+      salarySlab = userDoc?.salarySlab || '';
+    }
+    if (!salarySlab && loan.employee) {
+      const empDoc = await Employee.findById(loan.employee).select('salarySlab').lean();
+      salarySlab = empDoc?.salarySlab || '';
+    }
+    const maxDefermentDay = getDefermentMaxDayBySlab(salarySlab);
+
+    const istNow = new Date(Date.now() + 5.5 * 60 * 60 * 1000);
+    const dayOfMonth = istNow.getUTCDate();
+    if (dayOfMonth > maxDefermentDay) {
+      const slabLabel = salarySlab ? ` for salary slab ${salarySlab}` : '';
+      return fail(
+        res,
+        422,
+        `Deferment window closed${slabLabel}. EMI deferment must be applied on or before the ${maxDefermentDay}th of the month (today is ${dayOfMonth}th).`
+      );
+    }
+
+    // Target salary month is previous calendar month
+    const prevMonthDate = new Date(Date.UTC(istNow.getUTCFullYear(), istNow.getUTCMonth() - 1, 1));
+    const targetMonth = prevMonthDate.getUTCMonth() + 1;
+    const targetYear = prevMonthDate.getUTCFullYear();
+
+    let joiningDate = loan.joiningDate;
+    if (!joiningDate && loan.employee) {
+      const empDoc = await Employee.findById(loan.employee).select('joiningDate').lean();
+      joiningDate = empDoc?.joiningDate;
+    }
+    const maxDeferments = getMaxDefermentsByJoiningDate(joiningDate);
+    const activeDeferments = (loan.deferments || []).filter((d) => d.status === 'ACTIVE');
+    if (activeDeferments.length >= maxDeferments) {
+      return fail(
+        res,
+        422,
+        `Maximum EMI deferments (${maxDeferments}) already used for this loan.`
+      );
+    }
+
+    const alreadyPaid = (loan.paidInstallments || []).some(
+      (p) => Number(p.month) === targetMonth && Number(p.year) === targetYear
+    );
+    if (alreadyPaid) {
+      return fail(res, 409, `EMI for ${targetMonth}/${targetYear} has already been paid.`);
+    }
+
+    const alreadyDeferred = activeDeferments.some(
+      (d) => Number(d.month) === targetMonth && Number(d.year) === targetYear
+    );
+    if (alreadyDeferred) {
+      return fail(res, 409, `EMI deferment for ${targetMonth}/${targetYear} is already active.`);
+    }
+
+    const alreadyPending = (loan.deferments || []).some(
+      (d) => d.status === 'PENDING' && Number(d.month) === targetMonth && Number(d.year) === targetYear
+    );
+    if (alreadyPending) {
+      return fail(res, 409, `EMI deferment request for ${targetMonth}/${targetYear} is already pending HR approval.`);
+    }
+
+    loan.deferments.push({
+      month: targetMonth,
+      year: targetYear,
+      status: 'PENDING',
+      chargeAmount: 500,
+      reason,
+      requestedAt: new Date(),
+    });
+    await loan.save();
+
+    const [populated, hrUsers] = await Promise.all([
+      LoanApplication.findById(loan._id).populate(POPULATE).lean(),
+      resolveHrUsers(loan.companyId),
+    ]);
+
+    await Promise.all(
+      hrUsers.map((hr) =>
+        loanNotifications.notifyApplicantStatus(
+          req,
+          { ...populated, user: hr._id },
+          {
+            title: 'EMI Deferment Request 📅',
+            description: `${populated.employeeName} (${populated.employeeCode || ''}) requested EMI deferment for ${targetMonth}/${targetYear} on loan ${populated.applicationNo}. Reason: ${reason}`,
+            stage: 'DEFERMENT_REQUESTED',
+          }
+        )
+      )
+    );
+
+    return res.json({
+      success: true,
+      message: `EMI deferment request submitted for ${targetMonth}/${targetYear}. Awaiting HR approval.`,
+      data: populated,
+    });
+  } catch (err) {
+    return res.status(err.status || 500).json({ success: false, message: err.message });
+  }
+};
+
+/** POST /api/loans/:id/decide-deferment — HR/Admin accepts or rejects a pending EMI deferment request */
+exports.decideLoanDeferment = async (req, res) => {
+  try {
+    if (!access.isHR(req.user) && !access.isCompanyAdmin(req.user) && !access.isSuperAdmin(req.user)) {
+      return fail(res, 403, 'Only HR or Admin can approve or reject an EMI deferment request.');
+    }
+
+    const { id } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(id)) return fail(res, 400, 'Invalid loan application id.');
+
+    const loan = await LoanApplication.findById(id);
+    if (!loan) return fail(res, 404, 'Loan application not found.');
+
+    const action = String(req.body?.action || '').trim().toUpperCase();
+    if (!['APPROVE', 'REJECT'].includes(action)) {
+      return fail(res, 422, 'Action must be APPROVE or REJECT.');
+    }
+
+    const remark = String(req.body?.remark || '').trim().slice(0, 500);
+    if (action === 'REJECT' && remark.length < 3) {
+      return fail(res, 422, 'Please enter a rejection remark (at least 3 characters).');
+    }
+
+    const { defermentId, month, year } = req.body || {};
+    const target = (loan.deferments || []).find(
+      (d) =>
+        d.status === 'PENDING' &&
+        (defermentId
+          ? String(d._id) === String(defermentId)
+          : Number(d.month) === Number(month) && Number(d.year) === Number(year))
+    );
+    if (!target) {
+      return fail(res, 404, 'Pending deferment request not found.');
+    }
+
+    if (action === 'APPROVE') {
+      if (loan.status !== 'PAID') {
+        return fail(res, 409, `Only active disbursed loans can be deferred (current: ${loan.status}).`);
+      }
+
+      let joiningDate = loan.joiningDate;
+      if (!joiningDate && loan.employee) {
+        const empDoc = await Employee.findById(loan.employee).select('joiningDate').lean();
+        joiningDate = empDoc?.joiningDate;
+      }
+      const maxDeferments = getMaxDefermentsByJoiningDate(joiningDate);
+      const activeDeferments = (loan.deferments || []).filter((d) => d.status === 'ACTIVE');
+      if (activeDeferments.length >= maxDeferments) {
+        return fail(res, 422, `Maximum EMI deferments (${maxDeferments}) already used for this loan.`);
+      }
+
+      const alreadyPaid = (loan.paidInstallments || []).some(
+        (p) => Number(p.month) === Number(target.month) && Number(p.year) === Number(target.year)
+      );
+      if (alreadyPaid) {
+        return fail(res, 409, `EMI for ${target.month}/${target.year} has already been paid.`);
+      }
+
+      const alreadyActive = activeDeferments.some(
+        (d) => Number(d.month) === Number(target.month) && Number(d.year) === Number(target.year)
+      );
+      if (alreadyActive) {
+        return fail(res, 409, `EMI deferment for ${target.month}/${target.year} is already active.`);
+      }
+
+      target.status = 'ACTIVE';
+      target.decidedBy = req.user._id;
+      target.decidedAt = new Date();
+      target.decisionRemark = remark;
+      await loan.save();
+
+      const populated = await LoanApplication.findById(loan._id).populate(POPULATE).lean();
+      await loanNotifications.notifyApplicantStatus(req, populated, {
+        title: 'EMI Deferment Approved ✅',
+        description: `HR approved your EMI deferment for ${target.month}/${target.year} on loan ${populated.applicationNo}. ₹${Number(target.chargeAmount || 500)} charge applies next month.`,
+        stage: 'DEFERMENT_APPROVED',
+      });
+
+      return res.json({
+        success: true,
+        message: `Deferment for ${target.month}/${target.year} approved and applied to payroll & schedule.`,
+        data: populated,
+      });
+    }
+
+    target.status = 'REJECTED';
+    target.decidedBy = req.user._id;
+    target.decidedAt = new Date();
+    target.decisionRemark = remark;
+    await loan.save();
+
+    const populated = await LoanApplication.findById(loan._id).populate(POPULATE).lean();
+    await loanNotifications.notifyApplicantStatus(req, populated, {
+      title: 'EMI Deferment Rejected ❌',
+      description: `HR rejected your EMI deferment request for ${target.month}/${target.year} on loan ${populated.applicationNo}. Reason: ${remark}. Normal EMI will apply.`,
+      stage: 'DEFERMENT_REJECTED',
+    });
+
+    return res.json({
+      success: true,
+      message: `Deferment request for ${target.month}/${target.year} rejected.`,
+      data: populated,
+    });
+  } catch (err) {
+    return res.status(err.status || 500).json({ success: false, message: err.message });
+  }
+};
+
+/** POST /api/loans/:id/cancel-deferment — HR/Admin cancels an active EMI deferment */
+exports.cancelLoanDeferment = async (req, res) => {
+  try {
+    if (!access.isHR(req.user) && !access.isCompanyAdmin(req.user) && !access.isSuperAdmin(req.user)) {
+      return fail(res, 403, 'Only HR or Admin can cancel an EMI deferment.');
+    }
+
+    const { id } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(id)) return fail(res, 400, 'Invalid loan application id.');
+
+    const loan = await LoanApplication.findById(id);
+    if (!loan) return fail(res, 404, 'Loan application not found.');
+
+    const remark = String(req.body?.remark || '').trim().slice(0, 500);
+    if (remark.length < 3) {
+      return fail(res, 422, 'Cancellation remark is required (at least 3 characters).');
+    }
+
+    const { defermentId, month, year } = req.body || {};
+    const target = (loan.deferments || []).find(
+      (d) =>
+        d.status === 'ACTIVE' &&
+        (defermentId
+          ? String(d._id) === String(defermentId)
+          : Number(d.month) === Number(month) && Number(d.year) === Number(year))
+    );
+    if (!target) {
+      return fail(res, 404, 'Active deferment not found.');
+    }
+
+    target.status = 'CANCELLED';
+    target.cancelledBy = req.user._id;
+    target.cancelledAt = new Date();
+    target.cancelRemark = remark;
+    await loan.save();
+
+    const populated = await LoanApplication.findById(loan._id).populate(POPULATE).lean();
+    await loanNotifications.notifyApplicantStatus(req, populated, {
+      title: 'EMI Deferment Cancelled by HR ❌',
+      description: `HR cancelled your EMI deferment for ${target.month}/${target.year} on loan ${populated.applicationNo}. Reason: ${remark}. Normal EMI will apply in payroll.`,
+      stage: 'DEFERMENT_CANCELLED',
+    });
+
+    return res.json({
+      success: true,
+      message: `Deferment for ${target.month}/${target.year} cancelled. Payroll & schedule updated.`,
+      data: populated,
+    });
+  } catch (err) {
+    return res.status(err.status || 500).json({ success: false, message: err.message });
+  }
+};
+
+/** POST /api/loans/:id/mark-resigned — HR/Admin marks an employee as resigned during active loan tenure (Clause 9.1) */
+exports.markLoanResigned = async (req, res) => {
+  try {
+    if (!access.isHR(req.user) && !access.isCompanyAdmin(req.user) && !access.isSuperAdmin(req.user)) {
+      return fail(res, 403, 'Only HR or Admin can mark an employee as resigned.');
+    }
+    const { id } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(id)) return fail(res, 400, 'Invalid loan application id.');
+
+    const loan = await LoanApplication.findById(id);
+    if (!loan) return fail(res, 404, 'Loan application not found.');
+    if (loan.status !== 'PAID') {
+      return fail(res, 409, `Only active PAID loans can be marked resigned (current: ${loan.status}).`);
+    }
+
+    const { resignationDate, lastWorkingDay, remark } = req.body || {};
+    const cleanRemark = String(remark || '').trim().slice(0, 500);
+    if (cleanRemark.length < 3) {
+      return fail(res, 422, 'HR remark is required (at least 3 characters).');
+    }
+    const resDate = resignationDate ? new Date(resignationDate) : new Date();
+    const lwdDate = lastWorkingDay ? new Date(lastWorkingDay) : null;
+    if (Number.isNaN(resDate.getTime()) || (lwdDate && Number.isNaN(lwdDate.getTime()))) {
+      return fail(res, 422, 'Invalid resignation date or last working day.');
+    }
+
+    loan.resignation = {
+      ...(loan.resignation || {}),
+      isResigned: true,
+      resignationDate: resDate,
+      lastWorkingDay: lwdDate,
+      markedBy: req.user._id,
+      markedAt: new Date(),
+      remark: cleanRemark,
+    };
+    await loan.save();
+
+    const populated = await LoanApplication.findById(loan._id).populate(POPULATE).lean();
+    const accountsUsers = await resolveAccountsUsers(loan.companyId);
+    const quote = computeFullRepaymentQuote(populated);
+    await Promise.all([
+      loanNotifications.notifyApplicantStatus(req, populated, {
+        title: 'Resignation Loan Repayment Due ⚠️',
+        description: `HR marked resignation on loan ${populated.applicationNo}. Total immediate repayment due: ₹${quote.totalAmount.toLocaleString('en-IN')}.`,
+        stage: 'RESIGNATION_MARKED',
+      }),
+      ...accountsUsers.map((acc) =>
+        loanNotifications.notifyApplicantStatus(
+          req,
+          { ...populated, user: acc._id },
+          {
+            title: 'Resigned Employee Loan FnF Pending ⚠️',
+            description: `${populated.employeeName} (${populated.employeeCode || ''}) resigned with active loan ${populated.applicationNo}. Settlement due: ₹${quote.totalAmount.toLocaleString('en-IN')}.`,
+            stage: 'RESIGNATION_MARKED',
+          }
+        )
+      ),
+    ]);
+
+    return res.json({
+      success: true,
+      message: `Resignation recorded. Settlement due: ₹${quote.totalAmount.toLocaleString('en-IN')}.`,
+      data: populated,
+    });
+  } catch (err) {
+    return res.status(err.status || 500).json({ success: false, message: err.message });
+  }
+};
+
+/** POST /api/loans/:id/extend-notice-charge — HR/Admin extends notice period & levies Rs. 2,000/month (Clause 9.2) */
+exports.addExtendedNoticeCharge = async (req, res) => {
+  try {
+    if (!access.isHR(req.user) && !access.isCompanyAdmin(req.user) && !access.isSuperAdmin(req.user)) {
+      return fail(res, 403, 'Only HR or Admin can extend notice period and levy charge.');
+    }
+    const { id } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(id)) return fail(res, 400, 'Invalid loan application id.');
+
+    const loan = await LoanApplication.findById(id);
+    if (!loan) return fail(res, 404, 'Loan application not found.');
+    if (loan.status !== 'PAID' || !loan.resignation?.isResigned) {
+      return fail(res, 409, 'Loan must be active (PAID) and marked resigned before extending notice period.');
+    }
+
+    const months = Math.max(1, Math.min(12, Math.round(Number(req.body?.months) || 1)));
+    const amount = months * 2000;
+    const extendedUntil = req.body?.extendedLastWorkingDay ? new Date(req.body.extendedLastWorkingDay) : null;
+    if (extendedUntil && Number.isNaN(extendedUntil.getTime())) {
+      return fail(res, 422, 'Invalid extended last working day.');
+    }
+    const cleanRemark = String(req.body?.remark || '').trim().slice(0, 500);
+    if (cleanRemark.length < 3) {
+      return fail(res, 422, 'HR remark is required (at least 3 characters).');
+    }
+
+    if (!Array.isArray(loan.resignation.extendedNoticeCharges)) {
+      loan.resignation.extendedNoticeCharges = [];
+    }
+    loan.resignation.extendedNoticeCharges.push({
+      months,
+      amount,
+      extendedUntil,
+      remark: cleanRemark,
+      addedBy: req.user._id,
+      addedAt: new Date(),
+    });
+    if (extendedUntil) {
+      loan.resignation.extendedLastWorkingDay = extendedUntil;
+    }
+    await loan.save();
+
+    const populated = await LoanApplication.findById(loan._id).populate(POPULATE).lean();
+    await loanNotifications.notifyApplicantStatus(req, populated, {
+      title: 'Notice Period Extended (₹2,000/mo Charge) ⚠️',
+      description: `Notice period extended by ${months} month(s) on loan ${populated.applicationNo}. ₹${amount.toLocaleString('en-IN')} added to settlement due.`,
+      stage: 'NOTICE_EXTENDED',
+    });
+
+    return res.json({
+      success: true,
+      message: `Extended notice period by ${months} month(s) and added ₹${amount.toLocaleString('en-IN')} charge.`,
+      data: populated,
+    });
+  } catch (err) {
+    return res.status(err.status || 500).json({ success: false, message: err.message });
+  }
+};
+
+/** POST /api/loans/:id/accounts-fnf-settle — Accounts settles & closes resigned employee's loan via FnF / Salary / Leave Encashment (Clause 9.2.3) */
+exports.settleLoanFnfByAccounts = async (req, res) => {
+  try {
+    if (!access.isAccounts(req.user) && !access.isCompanyAdmin(req.user) && !access.isSuperAdmin(req.user)) {
+      return fail(res, 403, 'Only Accounts or Admin can settle resigned employee loans via FnF.');
+    }
+    const { id } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(id)) return fail(res, 400, 'Invalid loan application id.');
+
+    const loan = await LoanApplication.findById(id);
+    if (!loan) return fail(res, 404, 'Loan application not found.');
+    if (loan.status !== 'PAID' || !loan.resignation?.isResigned) {
+      return fail(res, 409, 'Loan must be active (PAID) and marked resigned for FnF settlement.');
+    }
+
+    const recoverySource = String(req.body?.recoverySource || 'Full & Final Settlement').trim().slice(0, 120);
+    const proofUrl = String(req.body?.proofUrl || '').trim();
+    const cleanRemark = String(req.body?.remark || '').trim().slice(0, 500);
+    if (!proofUrl) {
+      return fail(res, 422, 'Settlement proof screenshot is required.');
+    }
+    if (cleanRemark.length < 3) {
+      return fail(res, 422, 'Accounts settlement remark is required (at least 3 characters).');
+    }
+
+    const quote = computeFullRepaymentQuote(loan);
+    const now = new Date();
+
+    for (const c of loan.insufficientSalaryCarryForwards || []) {
+      if (c.status === 'PENDING') {
+        c.status = 'RECOVERED';
+        c.recoveredAt = now;
+      }
+    }
+
+    loan.resignation.fnfSettlement = {
+      status: 'SETTLED',
+      totalAmount: quote.totalAmount,
+      recoverySource,
+      proofUrl,
+      remark: cleanRemark,
+      settledBy: req.user._id,
+      settledAt: now,
+    };
+    loan.closedByFullRepayment = true;
+    loan.status = 'CLOSED';
+    loan.closedAt = now;
+    await loan.save();
+
+    const populated = await LoanApplication.findById(loan._id).populate(POPULATE).lean();
+    const [hrUsers, accountsUsers] = await Promise.all([
+      resolveHrUsers(loan.companyId),
+      resolveAccountsUsers(loan.companyId),
+    ]);
+    await loanNotifications.notifyLoanClosed(req, populated, { hrUsers, accountsUsers });
+
+    return res.json({
+      success: true,
+      message: `Loan settled via ${recoverySource} (₹${quote.totalAmount.toLocaleString('en-IN')}) and closed.`,
+      data: populated,
+    });
+  } catch (err) {
+    return res.status(err.status || 500).json({ success: false, message: err.message });
   }
 };

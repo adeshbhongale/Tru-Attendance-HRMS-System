@@ -226,6 +226,32 @@ const LoanRepayModal = ({ visible, loan, outstandingAmount = 0, onClose, onSubmi
                       Rs. {formatIndianNumber(fullQuote?.interestApplied ?? 0)}
                     </Text>
                   </View>
+                  {(fullQuote?.foreclosureCharge ?? 0) > 0 && (
+                    <View style={styles.breakdownRow}>
+                      <Text style={styles.breakdownLabel}>
+                        Foreclosure Charge (&lt; {fullQuote.lockInMonths} mo lock-in)
+                      </Text>
+                      <Text style={styles.breakdownVal}>
+                        Rs. {formatIndianNumber(fullQuote.foreclosureCharge)}
+                      </Text>
+                    </View>
+                  )}
+                  {(fullQuote?.pendingCarryCharges ?? 0) > 0 && (
+                    <View style={styles.breakdownRow}>
+                      <Text style={styles.breakdownLabel}>Pending Insufficient Salary Charges</Text>
+                      <Text style={styles.breakdownVal}>
+                        Rs. {formatIndianNumber(fullQuote.pendingCarryCharges)}
+                      </Text>
+                    </View>
+                  )}
+                  {(fullQuote?.extendedNoticeCharge ?? 0) > 0 && (
+                    <View style={styles.breakdownRow}>
+                      <Text style={styles.breakdownLabel}>Extended Notice Period Charge</Text>
+                      <Text style={styles.breakdownVal}>
+                        Rs. {formatIndianNumber(fullQuote.extendedNoticeCharge)}
+                      </Text>
+                    </View>
+                  )}
                   <View style={styles.breakdownDivider} />
                   <View style={styles.breakdownRow}>
                     <Text style={styles.totalLabel}>Total Full Pay</Text>
@@ -234,6 +260,9 @@ const LoanRepayModal = ({ visible, loan, outstandingAmount = 0, onClose, onSubmi
                     </Text>
                   </View>
                   <Text style={styles.interestNote}>{fullQuote?.interestNote}</Text>
+                  {fullQuote?.foreclosureNote ? (
+                    <Text style={styles.interestNote}>{fullQuote.foreclosureNote}</Text>
+                  ) : null}
                 </View>
               )}
 

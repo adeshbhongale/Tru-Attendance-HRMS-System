@@ -57,16 +57,9 @@ export function getLoanRepaymentProgress(loan, referenceDate = new Date()) {
   if (status === 'CLOSED') {
     paidEmis = tenureMonths;
   } else if (status === 'PAID') {
-    const paidDate = loan.accountsApproval?.paidAt || loan.applicationDate || loan.createdAt;
-    if (paidDate) {
-      const istOffsetMs = 5.5 * 60 * 60 * 1000;
-      const nowIst = new Date(referenceDate.getTime() + istOffsetMs);
-      const paidIst = new Date(new Date(paidDate).getTime() + istOffsetMs);
-      const monthsElapsed =
-        (nowIst.getUTCFullYear() - paidIst.getUTCFullYear()) * 12 +
-        (nowIst.getUTCMonth() - paidIst.getUTCMonth());
-      paidEmis = Math.min(tenureMonths, Math.max(0, monthsElapsed));
-    }
+    paidEmis = Array.isArray(loan.paidInstallments)
+      ? Math.min(tenureMonths, loan.paidInstallments.length)
+      : 0;
   }
   const remainingEmis = Math.max(0, tenureMonths - paidEmis);
 
@@ -261,47 +254,64 @@ export function buildLoanJourneySteps(loan) {
   return [step1, step2, step3, step4, step5];
 }
 
-const LoanJourneyTimeline = ({ loan }) => {
+const LoanJourneyTimeline = ({ loan, defaultExpanded = false }) => {
+  const [expanded, setExpanded] = useState(defaultExpanded);
   const steps = buildLoanJourneySteps(loan);
   if (!steps.length) return null;
 
+  const doneCount = steps.filter((s) => s.state === 'done').length;
+
   return (
-    <div className="space-y-0">
-      <h4 className="text-sm font-extrabold text-slate-900 mb-3 m-0">Loan Journey</h4>
-      <div className="space-y-0">
-        {steps.map((s, idx) => {
-          const isLast = idx === steps.length - 1;
-          return (
-            <div key={s.step} className="flex items-start gap-3">
-              <div className="flex flex-col items-center">
-                <div
-                  className={`w-7 h-7 rounded-full flex items-center justify-center text-xs font-extrabold shrink-0 ${
-                    CIRCLE_STYLES[s.state] || CIRCLE_STYLES.pending
-                  }`}
-                >
-                  {s.step}
-                </div>
-                {!isLast && <div className="w-0.5 h-8 bg-slate-200 my-1" />}
-              </div>
-              <div className={`flex-1 ${isLast ? 'pb-0' : 'pb-3'}`}>
-                <div className="flex items-center justify-between gap-2 flex-wrap">
-                  <span className="text-xs font-extrabold text-slate-900">{s.title}</span>
-                  <span
-                    className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold border ${
-                      BADGE_STYLES[s.badge] || BADGE_STYLES.Pending
+    <div className="border border-slate-200 rounded-2xl overflow-hidden bg-slate-50/50">
+      <button
+        type="button"
+        onClick={() => setExpanded((p) => !p)}
+        className="w-full px-3.5 py-2.5 flex items-center justify-between text-left bg-white hover:bg-slate-50 cursor-pointer"
+      >
+        <div className="flex items-center gap-2">
+          <span className="text-xs font-extrabold text-slate-900">Loan Journey</span>
+          <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
+            {doneCount}/{steps.length} Steps
+          </span>
+        </div>
+        {expanded ? <ChevronUp size={16} className="text-slate-500" /> : <ChevronDown size={16} className="text-slate-500" />}
+      </button>
+      {expanded && (
+        <div className="p-3.5 border-t border-slate-200 bg-white space-y-0">
+          {steps.map((s, idx) => {
+            const isLast = idx === steps.length - 1;
+            return (
+              <div key={s.step} className="flex items-start gap-3">
+                <div className="flex flex-col items-center">
+                  <div
+                    className={`w-7 h-7 rounded-full flex items-center justify-center text-xs font-extrabold shrink-0 ${
+                      CIRCLE_STYLES[s.state] || CIRCLE_STYLES.pending
                     }`}
                   >
-                    {s.badge}
-                  </span>
+                    {s.step}
+                  </div>
+                  {!isLast && <div className="w-0.5 h-8 bg-slate-200 my-1" />}
                 </div>
-                <p className="text-xs text-slate-500 font-medium mt-1 m-0 leading-relaxed">
-                  {s.description}
-                </p>
+                <div className={`flex-1 ${isLast ? 'pb-0' : 'pb-3'}`}>
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <span className="text-xs font-extrabold text-slate-900">{s.title}</span>
+                    <span
+                      className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold border ${
+                        BADGE_STYLES[s.badge] || BADGE_STYLES.Pending
+                      }`}
+                    >
+                      {s.badge}
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-500 font-medium mt-1 m-0 leading-relaxed">
+                    {s.description}
+                  </p>
+                </div>
               </div>
-            </div>
-          );
-        })}
-      </div>
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 };
@@ -329,6 +339,7 @@ export function buildLoanRepaymentSchedule(loan, referenceDate = new Date()) {
 
   let startYear = null;
   let startMonth = null;
+  let waiveFirstMonthInterest = false;
   const stUpper = String(loan.status || '').toUpperCase();
   if (stUpper === 'PAID' || stUpper === 'CLOSED') {
     const paidDate = loan.accountsApproval?.paidAt || loan.applicationDate || loan.createdAt;
@@ -336,6 +347,7 @@ export function buildLoanRepaymentSchedule(loan, referenceDate = new Date()) {
       const paidIst = new Date(new Date(paidDate).getTime() + 5.5 * 60 * 60 * 1000);
       startYear = paidIst.getUTCFullYear();
       startMonth = paidIst.getUTCMonth() + 1;
+      waiveFirstMonthInterest = paidIst.getUTCDate() > 20;
     }
   }
 
@@ -354,25 +366,130 @@ export function buildLoanRepaymentSchedule(loan, referenceDate = new Date()) {
     currentStdEmi = calcEmi(opening, tenureMonths);
   }
 
+  const activeDeferments = (loan.deferments || [])
+    .filter((d) => String(d.status || '').toUpperCase() === 'ACTIVE');
+  const deferredByMonthKey = new Map();
+  for (const d of activeDeferments) {
+    deferredByMonthKey.set(`${Number(d.year)}-${Number(d.month)}`, d);
+  }
+  const carryForwards = loan.insufficientSalaryCarryForwards || [];
+  const carryByMonthKey = new Map();
+  for (const c of carryForwards) {
+    carryByMonthKey.set(`${Number(c.year)}-${Number(c.month)}`, c);
+  }
+
   const rows = [];
-  for (let m = 1; m <= tenureMonths; m += 1) {
-    const isLast = m === tenureMonths;
-    const interest = monthlyRate > 0 ? Math.round(opening * monthlyRate) : 0;
-    let emi;
+  let nonDeferredCount = 0;
+  let m = 0;
+  let pendingDefermentPenalty = 0;
+  let pendingCarryForwardEmi = 0;
+  let pendingCarryForwardFee = 0;
+  let pendingCarryForwardCount = 0;
+  const maxLoopMonths = tenureMonths + activeDeferments.length + carryForwards.length + 12;
+
+  while (nonDeferredCount < tenureMonths && m < maxLoopMonths) {
+    m += 1;
+    let period = `Month ${m}`;
+    let monthKey = '';
+    if (startYear !== null && startMonth !== null) {
+      const d = new Date(Date.UTC(startYear, startMonth - 1 + (m - 1), 1));
+      const calYear = d.getUTCFullYear();
+      const calMonth = d.getUTCMonth() + 1;
+      period = `${SHORT_MONTHS[d.getUTCMonth()]} ${calYear}`;
+      monthKey = `${calYear}-${calMonth}`;
+    }
+
+    const deferObj = monthKey ? deferredByMonthKey.get(monthKey) : null;
+    const isDeferred = Boolean(deferObj);
+    const carryObj = monthKey ? carryByMonthKey.get(monthKey) : null;
+    const isInsufficient = Boolean(carryObj);
+    const interest = (m === 1 && waiveFirstMonthInterest)
+      ? 0
+      : (monthlyRate > 0 ? Math.round(opening * monthlyRate) : 0);
+
+    if (isDeferred) {
+      const defermentFee = Number(deferObj.chargeAmount) || 500;
+      const closing = Math.max(0, opening + interest);
+      pendingDefermentPenalty += defermentFee;
+      rows.push({
+        month: m,
+        period,
+        opening,
+        interest,
+        emi: 0,
+        principalPart: 0,
+        closing,
+        paid: false,
+        deferred: true,
+        repaymentTag: 'Deferred (EMI shifted)',
+      });
+      opening = closing;
+      continue;
+    }
+
+    if (isInsufficient) {
+      const carryFee = Number(carryObj.chargeAmount) || 1000;
+      const unpaidEmi = Number(carryObj.unpaidEmi) || currentStdEmi;
+      const closing = Math.max(0, opening + interest);
+      pendingCarryForwardEmi += unpaidEmi;
+      pendingCarryForwardFee += carryFee;
+      pendingCarryForwardCount += 1;
+      rows.push({
+        month: m,
+        period,
+        opening,
+        interest,
+        emi: 0,
+        principalPart: 0,
+        closing,
+        paid: false,
+        deferred: true,
+        repaymentTag: `Insufficient Salary (+₹${carryFee.toLocaleString('en-IN')} carried forward)`,
+      });
+      opening = closing;
+      continue;
+    }
+
+    const recoveredCount = pendingCarryForwardCount;
+    const carryEmiThisMonth = pendingCarryForwardEmi;
+    const carryFeeThisMonth = pendingCarryForwardFee;
+    pendingCarryForwardCount = 0;
+    pendingCarryForwardEmi = 0;
+    pendingCarryForwardFee = 0;
+
+    nonDeferredCount = Math.min(tenureMonths, nonDeferredCount + 1 + recoveredCount);
+    const isLast = nonDeferredCount === tenureMonths;
+    let baseEmi;
     let principalPart;
     if (isLast) {
       principalPart = opening;
-      emi = opening + interest;
+      baseEmi = opening + interest;
     } else {
-      emi = Math.min(currentStdEmi, opening + interest);
-      principalPart = Math.max(0, emi - interest);
+      baseEmi = Math.min(currentStdEmi + carryEmiThisMonth, opening + interest);
+      principalPart = Math.max(0, baseEmi - interest);
     }
+    const penaltyThisMonth = pendingDefermentPenalty;
+    pendingDefermentPenalty = 0;
+    const emi = baseEmi + penaltyThisMonth + carryFeeThisMonth;
     const closing = Math.max(0, opening - principalPart);
-    let period = `Month ${m}`;
-    if (startYear !== null && startMonth !== null) {
-      const d = new Date(Date.UTC(startYear, startMonth - 1 + (m - 1), 1));
-      period = `${SHORT_MONTHS[d.getUTCMonth()]} ${d.getUTCFullYear()}`;
-    }
+    const partialAmtAtM = partialByMonth.get(nonDeferredCount) || 0;
+    const isFullPayDone = Boolean(loan.closedByFullRepayment) && stUpper === 'CLOSED' && nonDeferredCount === Math.max(1, paidEmis);
+
+    const baseTag = isFullPayDone
+      ? `Full Pay ₹${Number(loan.fullRepaymentRequest?.totalAmount || 0).toLocaleString('en-IN')}`
+      : partialAmtAtM > 0
+        ? `Partial Pay ₹${Number(partialAmtAtM).toLocaleString('en-IN')}`
+        : (nonDeferredCount === 1 && partialByMonth.has(0))
+          ? `Partial Pay ₹${Number(partialByMonth.get(0)).toLocaleString('en-IN')}`
+          : '';
+    const penaltyTag = penaltyThisMonth > 0
+      ? `+₹${penaltyThisMonth.toLocaleString('en-IN')} Deferment Penalty`
+      : '';
+    const carryTag = (carryEmiThisMonth + carryFeeThisMonth) > 0
+      ? `+₹${(carryEmiThisMonth + carryFeeThisMonth).toLocaleString('en-IN')} Carried Forward`
+      : '';
+    const repaymentTag = [penaltyTag, carryTag, baseTag].filter(Boolean).join(' • ');
+
     rows.push({
       month: m,
       period,
@@ -381,14 +498,16 @@ export function buildLoanRepaymentSchedule(loan, referenceDate = new Date()) {
       emi,
       principalPart,
       closing,
-      paid: m <= paidEmis,
+      paid: nonDeferredCount <= paidEmis,
+      deferred: false,
+      repaymentTag,
     });
     opening = closing;
-    if (partialByMonth.has(m) && m < tenureMonths) {
-      opening = Math.max(0, opening - partialByMonth.get(m));
-      currentStdEmi = calcEmi(opening, tenureMonths - m);
+    if (partialByMonth.has(nonDeferredCount) && nonDeferredCount < tenureMonths) {
+      opening = Math.max(0, opening - partialByMonth.get(nonDeferredCount));
+      currentStdEmi = calcEmi(opening, tenureMonths - nonDeferredCount);
     }
-    if (closing === 0 && !isLast && !partialByMonth.has(m)) break;
+    if (closing === 0 && !isLast && !partialByMonth.has(nonDeferredCount)) break;
   }
   return rows;
 }
@@ -410,7 +529,7 @@ export const LoanRepaymentScheduleTable = ({ loan, defaultExpanded = false }) =>
         <div className="flex items-center gap-2">
           <span className="text-xs font-extrabold text-slate-900">Repayment Schedule</span>
           <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-indigo-50 text-indigo-700 border border-indigo-200">
-            {progress?.paidEmis ?? 0}/{schedule.length} Paid
+            {progress?.paidEmis ?? 0}/{progress?.tenureMonths ?? schedule.length} Paid
           </span>
         </div>
         {expanded ? <ChevronUp size={16} className="text-slate-500" /> : <ChevronDown size={16} className="text-slate-500" />}
@@ -422,8 +541,8 @@ export const LoanRepaymentScheduleTable = ({ loan, defaultExpanded = false }) =>
               <tr>
                 <th className="py-2 px-2.5 text-left">Month</th>
                 <th className="py-2 px-2.5">Opening</th>
-                <th className="py-2 px-2.5">Interest</th>
                 <th className="py-2 px-2.5">EMI</th>
+                <th className="py-2 px-2.5">Interest</th>
                 <th className="py-2 px-2.5">Principal</th>
                 <th className="py-2 px-2.5">Closing</th>
                 <th className="py-2 px-2.5 text-center">Status</th>
@@ -431,23 +550,51 @@ export const LoanRepaymentScheduleTable = ({ loan, defaultExpanded = false }) =>
             </thead>
             <tbody className="divide-y divide-slate-100">
               {schedule.map((r) => (
-                <tr key={r.month} className={r.paid ? 'bg-emerald-100/70' : 'hover:bg-slate-50'}>
+                <tr
+                  key={r.month}
+                  className={
+                    r.paid
+                      ? 'bg-emerald-100/70'
+                      : r.deferred
+                        ? 'bg-amber-100/70'
+                        : 'hover:bg-slate-50'
+                  }
+                >
                   <td className="py-1.5 px-2.5 text-left font-bold text-slate-700 whitespace-nowrap">{r.period}</td>
                   <td className="py-1.5 px-2.5 tabular-nums">₹{r.opening.toLocaleString('en-IN')}</td>
-                  <td className="py-1.5 px-2.5 tabular-nums text-slate-500">₹{r.interest.toLocaleString('en-IN')}</td>
-                  <td className={`py-1.5 px-2.5 tabular-nums font-bold ${r.paid ? 'text-emerald-700' : 'text-indigo-700'}`}>
+                  <td
+                    className={`py-1.5 px-2.5 tabular-nums font-bold ${
+                      r.paid ? 'text-emerald-700' : r.deferred ? 'text-amber-700' : 'text-indigo-700'
+                    }`}
+                  >
                     ₹{r.emi.toLocaleString('en-IN')}
                   </td>
+                  <td className="py-1.5 px-2.5 tabular-nums text-slate-500">₹{r.interest.toLocaleString('en-IN')}</td>
                   <td className="py-1.5 px-2.5 tabular-nums">₹{r.principalPart.toLocaleString('en-IN')}</td>
                   <td className="py-1.5 px-2.5 tabular-nums font-semibold">₹{r.closing.toLocaleString('en-IN')}</td>
                   <td className="py-1.5 px-2.5 text-center">
-                    <span
-                      className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
-                        r.paid ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-700'
-                      }`}
-                    >
-                      {r.paid ? 'Paid' : 'Pending'}
-                    </span>
+                    <div className="flex flex-col items-center gap-0.5">
+                      <span
+                        className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                          r.paid
+                            ? 'bg-emerald-100 text-emerald-700'
+                            : r.deferred
+                              ? 'bg-amber-200 text-amber-800'
+                              : 'bg-amber-100 text-amber-700'
+                        }`}
+                      >
+                        {r.paid ? 'Paid' : r.deferred ? 'Deferred' : 'Pending'}
+                      </span>
+                      {r.repaymentTag && (
+                        <span
+                          className={`px-1.5 py-0.5 rounded-md text-[9px] font-bold whitespace-nowrap ${
+                            r.deferred ? 'bg-amber-200 text-amber-900' : 'bg-indigo-100 text-indigo-700'
+                          }`}
+                        >
+                          {r.repaymentTag}
+                        </span>
+                      )}
+                    </div>
                   </td>
                 </tr>
               ))}

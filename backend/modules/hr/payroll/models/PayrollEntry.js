@@ -44,6 +44,36 @@ const PayrollEntrySchema = new mongoose.Schema({
     default: 0,
     min: 0,
   },
+  basicSalary: {
+    type: Number,
+    default: 0,
+    min: 0,
+  },
+  da: {
+    type: Number,
+    default: 0,
+    min: 0,
+  },
+  basicDA: {
+    type: Number,
+    default: 0,
+    min: 0,
+  },
+  hra: {
+    type: Number,
+    default: 0,
+    min: 0,
+  },
+  washingAllowance: {
+    type: Number,
+    default: 0,
+    min: 0,
+  },
+  otherAllowance: {
+    type: Number,
+    default: 0,
+    min: 0,
+  },
   pf: {
     type: Number,
     default: 0,
@@ -84,6 +114,20 @@ const PayrollEntrySchema = new mongoose.Schema({
     default: 0,
     min: 0,
   },
+  incentive: {
+    type: Number,
+    default: 0,
+    min: 0,
+  },
+  salaryOnHold: {
+    type: Boolean,
+    default: false,
+  },
+  salarySlabOverride: {
+    type: String,
+    enum: ['7-10', '11-13', '14-16', '', null],
+    default: null,
+  },
   // Per-month overrides used when editing a previous/locked month without mutating current Employee master
   basicPayOverride: {
     type: Number,
@@ -119,6 +163,53 @@ const PayrollEntrySchema = new mongoose.Schema({
   lockedSnapshot: {
     type: mongoose.Schema.Types.Mixed,
     default: null,
+  },
+  accountsPaid: {
+    type: Boolean,
+    default: false,
+  },
+  accountsPaidAt: {
+    type: Date,
+    default: null,
+  },
+  accountsPaidBy: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'User',
+    default: null,
+  },
+  accountsPaymentProofUrl: {
+    type: String,
+    trim: true,
+    default: '',
+  },
+  accountsPaymentProof: {
+    name: { type: String, trim: true, default: '' },
+    url: { type: String, trim: true, default: '' },
+    type: { type: String, trim: true, default: '' },
+    size: { type: Number, default: 0 },
+  },
+  accountsPaymentRemark: {
+    type: String,
+    trim: true,
+    default: '',
+  },
+  payslipGenerated: {
+    type: Boolean,
+    default: false,
+  },
+  payslipGeneratedAt: {
+    type: Date,
+    default: null,
+  },
+  payslipGeneratedBy: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'User',
+    default: null,
+  },
+  loanEmiDeducted: {
+    type: Number,
+    default: 0,
+    min: 0,
   },
   updatedBy: {
     type: mongoose.Schema.Types.ObjectId,

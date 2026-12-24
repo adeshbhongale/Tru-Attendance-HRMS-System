@@ -36,6 +36,7 @@ import MaterialMovementDashboardPage from './pages/MaterialMovementDashboardPage
 import Materials from './pages/Materials';
 import OrgChart from './pages/OrgChart';
 import PayrollPage from './pages/PayrollPage';
+import PayrollPaymentsPage from './pages/PayrollPaymentsPage';
 import PendingApprovals from './pages/PendingApprovals';
 import Products from './pages/Products';
 import Profile from './pages/Profile';
@@ -95,6 +96,7 @@ const AppContent = () => {
   const canAccessMaterialMovement = isSuperAdmin || isCompanyAdmin || isStoreAdmin;
   const canAccessAdminNotifications = (isSuperAdmin || isCompanyAdmin || isHRAdmin) && !isAccountAdmin && !isStoreAdmin;
   const canAccessExpenseDashboard = (isSuperAdmin || isCompanyAdmin || isHRAdmin || isAccountAdmin) && !isStoreAdmin;
+  const canAccessPayrollPayments = isSuperAdmin || isCompanyAdmin || isAccountAdmin;
 
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
   const toggleSidebar = () => setIsSidebarOpen(!isSidebarOpen);
@@ -247,6 +249,7 @@ const AppContent = () => {
 
             {/* Expense Management & Dashboard */}
             <Route path="/payroll" element={isAuthenticated ? (canAccessHRSetup ? <PayrollPage /> : <Navigate to="/" />) : <Navigate to="/login" />} />
+            <Route path="/payroll-payments" element={isAuthenticated ? (canAccessPayrollPayments ? <PayrollPaymentsPage /> : <Navigate to="/" />) : <Navigate to="/login" />} />
             <Route path="/expense-management" element={isAuthenticated ? (canAccessHRSetup ? <ExpenseManagement /> : <Navigate to="/" />) : <Navigate to="/login" />} />
             <Route path="/expense-dashboard" element={isAuthenticated ? (canAccessExpenseDashboard ? <ExpenseDashboardPage /> : <Navigate to="/" />) : <Navigate to="/login" />} />
             <Route path="/expenses-dashboard" element={isAuthenticated ? (canAccessExpenseDashboard ? <ExpenseDashboardPage /> : <Navigate to="/" />) : <Navigate to="/login" />} />

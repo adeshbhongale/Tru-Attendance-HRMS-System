@@ -121,6 +121,29 @@ function summarizeApprovedLeavesDetailed(
     useLiveLeaveTypePaidFlag,
   } = resolvedPolicy;
 
+  // Pre-scan Attendance records so any day the employee actually punched in / worked
+  // overrides an Approved full-day leave in payroll (even if Leave wasn't reverted).
+  const workedDayKeys = new Set();
+  if (Array.isArray(attendanceRecords)) {
+    for (const rec of attendanceRecords) {
+      if (!rec?.date) continue;
+      const attIST = getISTDate(rec.date);
+      if (
+        Number.isNaN(attIST.getTime()) ||
+        attIST.getTime() < periodStart.getTime() ||
+        attIST.getTime() > periodEnd.getTime()
+      ) {
+        continue;
+      }
+      const hasWorked =
+        Boolean(rec.punchIn?.time) ||
+        ['Present', 'Late', 'Half Day'].includes(String(rec.status || ''));
+      if (hasWorked) {
+        workedDayKeys.add(getISTDateKey(attIST));
+      }
+    }
+  }
+
   let approvedLeaveDays = 0;
   let sameDay100LeaveDays = 0;
   let sameDay125LeaveDays = 0;
@@ -192,7 +215,7 @@ function summarizeApprovedLeavesDetailed(
     for (let ts = clippedStart.getTime(); ts <= clippedEnd.getTime(); ts += ONE_DAY_MS) {
       const d = new Date(ts);
       const dayKey = getISTDateKey(d);
-      if (revertedSet.has(dayKey)) continue;
+      if (revertedSet.has(dayKey) || workedDayKeys.has(dayKey)) continue;
       if (!isSundayIST(d)) {
         if (isPaidLeave) {
           paidLeaveDays += 1;

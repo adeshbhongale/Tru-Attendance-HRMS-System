@@ -12,7 +12,7 @@ export const PAYROLL_COLUMNS = [
   { key: 'department', label: 'Department', widthClass: 'min-w-[95px] max-w-[125px]', align: 'left', editable: false },
   { key: 'dateOfJoining', label: 'Date of Joining', widthClass: 'min-w-[88px]', align: 'center', editable: false },
   { key: 'uan', label: 'UAN No.', widthClass: 'min-w-[115px]', align: 'left', editable: true },
-  { key: 'basicPay', label: 'Basic Pay', widthClass: 'min-w-[105px]', align: 'right', editable: true, sumInTotals: true },
+  { key: 'grossSalary', label: 'Gross Salary', widthClass: 'min-w-[105px]', align: 'right', editable: true, sumInTotals: true },
   { key: 'daysOfMonth', label: 'Days of Month', widthClass: 'min-w-[66px]', align: 'center', editable: false },
   { key: 'sunday', label: 'Sunday', widthClass: 'min-w-[54px]', align: 'center', editable: false },
   { key: 'workingDays', label: 'Working Days', widthClass: 'min-w-[68px]', align: 'center', editable: false },
@@ -26,6 +26,11 @@ export const PAYROLL_COLUMNS = [
   { key: 'lateDeduction', label: 'Late Marks', group: 'Deduction', widthClass: 'min-w-[115px]', align: 'right', editable: true, sumInTotals: true },
   { key: 'otherDeduction', label: 'Other', group: 'Deduction', widthClass: 'min-w-[86px]', align: 'right', editable: true, sumInTotals: true },
   { key: 'netPay', label: 'Net Pay', widthClass: 'min-w-[88px]', align: 'right', editable: false, sumInTotals: true },
+  { key: 'basicSalary', label: 'Basic Salary', widthClass: 'min-w-[100px]', align: 'right', editable: true, sumInTotals: true },
+  { key: 'da', label: 'DA', widthClass: 'min-w-[88px]', align: 'right', editable: true, sumInTotals: true },
+  { key: 'hra', label: 'HRA', group: 'Allowance', widthClass: 'min-w-[88px]', align: 'right', editable: true, sumInTotals: true },
+  { key: 'washingAllowance', label: 'Washing Allowance', group: 'Allowance', widthClass: 'min-w-[120px]', align: 'right', editable: true, sumInTotals: true },
+  { key: 'otherAllowance', label: 'Other Allowance', group: 'Allowance', widthClass: 'min-w-[115px]', align: 'right', editable: true, sumInTotals: true },
   { key: 'pf', label: 'PF', group: 'Statutory', widthClass: 'min-w-[86px]', align: 'right', editable: true, sumInTotals: true },
   { key: 'esic', label: 'ESIC', group: 'Statutory', widthClass: 'min-w-[86px]', align: 'right', editable: true, sumInTotals: true },
   { key: 'pt', label: 'PT', group: 'Statutory', widthClass: 'min-w-[82px]', align: 'right', editable: true, sumInTotals: true },
@@ -33,9 +38,15 @@ export const PAYROLL_COLUMNS = [
   { key: 'finalPay', label: 'Final Pay', widthClass: 'min-w-[92px]', align: 'right', editable: false, sumInTotals: true },
   { key: 'retention', label: 'Retention', widthClass: 'min-w-[104px]', align: 'right', editable: true, sumInTotals: true },
   { key: 'advance', label: 'Advance', widthClass: 'min-w-[88px]', align: 'right', editable: true, sumInTotals: true },
-  { key: 'loan', label: 'Loan', widthClass: 'min-w-[88px]', align: 'right', editable: true, sumInTotals: true },
+  { key: 'loan', label: 'EMI', group: 'Loan', widthClass: 'min-w-[88px]', align: 'right', editable: true, sumInTotals: true },
+  { key: 'loanDeferment', label: 'Deferment', group: 'Loan', widthClass: 'min-w-[92px]', align: 'right', editable: false, sumInTotals: true },
+  { key: 'incentive', label: 'Incentive', widthClass: 'min-w-[92px]', align: 'right', editable: true, sumInTotals: true },
   { key: 'bankPay', label: 'Bank Pay', widthClass: 'min-w-[96px]', align: 'right', editable: false, sumInTotals: true },
+  { key: 'salaryOnHold', label: 'Hold / Release Pay', widthClass: 'min-w-[126px]', align: 'center', editable: true },
+  { key: 'salarySlab', label: 'Slab', widthClass: 'min-w-[132px]', align: 'center', editable: true },
+  { key: 'bankDetails', label: 'Bank Details', widthClass: 'min-w-[200px]', align: 'left', editable: false },
   { key: 'verified', label: 'Status', widthClass: 'min-w-[126px]', align: 'center', editable: true },
+  { key: 'generatePayslip', label: 'Generate Payslip', widthClass: 'min-w-[144px]', align: 'center', editable: false },
 ];
 
 const LATE_FLAT_AMOUNT = 300;
@@ -101,7 +112,12 @@ export function computeDisplayHalfDays({
 export function recalculateRowPreview(row, patch = {}, settings = {}) {
   const nextUan = patch.uan !== undefined ? String(patch.uan) : (row.uan || '');
 
-  const rawBasic = patch.basicPay !== undefined ? Number(patch.basicPay) : Number(row.basicPay);
+  const rawBasic =
+    patch.grossSalary !== undefined
+      ? Number(patch.grossSalary)
+      : patch.basicPay !== undefined
+      ? Number(patch.basicPay)
+      : Number(row.grossSalary ?? row.basicPay);
   const basicPay = Number.isFinite(rawBasic) && rawBasic > 0 ? roundUpRupee(rawBasic) : 0;
 
   const workingDays = Number(row.workingDays) > 0 ? Math.round(Number(row.workingDays)) : 0;
@@ -255,8 +271,12 @@ export function recalculateRowPreview(row, patch = {}, settings = {}) {
 
   const finalPay = netPay - statutoryTotal;
 
+  const retentionPct =
+    Number.isFinite(Number(settings?.retentionPercentage)) && Number(settings?.retentionPercentage) >= 0
+      ? Number(settings.retentionPercentage)
+      : 10;
   const retentionComputed =
-    isPermanent || workingDays <= 0 ? 0 : roundUpRupee(Math.max(0, basicPay) * 0.05);
+    isPermanent || workingDays <= 0 ? 0 : roundUpRupee(Math.max(0, basicPay) * (retentionPct / 100));
   let retentionOverridden = !isPermanent && Boolean(row.retentionOverridden);
   let retention = isPermanent
     ? 0
@@ -278,10 +298,36 @@ export function recalculateRowPreview(row, patch = {}, settings = {}) {
   const rawAdvance = 'advance' in patch ? Number(patch.advance) : Number(row.advance);
   const advance = Number.isFinite(rawAdvance) && rawAdvance > 0 ? roundUpRupee(rawAdvance) : 0;
 
-  const rawLoan = 'loan' in patch ? Number(patch.loan) : Number(row.loan);
-  const loan = Number.isFinite(rawLoan) && rawLoan > 0 ? roundUpRupee(rawLoan) : 0;
+  const hasManualLoanPatch = 'loan' in patch && patch.loan !== null && patch.loan !== undefined;
+  const baseScheduledLoan = hasManualLoanPatch
+    ? Number(patch.loan)
+    : (row.insufficientSalaryForLoan ? Number(row.carriedForwardLoanEmi || 0) : Number(row.loan));
+  const scheduledLoan = Number.isFinite(baseScheduledLoan) && baseScheduledLoan > 0
+    ? roundUpRupee(baseScheduledLoan)
+    : 0;
 
-  const bankPay = finalPay - retention - advance - loan;
+  // Clause 7.2: If salary before EMI deduction < scheduled EMI, no EMI is deducted this month.
+  const salaryBeforeLoan = finalPay - retention - advance;
+  const insufficientSalaryForLoan = !hasManualLoanPatch && scheduledLoan > 0 && salaryBeforeLoan < scheduledLoan;
+  const loan = insufficientSalaryForLoan ? 0 : scheduledLoan;
+  const carriedForwardLoanEmi = insufficientSalaryForLoan ? scheduledLoan : 0;
+  const insufficientSalaryCharge = insufficientSalaryForLoan ? 1000 : 0;
+
+  const rawIncentive = 'incentive' in patch ? Number(patch.incentive) : Number(row.incentive);
+  const incentive = Number.isFinite(rawIncentive) && rawIncentive > 0 ? roundUpRupee(rawIncentive) : 0;
+
+  const bankPay = finalPay - retention - advance - loan + incentive;
+
+  const rawBasicSalary = 'basicSalary' in patch ? Number(patch.basicSalary) : Number(row.basicSalary);
+  const basicSalary = isPermanent && Number.isFinite(rawBasicSalary) && rawBasicSalary > 0 ? roundUpRupee(rawBasicSalary) : 0;
+  const rawDa = 'da' in patch ? Number(patch.da) : Number(row.da);
+  const da = isPermanent && Number.isFinite(rawDa) && rawDa > 0 ? roundUpRupee(rawDa) : 0;
+  const rawHra = 'hra' in patch ? Number(patch.hra) : Number(row.hra);
+  const hra = isPermanent && Number.isFinite(rawHra) && rawHra > 0 ? roundUpRupee(rawHra) : 0;
+  const rawWashing = 'washingAllowance' in patch ? Number(patch.washingAllowance) : Number(row.washingAllowance);
+  const washingAllowance = isPermanent && Number.isFinite(rawWashing) && rawWashing > 0 ? roundUpRupee(rawWashing) : 0;
+  const rawOtherAllowance = 'otherAllowance' in patch ? Number(patch.otherAllowance) : Number(row.otherAllowance);
+  const otherAllowance = isPermanent && Number.isFinite(rawOtherAllowance) && rawOtherAllowance > 0 ? roundUpRupee(rawOtherAllowance) : 0;
 
   const { extraLeaveHalfDays, totalHalfDays } = computeDisplayHalfDays({
     lateHalfDays: halfDays,
@@ -293,6 +339,7 @@ export function recalculateRowPreview(row, patch = {}, settings = {}) {
   return {
     ...row,
     uan: nextUan,
+    grossSalary: basicPay,
     basicPay,
     payPerDay,
     leaves,
@@ -324,9 +371,20 @@ export function recalculateRowPreview(row, patch = {}, settings = {}) {
     retention,
     retentionComputed,
     retentionOverridden: isPermanent ? false : retentionOverridden,
+    insufficientSalaryForLoan,
+    carriedForwardLoanEmi,
+    insufficientSalaryCharge,
     advance,
     loan,
+    incentive,
     bankPay,
+    salaryOnHold: 'salaryOnHold' in patch ? Boolean(patch.salaryOnHold) : Boolean(row.salaryOnHold),
+    salarySlab: 'salarySlab' in patch ? String(patch.salarySlab || '') : String(row.salarySlab || ''),
+    basicSalary,
+    da,
+    hra,
+    washingAllowance,
+    otherAllowance,
     verified: patch.verified !== undefined ? Boolean(patch.verified) : Boolean(row.verified),
   };
 }
@@ -337,6 +395,7 @@ export function recalculateRowPreview(row, patch = {}, settings = {}) {
 export function computeTotals(rows = []) {
   return rows.reduce(
     (acc, r) => ({
+      grossSalary: acc.grossSalary + (Number(r.grossSalary ?? r.basicPay) || 0),
       basicPay: acc.basicPay + (Number(r.basicPay) || 0),
       total: acc.total + (Number(r.total) || 0),
       leaveDeduction: acc.leaveDeduction + (Number(r.leaveDeduction) || 0),
@@ -352,9 +411,17 @@ export function computeTotals(rows = []) {
       retention: acc.retention + (Number(r.retention) || 0),
       advance: acc.advance + (Number(r.advance) || 0),
       loan: acc.loan + (Number(r.loan) || 0),
+      loanDeferment: acc.loanDeferment + (Number(r.loanDeferment) || 0),
+      incentive: acc.incentive + (Number(r.incentive) || 0),
       bankPay: acc.bankPay + (Number(r.bankPay) || 0),
+      basicSalary: acc.basicSalary + (Number(r.basicSalary) || 0),
+      da: acc.da + (Number(r.da) || 0),
+      hra: acc.hra + (Number(r.hra) || 0),
+      washingAllowance: acc.washingAllowance + (Number(r.washingAllowance) || 0),
+      otherAllowance: acc.otherAllowance + (Number(r.otherAllowance) || 0),
     }),
     {
+      grossSalary: 0,
       basicPay: 0,
       total: 0,
       leaveDeduction: 0,
@@ -370,7 +437,14 @@ export function computeTotals(rows = []) {
       retention: 0,
       advance: 0,
       loan: 0,
+      loanDeferment: 0,
+      incentive: 0,
       bankPay: 0,
+      basicSalary: 0,
+      da: 0,
+      hra: 0,
+      washingAllowance: 0,
+      otherAllowance: 0,
     }
   );
 }

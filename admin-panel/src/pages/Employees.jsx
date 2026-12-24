@@ -16,8 +16,10 @@ import {
   FileSpreadsheet,
   FileText,
   HeartPulse,
+  Landmark,
   Layers,
   Loader2,
+  Lock,
   Phone,
   Save,
   Search,
@@ -185,6 +187,50 @@ const Employees = () => {
   const [levels, setLevels] = useState([]);
   const [grades, setGrades] = useState([]);
 
+  const EMPTY_BANK_ACCOUNT = {
+    accountHolderName: '',
+    bankName: '',
+    accountNumber: '',
+    ifscCode: '',
+    branchName: '',
+  };
+
+  const SALARY_SLABS = [
+    {
+      value: '7-10',
+      label: '7 to 10',
+      subtitle: 'TL / Manager',
+      description: 'Team Leads, Managers, and senior leadership roles',
+    },
+    {
+      value: '11-13',
+      label: '11 to 13',
+      subtitle: 'Permanent / Junior / Senior',
+      description: 'Confirmed permanent staff, junior and senior executives',
+    },
+    {
+      value: '14-16',
+      label: '14 to 16',
+      subtitle: 'Trainee / Probation / Notice Period',
+      description: 'Trainees, employees on probation, or serving notice period',
+    },
+  ];
+
+  const suggestSalarySlab = (empStatus, designation) => {
+    const desig = String(designation || '').toLowerCase();
+    const status = String(empStatus || '').toLowerCase();
+    if (status === 'training' || status === 'probation' || desig.includes('trainee') || desig.includes('intern')) {
+      return '14-16';
+    }
+    if (/\b(tl|team lead|manager|mgr|head|lead|vp|director)\b/i.test(desig)) {
+      return '7-10';
+    }
+    if (status === 'permanent') {
+      return '11-13';
+    }
+    return '14-16';
+  };
+
   const [formData, setFormData] = useState({
     employeeIdCode: '',
     name: '',
@@ -200,6 +246,14 @@ const Employees = () => {
     role: '',
     status: '',
     employmentStatus: 'Training',
+    salarySlab: '14-16',
+    bankDetails: {
+      personal: { ...EMPTY_BANK_ACCOUNT },
+      salary: { ...EMPTY_BANK_ACCOUNT },
+    },
+    uan: '',
+    esicNo: '',
+    panNo: '',
     joiningDate: new Date().toISOString().split('T')[0],
     roleLevel: '',
     roleGrade: '',
@@ -461,6 +515,14 @@ const Employees = () => {
         role: emp.role || 'employee',
         status: emp.status || 'active',
         employmentStatus: emp.employmentStatus || 'Training',
+        salarySlab: emp.salarySlab || '',
+        bankDetails: {
+          personal: { ...EMPTY_BANK_ACCOUNT, ...(emp.bankDetails?.personal || {}) },
+          salary: { ...EMPTY_BANK_ACCOUNT, ...(emp.bankDetails?.salary || {}) },
+        },
+        uan: emp.uan || '',
+        esicNo: emp.esicNo || '',
+        panNo: emp.panNo || '',
         profileImage: emp.profileImage || '',
         joiningDate: safeFormatDate(emp.joiningDate, safeFormatDate(emp.createdAt, new Date().toISOString().split('T')[0])),
         roleLevel: emp.roleLevel || '',
@@ -497,6 +559,14 @@ const Employees = () => {
         role: 'employee',
         status: 'active',
         employmentStatus: 'Training',
+        salarySlab: '14-16',
+        bankDetails: {
+          personal: { ...EMPTY_BANK_ACCOUNT },
+          salary: { ...EMPTY_BANK_ACCOUNT },
+        },
+        uan: '',
+        esicNo: '',
+        panNo: '',
         profileImage: '',
         joiningDate: new Date().toISOString().split('T')[0],
         roleLevel: '',
@@ -723,6 +793,12 @@ const Employees = () => {
       return toast.error(`Mobile number ${formData.mobile} is already assigned to ${duplicateMobile.name}. Please use a unique mobile number.`);
     }
 
+    const cleanUan = String(formData.uan || '').trim();
+    if (cleanUan && !/^\d{12}$/.test(cleanUan)) {
+      setModalTab('bank_slab');
+      return toast.error('EPF UAN must be exactly 12 numeric digits');
+    }
+
     try {
       setSaving(true);
       const data = new FormData();
@@ -732,6 +808,10 @@ const Employees = () => {
         if (editingEmployee && key === 'password') return;
         if (key === 'documents') {
           data.append('documents', JSON.stringify(formData.documents || []));
+          return;
+        }
+        if (key === 'bankDetails') {
+          data.append('bankDetails', JSON.stringify(formData.bankDetails || {}));
           return;
         }
         if (formData[key] !== undefined && formData[key] !== null) {
@@ -1328,6 +1408,17 @@ const Employees = () => {
                 >
                   <FileText size={15} />
                   Documents ({formData.documents?.length || 0})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setModalTab('bank_slab');
+                    if (modalFormRef.current) modalFormRef.current.scrollTop = 0;
+                  }}
+                  className={`px-5 py-2.5 rounded-xl font-bold text-xs transition-all flex items-center gap-2 whitespace-nowrap ${modalTab === 'bank_slab' ? 'bg-indigo-600 text-white shadow-md shadow-indigo-100' : 'bg-white text-slate-600 hover:bg-slate-100 border border-slate-200/60'}`}
+                >
+                  <Landmark size={15} />
+                  Bank & Salary Slab
                 </button>
               </div>
 
@@ -2295,6 +2386,368 @@ const Employees = () => {
                           ))}
                         </div>
                       )}
+                    </div>
+                  </div>
+                )}
+
+                {modalTab === 'bank_slab' && (
+                  <div className="space-y-8">
+                    {/* Salary Slab Section */}
+                    <div className="p-6 bg-slate-50/70 rounded-3xl border border-slate-200/70 space-y-4">
+                      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                        <div>
+                          <h4 className="text-sm font-extrabold text-slate-900 m-0">Salary Slab (Pay Cycle)</h4>
+                          <p className="text-xs font-medium text-slate-500 mt-0.5 m-0">
+                            Assign the salary slab in which this employee gets paid based on their position.
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const suggested = suggestSalarySlab(formData.employmentStatus, formData.designation);
+                            setFormData((prev) => ({ ...prev, salarySlab: suggested }));
+                            toast.success(`Suggested slab ${suggested} based on ${formData.employmentStatus}${formData.designation ? ` / ${formData.designation}` : ''}`);
+                          }}
+                          className="px-3.5 py-2 rounded-xl bg-indigo-50 text-indigo-700 border border-indigo-200 text-xs font-bold hover:bg-indigo-100 transition-all cursor-pointer shrink-0"
+                        >
+                          Auto-Suggest by Position
+                        </button>
+                      </div>
+
+                      <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                        {SALARY_SLABS.map((slab) => {
+                          const selected = formData.salarySlab === slab.value;
+                          return (
+                            <button
+                              key={slab.value}
+                              type="button"
+                              onClick={() => setFormData((prev) => ({ ...prev, salarySlab: slab.value }))}
+                              className={`text-left p-4 rounded-2xl border-2 transition-all cursor-pointer ${
+                                selected
+                                  ? 'border-indigo-600 bg-indigo-50/70 shadow-sm'
+                                  : 'border-slate-200 bg-white hover:border-slate-300'
+                              }`}
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <span className={`text-sm font-extrabold ${selected ? 'text-indigo-700' : 'text-slate-900'}`}>
+                                  Slab {slab.label}
+                                </span>
+                                <span
+                                  className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                                    selected ? 'bg-indigo-600 text-white' : 'bg-slate-100 text-slate-600'
+                                  }`}
+                                >
+                                  {slab.value}
+                                </span>
+                              </div>
+                              <p className="text-xs font-bold text-slate-700 mt-1 m-0">{slab.subtitle}</p>
+                              <p className="text-[11px] font-medium text-slate-500 mt-1 m-0">{slab.description}</p>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    {/* Personal Bank Details */}
+                    <div className="p-6 bg-white rounded-3xl border border-slate-200/80 space-y-4 shadow-sm">
+                      <div>
+                        <h4 className="text-sm font-extrabold text-slate-900 m-0">Personal Bank Details</h4>
+                        <p className="text-xs font-medium text-slate-500 mt-0.5 m-0">
+                          Employee&apos;s personal bank account information.
+                        </p>
+                      </div>
+
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                        <div>
+                          <label className="block text-[11px] font-bold text-slate-600 uppercase mb-1.5">Account Holder Name</label>
+                          <input
+                            type="text"
+                            value={formData.bankDetails?.personal?.accountHolderName || ''}
+                            onChange={(e) =>
+                              setFormData((prev) => ({
+                                ...prev,
+                                bankDetails: {
+                                  ...prev.bankDetails,
+                                  personal: { ...prev.bankDetails?.personal, accountHolderName: e.target.value },
+                                },
+                              }))
+                            }
+                            placeholder="As per bank passbook"
+                            className="w-full px-4 py-3 rounded-xl border border-slate-200 bg-slate-50 text-xs font-bold text-slate-800 outline-none focus:border-indigo-500 focus:bg-white"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] font-bold text-slate-600 uppercase mb-1.5">Bank Name</label>
+                          <input
+                            type="text"
+                            value={formData.bankDetails?.personal?.bankName || ''}
+                            onChange={(e) =>
+                              setFormData((prev) => ({
+                                ...prev,
+                                bankDetails: {
+                                  ...prev.bankDetails,
+                                  personal: { ...prev.bankDetails?.personal, bankName: e.target.value },
+                                },
+                              }))
+                            }
+                            placeholder="e.g. HDFC Bank, SBI"
+                            className="w-full px-4 py-3 rounded-xl border border-slate-200 bg-slate-50 text-xs font-bold text-slate-800 outline-none focus:border-indigo-500 focus:bg-white"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] font-bold text-slate-600 uppercase mb-1.5">Account Number</label>
+                          <input
+                            type="text"
+                            value={formData.bankDetails?.personal?.accountNumber || ''}
+                            onChange={(e) =>
+                              setFormData((prev) => ({
+                                ...prev,
+                                bankDetails: {
+                                  ...prev.bankDetails,
+                                  personal: { ...prev.bankDetails?.personal, accountNumber: e.target.value },
+                                },
+                              }))
+                            }
+                            placeholder="Enter account number"
+                            className="w-full px-4 py-3 rounded-xl border border-slate-200 bg-slate-50 text-xs font-bold text-slate-800 outline-none focus:border-indigo-500 focus:bg-white"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] font-bold text-slate-600 uppercase mb-1.5">IFSC Code</label>
+                          <input
+                            type="text"
+                            value={formData.bankDetails?.personal?.ifscCode || ''}
+                            onChange={(e) =>
+                              setFormData((prev) => ({
+                                ...prev,
+                                bankDetails: {
+                                  ...prev.bankDetails,
+                                  personal: { ...prev.bankDetails?.personal, ifscCode: e.target.value.toUpperCase() },
+                                },
+                              }))
+                            }
+                            placeholder="e.g. HDFC0001234"
+                            className="w-full px-4 py-3 rounded-xl border border-slate-200 bg-slate-50 text-xs font-bold text-slate-800 uppercase outline-none focus:border-indigo-500 focus:bg-white"
+                          />
+                        </div>
+                        <div className="md:col-span-2">
+                          <label className="block text-[11px] font-bold text-slate-600 uppercase mb-1.5">Branch Name</label>
+                          <input
+                            type="text"
+                            value={formData.bankDetails?.personal?.branchName || ''}
+                            onChange={(e) =>
+                              setFormData((prev) => ({
+                                ...prev,
+                                bankDetails: {
+                                  ...prev.bankDetails,
+                                  personal: { ...prev.bankDetails?.personal, branchName: e.target.value },
+                                },
+                              }))
+                            }
+                            placeholder="Enter branch name"
+                            className="w-full px-4 py-3 rounded-xl border border-slate-200 bg-slate-50 text-xs font-bold text-slate-800 outline-none focus:border-indigo-500 focus:bg-white"
+                          />
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Salary Account Bank Details (Enabled only when Permanent) */}
+                    {(() => {
+                      const isPermanent = formData.employmentStatus === 'Permanent';
+                      return (
+                        <div
+                          className={`p-6 rounded-3xl border space-y-4 ${
+                            isPermanent
+                              ? 'bg-white border-emerald-200 shadow-sm'
+                              : 'bg-slate-50 border-slate-200 opacity-85'
+                          }`}
+                        >
+                          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                            <div>
+                              <h4 className="text-sm font-extrabold text-slate-900 m-0 flex items-center gap-2">
+                                Salary Account Bank Details
+                                {!isPermanent && <Lock size={14} className="text-amber-600" />}
+                              </h4>
+                              <p className="text-xs font-medium text-slate-500 mt-0.5 m-0">
+                                Official salary account (enabled only when Employment Status is marked Permanent).
+                              </p>
+                            </div>
+                            <span
+                              className={`px-3 py-1 rounded-full text-[11px] font-bold self-start ${
+                                isPermanent
+                                  ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                                  : 'bg-amber-50 text-amber-800 border border-amber-200'
+                              }`}
+                            >
+                              {isPermanent ? 'Permanent • Enabled' : `Locked (${formData.employmentStatus || 'Training'})`}
+                            </span>
+                          </div>
+
+                          {!isPermanent && (
+                            <div className="p-3 rounded-2xl bg-amber-50 border border-amber-200 text-xs font-semibold text-amber-900">
+                              Salary Account Bank Details are disabled until this employee&apos;s Employment Status is marked as <strong>Permanent</strong>.
+                            </div>
+                          )}
+
+                          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                            <div>
+                              <label className="block text-[11px] font-bold text-slate-600 uppercase mb-1.5">Account Holder Name</label>
+                              <input
+                                type="text"
+                                disabled={!isPermanent}
+                                value={formData.bankDetails?.salary?.accountHolderName || ''}
+                                onChange={(e) =>
+                                  setFormData((prev) => ({
+                                    ...prev,
+                                    bankDetails: {
+                                      ...prev.bankDetails,
+                                      salary: { ...prev.bankDetails?.salary, accountHolderName: e.target.value },
+                                    },
+                                  }))
+                                }
+                                placeholder="As per salary account"
+                                className="w-full px-4 py-3 rounded-xl border border-slate-200 bg-slate-50 text-xs font-bold text-slate-800 outline-none focus:border-indigo-500 focus:bg-white disabled:opacity-60 disabled:cursor-not-allowed"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-[11px] font-bold text-slate-600 uppercase mb-1.5">Bank Name</label>
+                              <input
+                                type="text"
+                                disabled={!isPermanent}
+                                value={formData.bankDetails?.salary?.bankName || ''}
+                                onChange={(e) =>
+                                  setFormData((prev) => ({
+                                    ...prev,
+                                    bankDetails: {
+                                      ...prev.bankDetails,
+                                      salary: { ...prev.bankDetails?.salary, bankName: e.target.value },
+                                    },
+                                  }))
+                                }
+                                placeholder="e.g. HDFC Bank, ICICI"
+                                className="w-full px-4 py-3 rounded-xl border border-slate-200 bg-slate-50 text-xs font-bold text-slate-800 outline-none focus:border-indigo-500 focus:bg-white disabled:opacity-60 disabled:cursor-not-allowed"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-[11px] font-bold text-slate-600 uppercase mb-1.5">Account Number</label>
+                              <input
+                                type="text"
+                                disabled={!isPermanent}
+                                value={formData.bankDetails?.salary?.accountNumber || ''}
+                                onChange={(e) =>
+                                  setFormData((prev) => ({
+                                    ...prev,
+                                    bankDetails: {
+                                      ...prev.bankDetails,
+                                      salary: { ...prev.bankDetails?.salary, accountNumber: e.target.value },
+                                    },
+                                  }))
+                                }
+                                placeholder="Enter salary account number"
+                                className="w-full px-4 py-3 rounded-xl border border-slate-200 bg-slate-50 text-xs font-bold text-slate-800 outline-none focus:border-indigo-500 focus:bg-white disabled:opacity-60 disabled:cursor-not-allowed"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-[11px] font-bold text-slate-600 uppercase mb-1.5">IFSC Code</label>
+                              <input
+                                type="text"
+                                disabled={!isPermanent}
+                                value={formData.bankDetails?.salary?.ifscCode || ''}
+                                onChange={(e) =>
+                                  setFormData((prev) => ({
+                                    ...prev,
+                                    bankDetails: {
+                                      ...prev.bankDetails,
+                                      salary: { ...prev.bankDetails?.salary, ifscCode: e.target.value.toUpperCase() },
+                                    },
+                                  }))
+                                }
+                                placeholder="e.g. HDFC0001234"
+                                className="w-full px-4 py-3 rounded-xl border border-slate-200 bg-slate-50 text-xs font-bold text-slate-800 uppercase outline-none focus:border-indigo-500 focus:bg-white disabled:opacity-60 disabled:cursor-not-allowed"
+                              />
+                            </div>
+                            <div className="md:col-span-2">
+                              <label className="block text-[11px] font-bold text-slate-600 uppercase mb-1.5">Branch Name</label>
+                              <input
+                                type="text"
+                                disabled={!isPermanent}
+                                value={formData.bankDetails?.salary?.branchName || ''}
+                                onChange={(e) =>
+                                  setFormData((prev) => ({
+                                    ...prev,
+                                    bankDetails: {
+                                      ...prev.bankDetails,
+                                      salary: { ...prev.bankDetails?.salary, branchName: e.target.value },
+                                    },
+                                  }))
+                                }
+                                placeholder="Enter branch name"
+                                className="w-full px-4 py-3 rounded-xl border border-slate-200 bg-slate-50 text-xs font-bold text-slate-800 outline-none focus:border-indigo-500 focus:bg-white disabled:opacity-60 disabled:cursor-not-allowed"
+                              />
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })()}
+
+                    {/* Statutory & Tax Details (EPF UAN, ESIC No, PAN No) */}
+                    <div className="p-6 bg-white rounded-3xl border border-slate-200 shadow-sm space-y-4">
+                      <div>
+                        <h4 className="text-sm font-extrabold text-slate-900 m-0">Statutory &amp; Tax Details</h4>
+                        <p className="text-xs font-medium text-slate-500 mt-0.5 m-0">
+                          Employee EPF UAN, ESIC number, and PAN details synced with the employee master.
+                        </p>
+                      </div>
+                      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                        <div>
+                          <label className="block text-[11px] font-bold text-slate-600 uppercase mb-1.5">EPF UAN</label>
+                          <input
+                            type="text"
+                            inputMode="numeric"
+                            maxLength={12}
+                            value={formData.uan || ''}
+                            onChange={(e) =>
+                              setFormData((prev) => ({
+                                ...prev,
+                                uan: e.target.value.replace(/\D/g, '').slice(0, 12),
+                              }))
+                            }
+                            placeholder="12-digit UAN"
+                            className="w-full px-4 py-3 rounded-xl border border-slate-200 bg-slate-50 text-xs font-bold text-slate-800 outline-none focus:border-indigo-500 focus:bg-white"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] font-bold text-slate-600 uppercase mb-1.5">ESIC No.</label>
+                          <input
+                            type="text"
+                            value={formData.esicNo || ''}
+                            onChange={(e) =>
+                              setFormData((prev) => ({
+                                ...prev,
+                                esicNo: e.target.value,
+                              }))
+                            }
+                            placeholder="Enter ESIC number"
+                            className="w-full px-4 py-3 rounded-xl border border-slate-200 bg-slate-50 text-xs font-bold text-slate-800 outline-none focus:border-indigo-500 focus:bg-white"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] font-bold text-slate-600 uppercase mb-1.5">PAN No.</label>
+                          <input
+                            type="text"
+                            maxLength={10}
+                            value={formData.panNo || ''}
+                            onChange={(e) =>
+                              setFormData((prev) => ({
+                                ...prev,
+                                panNo: e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 10),
+                              }))
+                            }
+                            placeholder="e.g. ABCDE1234F"
+                            className="w-full px-4 py-3 rounded-xl border border-slate-200 bg-slate-50 text-xs font-bold text-slate-800 uppercase outline-none focus:border-indigo-500 focus:bg-white"
+                          />
+                        </div>
+                      </div>
                     </div>
                   </div>
                 )}

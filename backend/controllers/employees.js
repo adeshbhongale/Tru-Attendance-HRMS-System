@@ -36,6 +36,62 @@ function normalizeEmploymentStatus(val, fallback = 'Training') {
     return VALID_EMPLOYMENT_STATUSES[key] || fallback;
 }
 
+const VALID_SALARY_SLABS = new Set(['7-10', '11-13', '14-16']);
+
+function normalizeSalarySlab(val) {
+    if (val === undefined || val === null) return '';
+    const cleaned = String(val).trim();
+    return VALID_SALARY_SLABS.has(cleaned) ? cleaned : '';
+}
+
+function parseStatutoryFields(body) {
+    const fields = {};
+    if (body.uan !== undefined) {
+        const cleanUan = String(body.uan || '').trim();
+        if (cleanUan && !/^\d{12}$/.test(cleanUan)) {
+            return { error: 'EPF UAN must be exactly 12 numeric digits.' };
+        }
+        fields.uan = cleanUan;
+    }
+    if (body.esicNo !== undefined) {
+        fields.esicNo = String(body.esicNo || '').trim();
+    }
+    if (body.panNo !== undefined) {
+        fields.panNo = String(body.panNo || '').trim().toUpperCase();
+    }
+    return { fields };
+}
+
+function sanitizeBankAccount(raw) {
+    const src = raw && typeof raw === 'object' ? raw : {};
+    return {
+        accountHolderName: String(src.accountHolderName || '').trim(),
+        bankName: String(src.bankName || '').trim(),
+        accountNumber: String(src.accountNumber || '').trim(),
+        ifscCode: String(src.ifscCode || '').trim().toUpperCase(),
+        branchName: String(src.branchName || '').trim(),
+    };
+}
+
+function sanitizeBankDetails(raw, employmentStatus, existingSalary = null) {
+    let parsed = raw;
+    if (typeof raw === 'string') {
+        try {
+            parsed = JSON.parse(raw);
+        } catch (_) {
+            parsed = {};
+        }
+    }
+    const src = parsed && typeof parsed === 'object' ? parsed : {};
+    const isPermanent = employmentStatus === 'Permanent';
+    return {
+        personal: sanitizeBankAccount(src.personal),
+        salary: isPermanent
+            ? sanitizeBankAccount(src.salary)
+            : sanitizeBankAccount(existingSalary || {}),
+    };
+}
+
 // @desc    Get all employees / users with dynamic RBAC filters
 // @route   GET /api/employees
 // @access  Private/Admin
@@ -124,14 +180,44 @@ exports.getEmployees = async (req, res, next) => {
             return acc;
         }, {});
 
+        const callerRole = String(req.user?.role || '').toLowerCase();
+        const callerRoleCode = String(req.user?.roleCode || '').toUpperCase();
+        const canViewStatutory = Boolean(
+            isSuperAdmin ||
+            ['admin', 'superadmin', 'super_admin', 'company_admin', 'companyadmin', 'hr', 'hr_admin', 'accounts', 'account_admin', 'finance'].includes(callerRole) ||
+            ['TCSA1', 'TCCA1', 'TCSF2A', 'TCACC1', 'ADMIN', 'COMPANY_ADMIN', 'HR_ADMIN'].includes(callerRoleCode) ||
+            callerRole.includes('admin') ||
+            callerRole.includes('hr')
+        );
+
+        let hrStatutoryMap = {};
+        if (canViewStatutory && employees.length > 0) {
+            const empQuery = { userId: { $in: employees.map(e => e._id) } };
+            if (companyId && !(isSuperAdmin && (allCompanies === 'true' || all === 'true'))) {
+                empQuery.companyId = companyId;
+            }
+            const hrRecords = await Employee.find(empQuery).select('userId uan esicNo panNo').lean();
+            hrStatutoryMap = hrRecords.reduce((acc, rec) => {
+                if (rec.userId) acc[rec.userId.toString()] = rec;
+                return acc;
+            }, {});
+        }
+
         const employeesWithStatus = employees.map(emp => {
             const empObj = emp.toObject();
-            return {
+            const result = {
                 ...empObj,
                 fullName: emp.fullName || emp.name,
                 isOnline: onlineUserIds.has(emp._id.toString()),
                 approvedLeaves: leaveMap[emp._id.toString()] || 0
             };
+            if (canViewStatutory) {
+                const hrRec = hrStatutoryMap[emp._id.toString()] || {};
+                result.uan = hrRec.uan || '';
+                result.esicNo = hrRec.esicNo || '';
+                result.panNo = hrRec.panNo || '';
+            }
+            return result;
         });
 
         res.status(200).json({
@@ -193,8 +279,10 @@ exports.addEmployee = async (req, res, next) => {
             return res.status(400).json({ success: false, message: `${field} already exists in this company's records.` });
         }
 
-        const { name, department, designation, shift, workingPlace, holidayPolicyId, gender, status, employmentStatus, payrollEnabled, password, joiningDate, role, roleLevel, roleGrade, levelRef, gradeRef, reportsTo, approver, responsibilities, responsibilityCodes, dataScope, address, dob, bloodGroup, referenceName1, referenceNumber1, referenceName2, referenceNumber2, documents } = req.body;
+        const { name, department, designation, shift, workingPlace, holidayPolicyId, gender, status, employmentStatus, salarySlab, bankDetails, payrollEnabled, password, joiningDate, role, roleLevel, roleGrade, levelRef, gradeRef, reportsTo, approver, responsibilities, responsibilityCodes, dataScope, address, dob, bloodGroup, referenceName1, referenceNumber1, referenceName2, referenceNumber2, documents } = req.body;
         const normalizedEmploymentStatus = normalizeEmploymentStatus(employmentStatus, 'Training');
+        const normalizedSalarySlab = normalizeSalarySlab(salarySlab);
+        const sanitizedBankDetails = sanitizeBankDetails(bankDetails, normalizedEmploymentStatus);
         const normalizedPayrollEnabled =
           payrollEnabled === undefined ? true : payrollEnabled === true || payrollEnabled === 'true';
 
@@ -265,6 +353,8 @@ roleCode = await generateRoleCode(orgCode, levelDoc, gradeCode, deptPrefix, targ
             gender,
             status: status || 'ACTIVE',
             employmentStatus: normalizedEmploymentStatus,
+            salarySlab: normalizedSalarySlab,
+            bankDetails: sanitizedBankDetails,
             payrollEnabled: normalizedPayrollEnabled,
             role: role || 'employee',
             roleLevel: finalRoleLevel || roleLevel || null,
@@ -321,6 +411,11 @@ roleCode = await generateRoleCode(orgCode, levelDoc, gradeCode, deptPrefix, targ
             }
         }
 
+        const statutory = parseStatutoryFields(req.body);
+        if (statutory.error) {
+            return res.status(400).json({ success: false, message: statutory.error });
+        }
+
         employeeData.password = finalEmployeePassword;
 
         const employee = await User.create(employeeData);
@@ -337,7 +432,10 @@ roleCode = await generateRoleCode(orgCode, levelDoc, gradeCode, deptPrefix, targ
             joiningDate: joiningDate ? new Date(joiningDate) : new Date(),
             status: 'ACTIVE',
             employmentStatus: normalizedEmploymentStatus,
+            salarySlab: normalizedSalarySlab,
+            bankDetails: sanitizedBankDetails,
             payrollEnabled: normalizedPayrollEnabled,
+            ...statutory.fields,
         }).catch(err => console.log('[Employee Record Warning]:', err.message));
 
         if (req.file) {
@@ -371,6 +469,11 @@ roleCode = await generateRoleCode(orgCode, levelDoc, gradeCode, deptPrefix, targ
 // @access  Private/Admin
 exports.updateEmployee = async (req, res, next) => {
     try {
+        const statutory = parseStatutoryFields(req.body);
+        if (statutory.error) {
+            return res.status(400).json({ success: false, message: statutory.error });
+        }
+
         const { email, mobile, password } = req.body;
         if (mobile !== undefined && (!mobile || !mobile.trim())) {
             return res.status(400).json({ success: false, message: 'Mobile number cannot be empty.' });
@@ -393,7 +496,7 @@ exports.updateEmployee = async (req, res, next) => {
         }
 
         const allowedFields = [
-          'name', 'email', 'mobile', 'employeeIdCode', 'department', 'designation', 'shift', 'workingPlace', 'holidayPolicyId', 'gender', 'status', 'employmentStatus', 'payrollEnabled',
+          'name', 'email', 'mobile', 'employeeIdCode', 'department', 'designation', 'shift', 'workingPlace', 'holidayPolicyId', 'gender', 'status', 'employmentStatus', 'salarySlab', 'bankDetails', 'payrollEnabled',
           'joiningDate', 'roleLevel', 'roleGrade', 'roleCode', 'role', 'company', 'levelRef', 'gradeRef', 'reportsTo',
           'approver', 'responsibilities', 'responsibilityCodes', 'dataScope', 'address', 'dob', 'bloodGroup',
           'referenceName1', 'referenceNumber1', 'referenceName2', 'referenceNumber2', 'documents'
@@ -423,6 +526,10 @@ exports.updateEmployee = async (req, res, next) => {
                     if (normalized) {
                         updateData.employmentStatus = normalized;
                     }
+                } else if (field === 'salarySlab') {
+                    updateData.salarySlab = normalizeSalarySlab(req.body.salarySlab);
+                } else if (field === 'bankDetails') {
+                    updateData._rawBankDetails = req.body.bankDetails;
                 } else if (field === 'payrollEnabled') {
                     updateData.payrollEnabled =
                       req.body.payrollEnabled === true || req.body.payrollEnabled === 'true';
@@ -527,18 +634,48 @@ exports.updateEmployee = async (req, res, next) => {
         const statusLower = String(updateData.status || employee.status || '').toLowerCase();
         const isDeactivated = ['inactive', 'terminated', 'suspended', 'locked'].includes(statusLower);
 
+        const effectiveEmploymentStatus = updateData.employmentStatus || employee.employmentStatus || 'Training';
+        if (updateData._rawBankDetails !== undefined) {
+            updateData.bankDetails = sanitizeBankDetails(
+                updateData._rawBankDetails,
+                effectiveEmploymentStatus,
+                employee.bankDetails?.salary
+            );
+            delete updateData._rawBankDetails;
+        }
+
         Object.assign(employee, updateData);
         await employee.save();
 
-        // Keep HR Employee record in sync for employmentStatus & payrollEnabled
-        const hrSyncFields = {};
+        // Keep HR Employee record in sync for employmentStatus, salarySlab, bankDetails, payrollEnabled & statutory fields
+        const hrSyncFields = { ...statutory.fields };
         if (updateData.employmentStatus) hrSyncFields.employmentStatus = updateData.employmentStatus;
+        if (updateData.salarySlab !== undefined) hrSyncFields.salarySlab = updateData.salarySlab;
+        if (updateData.bankDetails !== undefined) hrSyncFields.bankDetails = updateData.bankDetails;
         if (updateData.payrollEnabled !== undefined) hrSyncFields.payrollEnabled = updateData.payrollEnabled;
         if (Object.keys(hrSyncFields).length > 0) {
-            await Employee.updateOne(
+            const syncRes = await Employee.updateOne(
                 { companyId: req.tenant.companyId, userId: employee._id },
                 { $set: hrSyncFields }
-            ).catch(() => {});
+            ).catch(() => ({ matchedCount: 0 }));
+            if (syncRes && syncRes.matchedCount === 0) {
+                await Employee.create({
+                    companyId: req.tenant.companyId,
+                    employeeId: employee.employeeIdCode || `EMP${String(employee._id).slice(-6).toUpperCase()}`,
+                    userId: employee._id,
+                    name: employee.name,
+                    email: employee.email,
+                    phone: employee.mobile || '',
+                    reportingTo: employee.reportsTo || null,
+                    joiningDate: employee.joiningDate || new Date(),
+                    status: 'ACTIVE',
+                    employmentStatus: employee.employmentStatus || 'Training',
+                    salarySlab: employee.salarySlab || '',
+                    bankDetails: employee.bankDetails,
+                    payrollEnabled: employee.payrollEnabled !== false,
+                    ...hrSyncFields,
+                }).catch(() => {});
+            }
         }
 
         // Real-time Force Logout of active mobile/web sessions on password reset or deactivation
@@ -589,7 +726,10 @@ exports.updateEmployee = async (req, res, next) => {
 
         res.status(200).json({
             success: true,
-            data: employee,
+            data: {
+                ...employee.toObject(),
+                ...statutory.fields,
+            },
         });
     } catch (err) {
         console.error('updateEmployee error:', err);

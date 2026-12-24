@@ -81,6 +81,27 @@ const EmployeeSchema = new mongoose.Schema({
     enum: ['Training', 'Probation', 'Permanent'],
     default: 'Training',
   },
+  salarySlab: {
+    type: String,
+    enum: ['7-10', '11-13', '14-16', ''],
+    default: '',
+  },
+  bankDetails: {
+    personal: {
+      accountHolderName: { type: String, trim: true, default: '' },
+      bankName: { type: String, trim: true, default: '' },
+      accountNumber: { type: String, trim: true, default: '' },
+      ifscCode: { type: String, trim: true, uppercase: true, default: '' },
+      branchName: { type: String, trim: true, default: '' },
+    },
+    salary: {
+      accountHolderName: { type: String, trim: true, default: '' },
+      bankName: { type: String, trim: true, default: '' },
+      accountNumber: { type: String, trim: true, default: '' },
+      ifscCode: { type: String, trim: true, uppercase: true, default: '' },
+      branchName: { type: String, trim: true, default: '' },
+    },
+  },
   payrollEnabled: {
     type: Boolean,
     default: true,
@@ -96,6 +117,17 @@ const EmployeeSchema = new mongoose.Schema({
   uan: {
     type: String,
     trim: true,
+    default: '',
+  },
+  esicNo: {
+    type: String,
+    trim: true,
+    default: '',
+  },
+  panNo: {
+    type: String,
+    trim: true,
+    uppercase: true,
     default: '',
   },
   basicPay: {

@@ -348,7 +348,17 @@ export default function BarcodeDetail() {
             </div>
             <div>
               <span className="text-[10px] text-slate-400 font-extrabold tracking-wider block mb-1">Current Owner</span>
-              <span className="font-extrabold text-slate-800 text-xs">{formatUser(bc.owner, 'Store Warehouse')}</span>
+              <span className="font-extrabold text-slate-800 text-xs">
+                {(() => {
+                  const approvedCustomerClose =
+                    (bc.closeRequest?.status === 'approved' && ['DC FOC', 'Invoice'].includes(bc.closeRequest.documentType) ? bc.closeRequest : null) ||
+                    (Array.isArray(data?.closeRequests) ? data.closeRequests.find((c) => c?.status === 'approved' && ['DC FOC', 'Invoice'].includes(c.documentType)) : null);
+                  if (approvedCustomerClose) {
+                    return approvedCustomerClose.customerName || bc.customerName || bc.transaction?.customerName || data?.customerName || 'Customer';
+                  }
+                  return formatUser(bc.owner, 'Store Warehouse');
+                })()}
+              </span>
             </div>
             {(bc.customerName || bc.transaction?.customerName || data?.customerName) && (
               <div>

@@ -33,6 +33,7 @@ import LeaveTypes from './pages/LeaveTypes';
 import Login from './pages/Login';
 import MaterialMovementAudit from './pages/MaterialMovementAudit';
 import MaterialMovementDashboardPage from './pages/MaterialMovementDashboardPage';
+import MaterialReports from './pages/MaterialReports';
 import OrgChart from './pages/OrgChart';
 import PayrollPage from './pages/PayrollPage';
 import PendingApprovals from './pages/PendingApprovals';
@@ -93,6 +94,7 @@ const AppContent = () => {
   const canAccessProducts = isSuperAdmin || isCompanyAdmin || isStoreAdmin || isAccountAdmin;
   const canAccessMMActivityLog = isSuperAdmin || isCompanyAdmin || isStoreAdmin;
   const canAccessMaterialMovement = isSuperAdmin || isCompanyAdmin || isStoreAdmin;
+  const canAccessMaterialReports = isSuperAdmin || isCompanyAdmin || isStoreAdmin || isAccountAdmin;
   const canAccessAdminNotifications = (isSuperAdmin || isCompanyAdmin || isHRAdmin) && !isAccountAdmin && !isStoreAdmin;
   const canAccessExpenseDashboard = (isSuperAdmin || isCompanyAdmin || isHRAdmin || isAccountAdmin) && !isStoreAdmin;
 
@@ -234,6 +236,7 @@ const AppContent = () => {
 
             {/* Material Movement routes */}
             <Route path="/material-movement-dashboard" element={isAuthenticated ? (canAccessMaterialMovement ? <MaterialMovementDashboardPage /> : <Navigate to="/" />) : <Navigate to="/login" />} />
+            <Route path="/material-reports" element={isAuthenticated ? (canAccessMaterialReports ? <MaterialReports /> : <Navigate to="/" />) : <Navigate to="/login" />} />
             <Route path="/transactions/:id" element={isAuthenticated ? (canAccessMaterialMovement ? <TransactionDetailPage /> : <Navigate to="/" />) : <Navigate to="/login" />} />
             <Route path="/barcodes/:barcode" element={isAuthenticated ? (canAccessMaterialMovement ? <BarcodeDetail /> : <Navigate to="/" />) : <Navigate to="/login" />} />
             <Route path="/barcodes/:barcode/view-all" element={isAuthenticated ? (canAccessMaterialMovement ? <BarcodeViewAll /> : <Navigate to="/" />) : <Navigate to="/login" />} />

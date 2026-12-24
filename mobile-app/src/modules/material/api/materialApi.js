@@ -817,6 +817,18 @@ const materialApi = {
     }
   },
 
+  // GET /api/material/reports/unified (strictly employee-scoped for mobile)
+  getMyMaterialReport: async (params = {}) => {
+    try {
+      const res = await api.get('/material/reports/unified', {
+        params: { ...params, scope: 'mine' },
+      });
+      return res.data;
+    } catch (err) {
+      return toResult(err);
+    }
+  },
+
   // POST /api/upload  formData -> { success, message, url, publicId }
   uploadFile: async (formData, onProgress) => {
     try {

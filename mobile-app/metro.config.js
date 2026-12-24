@@ -4,31 +4,68 @@ const { withNativeWind } = require("nativewind/metro");
 
 // Fix NativeWind v4 / react-native-css-interop emitting legacy `{ eventsQueue }`
 // Haste change events to Metro 0.83+ (which expects `{ changes: { addedFiles, modifiedFiles, removedFiles }, rootDir }`).
-try {
-  const depGraphPath = path.resolve(__dirname, "node_modules/metro/src/node-haste/DependencyGraph.js");
-  const depGraphMod = require(depGraphPath);
-  const DependencyGraph = depGraphMod?.default || depGraphMod;
-  const origOnHasteChange = DependencyGraph?.prototype?._onHasteChange;
-  if (typeof origOnHasteChange === "function" && !origOnHasteChange.__nwPatched) {
-    const patched = function patchedOnHasteChange(event) {
-      if (event && !event.changes) {
-        const queue = Array.isArray(event.eventsQueue) ? event.eventsQueue : [];
-        const rootDir = event.rootDir || this._config?.projectRoot || __dirname;
-        const modifiedFiles = queue
-          .filter((e) => e && e.filePath)
-          .map((e) => [path.relative(rootDir, e.filePath), e.metadata || []]);
-        return origOnHasteChange.call(this, {
-          ...event,
-          rootDir,
-          changes: { addedFiles: [], modifiedFiles, removedFiles: [] },
-        });
-      }
-      return origOnHasteChange.call(this, event);
-    };
-    patched.__nwPatched = true;
-    DependencyGraph.prototype._onHasteChange = patched;
-  }
-} catch (_) {}
+// Patch BOTH FileMap.prototype.emit (for @expo/cli listeners like waitForMetroToObserveTypeScriptFile / observeFileChanges)
+// AND DependencyGraph.prototype._onHasteChange.
+const normalizeLegacyHasteEvent = (event, fallbackRootDir) => {
+  if (!event || event.changes) return event;
+  const queue = Array.isArray(event.eventsQueue) ? event.eventsQueue : [];
+  const rootDir = event.rootDir || fallbackRootDir || __dirname;
+  const modifiedFiles = queue
+    .filter((e) => e && e.filePath)
+    .map((e) => [path.relative(rootDir, e.filePath), e.metadata || []]);
+  return {
+    ...event,
+    rootDir,
+    changes: { addedFiles: [], modifiedFiles, removedFiles: [] },
+  };
+};
+
+// Patch FileMap.prototype.emit across ALL metro-file-map copies (Expo SDK 57 uses @expo/metro-file-map)
+for (const fileMapPkg of [
+  "metro-file-map",
+  "@expo/metro-file-map",
+  "@expo/metro/metro-file-map",
+]) {
+  try {
+    const fileMapMod = require(path.resolve(__dirname, "node_modules", fileMapPkg));
+    const FileMap = fileMapMod?.default || fileMapMod?.FileMap || fileMapMod;
+    const origEmit = FileMap?.prototype?.emit;
+    if (typeof origEmit === "function" && !origEmit.__nwPatched) {
+      const patchedEmit = function patchedFileMapEmit(eventName, event, ...rest) {
+        if (eventName === "change" && event && !event.changes) {
+          const rootDir = this._options?.rootDir || __dirname;
+          return origEmit.call(this, eventName, normalizeLegacyHasteEvent(event, rootDir), ...rest);
+        }
+        return origEmit.call(this, eventName, event, ...rest);
+      };
+      patchedEmit.__nwPatched = true;
+      FileMap.prototype.emit = patchedEmit;
+    }
+  } catch (_) {}
+}
+
+for (const depGraphRel of [
+  "node_modules/metro/src/node-haste/DependencyGraph.js",
+  "node_modules/@expo/metro/metro/node-haste/DependencyGraph.js",
+]) {
+  try {
+    const depGraphPath = path.resolve(__dirname, depGraphRel);
+    const depGraphMod = require(depGraphPath);
+    const DependencyGraph = depGraphMod?.default || depGraphMod;
+    const origOnHasteChange = DependencyGraph?.prototype?._onHasteChange;
+    if (typeof origOnHasteChange === "function" && !origOnHasteChange.__nwPatched) {
+      const patched = function patchedOnHasteChange(event) {
+        if (event && !event.changes) {
+          const rootDir = event.rootDir || this._config?.projectRoot || __dirname;
+          return origOnHasteChange.call(this, normalizeLegacyHasteEvent(event, rootDir));
+        }
+        return origOnHasteChange.call(this, event);
+      };
+      patched.__nwPatched = true;
+      DependencyGraph.prototype._onHasteChange = patched;
+    }
+  } catch (_) {}
+}
 
 const config = getDefaultConfig(__dirname);
 

@@ -7,9 +7,12 @@ import {
   CalendarDays,
   CheckCircle2,
   CheckSquare,
+  ChevronLeft,
   ChevronRight,
   Clock,
   Coffee,
+  FileSpreadsheet,
+  FileText,
   House as Home,
   Hourglass,
   MapPin,
@@ -22,14 +25,16 @@ import {
   X,
   XCircle
 } from "lucide-react-native";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
+  Linking,
   Modal,
   Platform,
   RefreshControl,
   ScrollView,
+  Share,
   StatusBar,
   Text,
   TextInput,
@@ -51,6 +56,53 @@ const safeText = (val, fallback = "") => {
     return fallback;
   }
   return String(val);
+};
+
+const MOBILE_PAGE_SIZE = 10;
+
+const CompactKpiCard = ({
+  icon: Icon,
+  iconColor,
+  iconBg,
+  iconBorder,
+  value,
+  valueClass = "text-slate-900",
+  label,
+  sublabel,
+  active = false,
+  activeClass = "border-indigo-500 bg-indigo-50/50",
+  onPress,
+}) => {
+  const Container = onPress ? TouchableOpacity : View;
+  return (
+    <Container
+      {...(onPress ? { activeOpacity: 0.8, onPress } : {})}
+      style={{ width: "48.5%" }}
+      className={`bg-white px-3 py-2.5 rounded-2xl border shadow-2xs flex-row items-center gap-2.5 ${
+        active ? activeClass : "border-slate-200"
+      }`}
+    >
+      <View
+        className="w-8 h-8 rounded-xl items-center justify-center border shrink-0"
+        style={{ backgroundColor: iconBg, borderColor: iconBorder }}
+      >
+        <Icon size={16} color={iconColor} />
+      </View>
+      <View className="flex-1 min-w-0">
+        <Text className={`text-base font-extrabold tracking-tight ${valueClass}`} numberOfLines={1}>
+          {value}
+        </Text>
+        <Text className="text-[10px] font-bold text-slate-600 mt-0.5" numberOfLines={1}>
+          {label}
+        </Text>
+        {sublabel ? (
+          <Text className="text-[9px] font-semibold text-slate-400" numberOfLines={1}>
+            {sublabel}
+          </Text>
+        ) : null}
+      </View>
+    </Container>
+  );
 };
 
 // Module configurations for the 5 reports
@@ -103,6 +155,18 @@ export const REPORT_MODULES = [
     badge: "Client & Self Visits",
     description: "Audit scheduled customer visits, check-in locations, duration, and meeting outcomes."
   },
+  {
+    key: "material",
+    title: "Material Movement Report",
+    shortLabel: "Material",
+    subtitle: "My RDCs, Barcodes, DC & Invoice",
+    icon: Package,
+    color: "#4f46e5",
+    bg: "#eef2ff",
+    border: "#c7d2fe",
+    badge: "Excel & PDF Export",
+    description: "View and export your own RDC transactions, barcodes, returns, and DC / Invoice conversions."
+  },
 ];
 
 const PRESET_RANGES = [
@@ -116,7 +180,7 @@ const PRESET_RANGES = [
 const ReportsScreen = ({ navigation, route }) => {
   // Mode: 'hub' (Global Reports Page) or 'detail' (Specific Report View)
   const rawParamModule = route?.params?.module || null;
-  const initialModule = rawParamModule && rawParamModule !== "material" ? rawParamModule : null;
+  const initialModule = rawParamModule || null;
   const [viewMode, setViewMode] = useState(initialModule ? "detail" : "hub");
   const [activeModule, setActiveModule] = useState(initialModule || "attendance");
 
@@ -125,12 +189,8 @@ const ReportsScreen = ({ navigation, route }) => {
     if (route?.params?.viewMode === "hub") {
       setViewMode("hub");
     } else if (route?.params?.module) {
-      if (route.params.module === "material") {
-        setViewMode("hub");
-      } else {
-        setActiveModule(route.params.module);
-        setViewMode("detail");
-      }
+      setActiveModule(route.params.module);
+      setViewMode("detail");
     }
   }, [route?.params?.module, route?.params?.viewMode]);
 
@@ -194,12 +254,14 @@ const ReportsScreen = ({ navigation, route }) => {
   const [pickerMode, setPickerMode] = useState("start"); // 'start' | 'end'
   const [showNativePicker, setShowNativePicker] = useState(false);
 
-  // Search & Filter state
+  // Search, Filter & Pagination state
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedStatusFilter, setSelectedStatusFilter] = useState("All");
+  const [currentPage, setCurrentPage] = useState(1);
+  const scrollViewRef = useRef(null);
 
-  // Data states
-  const [loading, setLoading] = useState(true);
+  // Data states (loading is false on Hub — each report loads strictly when clicked)
+  const [loading, setLoading] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
 
   const [attendanceData, setAttendanceData] = useState([]);
@@ -208,9 +270,28 @@ const ReportsScreen = ({ navigation, route }) => {
   const [expenseData, setExpenseData] = useState([]);
   const [visitsData, setVisitsData] = useState([]);
   const [materialData, setMaterialData] = useState([]);
+  const [materialReportMode, setMaterialReportMode] = useState("rdc_only"); // 'rdc_only' | 'with_dc_invoice'
+  const [materialDocTypeFilter, setMaterialDocTypeFilter] = useState("All");
+  const [materialSummary, setMaterialSummary] = useState({
+    totalRDCs: 0,
+    totalBarcodes: 0,
+    activeBarcodes: 0,
+    returnedBarcodes: 0,
+    closedBarcodes: 0,
+    dcInternalCount: 0,
+    dcFocCount: 0,
+    invoiceCount: 0,
+  });
+  const [materialExporting, setMaterialExporting] = useState(null); // null | 'excel' | 'pdf'
 
-  // Fetch data
+  // Fetch data strictly on-demand when a specific report module is opened
   const fetchData = async (isPullToRefresh = false) => {
+    if (viewMode === "hub") {
+      setLoading(false);
+      setRefreshing(false);
+      return;
+    }
+
     try {
       if (isPullToRefresh) setRefreshing(true);
       else setLoading(true);
@@ -218,51 +299,39 @@ const ReportsScreen = ({ navigation, route }) => {
       const sDateStr = formatDateYYYYMMDD(startDateObj);
       const eDateStr = formatDateYYYYMMDD(endDateObj);
 
-      if (viewMode === "hub") {
-        // Fetch preview metrics for 4 active modules in parallel
-        const [attRes, leaveRes, expRes, visitRes] = await Promise.allSettled([
-          api.get(`/attendance/history?startDate=${sDateStr}&endDate=${eDateStr}`),
-          api.get(`/leaves/my-leaves?startDate=${sDateStr}&endDate=${eDateStr}`),
-          api.get(`/expense/claims?limit=100&scope=my&startDate=${sDateStr}&endDate=${eDateStr}`),
-          api.get(`/visits?scope=my&startDate=${sDateStr}&endDate=${eDateStr}`),
-        ]);
-
-        if (attRes.status === "fulfilled") setAttendanceData(Array.isArray(attRes.value.data?.data) ? attRes.value.data.data : []);
-        if (leaveRes.status === "fulfilled") {
-          setLeavesData(Array.isArray(leaveRes.value.data?.data) ? leaveRes.value.data.data : []);
-          setLeaveQuotas(Array.isArray(leaveRes.value.data?.quotas) ? leaveRes.value.data.quotas : []);
-        }
-        if (expRes.status === "fulfilled") setExpenseData(Array.isArray(expRes.value.data?.data) ? expRes.value.data.data : []);
-        if (visitRes.status === "fulfilled") setVisitsData(Array.isArray(visitRes.value.data?.data) ? visitRes.value.data.data : []);
-      } else {
-        // Detail Mode: Fetch active module data
-        if (activeModule === "attendance") {
-          const res = await api.get(`/attendance/history?startDate=${sDateStr}&endDate=${eDateStr}`);
-          setAttendanceData(Array.isArray(res.data?.data) ? res.data.data : []);
-        } else if (activeModule === "leaves") {
-          const res = await api.get(`/leaves/my-leaves?startDate=${sDateStr}&endDate=${eDateStr}`);
-          setLeavesData(Array.isArray(res.data?.data) ? res.data.data : []);
-          setLeaveQuotas(Array.isArray(res.data?.quotas) ? res.data.quotas : []);
-        } else if (activeModule === "expense") {
-          const res = await api.get(`/expense/claims?limit=100&scope=my&excludeTagged=true&startDate=${sDateStr}&endDate=${eDateStr}`);
-          setExpenseData(Array.isArray(res.data?.data) ? res.data.data : []);
-        } else if (activeModule === "visits") {
-          const res = await api.get(`/visits?scope=my&startDate=${sDateStr}&endDate=${eDateStr}`);
-          setVisitsData(Array.isArray(res.data?.data) ? res.data.data : []);
-        } else if (activeModule === "material") {
-          try {
-            const res = await api.get(`/transactions?limit=100&startDate=${sDateStr}&endDate=${eDateStr}`);
-            const mData = res.data?.data || res.data?.transactions || [];
-            setMaterialData(Array.isArray(mData) ? mData : []);
-          } catch {
-            try {
-              const res2 = await api.get(`/materials/transactions?limit=100&startDate=${sDateStr}&endDate=${eDateStr}`);
-              const mData2 = res2.data?.data || res2.data?.transactions || [];
-              setMaterialData(Array.isArray(mData2) ? mData2 : []);
-            } catch {
-              setMaterialData([]);
-            }
+      // Detail Mode: Fetch ONLY the clicked module's data
+      if (activeModule === "attendance") {
+        const res = await api.get(`/attendance/history?startDate=${sDateStr}&endDate=${eDateStr}`);
+        setAttendanceData(Array.isArray(res.data?.data) ? res.data.data : []);
+      } else if (activeModule === "leaves") {
+        const res = await api.get(`/leaves/my-leaves?startDate=${sDateStr}&endDate=${eDateStr}`);
+        setLeavesData(Array.isArray(res.data?.data) ? res.data.data : []);
+        setLeaveQuotas(Array.isArray(res.data?.quotas) ? res.data.quotas : []);
+      } else if (activeModule === "expense") {
+        const res = await api.get(`/expense/claims?limit=100&scope=my&excludeTagged=true&startDate=${sDateStr}&endDate=${eDateStr}`);
+        setExpenseData(Array.isArray(res.data?.data) ? res.data.data : []);
+      } else if (activeModule === "visits") {
+        const res = await api.get(`/visits?scope=my&startDate=${sDateStr}&endDate=${eDateStr}`);
+        setVisitsData(Array.isArray(res.data?.data) ? res.data.data : []);
+      } else if (activeModule === "material") {
+        try {
+          const res = await api.get("/material/reports/unified", {
+            params: {
+              scope: "mine",
+              mode: materialReportMode,
+              startDate: sDateStr,
+              endDate: eDateStr,
+              limit: 500,
+            },
+          });
+          const mData = res.data?.data || [];
+          setMaterialData(Array.isArray(mData) ? mData : []);
+          if (res.data?.summary) {
+            setMaterialSummary(res.data.summary);
           }
+        } catch (mErr) {
+          console.warn("Material report fetch warning:", mErr?.message);
+          setMaterialData([]);
         }
       }
     } catch (err) {
@@ -275,9 +344,120 @@ const ReportsScreen = ({ navigation, route }) => {
 
   useEffect(() => {
     setSelectedStatusFilter("All");
+    setMaterialDocTypeFilter("All");
     setSearchQuery("");
-    fetchData();
-  }, [viewMode, activeModule, startDateObj, endDateObj]);
+    setCurrentPage(1);
+    if (viewMode === "detail") {
+      fetchData();
+    } else {
+      setLoading(false);
+      setRefreshing(false);
+    }
+  }, [viewMode, activeModule, startDateObj, endDateObj, materialReportMode]);
+
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [selectedStatusFilter, materialDocTypeFilter, searchQuery]);
+
+  const mapMobileMaterialStatusParam = (label) => {
+    if (!label || label === "All") return "";
+    const k = label.toLowerCase();
+    if (k === "active") return "active_open";
+    if (k === "pending") return "pending";
+    if (k === "in transit") return "in_transit";
+    if (k === "closed") return "closed";
+    if (k === "rejected") return "rejected";
+    return "";
+  };
+
+  const handleExportMaterialReport = async (format) => {
+    if (materialExporting) return;
+    try {
+      setMaterialExporting(format);
+      const sDateStr = formatDateYYYYMMDD(startDateObj);
+      const eDateStr = formatDateYYYYMMDD(endDateObj);
+      const params = {
+        scope: "mine",
+        mode: materialReportMode,
+        startDate: sDateStr,
+        endDate: eDateStr,
+      };
+      const statusParam = mapMobileMaterialStatusParam(selectedStatusFilter);
+      if (statusParam) params.status = statusParam;
+      if (materialDocTypeFilter && materialDocTypeFilter !== "All") {
+        params.documentType = materialDocTypeFilter === "RDC Only" ? "rdc_only" : materialDocTypeFilter;
+      }
+      if (searchQuery.trim()) params.search = searchQuery.trim();
+
+      const endpointPath =
+        format === "pdf"
+          ? "/material/reports/unified/export-pdf"
+          : "/material/reports/unified/export-excel";
+      const ext = format === "pdf" ? "pdf" : "xlsx";
+      const mimeType =
+        format === "pdf"
+          ? "application/pdf"
+          : "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+      const fileName = `My_Material_Report_${materialReportMode}_${sDateStr}_to_${eDateStr}.${ext}`;
+
+      if (Platform.OS === "web") {
+        const res = await api.get(endpointPath, { params, responseType: "blob" });
+        const blob = new Blob([res.data], { type: mimeType });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement("a");
+        link.href = url;
+        link.setAttribute("download", fileName);
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+        URL.revokeObjectURL(url);
+        return;
+      }
+
+      const { getSecureToken } = require("../../../utils/secureStorage");
+      const { getApiUrl } = require("../../../utils/imageUrl");
+      const FileSystem = require("expo-file-system/legacy");
+      const token = await getSecureToken();
+      const baseUrl = String(api?.defaults?.baseURL || getApiUrl() || "").replace(/\/+$/, "");
+      const qs = Object.entries(params)
+        .filter(([, v]) => v !== undefined && v !== null && String(v) !== "")
+        .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(String(v))}`)
+        .join("&");
+      const downloadUrl = `${baseUrl}${endpointPath}?${qs}`;
+      const targetUri = `${FileSystem.cacheDirectory || ""}${Date.now()}_${fileName}`;
+
+      const dl = await FileSystem.downloadAsync(downloadUrl, targetUri, {
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      });
+      if (dl?.status && dl.status !== 200) {
+        throw new Error(`Export failed (HTTP ${dl.status})`);
+      }
+
+      if (Platform.OS === "android" && typeof FileSystem.getContentUriAsync === "function") {
+        try {
+          const contentUri = await FileSystem.getContentUriAsync(dl.uri);
+          await Linking.openURL(contentUri);
+          return;
+        } catch (_) {
+          // Fall back to native Share sheet if no viewer app is installed
+        }
+      }
+
+      await Share.share({
+        url: dl.uri,
+        title: fileName,
+        message: fileName,
+      });
+    } catch (err) {
+      console.warn("Material report export error:", err);
+      Alert.alert(
+        "Export Failed",
+        err?.message || `Unable to download ${format === "pdf" ? "PDF" : "Excel"} report right now.`
+      );
+    } finally {
+      setMaterialExporting(null);
+    }
+  };
 
   // Handle Preset selection
   const handlePresetSelect = (presetKey) => {
@@ -615,63 +795,79 @@ const ReportsScreen = ({ navigation, route }) => {
     if (!Array.isArray(materialData)) return [];
     return materialData.filter((item) => {
       if (!item) return false;
-      const s = safeText(item.status, "COMPLETED").toUpperCase().replace(/[\s_-]+/g, "");
-      const filter = selectedStatusFilter.toUpperCase().replace(/[\s_-]+/g, "");
+      const rawStatus = safeText(item.rdcStatus || item.status, "").toLowerCase().trim();
+      const filter = selectedStatusFilter.toLowerCase().trim();
 
-      let statusMatch = filter === "ALL";
+      let statusMatch = filter === "all";
       if (!statusMatch) {
-        if (filter === "COMPLETED") statusMatch = ["COMPLETED", "RECEIVED", "CLOSED", "DONE"].includes(s);
-        else if (filter === "PENDING") statusMatch = ["PENDING", "DRAFT", "SUBMITTED", "INPROGRESS"].includes(s);
-        else if (filter === "INTRANSIT") statusMatch = ["INTRANSIT", "DISPATCHED"].includes(s);
-        else if (filter === "REJECTED") statusMatch = ["REJECTED", "CANCELLED"].includes(s);
-        else statusMatch = s.includes(filter) || filter.includes(s);
+        if (filter === "active") {
+          statusMatch = ["active", "partially_returned", "ready_for_return_checklist"].includes(rawStatus);
+        } else if (filter === "pending") {
+          statusMatch = ["draft", "submitted", "tl_approved", "mgt_approved", "store_accepted", "ready_for_dispatch", "ready_for_dispatch_checklist"].includes(rawStatus);
+        } else if (filter === "in transit") {
+          statusMatch = ["dispatched", "handler_assigned"].includes(rawStatus);
+        } else if (filter === "closed") {
+          statusMatch = ["closed", "completed"].includes(rawStatus);
+        } else if (filter === "rejected") {
+          statusMatch = ["rejected", "cancelled"].includes(rawStatus);
+        } else {
+          statusMatch = rawStatus.includes(filter);
+        }
+      }
+
+      let docTypeMatch = materialDocTypeFilter === "All";
+      if (!docTypeMatch) {
+        if (materialReportMode === "with_dc_invoice") {
+          const ct = safeText(item.conversionType, "RDC Only").toLowerCase();
+          docTypeMatch = ct === materialDocTypeFilter.toLowerCase();
+        } else {
+          const convArr = Array.isArray(item.conversionTypes) ? item.conversionTypes : [];
+          if (materialDocTypeFilter === "RDC Only") {
+            docTypeMatch = convArr.length === 0;
+          } else {
+            docTypeMatch = convArr.some((ct) => String(ct).toLowerCase() === materialDocTypeFilter.toLowerCase());
+          }
+        }
       }
 
       const q = searchQuery.toLowerCase().trim();
-      const numStr = safeText(item.transactionNumber || item.challanNumber || item.movementNumber || item._id).toLowerCase();
-      const typeStr = safeText(item.documentType || item.type).toLowerCase();
-      const sender = safeText(item.senderName || item.requester?.name || item.requester).toLowerCase();
-      const receiver = safeText(item.receiverName || item.receiver?.name || item.receiver).toLowerCase();
-      const dest = safeText(item.destinationLocation).toLowerCase();
+      const hay = [
+        item.transactionId,
+        item.barcode,
+        item.materialName,
+        item.materialsSummary,
+        item.customers,
+        item.customerName,
+        item.requesterName,
+        item.currentOwnerName,
+        item.departmentName,
+        item.conversionType,
+        item.tallyDispatchVoucher,
+        item.tallyConversionVoucher,
+        item.documentNumber,
+      ]
+        .filter(Boolean)
+        .join(" ")
+        .toLowerCase();
 
-      const searchMatch =
-        !q ||
-        numStr.includes(q) ||
-        typeStr.includes(q) ||
-        sender.includes(q) ||
-        receiver.includes(q) ||
-        dest.includes(q);
-
-      return statusMatch && searchMatch;
+      const searchMatch = !q || hay.includes(q);
+      return statusMatch && docTypeMatch && searchMatch;
     });
-  }, [materialData, selectedStatusFilter, searchQuery]);
+  }, [materialData, selectedStatusFilter, materialDocTypeFilter, materialReportMode, searchQuery]);
 
   const materialStats = useMemo(() => {
-    let completed = 0;
-    let pending = 0;
-    let inTransit = 0;
-    let rejected = 0;
-
-    if (Array.isArray(materialData)) {
-      materialData.forEach((item) => {
-        if (!item) return;
-        const s = safeText(item.status, "COMPLETED").toUpperCase();
-        if (["COMPLETED", "RECEIVED", "CLOSED"].includes(s)) completed++;
-        else if (["PENDING", "DRAFT", "SUBMITTED"].includes(s)) pending++;
-        else if (["IN_TRANSIT", "DISPATCHED"].includes(s)) inTransit++;
-        else if (["REJECTED", "CANCELLED"].includes(s)) rejected++;
-        else completed++;
-      });
-    }
-
+    const converted =
+      (materialSummary.dcInternalCount || 0) +
+      (materialSummary.dcFocCount || 0) +
+      (materialSummary.invoiceCount || 0);
     return {
-      total: Array.isArray(materialData) ? materialData.length : 0,
-      completed,
-      pending,
-      inTransit,
-      rejected,
+      totalRDCs: materialSummary.totalRDCs || 0,
+      activeBarcodes: materialSummary.activeBarcodes || 0,
+      returnedBarcodes: materialSummary.returnedBarcodes || 0,
+      converted,
+      totalBarcodes: materialSummary.totalBarcodes || 0,
     };
-  }, [materialData]);
+  }, [materialSummary]);
 
   // Dynamic Status Options for Active Module
   const statusFilterOptions = useMemo(() => {
@@ -684,10 +880,54 @@ const ReportsScreen = ({ navigation, route }) => {
     } else if (activeModule === "visits") {
       return ["All", "Completed", "In Progress", "To Do", "Overdue"];
     } else if (activeModule === "material") {
-      return ["All", "Completed", "Pending", "In Transit", "Rejected"];
+      return ["All", "Active", "Pending", "In Transit", "Closed", "Rejected"];
     }
     return ["All"];
   }, [activeModule]);
+
+  // Pagination calculations across ALL 5 report modules
+  const activeTotalRecords =
+    activeModule === "attendance"
+      ? attendanceFiltered.length
+      : activeModule === "leaves"
+        ? leavesFiltered.length
+        : activeModule === "expense"
+          ? expenseFiltered.length
+          : activeModule === "visits"
+            ? visitsFiltered.length
+            : materialFiltered.length;
+
+  const totalPages = Math.max(1, Math.ceil(activeTotalRecords / MOBILE_PAGE_SIZE));
+  const safeCurrentPage = Math.min(currentPage, totalPages);
+  const pageStartIdx = (safeCurrentPage - 1) * MOBILE_PAGE_SIZE;
+  const pageEndIdx = Math.min(activeTotalRecords, pageStartIdx + MOBILE_PAGE_SIZE);
+
+  const paginatedAttendance = useMemo(
+    () => attendanceFiltered.slice(pageStartIdx, pageStartIdx + MOBILE_PAGE_SIZE),
+    [attendanceFiltered, pageStartIdx]
+  );
+  const paginatedLeaves = useMemo(
+    () => leavesFiltered.slice(pageStartIdx, pageStartIdx + MOBILE_PAGE_SIZE),
+    [leavesFiltered, pageStartIdx]
+  );
+  const paginatedExpense = useMemo(
+    () => expenseFiltered.slice(pageStartIdx, pageStartIdx + MOBILE_PAGE_SIZE),
+    [expenseFiltered, pageStartIdx]
+  );
+  const paginatedVisits = useMemo(
+    () => visitsFiltered.slice(pageStartIdx, pageStartIdx + MOBILE_PAGE_SIZE),
+    [visitsFiltered, pageStartIdx]
+  );
+  const paginatedMaterial = useMemo(
+    () => materialFiltered.slice(pageStartIdx, pageStartIdx + MOBILE_PAGE_SIZE),
+    [materialFiltered, pageStartIdx]
+  );
+
+  const handlePageChange = (nextPage) => {
+    const clamped = Math.max(1, Math.min(totalPages, nextPage));
+    setCurrentPage(clamped);
+    scrollViewRef.current?.scrollTo({ y: 0, animated: true });
+  };
 
   const currentModuleConfig = REPORT_MODULES.find((m) => m.key === activeModule) || REPORT_MODULES[0];
 
@@ -758,152 +998,137 @@ const ReportsScreen = ({ navigation, route }) => {
       </View>
 
       <ScrollView
+        ref={scrollViewRef}
         className="flex-1"
         style={{ flex: 1 }}
         contentContainerStyle={{ padding: 16, paddingBottom: 120 }}
         keyboardShouldPersistTaps="handled"
         showsVerticalScrollIndicator={false}
         refreshControl={
-          <RefreshControl refreshing={refreshing} onRefresh={() => fetchData(true)} colors={["#4f46e5"]} />
+          viewMode === "detail" ? (
+            <RefreshControl refreshing={refreshing} onRefresh={() => fetchData(true)} colors={["#4f46e5"]} />
+          ) : undefined
         }
       >
-        {/* ── DATE FILTER BAR (DIRECT START FOR ALL REPORT PAGES) ── */}
-        <View className="bg-white rounded-3xl p-4 border border-slate-200 shadow-xs mb-4">
-          <View className="flex-row items-center justify-between pb-3 border-b border-slate-100 mb-3">
-            <View className="flex-row items-center gap-2">
-              <Calendar size={16} color="#4f46e5" />
-              <Text className="text-xs font-bold text-slate-800">
-                {formatDateDisplay(startDateObj)} — {formatDateDisplay(endDateObj)}
-              </Text>
+        {/* ── DATE FILTER BAR (SHOWN IN DETAIL MODE ONLY) ── */}
+        {viewMode === "detail" && (
+          <View className="bg-white rounded-2xl p-3.5 border border-slate-200 shadow-2xs mb-3.5">
+            <View className="flex-row items-center justify-between pb-2.5 border-b border-slate-100 mb-2.5">
+              <View className="flex-row items-center gap-2">
+                <Calendar size={15} color="#4f46e5" />
+                <Text className="text-xs font-bold text-slate-800">
+                  {formatDateDisplay(startDateObj)} — {formatDateDisplay(endDateObj)}
+                </Text>
+              </View>
+
+              <TouchableOpacity
+                activeOpacity={0.75}
+                onPress={() => {
+                  setTempStartDate(startDateObj);
+                  setTempEndDate(endDateObj);
+                  setShowDatePickerModal(true);
+                }}
+                className="flex-row items-center gap-1.5 bg-indigo-50 px-3 py-1.5 rounded-xl border border-indigo-100"
+              >
+                <SlidersHorizontal size={12} color="#4f46e5" />
+                <Text className="text-[11px] font-bold text-indigo-600">Change</Text>
+              </TouchableOpacity>
             </View>
 
-            <TouchableOpacity
-              activeOpacity={0.75}
-              onPress={() => {
-                setTempStartDate(startDateObj);
-                setTempEndDate(endDateObj);
-                setShowDatePickerModal(true);
-              }}
-              className="flex-row items-center gap-1.5 bg-indigo-50 px-3 py-1.5 rounded-xl border border-indigo-100"
+            {/* Horizontal Preset Range Pills */}
+            <ScrollView
+              horizontal
+              showsHorizontalScrollIndicator={false}
+              nestedScrollEnabled={true}
+              keyboardShouldPersistTaps="handled"
+              contentContainerStyle={{ flexDirection: "row", alignItems: "center", gap: 8 }}
+              className="flex-row"
             >
-              <SlidersHorizontal size={13} color="#4f46e5" />
-              <Text className="text-xs font-bold text-indigo-600">Change</Text>
-            </TouchableOpacity>
-          </View>
-
-          {/* Horizontal Preset Range Pills */}
-          <ScrollView
-            horizontal
-            showsHorizontalScrollIndicator={false}
-            nestedScrollEnabled={true}
-            keyboardShouldPersistTaps="handled"
-            contentContainerStyle={{ flexDirection: "row", alignItems: "center" }}
-            className="flex-row"
-          >
-            {PRESET_RANGES.map((preset) => {
-              const isSelected = activePreset === preset.key;
-              return (
-                <TouchableOpacity
-                  key={preset.key}
-                  activeOpacity={0.85}
-                  hitSlop={{ top: 8, bottom: 8, left: 6, right: 6 }}
-                  onPress={() => handlePresetSelect(preset.key)}
-                  className={`px-3.5 py-1.5 rounded-xl mr-2 border ${isSelected
-                    ? "bg-indigo-600 border-indigo-600 shadow-xs"
-                    : "bg-slate-50 border-slate-200"
-                    }`}
-                >
-                  <Text
-                    className={`text-xs font-bold ${isSelected ? "text-white" : "text-slate-600"
+              {PRESET_RANGES.map((preset) => {
+                const isSelected = activePreset === preset.key;
+                return (
+                  <TouchableOpacity
+                    key={preset.key}
+                    activeOpacity={0.85}
+                    hitSlop={{ top: 8, bottom: 8, left: 6, right: 6 }}
+                    onPress={() => handlePresetSelect(preset.key)}
+                    className={`px-3 py-1.5 rounded-xl border ${isSelected
+                      ? "bg-indigo-600 border-indigo-600 shadow-2xs"
+                      : "bg-slate-50 border-slate-200"
                       }`}
                   >
-                    {preset.label}
-                  </Text>
-                </TouchableOpacity>
-              );
-            })}
-          </ScrollView>
-        </View>
+                    <Text
+                      className={`text-[11px] font-bold ${isSelected ? "text-white" : "text-slate-600"
+                        }`}
+                    >
+                      {preset.label}
+                    </Text>
+                  </TouchableOpacity>
+                );
+              })}
+            </ScrollView>
+          </View>
+        )}
 
         {/* ═════════════════════════════════════════════════════════ */}
-        {/* ── VIEW MODE 1: HUB VIEW (OVERVIEW OF 5 MODULES) ─────── */}
+        {/* ── VIEW MODE 1: HUB VIEW (ON-DEMAND MODULE SELECTOR) ─── */}
         {/* ═════════════════════════════════════════════════════════ */}
         {viewMode === "hub" ? (
-          <View className="space-y-4">
-            <Text className="text-xs font-bold text-slate-400 tracking-wider mb-1 px-1">
-              Select Module Report
+          <View style={{ gap: 12 }}>
+            <Text className="text-xs font-bold text-slate-400 tracking-wider px-1">
+              Select a Report to Load
             </Text>
 
             {REPORT_MODULES.map((mod) => {
               const Icon = mod.icon;
 
-              let stat1 = { label: "", val: "" };
-              let stat2 = { label: "", val: "" };
-              let stat3 = { label: "", val: "" };
-
-              if (mod.key === "attendance") {
-                stat1 = { label: "Present", val: attendanceStats.present ?? 0 };
-                stat2 = { label: "Absent", val: attendanceStats.absent ?? 0 };
-                stat3 = { label: "Work Hours", val: attendanceStats.totalWorkHours || "0m" };
-              } else if (mod.key === "leaves") {
-                stat1 = { label: "Approved", val: leavesStats.approved ?? 0 };
-                stat2 = { label: "Pending", val: leavesStats.pending ?? 0 };
-                stat3 = { label: "Total Apps", val: leavesStats.total ?? 0 };
-              } else if (mod.key === "expense") {
-                stat1 = { label: "Requested", val: `₹ ${Number(expenseStats.totalRequested || 0).toLocaleString("en-IN")}` };
-                stat2 = { label: "Settled", val: `₹ ${Number(expenseStats.settled ?? expenseStats.paid ?? 0).toLocaleString("en-IN")}` };
-                stat3 = { label: "Claims", val: expenseStats.totalCount ?? 0 };
-              } else if (mod.key === "visits") {
-                stat1 = { label: "Completed", val: visitsStats.completed ?? 0 };
-                stat2 = { label: "Upcoming", val: visitsStats.todoUpcoming ?? 0 };
-                stat3 = { label: "Total Visits", val: visitsStats.total ?? 0 };
-              }
+              const hubMeta =
+                mod.key === "attendance"
+                  ? ["Daily Punches", "Work Hours", "Breaks"]
+                  : mod.key === "leaves"
+                    ? ["Leave Balances", "Requests", "Status"]
+                    : mod.key === "expense"
+                      ? ["My Claims", "Settlements", "Status"]
+                      : mod.key === "visits"
+                        ? ["Client Visits", "GPS Logs", "Outcomes"]
+                        : ["My RDCs", "DC & Invoice", "Excel / PDF"];
 
               return (
                 <TouchableOpacity
                   key={mod.key}
                   activeOpacity={0.85}
                   onPress={() => handleOpenReportModule(mod.key)}
-                  className="bg-white rounded-3xl p-5 border border-slate-200 shadow-xs mb-3 space-y-3.5"
+                  style={{ gap: 10 }}
+                  className="bg-white rounded-2xl p-4 border border-slate-200 shadow-2xs"
                 >
                   <View className="flex-row items-center justify-between">
-                    <View className="flex-row items-center gap-3">
+                    <View className="flex-row items-center gap-3 flex-1 mr-2">
                       <View
-                        className="w-12 h-12 rounded-2xl items-center justify-center border"
+                        className="w-11 h-11 rounded-2xl items-center justify-center border shrink-0"
                         style={{ backgroundColor: mod.bg, borderColor: mod.border }}
                       >
-                        <Icon size={24} color={mod.color} />
+                        <Icon size={21} color={mod.color} />
                       </View>
 
-                      <View>
-                        <Text className="text-base font-bold text-slate-900">{mod.title}</Text>
-                        <Text className="text-[11px] font-bold text-slate-400 mt-0.5">{mod.badge}</Text>
+                      <View className="flex-1 min-w-0">
+                        <Text className="text-sm font-bold text-slate-900" numberOfLines={1}>{mod.title}</Text>
+                        <Text className="text-[11px] font-semibold text-slate-400 mt-0.5" numberOfLines={1}>{mod.subtitle}</Text>
                       </View>
                     </View>
 
-                    <View className="w-9 h-9 rounded-full bg-slate-50 border border-slate-200 items-center justify-center">
-                      <ChevronRight size={18} color="#64748b" />
+                    <View className="w-8 h-8 rounded-full bg-slate-50 border border-slate-200 items-center justify-center shrink-0">
+                      <ChevronRight size={16} color="#64748b" />
                     </View>
                   </View>
 
-                  <Text className="text-xs text-slate-600 font-semibold">{mod.description}</Text>
+                  <Text className="text-xs text-slate-600 leading-5">{mod.description}</Text>
 
-                  {/* 3 Metric Pills */}
-                  <View className="flex-row items-center justify-between bg-slate-50 p-2.5 rounded-2xl border border-slate-100">
-                    <View className="flex-1 items-center border-r border-slate-200/80">
-                      <Text className="text-[10px] font-bold text-slate-400">{stat1.label}</Text>
-                      <Text className="text-xs font-bold text-slate-800 mt-0.5">{stat1.val}</Text>
-                    </View>
-
-                    <View className="flex-1 items-center border-r border-slate-200/80">
-                      <Text className="text-[10px] font-bold text-slate-400">{stat2.label}</Text>
-                      <Text className="text-xs font-bold text-indigo-600 mt-0.5">{stat2.val}</Text>
-                    </View>
-
-                    <View className="flex-1 items-center">
-                      <Text className="text-[10px] font-bold text-slate-400">{stat3.label}</Text>
-                      <Text className="text-xs font-bold text-slate-800 mt-0.5">{stat3.val}</Text>
-                    </View>
+                  <View className="flex-row items-center flex-wrap" style={{ gap: 6 }}>
+                    {hubMeta.map((tag) => (
+                      <View key={tag} className="bg-slate-50 px-2.5 py-1 rounded-lg border border-slate-200/80">
+                        <Text className="text-[10px] font-bold text-slate-600">{tag}</Text>
+                      </View>
+                    ))}
                   </View>
                 </TouchableOpacity>
               );
@@ -913,91 +1138,64 @@ const ReportsScreen = ({ navigation, route }) => {
           /* ═════════════════════════════════════════════════════════ */
           /* ── VIEW MODE 2: MODULE DETAIL VIEW ───────────────────── */
           /* ═════════════════════════════════════════════════════════ */
-          <View className="space-y-4">
-            {/* ── 1. MODULE-SPECIFIC SUMMARY KPI CARDS (PERFECT 1:1 SQUARE CARDS IN 2X2 GRID) ── */}
+          <View style={{ gap: 14 }}>
+            {/* ── 1. COMPACT 2X2 KPI SUMMARY CARDS ── */}
             {activeModule === "attendance" && (
-              <View className="flex-row flex-wrap justify-between gap-y-3">
-                {/* 1. Present Days */}
-                <TouchableOpacity
-                  activeOpacity={0.8}
-                  style={{ aspectRatio: 1 }}
+              <View className="flex-row flex-wrap justify-between" style={{ rowGap: 10 }}>
+                <CompactKpiCard
+                  icon={CalendarCheck}
+                  iconColor="#059669"
+                  iconBg="#ecfdf5"
+                  iconBorder="#d1fae5"
+                  value={attendanceStats.present}
+                  valueClass="text-emerald-600"
+                  label="Present Days"
+                  sublabel="Tap to filter"
+                  active={selectedStatusFilter === "Present"}
+                  activeClass="border-emerald-500 bg-emerald-50/50"
                   onPress={() => setSelectedStatusFilter(selectedStatusFilter === "Present" ? "All" : "Present")}
-                  className={`w-[48%] bg-white p-4 rounded-3xl border justify-between items-center text-center shadow-xs ${selectedStatusFilter === "Present" ? "border-emerald-500 bg-emerald-50/50 ring-2 ring-emerald-400/20" : "border-slate-200"
-                    }`}
-                >
-                  <View className="w-10 h-10 rounded-2xl bg-emerald-50 border border-emerald-100 items-center justify-center">
-                    <CalendarCheck size={20} color="#059669" />
-                  </View>
-                  <View className="items-center">
-                    <Text className="text-2xl font-bold text-emerald-600 tracking-tight">{attendanceStats.present}</Text>
-                    <Text className="text-[10px] font-bold text-slate-500 mt-1 tracking-wider">Present Days</Text>
-                  </View>
-                  <View className="bg-slate-50 px-2.5 py-0.5 rounded-full border border-slate-100">
-                    <Text className="text-[9px] font-extrabold text-slate-400">Tap to filter</Text>
-                  </View>
-                </TouchableOpacity>
-
-                {/* 2. Absent Days */}
-                <TouchableOpacity
-                  activeOpacity={0.8}
-                  style={{ aspectRatio: 1 }}
+                />
+                <CompactKpiCard
+                  icon={XCircle}
+                  iconColor="#e11d48"
+                  iconBg="#fff1f2"
+                  iconBorder="#ffe4e6"
+                  value={attendanceStats.absent}
+                  valueClass="text-rose-600"
+                  label="Absent Days"
+                  sublabel="Tap to filter"
+                  active={selectedStatusFilter === "Absent"}
+                  activeClass="border-rose-500 bg-rose-50/50"
                   onPress={() => setSelectedStatusFilter(selectedStatusFilter === "Absent" ? "All" : "Absent")}
-                  className={`w-[48%] bg-white p-4 rounded-3xl border justify-between items-center text-center shadow-xs ${selectedStatusFilter === "Absent" ? "border-rose-500 bg-rose-50/50 ring-2 ring-rose-400/20" : "border-slate-200"
-                    }`}
-                >
-                  <View className="w-10 h-10 rounded-2xl bg-rose-50 border border-rose-100 items-center justify-center">
-                    <XCircle size={20} color="#e11d48" />
-                  </View>
-                  <View className="items-center">
-                    <Text className="text-2xl font-bold text-rose-600 tracking-tight">{attendanceStats.absent}</Text>
-                    <Text className="text-[10px] font-bold text-slate-500 mt-1 tracking-wider">Absent Days</Text>
-                  </View>
-                  <View className="bg-slate-50 px-2.5 py-0.5 rounded-full border border-slate-100">
-                    <Text className="text-[9px] font-extrabold text-slate-400">Tap to filter</Text>
-                  </View>
-                </TouchableOpacity>
-
-                {/* 3. Total Work Hours */}
-                <TouchableOpacity
-                  activeOpacity={0.8}
-                  style={{ aspectRatio: 1 }}
+                />
+                <CompactKpiCard
+                  icon={Clock}
+                  iconColor="#4f46e5"
+                  iconBg="#eef2ff"
+                  iconBorder="#e0e7ff"
+                  value={attendanceStats.totalWorkHours}
+                  valueClass="text-indigo-600"
+                  label="Work Hours"
+                  sublabel="Across logs"
+                  active={selectedStatusFilter === "All"}
+                  activeClass="border-indigo-500 bg-indigo-50/50"
                   onPress={() => setSelectedStatusFilter("All")}
-                  className={`w-[48%] bg-white p-4 rounded-3xl border justify-between items-center text-center shadow-xs ${selectedStatusFilter === "All" ? "border-indigo-500 bg-indigo-50/50 ring-2 ring-indigo-400/20" : "border-slate-200"
-                    }`}
-                >
-                  <View className="w-10 h-10 rounded-2xl bg-indigo-50 border border-indigo-100 items-center justify-center">
-                    <Clock size={20} color="#4f46e5" />
-                  </View>
-                  <View className="items-center">
-                    <Text className="text-xl font-bold text-indigo-600 tracking-tight" numberOfLines={1}>{attendanceStats.totalWorkHours}</Text>
-                    <Text className="text-[10px] font-bold text-slate-500 mt-1 tracking-wider">Total Work Hours</Text>
-                  </View>
-                  <View className="bg-slate-50 px-2.5 py-0.5 rounded-full border border-slate-100">
-                    <Text className="text-[9px] font-extrabold text-slate-400">Across logs</Text>
-                  </View>
-                </TouchableOpacity>
-
-                {/* 4. Outside Punches */}
-                <View
-                  style={{ aspectRatio: 1 }}
-                  className="w-[48%] bg-white p-4 rounded-3xl border border-slate-200 justify-between items-center text-center shadow-xs"
-                >
-                  <View className="w-10 h-10 rounded-2xl bg-amber-50 border border-amber-100 items-center justify-center">
-                    <MapPin size={20} color="#d97706" />
-                  </View>
-                  <View className="items-center">
-                    <Text className="text-2xl font-bold text-amber-600 tracking-tight">{attendanceStats.outsidePunches}</Text>
-                    <Text className="text-[10px] font-bold text-slate-500 mt-1 tracking-wider">Outside Punches</Text>
-                  </View>
-                  <View className="bg-slate-50 px-2.5 py-0.5 rounded-full border border-slate-100">
-                    <Text className="text-[9px] font-extrabold text-slate-400">Location flagged</Text>
-                  </View>
-                </View>
+                />
+                <CompactKpiCard
+                  icon={MapPin}
+                  iconColor="#d97706"
+                  iconBg="#fffbeb"
+                  iconBorder="#fef3c7"
+                  value={attendanceStats.outsidePunches}
+                  valueClass="text-amber-600"
+                  label="Outside Punches"
+                  sublabel="Flagged"
+                />
               </View>
             )}
 
             {activeModule === "leaves" && (
-              <View className="space-y-3">
+              <View style={{ gap: 10 }}>
                 {/* Leave Quota Ribbon */}
                 {Array.isArray(leaveQuotas) && leaveQuotas.length > 0 ? (
                   <ScrollView
@@ -1005,13 +1203,13 @@ const ReportsScreen = ({ navigation, route }) => {
                     showsHorizontalScrollIndicator={false}
                     nestedScrollEnabled={true}
                     keyboardShouldPersistTaps="handled"
-                    contentContainerStyle={{ flexDirection: "row", alignItems: "center" }}
-                    className="flex-row pb-1"
+                    contentContainerStyle={{ flexDirection: "row", alignItems: "center", gap: 8 }}
+                    className="flex-row"
                   >
                     {leaveQuotas.map((q, idx) => (
-                      <View key={idx} className="bg-rose-50 border border-rose-100 p-3 rounded-2xl mr-2.5 min-w-[110px]">
+                      <View key={idx} className="bg-rose-50 border border-rose-100 px-3 py-2 rounded-xl min-w-[100px]">
                         <Text className="text-[10px] font-bold text-rose-500">{safeText(q.leaveType, "Leave")}</Text>
-                        <Text className="text-base font-bold text-rose-700 mt-0.5">
+                        <Text className="text-sm font-bold text-rose-700 mt-0.5">
                           {safeText(q.balance ?? q.availableDays ?? 0)} <Text className="text-[10px] font-bold text-rose-400">Left</Text>
                         </Text>
                       </View>
@@ -1019,362 +1217,332 @@ const ReportsScreen = ({ navigation, route }) => {
                   </ScrollView>
                 ) : null}
 
-                {/* 4 Perfect Square Cards (2x2 Grid) */}
-                <View className="flex-row flex-wrap justify-between gap-y-3">
-                  {/* 1. Approved Leaves */}
-                  <TouchableOpacity
-                    activeOpacity={0.8}
-                    style={{ aspectRatio: 1 }}
+                <View className="flex-row flex-wrap justify-between" style={{ rowGap: 10 }}>
+                  <CompactKpiCard
+                    icon={CheckCircle2}
+                    iconColor="#059669"
+                    iconBg="#ecfdf5"
+                    iconBorder="#d1fae5"
+                    value={leavesStats.approved}
+                    valueClass="text-emerald-600"
+                    label="Approved"
+                    sublabel="Tap to filter"
+                    active={selectedStatusFilter === "Approved"}
+                    activeClass="border-emerald-500 bg-emerald-50/50"
                     onPress={() => setSelectedStatusFilter(selectedStatusFilter === "Approved" ? "All" : "Approved")}
-                    className={`w-[48%] bg-white p-4 rounded-3xl border justify-between items-center text-center shadow-xs ${selectedStatusFilter === "Approved" ? "border-emerald-500 bg-emerald-50/50 ring-2 ring-emerald-400/20" : "border-slate-200"
-                      }`}
-                  >
-                    <View className="w-10 h-10 rounded-2xl bg-emerald-50 border border-emerald-100 items-center justify-center">
-                      <CheckCircle2 size={20} color="#059669" />
-                    </View>
-                    <View className="items-center">
-                      <Text className="text-2xl font-bold text-emerald-600 tracking-tight">{leavesStats.approved}</Text>
-                      <Text className="text-[10px] font-bold text-slate-500 mt-1 tracking-wider">Approved Leaves</Text>
-                    </View>
-                    <View className="bg-slate-50 px-2.5 py-0.5 rounded-full border border-slate-100">
-                      <Text className="text-[9px] font-extrabold text-slate-400">Tap to filter</Text>
-                    </View>
-                  </TouchableOpacity>
-
-                  {/* 2. Pending Requests */}
-                  <TouchableOpacity
-                    activeOpacity={0.8}
-                    style={{ aspectRatio: 1 }}
+                  />
+                  <CompactKpiCard
+                    icon={Hourglass}
+                    iconColor="#d97706"
+                    iconBg="#fffbeb"
+                    iconBorder="#fef3c7"
+                    value={leavesStats.pending}
+                    valueClass="text-amber-600"
+                    label="Pending"
+                    sublabel="Tap to filter"
+                    active={selectedStatusFilter === "Pending"}
+                    activeClass="border-amber-500 bg-amber-50/50"
                     onPress={() => setSelectedStatusFilter(selectedStatusFilter === "Pending" ? "All" : "Pending")}
-                    className={`w-[48%] bg-white p-4 rounded-3xl border justify-between items-center text-center shadow-xs ${selectedStatusFilter === "Pending" ? "border-amber-500 bg-amber-50/50 ring-2 ring-amber-400/20" : "border-slate-200"
-                      }`}
-                  >
-                    <View className="w-10 h-10 rounded-2xl bg-amber-50 border border-amber-100 items-center justify-center">
-                      <Hourglass size={20} color="#d97706" />
-                    </View>
-                    <View className="items-center">
-                      <Text className="text-2xl font-bold text-amber-600 tracking-tight">{leavesStats.pending}</Text>
-                      <Text className="text-[10px] font-bold text-slate-500 mt-1 tracking-wider">Pending</Text>
-                    </View>
-                    <View className="bg-slate-50 px-2.5 py-0.5 rounded-full border border-slate-100">
-                      <Text className="text-[9px] font-extrabold text-slate-400">Tap to filter</Text>
-                    </View>
-                  </TouchableOpacity>
-
-                  {/* 3. Rejected Leaves */}
-                  <TouchableOpacity
-                    activeOpacity={0.8}
-                    style={{ aspectRatio: 1 }}
+                  />
+                  <CompactKpiCard
+                    icon={XCircle}
+                    iconColor="#e11d48"
+                    iconBg="#fff1f2"
+                    iconBorder="#ffe4e6"
+                    value={leavesStats.rejected}
+                    valueClass="text-rose-600"
+                    label="Rejected"
+                    sublabel="Tap to filter"
+                    active={selectedStatusFilter === "Rejected"}
+                    activeClass="border-rose-500 bg-rose-50/50"
                     onPress={() => setSelectedStatusFilter(selectedStatusFilter === "Rejected" ? "All" : "Rejected")}
-                    className={`w-[48%] bg-white p-4 rounded-3xl border justify-between items-center text-center shadow-xs ${selectedStatusFilter === "Rejected" ? "border-rose-500 bg-rose-50/50 ring-2 ring-rose-400/20" : "border-slate-200"
-                      }`}
-                  >
-                    <View className="w-10 h-10 rounded-2xl bg-rose-50 border border-rose-100 items-center justify-center">
-                      <XCircle size={20} color="#e11d48" />
-                    </View>
-                    <View className="items-center">
-                      <Text className="text-2xl font-bold text-rose-600 tracking-tight">{leavesStats.rejected}</Text>
-                      <Text className="text-[10px] font-bold text-slate-500 mt-1 tracking-wider">Rejected</Text>
-                    </View>
-                    <View className="bg-slate-50 px-2.5 py-0.5 rounded-full border border-slate-100">
-                      <Text className="text-[9px] font-extrabold text-slate-400">Tap to filter</Text>
-                    </View>
-                  </TouchableOpacity>
-
-                  {/* 4. Approved Days Count */}
-                  <View
-                    style={{ aspectRatio: 1 }}
-                    className="w-[48%] bg-white p-4 rounded-3xl border border-slate-200 justify-between items-center text-center shadow-xs"
-                  >
-                    <View className="w-10 h-10 rounded-2xl bg-indigo-50 border border-indigo-100 items-center justify-center">
-                      <CalendarDays size={20} color="#4f46e5" />
-                    </View>
-                    <View className="items-center">
-                      <Text className="text-2xl font-bold text-indigo-600 tracking-tight">{leavesStats.approvedDays}</Text>
-                      <Text className="text-[10px] font-bold text-slate-500 mt-1 tracking-wider">Approved Days</Text>
-                    </View>
-                    <View className="bg-slate-50 px-2.5 py-0.5 rounded-full border border-slate-100">
-                      <Text className="text-[9px] font-extrabold text-slate-400">{leavesStats.total} applications</Text>
-                    </View>
-                  </View>
+                  />
+                  <CompactKpiCard
+                    icon={CalendarDays}
+                    iconColor="#4f46e5"
+                    iconBg="#eef2ff"
+                    iconBorder="#e0e7ff"
+                    value={leavesStats.approvedDays}
+                    valueClass="text-indigo-600"
+                    label="Approved Days"
+                    sublabel={`${leavesStats.total} apps`}
+                  />
                 </View>
               </View>
             )}
 
             {activeModule === "expense" && (
-              <View className="flex-row flex-wrap justify-between gap-y-3">
-                {/* 1. Requested Total */}
-                <TouchableOpacity
-                  activeOpacity={0.8}
-                  style={{ aspectRatio: 1 }}
+              <View className="flex-row flex-wrap justify-between" style={{ rowGap: 10 }}>
+                <CompactKpiCard
+                  icon={Receipt}
+                  iconColor="#4f46e5"
+                  iconBg="#eef2ff"
+                  iconBorder="#e0e7ff"
+                  value={`₹ ${Number(expenseStats.totalRequested || 0).toLocaleString("en-IN")}`}
+                  valueClass="text-slate-900"
+                  label="Total Requested"
+                  sublabel={`${expenseStats.totalCount ?? 0} claims`}
+                  active={selectedStatusFilter === "All"}
+                  activeClass="border-indigo-500 bg-indigo-50/50"
                   onPress={() => setSelectedStatusFilter("All")}
-                  className={`w-[48%] bg-white p-4 rounded-3xl border justify-between items-center text-center shadow-xs ${selectedStatusFilter === "All" ? "border-indigo-500 bg-indigo-50/50 ring-2 ring-indigo-400/20" : "border-slate-200"
-                    }`}
-                >
-                  <View className="w-10 h-10 rounded-2xl bg-indigo-50 border border-indigo-100 items-center justify-center">
-                    <Receipt size={20} color="#4f46e5" />
-                  </View>
-                  <View className="items-center w-full">
-                    <Text className="text-lg font-bold text-slate-900 tracking-tight text-center" numberOfLines={1}>
-                      ₹ {Number(expenseStats.totalRequested || 0).toLocaleString("en-IN")}
-                    </Text>
-                    <Text className="text-[10px] font-bold text-slate-500 mt-1 tracking-wider">Total Requested</Text>
-                  </View>
-                  <View className="bg-slate-50 px-2.5 py-0.5 rounded-full border border-slate-100">
-                    <Text className="text-[9px] font-extrabold text-slate-400">{expenseStats.totalCount ?? 0} claims</Text>
-                  </View>
-                </TouchableOpacity>
-
-                {/* 2. Paid */}
-                <TouchableOpacity
-                  activeOpacity={0.8}
-                  style={{ aspectRatio: 1 }}
+                />
+                <CompactKpiCard
+                  icon={CheckSquare}
+                  iconColor="#059669"
+                  iconBg="#ecfdf5"
+                  iconBorder="#d1fae5"
+                  value={`₹ ${Number(expenseStats.paid || 0).toLocaleString("en-IN")}`}
+                  valueClass="text-emerald-700"
+                  label="Paid Claims"
+                  sublabel="Settled"
+                  active={selectedStatusFilter === "Paid"}
+                  activeClass="border-emerald-500 bg-emerald-50/50"
                   onPress={() => setSelectedStatusFilter(selectedStatusFilter === "Paid" ? "All" : "Paid")}
-                  className={`w-[48%] bg-white p-4 rounded-3xl border justify-between items-center text-center shadow-xs ${selectedStatusFilter === "Paid" ? "border-emerald-500 bg-emerald-50/50 ring-2 ring-emerald-400/20" : "border-slate-200"
-                    }`}
-                >
-                  <View className="w-10 h-10 rounded-2xl bg-emerald-50 border border-emerald-100 items-center justify-center">
-                    <CheckSquare size={20} color="#059669" />
-                  </View>
-                  <View className="items-center w-full">
-                    <Text className="text-lg font-bold text-emerald-700 tracking-tight text-center" numberOfLines={1}>
-                      ₹ {Number(expenseStats.paid || 0).toLocaleString("en-IN")}
-                    </Text>
-                    <Text className="text-[10px] font-bold text-slate-500 mt-1 tracking-wider">Paid Claims</Text>
-                  </View>
-                  <View className="bg-slate-50 px-2.5 py-0.5 rounded-full border border-slate-100">
-                    <Text className="text-[9px] font-extrabold text-slate-400">Settled</Text>
-                  </View>
-                </TouchableOpacity>
-
-                {/* 3. Pending */}
-                <TouchableOpacity
-                  activeOpacity={0.8}
-                  style={{ aspectRatio: 1 }}
+                />
+                <CompactKpiCard
+                  icon={Hourglass}
+                  iconColor="#d97706"
+                  iconBg="#fffbeb"
+                  iconBorder="#fef3c7"
+                  value={`₹ ${Number(expenseStats.pending || 0).toLocaleString("en-IN")}`}
+                  valueClass="text-amber-600"
+                  label="Pending Claims"
+                  sublabel="In review"
+                  active={selectedStatusFilter === "Pending"}
+                  activeClass="border-amber-500 bg-amber-50/50"
                   onPress={() => setSelectedStatusFilter(selectedStatusFilter === "Pending" ? "All" : "Pending")}
-                  className={`w-[48%] bg-white p-4 rounded-3xl border justify-between items-center text-center shadow-xs ${selectedStatusFilter === "Pending" ? "border-amber-500 bg-amber-50/50 ring-2 ring-amber-400/20" : "border-slate-200"
-                    }`}
-                >
-                  <View className="w-10 h-10 rounded-2xl bg-amber-50 border border-amber-100 items-center justify-center">
-                    <Hourglass size={20} color="#d97706" />
-                  </View>
-                  <View className="items-center w-full">
-                    <Text className="text-lg font-bold text-amber-600 tracking-tight text-center" numberOfLines={1}>
-                      ₹ {Number(expenseStats.pending || 0).toLocaleString("en-IN")}
-                    </Text>
-                    <Text className="text-[10px] font-bold text-slate-500 mt-1 tracking-wider">Pending Claims</Text>
-                  </View>
-                  <View className="bg-slate-50 px-2.5 py-0.5 rounded-full border border-slate-100">
-                    <Text className="text-[9px] font-extrabold text-slate-400">In review</Text>
-                  </View>
-                </TouchableOpacity>
-
-                {/* 4. Rejected */}
-                <TouchableOpacity
-                  activeOpacity={0.8}
-                  style={{ aspectRatio: 1 }}
+                />
+                <CompactKpiCard
+                  icon={XCircle}
+                  iconColor="#dc2626"
+                  iconBg="#fff1f2"
+                  iconBorder="#ffe4e6"
+                  value={`₹ ${Number(expenseStats.rejected || 0).toLocaleString("en-IN")}`}
+                  valueClass="text-rose-600"
+                  label="Rejected"
+                  sublabel="Not approved"
+                  active={selectedStatusFilter === "Rejected"}
+                  activeClass="border-rose-500 bg-rose-50/50"
                   onPress={() => setSelectedStatusFilter(selectedStatusFilter === "Rejected" ? "All" : "Rejected")}
-                  className={`w-[48%] bg-white p-4 rounded-3xl border justify-between items-center text-center shadow-xs ${selectedStatusFilter === "Rejected" ? "border-rose-500 bg-rose-50/50 ring-2 ring-rose-400/20" : "border-slate-200"
-                    }`}
-                >
-                  <View className="w-10 h-10 rounded-2xl bg-rose-50 border border-rose-100 items-center justify-center">
-                    <XCircle size={20} color="#dc2626" />
-                  </View>
-                  <View className="items-center w-full">
-                    <Text className="text-lg font-bold text-rose-600 tracking-tight text-center" numberOfLines={1}>
-                      ₹ {Number(expenseStats.rejected || 0).toLocaleString("en-IN")}
-                    </Text>
-                    <Text className="text-[10px] font-bold text-slate-500 mt-1 tracking-wider">Rejected</Text>
-                  </View>
-                  <View className="bg-slate-50 px-2.5 py-0.5 rounded-full border border-slate-100">
-                    <Text className="text-[9px] font-extrabold text-slate-400">Not approved</Text>
-                  </View>
-                </TouchableOpacity>
+                />
               </View>
             )}
 
             {activeModule === "visits" && (
-              <View className="flex-row flex-wrap justify-between gap-y-3">
-                {/* 1. Completed */}
-                <TouchableOpacity
-                  activeOpacity={0.8}
-                  style={{ aspectRatio: 1 }}
+              <View className="flex-row flex-wrap justify-between" style={{ rowGap: 10 }}>
+                <CompactKpiCard
+                  icon={CheckCircle2}
+                  iconColor="#059669"
+                  iconBg="#ecfdf5"
+                  iconBorder="#d1fae5"
+                  value={visitsStats.completed}
+                  valueClass="text-emerald-600"
+                  label="Completed"
+                  sublabel="Visits done"
+                  active={selectedStatusFilter === "Completed"}
+                  activeClass="border-emerald-500 bg-emerald-50/50"
                   onPress={() => setSelectedStatusFilter(selectedStatusFilter === "Completed" ? "All" : "Completed")}
-                  className={`w-[48%] bg-white p-4 rounded-3xl border justify-between items-center text-center shadow-xs ${selectedStatusFilter === "Completed" ? "border-emerald-500 bg-emerald-50/50 ring-2 ring-emerald-400/20" : "border-slate-200"
-                    }`}
-                >
-                  <View className="w-10 h-10 rounded-2xl bg-emerald-50 border border-emerald-100 items-center justify-center">
-                    <CheckCircle2 size={20} color="#059669" />
-                  </View>
-                  <View className="items-center">
-                    <Text className="text-2xl font-bold text-emerald-600 tracking-tight">{visitsStats.completed}</Text>
-                    <Text className="text-[10px] font-bold text-slate-500 mt-1 tracking-wider">Completed</Text>
-                  </View>
-                  <View className="bg-slate-50 px-2.5 py-0.5 rounded-full border border-slate-100">
-                    <Text className="text-[9px] font-extrabold text-slate-400">Visits done</Text>
-                  </View>
-                </TouchableOpacity>
-
-                {/* 2. In Progress */}
-                <TouchableOpacity
-                  activeOpacity={0.8}
-                  style={{ aspectRatio: 1 }}
+                />
+                <CompactKpiCard
+                  icon={Clock}
+                  iconColor="#d97706"
+                  iconBg="#fffbeb"
+                  iconBorder="#fef3c7"
+                  value={visitsStats.inProgress}
+                  valueClass="text-amber-600"
+                  label="In Progress"
+                  sublabel="Active now"
+                  active={selectedStatusFilter === "In Progress"}
+                  activeClass="border-amber-500 bg-amber-50/50"
                   onPress={() => setSelectedStatusFilter(selectedStatusFilter === "In Progress" ? "All" : "In Progress")}
-                  className={`w-[48%] bg-white p-4 rounded-3xl border justify-between items-center text-center shadow-xs ${selectedStatusFilter === "In Progress" ? "border-amber-500 bg-amber-50/50 ring-2 ring-amber-400/20" : "border-slate-200"
-                    }`}
-                >
-                  <View className="w-10 h-10 rounded-2xl bg-amber-50 border border-amber-100 items-center justify-center">
-                    <Clock size={20} color="#d97706" />
-                  </View>
-                  <View className="items-center">
-                    <Text className="text-2xl font-bold text-amber-600 tracking-tight">{visitsStats.inProgress}</Text>
-                    <Text className="text-[10px] font-bold text-slate-500 mt-1 tracking-wider">In Progress</Text>
-                  </View>
-                  <View className="bg-slate-50 px-2.5 py-0.5 rounded-full border border-slate-100">
-                    <Text className="text-[9px] font-extrabold text-slate-400">Active now</Text>
-                  </View>
-                </TouchableOpacity>
-
-                {/* 3. To Do / Scheduled */}
-                <TouchableOpacity
-                  activeOpacity={0.8}
-                  style={{ aspectRatio: 1 }}
+                />
+                <CompactKpiCard
+                  icon={Calendar}
+                  iconColor="#2563eb"
+                  iconBg="#eff6ff"
+                  iconBorder="#dbeafe"
+                  value={visitsStats.todoUpcoming}
+                  valueClass="text-blue-600"
+                  label="Scheduled"
+                  sublabel="Upcoming"
+                  active={selectedStatusFilter === "To Do"}
+                  activeClass="border-blue-500 bg-blue-50/50"
                   onPress={() => setSelectedStatusFilter(selectedStatusFilter === "To Do" ? "All" : "To Do")}
-                  className={`w-[48%] bg-white p-4 rounded-3xl border justify-between items-center text-center shadow-xs ${selectedStatusFilter === "To Do" ? "border-blue-500 bg-blue-50/50 ring-2 ring-blue-400/20" : "border-slate-200"
-                    }`}
-                >
-                  <View className="w-10 h-10 rounded-2xl bg-blue-50 border border-blue-100 items-center justify-center">
-                    <Calendar size={20} color="#2563eb" />
-                  </View>
-                  <View className="items-center">
-                    <Text className="text-2xl font-bold text-blue-600 tracking-tight">{visitsStats.todoUpcoming}</Text>
-                    <Text className="text-[10px] font-bold text-slate-500 mt-1 tracking-wider">To Do / Scheduled</Text>
-                  </View>
-                  <View className="bg-slate-50 px-2.5 py-0.5 rounded-full border border-slate-100">
-                    <Text className="text-[9px] font-extrabold text-slate-400">Upcoming</Text>
-                  </View>
-                </TouchableOpacity>
-
-                {/* 4. Overdue */}
-                <TouchableOpacity
-                  activeOpacity={0.8}
-                  style={{ aspectRatio: 1 }}
+                />
+                <CompactKpiCard
+                  icon={AlertCircle}
+                  iconColor="#e11d48"
+                  iconBg="#fff1f2"
+                  iconBorder="#ffe4e6"
+                  value={visitsStats.overdue}
+                  valueClass="text-rose-600"
+                  label="Overdue"
+                  sublabel="Missed"
+                  active={selectedStatusFilter === "Overdue"}
+                  activeClass="border-rose-500 bg-rose-50/50"
                   onPress={() => setSelectedStatusFilter(selectedStatusFilter === "Overdue" ? "All" : "Overdue")}
-                  className={`w-[48%] bg-white p-4 rounded-3xl border justify-between items-center text-center shadow-xs ${selectedStatusFilter === "Overdue" ? "border-rose-500 bg-rose-50/50 ring-2 ring-rose-400/20" : "border-slate-200"
-                    }`}
-                >
-                  <View className="w-10 h-10 rounded-2xl bg-rose-50 border border-rose-100 items-center justify-center">
-                    <AlertCircle size={20} color="#e11d48" />
-                  </View>
-                  <View className="items-center">
-                    <Text className="text-2xl font-bold text-rose-600 tracking-tight">{visitsStats.overdue}</Text>
-                    <Text className="text-[10px] font-bold text-slate-500 mt-1 tracking-wider">Overdue Visits</Text>
-                  </View>
-                  <View className="bg-slate-50 px-2.5 py-0.5 rounded-full border border-slate-100">
-                    <Text className="text-[9px] font-extrabold text-slate-400">Missed timeline</Text>
-                  </View>
-                </TouchableOpacity>
+                />
               </View>
             )}
 
             {activeModule === "material" && (
-              <View className="flex-row flex-wrap justify-between gap-y-3">
-                {/* 1. Completed */}
-                <TouchableOpacity
-                  activeOpacity={0.8}
-                  style={{ aspectRatio: 1 }}
-                  onPress={() => setSelectedStatusFilter(selectedStatusFilter === "Completed" ? "All" : "Completed")}
-                  className={`w-[48%] bg-white p-4 rounded-3xl border justify-between items-center text-center shadow-xs ${selectedStatusFilter === "Completed" ? "border-teal-500 bg-teal-50/50 ring-2 ring-teal-400/20" : "border-slate-200"
-                    }`}
-                >
-                  <View className="w-10 h-10 rounded-2xl bg-teal-50 border border-teal-100 items-center justify-center">
-                    <CheckCircle2 size={20} color="#0d9488" />
+              <View style={{ gap: 12 }}>
+                {/* Report Mode Toggle + Export Buttons */}
+                <View style={{ gap: 10 }} className="bg-white rounded-2xl p-3.5 border border-slate-200 shadow-2xs">
+                  <View className="flex-row" style={{ gap: 8 }}>
+                    <TouchableOpacity
+                      activeOpacity={0.85}
+                      onPress={() => {
+                        if (materialReportMode !== "rdc_only") {
+                          setMaterialData([]);
+                          setMaterialReportMode("rdc_only");
+                        }
+                      }}
+                      className={`flex-1 py-2 px-3 rounded-xl border items-center ${
+                        materialReportMode === "rdc_only"
+                          ? "bg-indigo-600 border-indigo-600"
+                          : "bg-slate-50 border-slate-200"
+                      }`}
+                    >
+                      <Text
+                        className={`text-xs font-bold ${
+                          materialReportMode === "rdc_only" ? "text-white" : "text-slate-700"
+                        }`}
+                      >
+                        Whole RDCs
+                      </Text>
+                    </TouchableOpacity>
+                    <TouchableOpacity
+                      activeOpacity={0.85}
+                      onPress={() => {
+                        if (materialReportMode !== "with_dc_invoice") {
+                          setMaterialData([]);
+                          setMaterialReportMode("with_dc_invoice");
+                        }
+                      }}
+                      className={`flex-1 py-2 px-3 rounded-xl border items-center ${
+                        materialReportMode === "with_dc_invoice"
+                          ? "bg-indigo-600 border-indigo-600"
+                          : "bg-slate-50 border-slate-200"
+                      }`}
+                    >
+                      <Text
+                        className={`text-xs font-bold ${
+                          materialReportMode === "with_dc_invoice" ? "text-white" : "text-slate-700"
+                        }`}
+                      >
+                        With DC / Invoice
+                      </Text>
+                    </TouchableOpacity>
                   </View>
-                  <View className="items-center">
-                    <Text className="text-2xl font-bold text-teal-700 tracking-tight">{materialStats.completed}</Text>
-                    <Text className="text-[10px] font-bold text-slate-500 mt-1 tracking-wider">Completed</Text>
-                  </View>
-                  <View className="bg-slate-50 px-2.5 py-0.5 rounded-full border border-slate-100">
-                    <Text className="text-[9px] font-extrabold text-slate-400">Received / Done</Text>
-                  </View>
-                </TouchableOpacity>
 
-                {/* 2. Pending */}
-                <TouchableOpacity
-                  activeOpacity={0.8}
-                  style={{ aspectRatio: 1 }}
-                  onPress={() => setSelectedStatusFilter(selectedStatusFilter === "Pending" ? "All" : "Pending")}
-                  className={`w-[48%] bg-white p-4 rounded-3xl border justify-between items-center text-center shadow-xs ${selectedStatusFilter === "Pending" ? "border-amber-500 bg-amber-50/50 ring-2 ring-amber-400/20" : "border-slate-200"
-                    }`}
-                >
-                  <View className="w-10 h-10 rounded-2xl bg-amber-50 border border-amber-100 items-center justify-center">
-                    <Hourglass size={20} color="#d97706" />
-                  </View>
-                  <View className="items-center">
-                    <Text className="text-2xl font-bold text-amber-600 tracking-tight">{materialStats.pending}</Text>
-                    <Text className="text-[10px] font-bold text-slate-500 mt-1 tracking-wider">Pending</Text>
-                  </View>
-                  <View className="bg-slate-50 px-2.5 py-0.5 rounded-full border border-slate-100">
-                    <Text className="text-[9px] font-extrabold text-slate-400">Awaiting</Text>
-                  </View>
-                </TouchableOpacity>
+                  {/* Styled Excel & PDF Download Buttons */}
+                  <View className="flex-row" style={{ gap: 8 }}>
+                    <TouchableOpacity
+                      activeOpacity={0.85}
+                      disabled={!!materialExporting || loading}
+                      onPress={() => handleExportMaterialReport("excel")}
+                      className="flex-1 flex-row items-center justify-center gap-1.5 py-2.5 px-3 rounded-xl bg-emerald-600"
+                    >
+                      {materialExporting === "excel" ? (
+                        <ActivityIndicator size="small" color="#ffffff" />
+                      ) : (
+                        <FileSpreadsheet size={15} color="#ffffff" />
+                      )}
+                      <Text className="text-xs font-bold text-white">
+                        {materialExporting === "excel" ? "Exporting..." : "Export Excel"}
+                      </Text>
+                    </TouchableOpacity>
 
-                {/* 3. In Transit */}
-                <TouchableOpacity
-                  activeOpacity={0.8}
-                  style={{ aspectRatio: 1 }}
-                  onPress={() => setSelectedStatusFilter(selectedStatusFilter === "In Transit" ? "All" : "In Transit")}
-                  className={`w-[48%] bg-white p-4 rounded-3xl border justify-between items-center text-center shadow-xs ${selectedStatusFilter === "In Transit" ? "border-blue-500 bg-blue-50/50 ring-2 ring-blue-400/20" : "border-slate-200"
-                    }`}
-                >
-                  <View className="w-10 h-10 rounded-2xl bg-blue-50 border border-blue-100 items-center justify-center">
-                    <Truck size={20} color="#2563eb" />
+                    <TouchableOpacity
+                      activeOpacity={0.85}
+                      disabled={!!materialExporting || loading}
+                      onPress={() => handleExportMaterialReport("pdf")}
+                      className="flex-1 flex-row items-center justify-center gap-1.5 py-2.5 px-3 rounded-xl bg-indigo-600"
+                    >
+                      {materialExporting === "pdf" ? (
+                        <ActivityIndicator size="small" color="#ffffff" />
+                      ) : (
+                        <FileText size={15} color="#ffffff" />
+                      )}
+                      <Text className="text-xs font-bold text-white">
+                        {materialExporting === "pdf" ? "Exporting..." : "Export PDF"}
+                      </Text>
+                    </TouchableOpacity>
                   </View>
-                  <View className="items-center">
-                    <Text className="text-2xl font-bold text-blue-600 tracking-tight">{materialStats.inTransit}</Text>
-                    <Text className="text-[10px] font-bold text-slate-500 mt-1 tracking-wider">In Transit</Text>
-                  </View>
-                  <View className="bg-slate-50 px-2.5 py-0.5 rounded-full border border-slate-100">
-                    <Text className="text-[9px] font-extrabold text-slate-400">On the way</Text>
-                  </View>
-                </TouchableOpacity>
+                </View>
 
-                {/* 4. Rejected */}
-                <TouchableOpacity
-                  activeOpacity={0.8}
-                  style={{ aspectRatio: 1 }}
-                  onPress={() => setSelectedStatusFilter(selectedStatusFilter === "Rejected" ? "All" : "Rejected")}
-                  className={`w-[48%] bg-white p-4 rounded-3xl border justify-between items-center text-center shadow-xs ${selectedStatusFilter === "Rejected" ? "border-rose-500 bg-rose-50/50 ring-2 ring-rose-400/20" : "border-slate-200"
-                    }`}
-                >
-                  <View className="w-10 h-10 rounded-2xl bg-rose-50 border border-rose-100 items-center justify-center">
-                    <XCircle size={20} color="#e11d48" />
-                  </View>
-                  <View className="items-center">
-                    <Text className="text-2xl font-bold text-rose-600 tracking-tight">{materialStats.rejected}</Text>
-                    <Text className="text-[10px] font-bold text-slate-500 mt-1 tracking-wider">Rejected</Text>
-                  </View>
-                  <View className="bg-slate-50 px-2.5 py-0.5 rounded-full border border-slate-100">
-                    <Text className="text-[9px] font-extrabold text-slate-400">Cancelled</Text>
-                  </View>
-                </TouchableOpacity>
+                {/* 4 Compact KPI Cards */}
+                <View className="flex-row flex-wrap justify-between" style={{ rowGap: 10 }}>
+                  <CompactKpiCard
+                    icon={Package}
+                    iconColor="#4f46e5"
+                    iconBg="#eef2ff"
+                    iconBorder="#e0e7ff"
+                    value={materialStats.totalRDCs}
+                    valueClass="text-indigo-700"
+                    label="My RDCs"
+                    sublabel={`${materialStats.totalBarcodes} barcodes`}
+                    onPress={() => setSelectedStatusFilter("All")}
+                  />
+                  <CompactKpiCard
+                    icon={CheckCircle2}
+                    iconColor="#059669"
+                    iconBg="#ecfdf5"
+                    iconBorder="#d1fae5"
+                    value={materialStats.activeBarcodes}
+                    valueClass="text-emerald-700"
+                    label="Active Items"
+                    sublabel="In hand"
+                    active={selectedStatusFilter === "Active"}
+                    activeClass="border-emerald-500 bg-emerald-50/50"
+                    onPress={() => setSelectedStatusFilter(selectedStatusFilter === "Active" ? "All" : "Active")}
+                  />
+                  <CompactKpiCard
+                    icon={Truck}
+                    iconColor="#d97706"
+                    iconBg="#fffbeb"
+                    iconBorder="#fef3c7"
+                    value={materialStats.returnedBarcodes}
+                    valueClass="text-amber-600"
+                    label="Returned"
+                    sublabel="To store"
+                    onPress={() => setSelectedStatusFilter(selectedStatusFilter === "Closed" ? "All" : "Closed")}
+                  />
+                  <CompactKpiCard
+                    icon={Receipt}
+                    iconColor="#2563eb"
+                    iconBg="#eff6ff"
+                    iconBorder="#dbeafe"
+                    value={materialStats.converted}
+                    valueClass="text-blue-600"
+                    label="DC / Invoice"
+                    sublabel="Converted"
+                    onPress={() => {
+                      if (materialReportMode !== "with_dc_invoice") {
+                        setMaterialData([]);
+                        setMaterialReportMode("with_dc_invoice");
+                      }
+                    }}
+                  />
+                </View>
               </View>
             )}
 
             {/* ── 2. SEARCH & STATUS CHIP FILTER BAR ── */}
-            <View style={{ marginTop: 6, marginBottom: 16 }} className="bg-white rounded-3xl p-4 border border-slate-200 shadow-xs">
-              <View className="flex-row items-center bg-slate-50 px-3.5 py-2.5 rounded-2xl border border-slate-200 mb-3.5">
-                <Search size={16} color="#94a3b8" />
+            <View className="bg-white rounded-2xl p-3.5 border border-slate-200 shadow-2xs" style={{ gap: 10 }}>
+              <View className="flex-row items-center bg-slate-50 px-3 py-2.5 rounded-xl border border-slate-200">
+                <Search size={15} color="#94a3b8" />
                 <TextInput
                   value={searchQuery}
                   onChangeText={setSearchQuery}
                   placeholder={`Search ${currentModuleConfig.shortLabel.toLowerCase()} records...`}
                   placeholderTextColor="#94a3b8"
-                  className="flex-1 ml-2.5 text-xs font-bold text-slate-800 p-0"
+                  className="flex-1 ml-2 text-xs font-bold text-slate-800 p-0"
                 />
                 {searchQuery.length > 0 ? (
                   <TouchableOpacity onPress={() => setSearchQuery("")} hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}>
-                    <X size={16} color="#94a3b8" />
+                    <X size={15} color="#94a3b8" />
                   </TouchableOpacity>
                 ) : null}
               </View>
@@ -1385,7 +1553,7 @@ const ReportsScreen = ({ navigation, route }) => {
                 showsHorizontalScrollIndicator={false}
                 nestedScrollEnabled={true}
                 keyboardShouldPersistTaps="handled"
-                contentContainerStyle={{ flexDirection: "row", alignItems: "center", paddingVertical: 2 }}
+                contentContainerStyle={{ flexDirection: "row", alignItems: "center", gap: 8 }}
                 className="flex-row"
               >
                 {statusFilterOptions.map((st) => {
@@ -1394,10 +1562,10 @@ const ReportsScreen = ({ navigation, route }) => {
                     <TouchableOpacity
                       key={st}
                       activeOpacity={0.8}
-                      hitSlop={{ top: 10, bottom: 10, left: 8, right: 8 }}
+                      hitSlop={{ top: 8, bottom: 8, left: 6, right: 6 }}
                       onPress={() => setSelectedStatusFilter(st)}
-                      className={`px-4 py-2 rounded-xl mr-2.5 border ${isSelected
-                        ? "bg-slate-900 border-slate-900 shadow-xs"
+                      className={`px-3.5 py-1.5 rounded-xl border ${isSelected
+                        ? "bg-slate-900 border-slate-900 shadow-2xs"
                         : "bg-slate-50 border-slate-200"
                         }`}
                     >
@@ -1411,32 +1579,61 @@ const ReportsScreen = ({ navigation, route }) => {
                   );
                 })}
               </ScrollView>
+
+              {/* Document Type Filter Chips (Material Movement only) */}
+              {activeModule === "material" && (
+                <ScrollView
+                  horizontal
+                  showsHorizontalScrollIndicator={false}
+                  nestedScrollEnabled={true}
+                  keyboardShouldPersistTaps="handled"
+                  contentContainerStyle={{ flexDirection: "row", alignItems: "center", gap: 8 }}
+                  className="flex-row"
+                >
+                  {["All", "RDC Only", "DC Internal", "DC FOC", "Invoice"].map((dt) => {
+                    const isSelected = materialDocTypeFilter === dt;
+                    return (
+                      <TouchableOpacity
+                        key={dt}
+                        activeOpacity={0.8}
+                        onPress={() => setMaterialDocTypeFilter(dt)}
+                        className={`px-3 py-1.5 rounded-xl border ${
+                          isSelected
+                            ? "bg-indigo-600 border-indigo-600"
+                            : "bg-indigo-50/50 border-indigo-100"
+                        }`}
+                      >
+                        <Text
+                          className={`text-[11px] font-bold ${
+                            isSelected ? "text-white" : "text-indigo-700"
+                          }`}
+                        >
+                          {dt}
+                        </Text>
+                      </TouchableOpacity>
+                    );
+                  })}
+                </ScrollView>
+              )}
             </View>
 
             {/* ── 3. RECORDS LIST ── */}
-            <View className="space-y-3">
+            <View style={{ gap: 10 }}>
               <View className="flex-row items-center justify-between px-1">
-                <Text className="text-xs font-extrabold text-slate-400 tracking-wider">
-                  Records (
-                  {activeModule === "attendance"
-                    ? attendanceFiltered.length
-                    : activeModule === "leaves"
-                      ? leavesFiltered.length
-                      : activeModule === "expense"
-                        ? expenseFiltered.length
-                        : activeModule === "visits"
-                          ? visitsFiltered.length
-                          : materialFiltered.length}
-                  )
+                <Text className="text-xs font-extrabold text-slate-500 tracking-wide">
+                  {activeTotalRecords > 0
+                    ? `Showing ${pageStartIdx + 1}–${pageEndIdx} of ${activeTotalRecords} records`
+                    : "Records (0)"}
                 </Text>
 
-                {(selectedStatusFilter !== "All" || searchQuery.length > 0) ? (
+                {(selectedStatusFilter !== "All" || materialDocTypeFilter !== "All" || searchQuery.length > 0) ? (
                   <TouchableOpacity
                     onPress={() => {
                       setSelectedStatusFilter("All");
+                      setMaterialDocTypeFilter("All");
                       setSearchQuery("");
                     }}
-                    className="px-2 py-0.5 bg-slate-100 rounded-md border border-slate-200"
+                    className="px-2.5 py-1 bg-slate-100 rounded-lg border border-slate-200"
                   >
                     <Text className="text-[10px] font-bold text-slate-600">Clear Filters</Text>
                   </TouchableOpacity>
@@ -1480,7 +1677,7 @@ const ReportsScreen = ({ navigation, route }) => {
                         )}
                       </View>
                     ) : (
-                      attendanceFiltered.map((item, idx) => {
+                      paginatedAttendance.map((item, idx) => {
                         const statusLower = safeText(item.status, "present").toLowerCase();
                         const isPresent = statusLower === "present";
                         const isAbsent = statusLower === "absent";
@@ -1610,7 +1807,7 @@ const ReportsScreen = ({ navigation, route }) => {
                         )}
                       </View>
                     ) : (
-                      leavesFiltered.map((item, idx) => {
+                      paginatedLeaves.map((item, idx) => {
                         const statusLower = safeText(item.status, "pending").toLowerCase();
                         const isApp = statusLower === "approved";
                         const isRej = statusLower === "rejected";
@@ -1747,7 +1944,7 @@ const ReportsScreen = ({ navigation, route }) => {
                         )}
                       </View>
                     ) : (
-                      expenseFiltered.map((claim, idx) => {
+                      paginatedExpense.map((claim, idx) => {
                         const s = safeText(claim.status, "DRAFT").toUpperCase();
                         const p = safeText(claim.paymentStatus, "").toUpperCase();
                         const isSettled = ["SETTLED", "PAID", "DISBURSED"].includes(s) || ["PAID", "DISBURSED"].includes(p);
@@ -1882,7 +2079,7 @@ const ReportsScreen = ({ navigation, route }) => {
                         )}
                       </View>
                     ) : (
-                      visitsFiltered.map((visit, idx) => {
+                      paginatedVisits.map((visit, idx) => {
                         const s = safeText(visit.status, "").toLowerCase().replace(/\s+/g, "_");
                         const isDone = s === "completed";
                         const isProg = s === "in_progress";
@@ -1965,112 +2162,278 @@ const ReportsScreen = ({ navigation, route }) => {
                   {activeModule === "material" && (
                     materialFiltered.length === 0 ? (
                       <View className="bg-white rounded-3xl p-8 items-center justify-center border border-slate-200 shadow-2xs">
-                        <Truck size={36} color="#94a3b8" />
-                        <Text className="text-sm font-bold text-slate-800 mt-3">No Material Movements Found</Text>
+                        <Package size={36} color="#94a3b8" />
+                        <Text className="text-sm font-bold text-slate-800 mt-3">No Material Records Found</Text>
                         <Text className="text-xs text-slate-400 text-center mt-1 max-w-xs">
-                          {selectedStatusFilter !== "All"
-                            ? `No transactions matching status "${selectedStatusFilter}".`
-                            : "No movements recorded in this period."}
+                          {selectedStatusFilter !== "All" || materialDocTypeFilter !== "All"
+                            ? "No records match the active filters in this date range."
+                            : "No material transactions or barcodes recorded for you in this period."}
                         </Text>
-                        {selectedStatusFilter !== "All" ? (
+                        {selectedStatusFilter !== "All" || materialDocTypeFilter !== "All" ? (
                           <TouchableOpacity
                             activeOpacity={0.75}
-                            onPress={() => setSelectedStatusFilter("All")}
+                            onPress={() => {
+                              setSelectedStatusFilter("All");
+                              setMaterialDocTypeFilter("All");
+                            }}
                             className="mt-4 px-4 py-2 bg-indigo-50 rounded-xl border border-indigo-100"
                           >
-                            <Text className="text-xs font-bold text-indigo-600">Show All Movements</Text>
+                            <Text className="text-xs font-bold text-indigo-600">Reset Filters</Text>
                           </TouchableOpacity>
                         ) : (
                           <TouchableOpacity
                             activeOpacity={0.75}
-                            onPress={() => handlePresetSelect("this_month")}
+                            onPress={() => handlePresetSelect("last_30_days")}
                             className="mt-4 px-4 py-2 bg-slate-100 rounded-xl border border-slate-200"
                           >
-                            <Text className="text-xs font-bold text-slate-700">View This Month</Text>
+                            <Text className="text-xs font-bold text-slate-700">View Last 30 Days</Text>
                           </TouchableOpacity>
                         )}
                       </View>
-                    ) : (
-                      materialFiltered.map((txn, idx) => {
-                        const s = safeText(txn.status, "COMPLETED").toUpperCase();
-                        const isDone = ["COMPLETED", "RECEIVED", "DISPATCHED", "CLOSED"].includes(s);
-                        const isPending = ["PENDING", "DRAFT", "SUBMITTED"].includes(s);
+                    ) : materialReportMode === "with_dc_invoice" ? (
+                      paginatedMaterial.map((row, idx) => {
+                        const bcStatus = safeText(row.barcodeStatus, "Active");
+                        const bcLow = bcStatus.toLowerCase();
+                        const convType = safeText(row.conversionType, "RDC Only");
+                        const hasRealBarcode = row.barcode && row.barcode !== "Not Dispatched";
 
                         return (
-                          <View
-                            key={txn._id || idx}
+                          <TouchableOpacity
+                            key={row.id || idx}
+                            activeOpacity={0.85}
+                            onPress={() => {
+                              if (hasRealBarcode) {
+                                navigation.navigate("BarcodeDetailScreen", { barcode: row.barcode });
+                              } else if (row.transactionDbId) {
+                                navigation.navigate("MaterialDetailScreen", { id: row.transactionDbId });
+                              }
+                            }}
                             className="bg-white rounded-2xl p-4 border border-slate-200 shadow-xs mb-3 space-y-2.5"
                           >
                             <View className="flex-row items-center justify-between border-b border-slate-100 pb-2">
-                              <View>
-                                <Text className="text-xs font-bold text-slate-900">
-                                  {safeText(txn.transactionNumber || txn.challanNumber || txn.movementNumber, `TRX-${idx + 1}`)}
+                              <View className="flex-1 mr-2">
+                                <Text className="text-xs font-extrabold text-slate-900" numberOfLines={1}>
+                                  {safeText(row.barcode, "Not Dispatched")}
                                 </Text>
+                                <Text className="text-[11px] font-semibold text-indigo-600 mt-0.5" numberOfLines={1}>
+                                  {safeText(row.transactionId)} • {formatDateDisplay(row.rdcDate)}
+                                </Text>
+                              </View>
+                              <View
+                                className={`px-2.5 py-1 rounded-xl ${
+                                  bcLow === "active"
+                                    ? "bg-emerald-100"
+                                    : bcLow === "returned"
+                                      ? "bg-amber-100"
+                                      : bcLow === "closed"
+                                        ? "bg-slate-200"
+                                        : "bg-indigo-100"
+                                }`}
+                              >
+                                <Text
+                                  className={`text-[10px] font-bold ${
+                                    bcLow === "active"
+                                      ? "text-emerald-800"
+                                      : bcLow === "returned"
+                                        ? "text-amber-800"
+                                        : bcLow === "closed"
+                                          ? "text-slate-700"
+                                          : "text-indigo-800"
+                                  }`}
+                                >
+                                  {bcStatus}
+                                </Text>
+                              </View>
+                            </View>
+
+                            <View className="flex-row items-center justify-between gap-2">
+                              <Text className="text-xs font-bold text-slate-800 flex-1" numberOfLines={2}>
+                                {safeText(row.materialName, "—")}
+                              </Text>
+                              <View
+                                className={`px-2 py-0.5 rounded-lg border ${
+                                  convType === "Invoice"
+                                    ? "bg-blue-50 border-blue-200"
+                                    : convType === "DC FOC"
+                                      ? "bg-pink-50 border-pink-200"
+                                      : convType === "DC Internal"
+                                        ? "bg-violet-50 border-violet-200"
+                                        : "bg-slate-50 border-slate-200"
+                                }`}
+                              >
+                                <Text
+                                  className={`text-[10px] font-bold ${
+                                    convType === "Invoice"
+                                      ? "text-blue-700"
+                                      : convType === "DC FOC"
+                                        ? "text-pink-700"
+                                        : convType === "DC Internal"
+                                          ? "text-violet-700"
+                                          : "text-slate-500"
+                                  }`}
+                                >
+                                  {convType}
+                                </Text>
+                              </View>
+                            </View>
+
+                            <View className="bg-slate-50 p-2.5 rounded-xl border border-slate-100 space-y-1">
+                              {row.customerName && row.customerName !== "—" ? (
+                                <Text className="text-[11px] font-semibold text-slate-700">
+                                  Customer: {safeText(row.customerName)}
+                                </Text>
+                              ) : null}
+                              {row.printerType && row.printerType !== "—" ? (
+                                <Text className="text-[11px] font-medium text-slate-600">
+                                  Printer: {safeText(row.printerType)}{row.printerSerial ? ` (${safeText(row.printerSerial)})` : ""}
+                                </Text>
+                              ) : null}
+                              <Text className="text-[11px] font-medium text-slate-500">
+                                Tally Voucher: {safeText(row.tallyConversionVoucher !== "—" ? row.tallyConversionVoucher : row.tallyDispatchVoucher, "—")}
+                              </Text>
+                              {row.closedDate ? (
                                 <Text className="text-[10px] font-semibold text-slate-400">
-                                  {formatDateDisplay(txn.createdAt || txn.date)}
+                                  Closed: {formatDateDisplay(row.closedDate)}{row.approvedBy && row.approvedBy !== "—" ? ` • By ${safeText(row.approvedBy)}` : ""}
+                                </Text>
+                              ) : null}
+                            </View>
+                          </TouchableOpacity>
+                        );
+                      })
+                    ) : (
+                      paginatedMaterial.map((txn, idx) => {
+                        const s = safeText(txn.status, "submitted").toUpperCase();
+                        const isDone = ["COMPLETED", "CLOSED"].includes(s);
+                        const isActive = ["ACTIVE", "PARTIALLY_RETURNED"].includes(s);
+                        const isRejected = ["REJECTED", "CANCELLED"].includes(s);
+
+                        return (
+                          <TouchableOpacity
+                            key={txn.id || idx}
+                            activeOpacity={0.85}
+                            onPress={() => {
+                              if (txn.transactionDbId) {
+                                navigation.navigate("MaterialDetailScreen", { id: txn.transactionDbId });
+                              }
+                            }}
+                            className="bg-white rounded-2xl p-4 border border-slate-200 shadow-xs mb-3 space-y-2.5"
+                          >
+                            <View className="flex-row items-center justify-between border-b border-slate-100 pb-2">
+                              <View className="flex-1 mr-2">
+                                <Text className="text-xs font-extrabold text-indigo-700">
+                                  {safeText(txn.transactionId, `RDC-${idx + 1}`)}
+                                </Text>
+                                <Text className="text-[10px] font-semibold text-slate-400 mt-0.5">
+                                  {formatDateDisplay(txn.date)}
+                                  {txn.expectedReturnDate ? ` • Exp. Return: ${formatDateDisplay(txn.expectedReturnDate)}` : ""}
                                 </Text>
                               </View>
 
                               <View
-                                className={`px-2.5 py-1 rounded-xl ${isDone
-                                  ? "bg-teal-100"
-                                  : isPending
-                                    ? "bg-amber-100"
-                                    : "bg-slate-100"
-                                  }`}
+                                className={`px-2.5 py-1 rounded-xl ${
+                                  isActive
+                                    ? "bg-emerald-100"
+                                    : isDone
+                                      ? "bg-slate-200"
+                                      : isRejected
+                                        ? "bg-rose-100"
+                                        : "bg-amber-100"
+                                }`}
                               >
                                 <Text
-                                  className={`text-[10px] font-bold ${isDone
-                                    ? "text-teal-800"
-                                    : isPending
-                                      ? "text-amber-800"
-                                      : "text-slate-700"
-                                    }`}
+                                  className={`text-[10px] font-bold ${
+                                    isActive
+                                      ? "text-emerald-800"
+                                      : isDone
+                                        ? "text-slate-700"
+                                        : isRejected
+                                          ? "text-rose-800"
+                                          : "text-amber-800"
+                                  }`}
                                 >
                                   {s.replace(/_/g, " ")}
                                 </Text>
                               </View>
                             </View>
 
-                            <View className="flex-row items-center justify-between">
-                              <Text className="text-xs font-extrabold text-slate-800">
-                                Type: {safeText(txn.documentType || txn.type, "Movement")}
+                            <Text className="text-xs font-bold text-slate-800" numberOfLines={2}>
+                              {safeText(txn.materialsSummary, "—")}
+                            </Text>
+
+                            {txn.customers && txn.customers !== "—" ? (
+                              <Text className="text-[11px] font-semibold text-slate-600" numberOfLines={1}>
+                                Customer: {safeText(txn.customers)}
                               </Text>
-                              {txn.department ? (
-                                <Text className="text-[11px] font-bold text-slate-500">
-                                  Dept: {safeText(txn.department)}
-                                </Text>
-                              ) : null}
-                            </View>
+                            ) : null}
 
                             <View className="flex-row items-center justify-between bg-slate-50 p-2.5 rounded-xl border border-slate-100">
-                              <View>
-                                <Text className="text-[10px] font-bold text-slate-400">SENDER</Text>
-                                <Text className="text-xs font-bold text-slate-800">
-                                  {safeText(txn.senderName || txn.requester?.name || txn.requester, "Store / Warehouse")}
-                                </Text>
+                              <View className="items-center flex-1 border-r border-slate-200">
+                                <Text className="text-[10px] font-bold text-slate-400">ACTIVE</Text>
+                                <Text className="text-xs font-extrabold text-emerald-700">{txn.activeBarcodes ?? 0}</Text>
                               </View>
-
-                              <View className="items-end">
-                                <Text className="text-[10px] font-bold text-slate-400">RECEIVER</Text>
-                                <Text className="text-xs font-bold text-slate-800">
-                                  {safeText(txn.receiverName || txn.receiver?.name || txn.receiver, "Handler")}
-                                </Text>
+                              <View className="items-center flex-1 border-r border-slate-200">
+                                <Text className="text-[10px] font-bold text-slate-400">RETURNED</Text>
+                                <Text className="text-xs font-extrabold text-amber-700">{txn.returnedBarcodes ?? 0}</Text>
+                              </View>
+                              <View className="items-center flex-1">
+                                <Text className="text-[10px] font-bold text-slate-400">DC / INV</Text>
+                                <Text className="text-xs font-extrabold text-blue-700">{txn.convertedBarcodes ?? 0}</Text>
                               </View>
                             </View>
 
-                            {Array.isArray(txn.items) && txn.items.length > 0 ? (
-                              <View className="flex-row items-center gap-1.5 pt-1">
-                                <Package size={13} color="#64748b" />
-                                <Text className="text-[11px] font-bold text-slate-600">
-                                  {txn.items.length} item(s) in this movement
-                                </Text>
-                              </View>
+                            {txn.tallyDispatchVoucher && txn.tallyDispatchVoucher !== "—" ? (
+                              <Text className="text-[10px] font-semibold text-slate-500">
+                                Tally Dispatch Voucher: {safeText(txn.tallyDispatchVoucher)}
+                              </Text>
                             ) : null}
-                          </View>
+                          </TouchableOpacity>
                         );
                       })
                     )
+                  )}
+
+                  {/* ── PAGINATION BAR (ALL 5 MOBILE REPORT MODULES) ── */}
+                  {activeTotalRecords > MOBILE_PAGE_SIZE && (
+                    <View className="bg-white rounded-2xl p-3 border border-slate-200 shadow-2xs flex-row items-center justify-between mt-1">
+                      <TouchableOpacity
+                        activeOpacity={0.8}
+                        disabled={safeCurrentPage <= 1}
+                        onPress={() => handlePageChange(safeCurrentPage - 1)}
+                        className={`flex-row items-center gap-1 px-3 py-2 rounded-xl border ${
+                          safeCurrentPage <= 1
+                            ? "bg-slate-50 border-slate-200 opacity-40"
+                            : "bg-slate-100 border-slate-200"
+                        }`}
+                      >
+                        <ChevronLeft size={14} color="#334155" />
+                        <Text className="text-xs font-bold text-slate-700">Prev</Text>
+                      </TouchableOpacity>
+
+                      <View className="items-center">
+                        <Text className="text-xs font-extrabold text-slate-800">
+                          Page {safeCurrentPage} of {totalPages}
+                        </Text>
+                        <Text className="text-[10px] font-semibold text-slate-400">
+                          {pageStartIdx + 1}–{pageEndIdx} of {activeTotalRecords}
+                        </Text>
+                      </View>
+
+                      <TouchableOpacity
+                        activeOpacity={0.8}
+                        disabled={safeCurrentPage >= totalPages}
+                        onPress={() => handlePageChange(safeCurrentPage + 1)}
+                        className={`flex-row items-center gap-1 px-3 py-2 rounded-xl border ${
+                          safeCurrentPage >= totalPages
+                            ? "bg-slate-50 border-slate-200 opacity-40"
+                            : "bg-indigo-600 border-indigo-600"
+                        }`}
+                      >
+                        <Text className={`text-xs font-bold ${safeCurrentPage >= totalPages ? "text-slate-500" : "text-white"}`}>
+                          Next
+                        </Text>
+                        <ChevronRight size={14} color={safeCurrentPage >= totalPages ? "#64748b" : "#ffffff"} />
+                      </TouchableOpacity>
+                    </View>
                   )}
                 </>
               )}

@@ -1115,7 +1115,15 @@ const BarcodeDetailScreen = ({ route, navigation }) => {
                   <User size={16} color="#64748b" />
                   <Text style={styles.infoLabel}>Current Owner:</Text>
                   <Text style={styles.infoValue}>
-                    {ownerName}
+                    {(() => {
+                      const approvedCustomerClose =
+                        (bc.closeRequest?.status === 'approved' && ['DC FOC', 'Invoice'].includes(bc.closeRequest.documentType) ? bc.closeRequest : null) ||
+                        (Array.isArray(closeRequests) ? closeRequests.find((c) => c?.status === 'approved' && ['DC FOC', 'Invoice'].includes(c.documentType)) : null);
+                      if (approvedCustomerClose) {
+                        return approvedCustomerClose.customerName || resolvedCustomerName || 'Customer';
+                      }
+                      return ownerName;
+                    })()}
                   </Text>
                 </View>
 

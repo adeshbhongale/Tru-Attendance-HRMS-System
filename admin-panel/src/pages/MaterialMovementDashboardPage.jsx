@@ -4,6 +4,7 @@ import {
   Check,
   CheckCircle2,
   Eye,
+  FileBarChart2,
   Package,
   RefreshCw,
   Reply,
@@ -694,6 +695,9 @@ const MaterialMovementDashboardPage = () => {
         <div className="flex items-center gap-2.5">
           <Button variant="outline" size="sm" onClick={() => fetchDashboardData(true)} disabled={refreshing} icon={RefreshCw}>
             {refreshing ? 'Refreshing...' : 'Refresh'}
+          </Button>
+          <Button variant="outline" size="sm" onClick={() => navigate('/material-reports')} icon={FileBarChart2}>
+            Reports
           </Button>
           <Button variant="primary" size="sm" onClick={() => navigate('/material-activity-log')} icon={Activity}>
             Activity Monitor

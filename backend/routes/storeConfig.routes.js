@@ -3,6 +3,7 @@ const {
   getStoreConfig,
   upsertStoreConfig,
   previewTallyConnection,
+  getMyApprovers,
 } = require('../controllers/storeConfig.controller');
 
 const router = express.Router();
@@ -10,6 +11,9 @@ const router = express.Router();
 const { protect, authorize } = require('../middleware/auth');
 
 router.use(protect);
+
+// Resolved hierarchy approvers for the logged-in employee (Reporting Manager, Material MG + Optional, DC FOC/Invoice MG + Optional)
+router.get('/my-approvers', getMyApprovers);
 
 // Only SuperAdmin or appropriate roles can manage store config
 router.route('/')

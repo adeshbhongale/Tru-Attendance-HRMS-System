@@ -146,6 +146,7 @@ const MaterialRequestScreen = ({ route, navigation }) => {
   const [isManagerStep1, setIsManagerStep1] = useState(false);
   const [mgtApprovers, setMgtApprovers] = useState([]);
   const [selectedMgt, setSelectedMgt] = useState('');
+  const [resolvedOptMgtName, setResolvedOptMgtName] = useState('');
   const [mgtDropdownVisible, setMgtDropdownVisible] = useState(false);
   const [mgtSearchQuery, setMgtSearchQuery] = useState('');
   const [workflowApprovalSteps, setWorkflowApprovalSteps] = useState([]);
@@ -487,31 +488,52 @@ const MaterialRequestScreen = ({ route, navigation }) => {
       // 4. Setup workflow steps and selections
       let foundMgtCandidates = [];
 
-      // 4a. Primary source: Management Approvers & Printer Types configured in Store Configuration
+      // 4a. Primary source: Hierarchy-resolved Material Request Management Approver (+ Optional User) & Store Config printerTypes
+      let resolvedHierarchyMgtId = '';
       try {
-        const storeConfRes = await api.get('/store-config');
+        const [storeConfRes, myApproversRes] = await Promise.all([
+          api.get('/store-config').catch(() => null),
+          materialApi.getMyApprovers().catch(() => null),
+        ]);
         const storeConfData = storeConfRes?.data?.data || null;
         const storePrinterTypes = Array.isArray(storeConfData?.printerTypes)
           ? storeConfData.printerTypes.map((p) => String(p || '').trim()).filter(Boolean)
           : [];
         setPrinterTypesList(storePrinterTypes);
 
-        const storeMgtList = storeConfData?.managementApprovers || [];
-        if (Array.isArray(storeMgtList) && storeMgtList.length > 0) {
-          foundMgtCandidates = storeMgtList
-            .map((emp) => {
-              const empId = emp?._id || emp?.id || (typeof emp === 'string' ? emp : null);
-              if (!empId) return null;
-              const displayName = emp?.fullName || emp?.name || 'Management Approver';
-              const tag = emp?.designation || emp?.role || 'Management';
-              return {
-                id: String(empId),
-                label: displayName,
-                name: displayName,
-                code: tag,
-              };
-            })
-            .filter(Boolean);
+        const resolvedMatMgmt = myApproversRes?.data?.materialRequestMgmt || null;
+        if (resolvedMatMgmt?.primary?._id) {
+          const p = resolvedMatMgmt.primary;
+          const pId = String(p._id || p.id);
+          resolvedHierarchyMgtId = pId;
+          const pName = p.fullName || p.name || 'Management Approver';
+          foundMgtCandidates = [{
+            id: pId,
+            label: pName,
+            name: pName,
+            code: p.designation || p.role || 'Management',
+          }];
+          setSelectedMgt(pId);
+          setSelectedApproversByStep((prev) => ({ ...prev, 2: pId }));
+          setResolvedOptMgtName(resolvedMatMgmt.optional ? (resolvedMatMgmt.optional.fullName || resolvedMatMgmt.optional.name || '') : '');
+        } else {
+          const storeMgtList = storeConfData?.managementApprovers || [];
+          if (Array.isArray(storeMgtList) && storeMgtList.length > 0) {
+            foundMgtCandidates = storeMgtList
+              .map((emp) => {
+                const empId = emp?._id || emp?.id || (typeof emp === 'string' ? emp : null);
+                if (!empId) return null;
+                const displayName = emp?.fullName || emp?.name || 'Management Approver';
+                const tag = emp?.designation || emp?.role || 'Management';
+                return {
+                  id: String(empId),
+                  label: displayName,
+                  name: displayName,
+                  code: tag,
+                };
+              })
+              .filter(Boolean);
+          }
         }
       } catch (_) {}
 
@@ -536,7 +558,11 @@ const MaterialRequestScreen = ({ route, navigation }) => {
           }
         });
 
-        setSelectedApproversByStep((prev) => ({ ...initialSelections, ...(isEditMode ? prev : {}) }));
+        setSelectedApproversByStep((prev) => ({
+          ...initialSelections,
+          ...(isEditMode ? prev : {}),
+          ...(resolvedHierarchyMgtId ? { 2: resolvedHierarchyMgtId } : {}),
+        }));
 
         if (foundMgtCandidates.length === 0 && activeSteps[1] && activeSteps[1].candidates && activeSteps[1].candidates.length > 0) {
           foundMgtCandidates = activeSteps[1].candidates.map((c) => ({
@@ -1055,31 +1081,30 @@ const MaterialRequestScreen = ({ route, navigation }) => {
             </View>
           </FormField>
 
-          <FormField label="Step 2: Management Approver" required>
+          <FormField label="Step 2: Management Approver" hint="Auto-assigned" required>
             {(() => {
-              const selectedApprover = mgtApprovers.find((emp) => String(emp.id) === String(selectedMgt));
+              const selectedApprover = mgtApprovers.find((emp) => String(emp.id) === String(selectedMgt)) || mgtApprovers[0];
               return (
-                <TouchableOpacity
-                  activeOpacity={0.8}
-                  style={formStyles.selectBtn}
-                  onPress={() => {
-                    setMgtSearchQuery('');
-                    setMgtDropdownVisible(true);
-                  }}
-                >
+                <View style={[formStyles.selectBtn, { backgroundColor: '#f8fafc' }]}>
                   <UserCheck size={17} color={FORM_UI.primary} />
-                  <Text
-                    style={selectedApprover ? formStyles.selectText : formStyles.selectPlaceholder}
-                    numberOfLines={1}
-                  >
-                    {loading
-                      ? 'Loading management approvers...'
-                      : selectedApprover
-                        ? selectedApprover.label
-                        : 'Select Management Approver...'}
-                  </Text>
-                  <ChevronDown size={17} color="#64748b" />
-                </TouchableOpacity>
+                  <View style={{ flex: 1 }}>
+                    <Text
+                      style={selectedApprover ? formStyles.selectText : formStyles.selectPlaceholder}
+                      numberOfLines={1}
+                    >
+                      {loading
+                        ? 'Resolving management approver...'
+                        : selectedApprover
+                          ? selectedApprover.label
+                          : 'No Management Approver configured'}
+                    </Text>
+                    {resolvedOptMgtName ? (
+                      <Text style={{ fontSize: 11, color: '#6366f1', fontWeight: '600', marginTop: 2 }} numberOfLines={1}>
+                        Optional Approver: {resolvedOptMgtName}
+                      </Text>
+                    ) : null}
+                  </View>
+                </View>
               );
             })()}
           </FormField>

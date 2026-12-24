@@ -11,7 +11,9 @@ const uploadRoutes = require('./upload.routes');
 const receivingRoutes = require('./receiving.routes');
 const searchRoutes = require('./search.routes');
 const tallyRoutes = require('./tally.routes');
+const { getMyApprovers } = require('../../../controllers/storeConfig.controller');
 
+router.get('/my-approvers', getMyApprovers);
 router.use('/transactions', transactionRoutes);
 router.use('/barcodes', barcodeRoutes);
 router.use('/chat', chatRoutes);

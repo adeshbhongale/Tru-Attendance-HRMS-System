@@ -425,7 +425,7 @@ const TransferMaterialScreen = ({ route, navigation }) => {
   const handleSubmitTransfer = async () => {
     if (submitting || isSubmitted) return;
     if (!targetUserId) {
-      setError('Please select a target recipient employee.');
+      setError('Please select a recipient employee.');
       return;
     }
     if (!materialCondition) {
@@ -566,7 +566,7 @@ const TransferMaterialScreen = ({ route, navigation }) => {
     return false;
   };
 
-  // Resolve sender's direct Reporting Manager (reportsTo / reportingTo) if not a VP/Management/Web Admin
+  // Resolve sender's direct Reporting Manager (reportsTo / reportingTo) — shown directly for cross-department transfers regardless of manager's role
   const getDirectReportingManager = () => {
     const myId = String(currentUser?._id || currentUser?.id || currentUser?.user?._id || currentUser?.user?.id || '').trim();
     const meInEmp = employees.find((e) => e && String(e._id || e.id) === myId);
@@ -582,8 +582,8 @@ const TransferMaterialScreen = ({ route, navigation }) => {
       null;
     const mgrId = String(typeof rawMgr === 'object' ? (rawMgr?._id || rawMgr?.id || '') : (rawMgr || '')).trim();
     if (!mgrId) return null;
-    const mgrEmp = employees.find((e) => e && String(e._id || e.id) === mgrId);
-    if (!mgrEmp || isCurrentOwnerOrUser(mgrEmp) || isVPOrManagementOrWebAdmin(mgrEmp)) return null;
+    const mgrEmp = employees.find((e) => e && String(e._id || e.id) === mgrId) || (typeof rawMgr === 'object' ? rawMgr : null);
+    if (!mgrEmp || isCurrentOwnerOrUser(mgrEmp)) return null;
     return mgrEmp;
   };
 

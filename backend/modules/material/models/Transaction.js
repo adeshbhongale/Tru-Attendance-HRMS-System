@@ -117,6 +117,11 @@ const transactionSchema = new mongoose.Schema(
       type: mongoose.Schema.Types.ObjectId,
       ref: 'User',
     },
+    optionalManagementApprover: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      default: null,
+    },
     store: {
       type: mongoose.Schema.Types.ObjectId,
       ref: 'User',

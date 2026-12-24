@@ -834,7 +834,7 @@ exports.transferBarcode = async (req, res) => {
     }
 
     const targetId = toUserId || req.body.targetUserId || req.body.toUser;
-    if (!targetId) return res.status(400).json({ message: 'Target recipient user is required.' });
+    if (!targetId) return res.status(400).json({ message: 'recipient user is required.' });
     if (String(targetId) === currentUserIdStr) {
       return res.status(400).json({ message: 'Cannot transfer a barcode to yourself.' });
     }
@@ -914,7 +914,23 @@ exports.transferBarcode = async (req, res) => {
       isCrossDept = fromDeptName !== toDeptName;
     }
 
-    const needsMgmtApproval = isCrossDept || Boolean((requiresApproval || req.body.requiresMgmtApproval) && (managementApprover || req.body.managementApproverId));
+    // Cross-department transfer: auto-route to sender's Reporting Manager (reportsTo), not a manual Management picker
+    const senderReportingMgrRaw = fromUser?.reportsTo || req.user?.reportsTo || null;
+    const senderReportingMgrId = senderReportingMgrRaw
+      ? String(typeof senderReportingMgrRaw === 'object' ? (senderReportingMgrRaw._id || senderReportingMgrRaw.id || '') : senderReportingMgrRaw).trim()
+      : '';
+    const validReportingMgrId =
+      senderReportingMgrId &&
+      mongoose.Types.ObjectId.isValid(senderReportingMgrId) &&
+      senderReportingMgrId !== String(req.user._id) &&
+      senderReportingMgrId !== String(targetId)
+        ? senderReportingMgrId
+        : '';
+
+    const needsMgmtApproval = isCrossDept || Boolean((requiresApproval || req.body.requiresMgmtApproval) && (validReportingMgrId || managementApprover || req.body.managementApproverId));
+    const resolvedTransferApproverId = needsMgmtApproval
+      ? (isCrossDept ? (validReportingMgrId || managementApprover || req.body.managementApproverId || undefined) : (managementApprover || req.body.managementApproverId || undefined))
+      : undefined;
 
     const transfer = await Transfer.create({
       companyId,
@@ -926,8 +942,8 @@ exports.transferBarcode = async (req, res) => {
       toDepartment: toDeptVal,
       type: isCrossDept ? 'cross_department' : 'internal',
       requiresApproval: needsMgmtApproval,
-      managementApprover: needsMgmtApproval ? (managementApprover || req.body.managementApproverId) : undefined,
-      status: needsMgmtApproval ? 'pending' : 'approved', // Same dept skips mgmt approval, goes straight to recipient for accept/reject
+      managementApprover: resolvedTransferApproverId,
+      status: needsMgmtApproval ? 'pending' : 'approved', // Same dept skips approval, goes straight to recipient for accept/reject
       remarks,
       gps,
       photos: photos || [],
@@ -939,14 +955,14 @@ exports.transferBarcode = async (req, res) => {
       action: 'Transfer Initiated',
       user: req.user._id,
       remarks: remarks || (isCrossDept
-        ? `Transfer initiated to ${toUser.fullName} (pending Management approval)`
+        ? `Transfer initiated to ${toUser.fullName} (pending Reporting Manager approval)`
         : `Transfer initiated to ${toUser.fullName} (pending recipient acceptance)`),
     });
     if (isCrossDept) {
       bc.history.push({
-        action: 'Transfer Pending Management Approval',
+        action: 'Transfer Pending Reporting Manager Approval',
         user: req.user._id,
-        remarks: remarks || 'Awaiting management review/approval',
+        remarks: remarks || 'Awaiting reporting manager review/approval',
         timestamp: new Date()
       });
     } else {
@@ -960,7 +976,7 @@ exports.transferBarcode = async (req, res) => {
     await bc.save();
     lockAcquired = false;
 
-    const targetMgmtId = managementApprover || req.body.managementApproverId;
+    const targetMgmtId = resolvedTransferApproverId;
     if (needsMgmtApproval && targetMgmtId) {
       await createNotification(companyId,
         targetMgmtId,
@@ -4894,15 +4910,41 @@ exports.createCloseRequest = async (req, res) => {
       }
     }
 
-    // Document Type specific routing (prevent regular employee from bypassing Management by omitting managementApprover)
+    // Document Type specific routing: resolve DC FOC / Invoice Management Approver + Optional User from hierarchy + Store Config pool
     const uRole = String(req.user.role || '').toLowerCase();
     const isRequesterMgtOrAdmin = uRole === 'management' || (uRole === 'department_admin' && req.user.departmentAdminType === 'management') || isSuperOrCompanyAdmin;
 
     let initialStatus = 'pending';
+    let optionalManagementApprover = null;
     if (documentType === 'DC Internal') {
       const isBypassed = uRole === 'team_lead' || uRole === 'department_admin' || isSuperOrCompanyAdmin;
       initialStatus = isBypassed ? 'pending_store_acceptance' : 'pending';
     } else if (documentType === 'DC FOC' || documentType === 'Invoice') {
+      try {
+        const { resolveApproversForUser } = require('../../../controllers/storeConfig.controller');
+        const resolved = await resolveApproversForUser(req.user._id, companyId);
+        const dcMgmt = resolved?.dcFocInvoiceMgmt;
+        const StoreConfiguration = require('../../../models/StoreConfiguration');
+        const cfgCheck = companyId
+          ? await StoreConfiguration.findOne({ companyId }).select('dcFocInvoiceManagementApprovers dcFocInvoiceManagementDelegates defaultDcFocInvoiceManagementApprover managementApproverDelegates defaultManagementApprover').lean()
+          : null;
+        const hasConfiguredDefault = Boolean(cfgCheck?.defaultDcFocInvoiceManagementApprover || cfgCheck?.defaultManagementApprover);
+        if (dcMgmt?.primary?._id && (!dcMgmt.usedDefault || hasConfiguredDefault || !managementApprover)) {
+          managementApprover = dcMgmt.primary._id;
+          optionalManagementApprover = dcMgmt.optional?._id || null;
+        } else if (managementApprover && cfgCheck) {
+          const delPool = (Array.isArray(cfgCheck.dcFocInvoiceManagementApprovers) && cfgCheck.dcFocInvoiceManagementApprovers.length > 0)
+            ? (cfgCheck.dcFocInvoiceManagementDelegates || [])
+            : (cfgCheck.managementApproverDelegates || []);
+          const matchedDel = delPool.find((d) => String(d?.managementUser || '') === String(managementApprover));
+          if (matchedDel?.optionalUser && String(matchedDel.optionalUser) !== String(req.user._id) && String(matchedDel.optionalUser) !== String(managementApprover)) {
+            optionalManagementApprover = matchedDel.optionalUser;
+          }
+        }
+      } catch (dcResErr) {
+        console.warn('DC FOC/Invoice hierarchy approver resolution notice:', dcResErr.message);
+      }
+
       if (!managementApprover && !isRequesterMgtOrAdmin) {
         const defaultMgt = await UserModel.findOne({
           companyId,
@@ -4938,6 +4980,7 @@ exports.createCloseRequest = async (req, res) => {
       requester: req.user._id,
       teamLead: assignedTLId,
       managementApprover: ['DC FOC', 'Invoice'].includes(documentType) ? managementApprover : undefined,
+      optionalManagementApprover: ['DC FOC', 'Invoice'].includes(documentType) ? (optionalManagementApprover || null) : null,
       customerName: ['DC FOC', 'Invoice'].includes(documentType) ? trimmedCustomer : undefined,
       status: initialStatus,
       photos,
@@ -5007,6 +5050,17 @@ exports.createCloseRequest = async (req, res) => {
           bc.transactionId,
           normalizedBarcode
         );
+        if (optionalManagementApprover && String(optionalManagementApprover) !== String(managementApprover)) {
+          await createNotification(
+            companyId || bc.companyId,
+            optionalManagementApprover,
+            'close_request',
+            `New ${documentType} Approval Request (Optional)`,
+            `${reqName} requested ${documentType} conversion for barcode ${normalizedBarcode}${trimmedCustomer ? ` (${trimmedCustomer})` : ''} (either you or primary MG can approve).`,
+            bc.transactionId,
+            normalizedBarcode
+          ).catch(() => {});
+        }
       }
     } catch (_) { }
 
@@ -5231,8 +5285,10 @@ exports.handleCloseRequest = async (req, res) => {
           }
         } else if (closeReq.documentType === 'DC FOC' || closeReq.documentType === 'Invoice') {
           const isAssignedMgmt = closeReq.managementApprover && closeReq.managementApprover.toString() === req.user._id.toString();
-          if (!isManagementAdmin || (closeReq.managementApprover && !isAssignedMgmt)) {
-            return res.status(403).json({ message: `Only the selected Management approver can approve this ${closeReq.documentType} request.` });
+          const isAssignedOptMgmt = closeReq.optionalManagementApprover && closeReq.optionalManagementApprover.toString() === req.user._id.toString();
+          const canActStage1 = isAssignedOptMgmt || (isManagementAdmin && (!closeReq.managementApprover || isAssignedMgmt));
+          if (!canActStage1) {
+            return res.status(403).json({ message: `Only the assigned Management approver (or their configured Optional approver) can approve this ${closeReq.documentType} request.` });
           }
         }
       } else if (closeReq.status === 'pending_accounts_approval') {
@@ -5254,7 +5310,7 @@ exports.handleCloseRequest = async (req, res) => {
       if (action === 'reject') {
         const updated = await CloseRequest.findOneAndUpdate(
           { _id: closeReq._id, status: 'pending' },
-          { $set: { status: 'rejected', rejectionReason: rejectionReason || 'Rejected' } },
+          { $set: { status: 'rejected', rejectedBy: req.user._id, rejectionReason: rejectionReason || 'Rejected' } },
           { new: true }
         );
         if (!updated) return res.status(409).json({ message: 'Close request has already been processed.' });
@@ -6526,23 +6582,31 @@ exports.getAllCloseRequests = async (req, res) => {
     if (isTopAdmin) {
       // Top admins see all close/conversion requests in company
     } else if (isStore) {
-      // Store only sees requests once they reach Store acceptance stage (or their own requests)
-      filter.$or = [
-        { requester: req.user._id },
-        { status: { $in: ['pending_store_acceptance', 'approved', 'closed', 'rejected'] } }
-      ];
-    } else if (isAccounts) {
-      // Accounts only sees DC FOC / Invoice once Management approves (or their own requests)
-      filter.$or = [
-        { requester: req.user._id },
-        { documentType: { $in: ['DC FOC', 'Invoice'] }, status: { $in: ['pending_accounts_approval', 'pending_store_acceptance', 'approved', 'closed', 'rejected'] } }
-      ];
-    } else if (isMgt) {
-      // Management sees DC FOC / Invoice assigned to or approved by this particular MG user
+      // Store only sees requests once they reach Store acceptance stage (or their own / delegated / actioned requests)
       filter.$or = [
         { requester: req.user._id },
         { approvedBy: req.user._id },
+        { rejectedBy: req.user._id },
+        { documentType: { $in: ['DC FOC', 'Invoice'] }, optionalManagementApprover: req.user._id, status: 'pending' },
+        { status: { $in: ['pending_store_acceptance', 'approved', 'closed', 'rejected'] } }
+      ];
+    } else if (isAccounts) {
+      // Accounts only sees DC FOC / Invoice once Management approves (or their own / delegated / actioned requests)
+      filter.$or = [
+        { requester: req.user._id },
+        { approvedBy: req.user._id },
+        { rejectedBy: req.user._id },
+        { documentType: { $in: ['DC FOC', 'Invoice'] }, optionalManagementApprover: req.user._id, status: 'pending' },
+        { documentType: { $in: ['DC FOC', 'Invoice'] }, status: { $in: ['pending_accounts_approval', 'pending_store_acceptance', 'approved', 'closed', 'rejected'] } }
+      ];
+    } else if (isMgt) {
+      // Management sees DC FOC / Invoice assigned to, delegated to (while pending), or actioned by this particular MG user
+      filter.$or = [
+        { requester: req.user._id },
+        { approvedBy: req.user._id },
+        { rejectedBy: req.user._id },
         { documentType: { $in: ['DC FOC', 'Invoice'] }, managementApprover: req.user._id },
+        { documentType: { $in: ['DC FOC', 'Invoice'] }, optionalManagementApprover: req.user._id, status: 'pending' },
         { documentType: { $in: ['DC FOC', 'Invoice'] }, managementApprover: null }
       ];
     } else if (isTeamLead) {
@@ -6552,7 +6616,9 @@ exports.getAllCloseRequests = async (req, res) => {
       filter.$or = [
         { requester: req.user._id },
         { approvedBy: req.user._id },
+        { rejectedBy: req.user._id },
         { managementApprover: req.user._id },
+        { documentType: { $in: ['DC FOC', 'Invoice'] }, optionalManagementApprover: req.user._id, status: 'pending' },
         { documentType: 'DC Internal', teamLead: req.user._id },
         ...(deptUserIds.length > 0 ? [{ documentType: 'DC Internal', teamLead: null, requester: { $in: deptUserIds } }] : [])
       ];
@@ -6561,7 +6627,9 @@ exports.getAllCloseRequests = async (req, res) => {
         { requester: req.user._id },
         { teamLead: req.user._id },
         { managementApprover: req.user._id },
-        { approvedBy: req.user._id }
+        { documentType: { $in: ['DC FOC', 'Invoice'] }, optionalManagementApprover: req.user._id, status: 'pending' },
+        { approvedBy: req.user._id },
+        { rejectedBy: req.user._id }
       ];
     }
     const CloseRequest = require('../models/CloseRequest');
@@ -6678,7 +6746,9 @@ exports.getAllCloseRequests = async (req, res) => {
       .populate('requester', 'name fullName employeeId employeeIdCode department designation role email phone reportsTo reportingTo')
       .populate('teamLead', 'name fullName employeeId employeeIdCode')
       .populate('approvedBy', 'name fullName employeeId employeeIdCode')
+      .populate('rejectedBy', 'name fullName employeeId employeeIdCode')
       .populate('managementApprover', 'name fullName employeeId employeeIdCode')
+      .populate('optionalManagementApprover', 'name fullName employeeId employeeIdCode')
       .sort({ updatedAt: -1, createdAt: -1 });
     if (hasPagination) {
       closeQuery = closeQuery.skip((parsedPage - 1) * parsedLimit).limit(parsedLimit);

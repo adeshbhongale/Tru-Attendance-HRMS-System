@@ -193,12 +193,12 @@ async function transferBarcode({ fromUser, toUser, barcode, crossDept = true }) 
   const tr = initRes.body.data || initRes.body.transfer || initRes.body;
 
   if (crossDept) {
-    const mgRes = await apiPost('/api/material/barcodes/handle-transfer', ctx.mgApprover, {
+    const rmRes = await apiPost('/api/material/barcodes/handle-transfer', ctx.teamLead, {
       transferId: String(tr._id),
       action: 'accept',
-      remarks: 'Approved for PIJ Printer',
+      remarks: 'Reporting Manager approved for PIJ Printer',
     });
-    assert.equal(mgRes.status, 200, `MG transfer approve ${barcode} failed: ${JSON.stringify(mgRes.body)}`);
+    assert.equal(rmRes.status, 200, `Reporting Manager transfer approve ${barcode} failed: ${JSON.stringify(rmRes.body)}`);
   }
 
   const accRes = await apiPost('/api/material/barcodes/handle-transfer', toUser, {

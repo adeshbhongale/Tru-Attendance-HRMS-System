@@ -83,9 +83,10 @@ const ConvertMaterialScreen = ({ route, navigation }) => {
   const [teamLeadName, setTeamLeadName] = useState('');
   const [teamLeadId, setTeamLeadId] = useState('');
 
-  // Management Approver for DC FOC and Invoice
+  // Management Approver for DC FOC and Invoice (auto-resolved from hierarchy + DC FOC/Invoice Store Config pool)
   const [managementApproverId, setManagementApproverId] = useState('');
   const [managementUsers, setManagementUsers] = useState([]);
+  const [optionalMgmtApproverName, setOptionalMgmtApproverName] = useState('');
   const [managementPickerVisible, setManagementPickerVisible] = useState(false);
   const [managementSearchQuery, setManagementSearchQuery] = useState('');
 
@@ -107,29 +108,40 @@ const ConvertMaterialScreen = ({ route, navigation }) => {
       }
       loadTallyCustomers();
 
-      // Load logged-in user profile, Store Config management approvers (same as Create Request page), & employees list
-      const [empRes, storeConfRes] = await Promise.all([
+      // Load logged-in user profile, hierarchy-resolved DC FOC/Invoice Management Approver, & employees list
+      const [empRes, storeConfRes, myApproversRes] = await Promise.all([
         materialApi.getUsers().catch(() => ({ data: [] })),
         api.get('/store-config').catch(() => null),
+        materialApi.getMyApprovers().catch(() => null),
       ]);
       const allUsers = (empRes && (empRes.data || empRes)) || [];
       const usersList = Array.isArray(allUsers) ? allUsers : [];
 
-      // Primary source: Management Approvers configured in Store Configuration (exact same list as Create Request page)
-      const storeMgtRaw = storeConfRes?.data?.data?.managementApprovers || [];
+      const resolvedDcMgmt = myApproversRes?.data?.dcFocInvoiceMgmt || null;
       let resolvedMgmtUsers = [];
-      if (Array.isArray(storeMgtRaw) && storeMgtRaw.length > 0) {
-        resolvedMgmtUsers = storeMgtRaw
-          .map((emp) => {
-            const empId = emp?._id || emp?.id || (typeof emp === 'string' ? emp : null);
-            if (!empId) return null;
-            const matched = usersList.find((u) => String(u?._id || u?.id) === String(empId));
-            if (matched) return matched;
-            return typeof emp === 'object'
-              ? { ...emp, _id: String(empId), fullName: emp.fullName || emp.name || 'Management Approver' }
-              : { _id: String(empId), fullName: 'Management Approver', role: 'management' };
-          })
-          .filter(Boolean);
+      if (resolvedDcMgmt?.primary?._id) {
+        const p = resolvedDcMgmt.primary;
+        resolvedMgmtUsers = [{ ...p, _id: String(p._id || p.id), fullName: p.fullName || p.name || 'Management Approver' }];
+        setManagementApproverId(String(p._id || p.id));
+        setOptionalMgmtApproverName(resolvedDcMgmt.optional ? (resolvedDcMgmt.optional.fullName || resolvedDcMgmt.optional.name || '') : '');
+      } else {
+        const storeMgtRaw =
+          (Array.isArray(storeConfRes?.data?.data?.dcFocInvoiceManagementApprovers) && storeConfRes.data.data.dcFocInvoiceManagementApprovers.length > 0
+            ? storeConfRes.data.data.dcFocInvoiceManagementApprovers
+            : storeConfRes?.data?.data?.managementApprovers) || [];
+        if (Array.isArray(storeMgtRaw) && storeMgtRaw.length > 0) {
+          resolvedMgmtUsers = storeMgtRaw
+            .map((emp) => {
+              const empId = emp?._id || emp?.id || (typeof emp === 'string' ? emp : null);
+              if (!empId) return null;
+              const matched = usersList.find((u) => String(u?._id || u?.id) === String(empId));
+              if (matched) return matched;
+              return typeof emp === 'object'
+                ? { ...emp, _id: String(empId), fullName: emp.fullName || emp.name || 'Management Approver' }
+                : { _id: String(empId), fullName: 'Management Approver', role: 'management' };
+            })
+            .filter(Boolean);
+        }
       }
 
       if (resolvedMgmtUsers.length === 0) {
@@ -728,25 +740,25 @@ const ConvertMaterialScreen = ({ route, navigation }) => {
                 </TouchableOpacity>
               </FormField>
 
-              <FormField label="Management Approver" required hint="DC FOC / Invoice" last>
-                <TouchableOpacity
-                  style={formStyles.selectBtn}
-                  onPress={() => {
-                    setManagementSearchQuery('');
-                    setManagementPickerVisible(true);
-                  }}
-                >
+              <FormField label="Management Approver" required hint="Auto-assigned from hierarchy" last>
+                <View style={[formStyles.selectBtn, { backgroundColor: '#f8fafc' }]}>
                   <UserCheck size={16} color={selectedMgmtObj ? FORM_UI.primary : '#64748b'} />
-                  <Text
-                    style={selectedMgmtObj ? formStyles.selectText : formStyles.selectPlaceholder}
-                    numberOfLines={1}
-                  >
-                    {selectedMgmtObj
-                      ? `${selectedMgmtObj.fullName || selectedMgmtObj.name}${selectedMgmtObj.department ? ` (${typeof selectedMgmtObj.department === 'object' ? selectedMgmtObj.department.name : selectedMgmtObj.department})` : ''}`
-                      : 'Select Management Approver...'}
-                  </Text>
-                  <ChevronDown size={17} color="#64748b" />
-                </TouchableOpacity>
+                  <View style={{ flex: 1 }}>
+                    <Text
+                      style={selectedMgmtObj ? formStyles.selectText : formStyles.selectPlaceholder}
+                      numberOfLines={1}
+                    >
+                      {selectedMgmtObj
+                        ? `${selectedMgmtObj.fullName || selectedMgmtObj.name}${selectedMgmtObj.department ? ` (${typeof selectedMgmtObj.department === 'object' ? selectedMgmtObj.department.name : selectedMgmtObj.department})` : ''}`
+                        : 'No Management Approver configured'}
+                    </Text>
+                    {optionalMgmtApproverName ? (
+                      <Text style={{ fontSize: 11, color: '#6366f1', fontWeight: '600', marginTop: 2 }} numberOfLines={1}>
+                        Optional Approver: {optionalMgmtApproverName}
+                      </Text>
+                    ) : null}
+                  </View>
+                </View>
               </FormField>
             </>
           )}

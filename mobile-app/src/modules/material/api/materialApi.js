@@ -630,6 +630,20 @@ const materialApi = {
   },
 
   // Pending queue list endpoints
+  getMyApprovers: async () => {
+    try {
+      const res = await api.get('/store-config/my-approvers');
+      return res.data;
+    } catch (err) {
+      try {
+        const res2 = await api.get('/my-approvers');
+        return res2.data;
+      } catch (err2) {
+        return { success: false, message: toResult(err2).message, data: null };
+      }
+    }
+  },
+
   getPendingTransfers: async () => {
     try {
       const res = await api.get('/barcodes/pending/transfers');

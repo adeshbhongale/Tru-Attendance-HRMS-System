@@ -1015,6 +1015,10 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
       const mId = String(item.managementApprover._id || item.managementApprover.id || item.managementApprover);
       if (uId && mId && uId === mId) return true;
     }
+    if (item && item.optionalManagementApprover) {
+      const optId = String(item.optionalManagementApprover._id || item.optionalManagementApprover.id || item.optionalManagementApprover);
+      if (uId && optId && uId === optId) return true;
+    }
     const userRole = String(user.role || user.user?.role || '').toLowerCase();
     const adminType = String(user.adminType || user.departmentAdminType || user.user?.adminType || user.user?.departmentAdminType || '').toLowerCase();
     if (userRole === 'management' || userRole === 'admin' || adminType === 'management') return true;
@@ -1080,12 +1084,14 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
         const handlerEmpId = String(typeof t.handler === 'object' ? (t.handler?.employeeId || '') : '');
         const tlId = String(typeof t.teamLead === 'object' ? (t.teamLead?._id || t.teamLead?.id || '') : (t.teamLead || ''));
         const mgtId = String(typeof t.managementApprover === 'object' ? (t.managementApprover?._id || t.managementApprover?.id || '') : (t.managementApprover || ''));
+        const optMgtId = String(typeof t.optionalManagementApprover === 'object' ? (t.optionalManagementApprover?._id || t.optionalManagementApprover?.id || '') : (t.optionalManagementApprover || ''));
 
         const isSender = (userId && senderId && userId === senderId) || (userEmpId && senderId && userEmpId === senderId) || (userEmpId && senderEmpId && userEmpId === senderEmpId);
         const isReceiver = (userId && receiverId && userId === receiverId) || (userEmpId && receiverId && userEmpId === receiverId) || (userEmpId && receiverEmpId && userEmpId === receiverEmpId);
         const isHandler = (userId && handlerId && userId === handlerId) || (userEmpId && handlerId && userEmpId === handlerId) || (userEmpId && handlerEmpId && userEmpId === handlerEmpId);
         const isAssignedTL = userId && tlId && (userId === tlId);
         const isAssignedMgt = userId && mgtId && (userId === mgtId);
+        const isAssignedOptMgt = Boolean(userId && optMgtId && userId === optMgtId);
         const isAssignedStore = isAssignedStoreUser(currentUser, t);
 
         const storeFields = [t.store, t.storeAdmin, t.assignedStoreUser, t.assignedTo].filter(Boolean);
@@ -1104,7 +1110,7 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
             if (tlId) {
               return isAssignedTL ? filterBySearch(t, 'transactionId') : false;
             }
-            if (mgtId && isAssignedMgt) {
+            if (mgtId && (isAssignedMgt || isAssignedOptMgt)) {
               return filterBySearch(t, 'transactionId');
             }
             if (isTL) {
@@ -1126,12 +1132,12 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
           }
 
           // 2. If status is 'tl_approved':
-          // Strictly visible ONLY to the selected Management Approver (or Super/Company Admin), NEVER other Management users or outgoing requester.
+          // Strictly visible ONLY to the assigned Management Approver or their configured Optional Approver (or Super/Company Admin).
           if (status === 'tl_approved') {
             if (isSender) return false;
             if (isSuperOrCompanyAdmin) return filterBySearch(t, 'transactionId');
             if (mgtId) {
-              return isAssignedMgt ? filterBySearch(t, 'transactionId') : false;
+              return (isAssignedMgt || isAssignedOptMgt) ? filterBySearch(t, 'transactionId') : false;
             }
             if (isMgt) return filterBySearch(t, 'transactionId');
             return false;
@@ -1196,9 +1202,9 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
             return filterBySearch(t, 'transactionId');
           }
 
-          // Show approved requests in History immediately for the particular TL and MG who approved them
+          // Show approved/rejected requests in History immediately for the particular TL, MG, or Optional User who acted on them
           const hasMyApproval = Array.isArray(t.approvalChain) && t.approvalChain.some((a) => {
-            if (a.action !== 'approved') return false;
+            if (!['approved', 'rejected'].includes(a.action)) return false;
             const aUserId = String(typeof a.user === 'object' ? (a.user?._id || a.user?.id || '') : (a.user || ''));
             return Boolean(userId && aUserId && aUserId === userId);
           });
@@ -1279,7 +1285,7 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
           }
 
           // Once approved by management (status === 'approved') or if same-department / direct (status === 'pending'/'approved' where !requiresApproval)
-          // ONLY the target recipient employee sees it in Pending to accept or reject!
+          // ONLY the recipient employee sees it in Pending to accept or reject!
           if (isRecipient) {
             return filterBySearch(tr, 'barcode');
           }
@@ -1500,9 +1506,13 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
         const reqId = String(typeof (c.requester || c.requestedBy) === 'object' ? ((c.requester || c.requestedBy)?._id || (c.requester || c.requestedBy)?.id || '') : (c.requester || c.requestedBy || c.user?._id || c.user?.id || c.user || ''));
         const isRequester = userId && reqId && (userId === reqId);
         const mgtApproverId = String(typeof c.managementApprover === 'object' ? (c.managementApprover?._id || c.managementApprover?.id || '') : (c.managementApprover || ''));
+        const optMgtApproverId = String(typeof c.optionalManagementApprover === 'object' ? (c.optionalManagementApprover?._id || c.optionalManagementApprover?.id || '') : (c.optionalManagementApprover || ''));
         const isAssignedMgt = userId && mgtApproverId && (userId === mgtApproverId);
+        const isAssignedOptMgt = Boolean(userId && optMgtApproverId && userId === optMgtApproverId);
         const closeApprovedById = String(typeof c.approvedBy === 'object' ? (c.approvedBy?._id || c.approvedBy?.id || '') : (c.approvedBy || ''));
-        const isApprovedByMe = userId && closeApprovedById && (userId === closeApprovedById);
+        const closeRejectedById = String(typeof c.rejectedBy === 'object' ? (c.rejectedBy?._id || c.rejectedBy?.id || '') : (c.rejectedBy || ''));
+        const isApprovedByMe = Boolean(userId && closeApprovedById && userId === closeApprovedById);
+        const isRejectedByMe = Boolean(userId && closeRejectedById && userId === closeRejectedById);
 
         const tlObj = c.teamLead;
         const tlApproverId = String(typeof tlObj === 'object' ? (tlObj?._id || tlObj?.id || '') : (tlObj || ''));
@@ -1532,7 +1542,7 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
               if (isAssignedTL || (isTL && isSameDept)) return filterBySearch(c, 'barcode');
               return false;
             }
-            if (['DC FOC', 'Invoice'].includes(c.documentType) && (isAssignedMgt || (!mgtApproverId && isMgt))) return filterBySearch(c, 'barcode');
+            if (['DC FOC', 'Invoice'].includes(c.documentType) && (isAssignedMgt || isAssignedOptMgt || (!mgtApproverId && isMgt))) return filterBySearch(c, 'barcode');
             return false;
           }
 
@@ -1551,7 +1561,10 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
           return false;
         }
 
-        // History Tab -> show immediately to the particular TL or MG who approved this conversion once past 'pending'
+        // History Tab -> show immediately to the particular TL, MG, or Optional User who approved/rejected this conversion
+        if (isRejectedByMe && c.status === 'rejected') {
+          return filterBySearch(c, 'barcode');
+        }
         const isPostStage1 = ['pending_accounts_approval', 'pending_store_acceptance', 'approved', 'closed'].includes(c.status);
         if (
           isPostStage1 && (
@@ -3348,8 +3361,9 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
       // Team Lead -> ONLY can approve/reject when status === 'submitted' (and if teamLead is assigned, strictly that TL or Super/Company Admin)
       const itemTlId = item.teamLead ? String(item.teamLead._id || item.teamLead) : '';
       const itemMgtId = item.managementApprover ? String(item.managementApprover._id || item.managementApprover) : '';
+      const itemOptMgtId = item.optionalManagementApprover ? String(item.optionalManagementApprover._id || item.optionalManagementApprover) : '';
       const isAssignedTL = Boolean(itemTlId && userId && itemTlId === String(userId));
-      const isAssignedMgtBtn = Boolean(itemMgtId && userId && itemMgtId === String(userId));
+      const isAssignedMgtBtn = Boolean((itemMgtId && userId && itemMgtId === String(userId)) || (itemOptMgtId && userId && itemOptMgtId === String(userId)));
       const canTLActSubmitted = isSuperOrCompanyAdmin || (itemTlId ? isAssignedTL : (isTL || isAssignedMgtBtn));
       if (canTLActSubmitted && item.status === 'submitted' && !isRequester) {
         return (
@@ -3746,7 +3760,8 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
       const isStoreApprover = isAssignedStoreUser(currentUser, item);
       if (item.status === 'pending') {
         const mgtApproverId = String(typeof item.managementApprover === 'object' ? (item.managementApprover?._id || item.managementApprover?.id || '') : (item.managementApprover || ''));
-        const isAssignedMgt = userId && mgtApproverId && (userId === mgtApproverId);
+        const optMgtApproverId = String(typeof item.optionalManagementApprover === 'object' ? (item.optionalManagementApprover?._id || item.optionalManagementApprover?.id || '') : (item.optionalManagementApprover || ''));
+        const isAssignedMgt = Boolean((userId && mgtApproverId && userId === mgtApproverId) || (userId && optMgtApproverId && userId === optMgtApproverId));
 
         const tlObj = item.teamLead;
         const tlApproverId = String(typeof tlObj === 'object' ? (tlObj?._id || tlObj?.id || '') : (tlObj || ''));
@@ -5167,10 +5182,10 @@ const PendingTransactionsScreen = ({ navigation, route }) => {
                       </View>
                     ) : null}
 
-                    {/* If Transfer: Target Recipient Employee */}
+                    {/* If Transfer: Recipient Employee */}
                     {selectedReturnItem?._cardType === 'transfer' && selectedReturnItem?.toUser && (
                       <View style={{ marginTop: 6, paddingTop: 6, borderTopWidth: 1, borderTopColor: '#f1f5f9' }}>
-                        <Text style={[styles.detailLabel, { color: '#4f46e5', fontWeight: '700', marginBottom: 4 }]}>Target Recipient Employee:</Text>
+                        <Text style={[styles.detailLabel, { color: '#4f46e5', fontWeight: '700', marginBottom: 4 }]}>Recipient Employee:</Text>
                         <Text style={styles.detailValueBold}>
                           {resolveUserLabel(selectedReturnItem.toUser) || (typeof selectedReturnItem.toUser === 'object' ? (selectedReturnItem.toUser.fullName || selectedReturnItem.toUser.name) : selectedReturnItem.toUser)}
                         </Text>

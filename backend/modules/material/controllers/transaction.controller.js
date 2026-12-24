@@ -327,14 +327,41 @@ exports.createTransaction = async (req, res) => {
       }
     }
 
+    // Hierarchy-based Management Approver + Optional Approver resolution (from Store Configuration Material Request MG pool)
+    let finalOptMgtId = null;
+    try {
+      const { resolveApproversForUser } = require('../../../controllers/storeConfig.controller');
+      const resolved = await resolveApproversForUser(userId, companyId);
+      const matMgmt = resolved?.materialRequestMgmt;
+      if (matMgmt?.primary?._id) {
+        const StoreConfiguration = require('../../../models/StoreConfiguration');
+        const cfgCheck = companyId ? await StoreConfiguration.findOne({ companyId }).select('defaultManagementApprover managementApproverDelegates').lean() : null;
+        if (!matMgmt.usedDefault || cfgCheck?.defaultManagementApprover || !finalMgtId) {
+          finalMgtId = matMgmt.primary._id;
+          finalOptMgtId = matMgmt.optional?._id || null;
+        } else if (finalMgtId && Array.isArray(cfgCheck?.managementApproverDelegates)) {
+          const matchedDel = cfgCheck.managementApproverDelegates.find(
+            (d) => String(d?.managementUser || '') === String(finalMgtId)
+          );
+          if (matchedDel?.optionalUser && String(matchedDel.optionalUser) !== String(userId) && String(matchedDel.optionalUser) !== String(finalMgtId)) {
+            finalOptMgtId = matchedDel.optionalUser;
+          }
+        }
+      }
+    } catch (resErr) {
+      console.warn('Hierarchy management approver resolution notice:', resErr.message);
+    }
+
     // Ensure at least a Management approver is resolved if no TL exists (prevent non-admin self-bypass)
     if (!finalMgtId) {
       try {
         const StoreConfiguration = require('../../../models/StoreConfiguration');
         const storeConf = companyId
-          ? await StoreConfiguration.findOne({ companyId }).select('managementApprovers')
+          ? await StoreConfiguration.findOne({ companyId }).select('managementApprovers defaultManagementApprover')
           : null;
-        if (storeConf && Array.isArray(storeConf.managementApprovers) && storeConf.managementApprovers.length > 0) {
+        if (storeConf?.defaultManagementApprover && String(storeConf.defaultManagementApprover) !== String(userId)) {
+          finalMgtId = storeConf.defaultManagementApprover;
+        } else if (storeConf && Array.isArray(storeConf.managementApprovers) && storeConf.managementApprovers.length > 0) {
           const configuredMgt = storeConf.managementApprovers.find((id) => String(id) !== String(userId)) || storeConf.managementApprovers[0];
           if (configuredMgt) finalMgtId = configuredMgt;
         }
@@ -403,6 +430,7 @@ exports.createTransaction = async (req, res) => {
       department: deptId,
       teamLead: (isBypassed || isRequesterTL) ? null : finalTLId,
       managementApprover: finalMgtId,
+      optionalManagementApprover: finalOptMgtId || null,
       store: finalStoreId,
       status: initialStatus,
       documentType: documentType || 'RDC',
@@ -554,8 +582,8 @@ exports.createTransaction = async (req, res) => {
       }
     }
 
-    // Notify appropriate approver:
-    // If TL requester / bypassed -> notify Management Approver
+    // Notify appropriate approver (and optional Management approver when at Management stage):
+    // If TL requester / bypassed -> notify Management Approver (+ Optional User)
     // Else -> notify Team Lead
     if (initialStatus === 'tl_approved' && finalMgtId) {
       try {
@@ -566,6 +594,15 @@ exports.createTransaction = async (req, res) => {
           `Material request ${transaction.transactionId} from ${userName} requires Management Authorization.`,
           transaction.transactionId
         );
+        if (finalOptMgtId && String(finalOptMgtId) !== String(finalMgtId)) {
+          await createNotification(
+            companyId, finalOptMgtId,
+            'request_created',
+            'Material Request Pending Management Approval (Optional)',
+            `Material request ${transaction.transactionId} from ${userName} is open for Management approval (either you or primary MG can approve).`,
+            transaction.transactionId
+          );
+        }
       } catch (notifErr) {
         console.warn('Management notification notice:', notifErr.message);
       }
@@ -585,6 +622,15 @@ exports.createTransaction = async (req, res) => {
         `New request ${transaction.transactionId} created by ${userName}`,
         transaction.transactionId
       );
+      if (finalOptMgtId && String(finalOptMgtId) !== String(finalMgtId)) {
+        await createNotification(
+          companyId, finalOptMgtId,
+          'request_created',
+          'New Material Request (Optional Approver)',
+          `New request ${transaction.transactionId} created by ${userName} (either you or primary MG can approve).`,
+          transaction.transactionId
+        ).catch(() => {});
+      }
     }
 
     // Audit log
@@ -603,6 +649,7 @@ exports.createTransaction = async (req, res) => {
       { path: 'department', select: 'name' },
       { path: 'teamLead', select: 'name fullName employeeId' },
       { path: 'managementApprover', select: 'name fullName employeeId' },
+      { path: 'optionalManagementApprover', select: 'name fullName employeeId' },
     ]);
 
     res.status(201).json({ message: 'Transaction created successfully.', transaction });
@@ -733,6 +780,7 @@ exports.getTransactions = async (req, res) => {
           { receiver: req.user._id },
           { teamLead: req.user._id },
           { managementApprover: req.user._id },
+          { optionalManagementApprover: req.user._id, status: { $in: ['tl_approved', 'submitted'] } },
           { 'approvalChain.user': req.user._id },
           { status: 'tl_approved', managementApprover: null },
           { handler: req.user._id },
@@ -752,6 +800,7 @@ exports.getTransactions = async (req, res) => {
           { 'pendingHandlerTransfer.fromHandler': req.user._id },
           { teamLead: req.user._id },
           { managementApprover: req.user._id },
+          { optionalManagementApprover: req.user._id, status: { $in: ['tl_approved', 'submitted'] } },
           { 'approvalChain.user': req.user._id },
           ...(userDeptId ? [{ status: 'submitted', teamLead: null, department: userDeptId }] : []),
         ];
@@ -770,6 +819,7 @@ exports.getTransactions = async (req, res) => {
           { requester: req.user._id },
           { receiver: req.user._id },
           { managementApprover: req.user._id },
+          { optionalManagementApprover: req.user._id, status: { $in: ['tl_approved', 'submitted'] } },
           { teamLead: req.user._id },
           { 'approvalChain.user': req.user._id },
           { handler: req.user._id },
@@ -829,6 +879,7 @@ exports.getTransactions = async (req, res) => {
           { createdBy: req.user._id },
           { teamLead: req.user._id },
           { managementApprover: req.user._id },
+          { optionalManagementApprover: req.user._id, status: { $in: ['tl_approved', 'submitted'] } },
           { 'approvalChain.user': req.user._id },
           { assignedStoreUser: req.user._id },
           { assignedStoreUser: String(req.user._id) },
@@ -887,6 +938,7 @@ exports.getTransactions = async (req, res) => {
       .populate('teamLead', 'name fullName employeeId employeeIdCode role department designation')
       .populate('handler', 'name fullName employeeId employeeIdCode role department designation')
       .populate('managementApprover', 'name fullName employeeId employeeIdCode role department designation')
+      .populate('optionalManagementApprover', 'name fullName employeeId employeeIdCode role department designation')
       .populate('store', 'name fullName employeeId employeeIdCode role department designation')
       .populate('pendingHandlerTransfer.toHandler', 'name fullName employeeId employeeIdCode')
       .populate('pendingHandlerTransfer.fromHandler', 'name fullName employeeId employeeIdCode')
@@ -1017,9 +1069,14 @@ exports.getTransactions = async (req, res) => {
         const toHandlerId = (txn.pendingHandlerTransfer?.toHandler?._id || txn.pendingHandlerTransfer?.toHandler)?.toString();
 
         const isAssignedTL = tlId === uId;
+        const optMgtId = String(txn.optionalManagementApprover?._id || txn.optionalManagementApprover || '');
         const isAssignedMgt = mgtId === uId;
+        const isAssignedOptMgt = Boolean(optMgtId && optMgtId === uId);
         const hasApprovedByMe = Array.isArray(txn.approvalChain) && txn.approvalChain.some(
           a => a.action === 'approved' && String(a.user?._id || a.user || '') === uId
+        );
+        const hasActedByMe = Array.isArray(txn.approvalChain) && txn.approvalChain.some(
+          a => String(a.user?._id || a.user || '') === uId
         );
         const isAssignedStore = storeId === uId || assignedStoreUserId === uId || assignedToId === uId || isStoreConfigEmployee;
         const isAssignedHandler = handlerId === uId;
@@ -1057,35 +1114,35 @@ exports.getTransactions = async (req, res) => {
           // Case 3A: Rejected at Delivery / Receipt Stage (Store sent to requester and then rejected)
           // Show all participants in this process (Requester, TL, Management, Store, Handler)
           if (isDeliveryRejection || hasMgtApproval) {
-            return isTLRole || isMgtRole || isStoreRole || isAssignedHandler || isPendingToHandler || isPastHandler;
+            return isTLRole || isMgtRole || isStoreRole || isAssignedHandler || isPendingToHandler || isPastHandler || hasActedByMe;
           }
 
           // Case 3B: Rejected by Management (TL approved, Management rejected)
-          // Show Management, TL, Requester (Hide from Store, Handlers)
+          // Show Management, TL, Requester, and Optional MG if they acted (Hide from Store, Handlers)
           if (hasTLApproval) {
-            return isTLRole || isMgtRole;
+            return isTLRole || isMgtRole || hasActedByMe;
           }
 
           // Case 3C: Rejected by Team Leader (rejected at submitted stage)
-          // Show ONLY Team Leader and Requester (Hide from Management, Store, Handlers)
-          return isTLRole;
+          // Show ONLY Team Leader and Requester (plus Optional MG if TL-bypassed & they acted)
+          return isTLRole || hasActedByMe;
         }
 
         // 4. Sequential Lifecycle Progression
         if (status === 'submitted') {
           // If TL approval is bypassed (no team lead assigned, or requester is TL/manager),
-          // it is pending Management approval, so Management should see it!
+          // it is pending Management approval, so Management (+ Optional MG) should see it!
           const isTLBypassed = !txn.teamLead || (typeof txn.teamLead === 'object' && !txn.teamLead?._id);
           if (isTLBypassed) {
-            return isMgtRole;
+            return isMgtRole || isAssignedOptMgt;
           }
           // Visible ONLY to Requester and TL
           return isTLRole;
         }
 
         if (status === 'tl_approved') {
-          // Visible to Requester, TL, Management
-          return isTLRole || isMgtRole;
+          // Visible to Requester, TL, Management, and Optional Management Approver
+          return isTLRole || isMgtRole || isAssignedOptMgt;
         }
 
         if (['mgt_approved', 'ready_for_dispatch', 'ready_for_dispatch_checklist', 'ready_for_return_checklist'].includes(status)) {
@@ -1688,7 +1745,13 @@ exports.approveTransaction = async (req, res) => {
     const isSameDeptTL = !txnTeamLeadId && uRole === 'team_lead' && Boolean(txnDeptId && userDeptId && txnDeptId === userDeptId);
     const isTLUser = isAssignedTL || isSameDeptTL || isTopAdminOverride;
 
-    const isAssignedMgt = Boolean(txnMgtApproverId && txnMgtApproverId === userIdStr);
+    const txnOptMgtApproverId = transaction.optionalManagementApprover
+      ? String(transaction.optionalManagementApprover._id || transaction.optionalManagementApprover)
+      : null;
+    const isAssignedMgt = Boolean(
+      (txnMgtApproverId && txnMgtApproverId === userIdStr) ||
+      (txnOptMgtApproverId && txnOptMgtApproverId === userIdStr)
+    );
     const isGenericMgtRole =
       uRole === 'management' ||
       (uRole === 'admin' && appIsExec) ||
@@ -1841,7 +1904,7 @@ exports.approveTransaction = async (req, res) => {
       updatedTransaction.transactionId
     );
 
-    // Notify ONLY the next particular approver in sequence
+    // Notify ONLY the next particular approver(s) in sequence (both primary MG & optional MG when entering Management stage)
     if (newStatus === 'tl_approved' && updatedTransaction.managementApprover) {
       await createNotification(
         companyId,
@@ -1851,6 +1914,19 @@ exports.approveTransaction = async (req, res) => {
         `Request ${updatedTransaction.transactionId} was approved by Team Lead and awaits your Management approval.`,
         updatedTransaction.transactionId
       );
+      if (
+        updatedTransaction.optionalManagementApprover &&
+        String(updatedTransaction.optionalManagementApprover) !== String(updatedTransaction.managementApprover)
+      ) {
+        await createNotification(
+          companyId,
+          updatedTransaction.optionalManagementApprover,
+          'request_pending_mgt',
+          'Material Request Pending Management Approval (Optional)',
+          `Request ${updatedTransaction.transactionId} was approved by Team Lead and is open for Management approval (either you or primary MG can approve).`,
+          updatedTransaction.transactionId
+        ).catch(() => {});
+      }
     } else if (newStatus === 'mgt_approved' && updatedStore) {
       await createNotification(
         companyId,
@@ -1906,18 +1982,37 @@ exports.rejectTransaction = async (req, res) => {
 
     const userIdStr = String(req.user._id);
     const uRole = String(req.user.role || '').toLowerCase();
-    const isSuperOrAdmin = ['super_admin', 'superadmin', 'company_admin', 'admin'].includes(uRole) || req.user.scope === 'GLOBAL';
+    const rejRoleCode = String(req.user.roleCode || '').toUpperCase().trim();
+    const rejDesig = String(req.user.designation || '').toLowerCase().trim();
+    const rejIsExec =
+      !['TCCA1', 'TCSA1', 'COMPANY_ADMIN', 'SUPER_ADMIN'].includes(rejRoleCode) && (
+        /^[A-Z]{2,5}[A-Z]{2}\d{1,2}[A-Z]$/i.test(rejRoleCode) ||
+        (Number.isFinite(Number(req.user.roleLevel)) && Number(req.user.roleLevel) >= 1) ||
+        rejDesig === 'management'
+      );
+    const isSuperOrAdmin =
+      req.user.isSuperAdmin === true ||
+      req.user.scope === 'GLOBAL' ||
+      ['super_admin', 'superadmin', 'company_admin', 'companyadmin'].includes(uRole) ||
+      ['TCSA1', 'TCCA1', 'SUPER_ADMIN', 'COMPANY_ADMIN'].includes(rejRoleCode) ||
+      (uRole === 'admin' && !rejIsExec);
 
-    // Stage-appropriate authorization check
+    // Stage-appropriate authorization check (strictly assigned TL, or assigned MG / Optional MG)
     const txnTeamLeadId = transaction.teamLead ? String(transaction.teamLead._id || transaction.teamLead) : null;
+    const txnMgtApproverId = transaction.managementApprover ? String(transaction.managementApprover._id || transaction.managementApprover) : null;
+    const txnOptMgtApproverId = transaction.optionalManagementApprover ? String(transaction.optionalManagementApprover._id || transaction.optionalManagementApprover) : null;
     const txnDeptId = transaction.department ? String(transaction.department._id || transaction.department) : null;
     const userDeptId = req.user.department ? String(req.user.department._id || req.user.department) : null;
-    const isTLUser = (txnTeamLeadId && txnTeamLeadId === userIdStr) || (uRole === 'team_lead' && txnDeptId && userDeptId && txnDeptId === userDeptId);
-    const isMgtUser = (
-      uRole === 'management' ||
-      (uRole === 'department_admin' && (req.user.departmentAdminType === 'management' || req.user.adminType === 'management' || !req.user.departmentAdminType)) ||
-      (transaction.managementApprover && String(transaction.managementApprover._id || transaction.managementApprover) === userIdStr)
+    const isTLUser = (txnTeamLeadId && txnTeamLeadId === userIdStr) || (!txnTeamLeadId && uRole === 'team_lead' && txnDeptId && userDeptId && txnDeptId === userDeptId);
+    const isAssignedMgt = Boolean(
+      (txnMgtApproverId && txnMgtApproverId === userIdStr) ||
+      (txnOptMgtApproverId && txnOptMgtApproverId === userIdStr)
     );
+    const isGenericMgtRole =
+      uRole === 'management' ||
+      (uRole === 'admin' && rejIsExec) ||
+      (uRole === 'department_admin' && (req.user.departmentAdminType === 'management' || req.user.adminType === 'management'));
+    const isMgtUser = isAssignedMgt || (!txnMgtApproverId && isGenericMgtRole);
     const isStoreUser = await isUserAuthorizedForStore(req.user, companyId, transaction);
 
     let isAuthorizedToReject = isSuperOrAdmin;
@@ -2392,7 +2487,9 @@ exports.getPendingApprovals = async (req, res) => {
     } else {
       filter.$or = [
         { managementApprover: req.user._id, status: 'tl_approved' },
+        { optionalManagementApprover: req.user._id, status: 'tl_approved' },
         { managementApprover: req.user._id, status: 'submitted', teamLead: null },
+        { optionalManagementApprover: req.user._id, status: 'submitted', teamLead: null },
         { teamLead: req.user._id, status: 'submitted' }
       ];
     }

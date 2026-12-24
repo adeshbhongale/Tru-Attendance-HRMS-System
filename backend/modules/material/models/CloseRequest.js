@@ -32,6 +32,7 @@ const closeRequestSchema = new mongoose.Schema(
       default: 'pending',
     },
     managementApprover: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+    optionalManagementApprover: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
     teamLead: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
     invoiceUrl: { type: String },
     invoiceFiles: [{
@@ -45,6 +46,7 @@ const closeRequestSchema = new mongoose.Schema(
     customerName: { type: String },
     approvedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
     approvedAt: { type: Date },
+    rejectedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
     rejectionReason: { type: String, default: '' },
     storeRemark: { type: String, default: '' },
     tallyVoucherNumber: { type: String, default: null },

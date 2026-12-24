@@ -74,7 +74,7 @@ const TransferFormModal = ({ isOpen, onClose, barcode, onSuccess }) => {
   const handleSubmit = async (e) => {
     e.preventDefault();
     if (!targetUserId) {
-      setError('Please select a target recipient employee.');
+      setError('Please select a recipient employee.');
       return;
     }
     if (!remarks.trim()) {

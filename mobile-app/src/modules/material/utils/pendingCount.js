@@ -146,12 +146,13 @@ export const fetchLivePendingRequestsCount = async () => {
       const handlerEmpId = String(typeof t.handler === 'object' ? (t.handler?.employeeId || '') : '');
       const tlId = String(typeof t.teamLead === 'object' ? (t.teamLead?._id || t.teamLead?.id || '') : (t.teamLead || ''));
       const mgtId = String(typeof t.managementApprover === 'object' ? (t.managementApprover?._id || t.managementApprover?.id || '') : (t.managementApprover || ''));
+      const optMgtId = String(typeof t.optionalManagementApprover === 'object' ? (t.optionalManagementApprover?._id || t.optionalManagementApprover?.id || '') : (t.optionalManagementApprover || ''));
 
       const isSender = Boolean((userId && senderId && userId === senderId) || (userEmpId && senderId && userEmpId === senderId) || (userEmpId && senderEmpId && userEmpId === senderEmpId));
       const isReceiver = Boolean((userId && receiverId && userId === receiverId) || (userEmpId && receiverId && userEmpId === receiverId) || (userEmpId && receiverEmpId && userEmpId === receiverEmpId));
       const isHandler = Boolean((userId && handlerId && userId === handlerId) || (userEmpId && handlerId && userEmpId === handlerId) || (userEmpId && handlerEmpId && userEmpId === handlerEmpId));
       const isAssignedTL = Boolean(userId && tlId && userId === tlId);
-      const isAssignedMgt = Boolean(userId && mgtId && userId === mgtId);
+      const isAssignedMgt = Boolean((userId && mgtId && userId === mgtId) || (userId && optMgtId && userId === optMgtId));
 
       const storeFields = [t.store, t.storeAdmin, t.assignedStoreUser, t.assignedTo].filter(Boolean);
       const assignedStoreIds = storeFields.map((f) => String(typeof f === 'object' ? (f._id || f.id || '') : f));
@@ -271,13 +272,14 @@ export const fetchLivePendingRequestsCount = async () => {
       const reqId = String(typeof cr.requester === 'object' ? (cr.requester?._id || cr.requester?.id || '') : (cr.requester || ''));
       const tlId = String(typeof cr.teamLead === 'object' ? (cr.teamLead?._id || cr.teamLead?.id || '') : (cr.teamLead || ''));
       const mgtId = String(typeof cr.managementApprover === 'object' ? (cr.managementApprover?._id || cr.managementApprover?.id || '') : (cr.managementApprover || ''));
+      const optMgtId = String(typeof cr.optionalManagementApprover === 'object' ? (cr.optionalManagementApprover?._id || cr.optionalManagementApprover?.id || '') : (cr.optionalManagementApprover || ''));
       const isRequester = Boolean(userId && reqId && userId === reqId);
       if (isRequester) return;
       const isAssignedTL = Boolean(
         (userId && tlId && userId === tlId) ||
         (!tlId && cr.requester && String(cr.requester.reportsTo?._id || cr.requester.reportsTo || cr.requester.reportingTo?._id || cr.requester.reportingTo || '') === userId)
       );
-      const isAssignedMgt = Boolean(userId && mgtId && userId === mgtId);
+      const isAssignedMgt = Boolean((userId && mgtId && userId === mgtId) || (userId && optMgtId && userId === optMgtId));
 
       if (cr.status === 'pending') {
         if (isSuperOrCompanyAdmin) { count += 1; return; }

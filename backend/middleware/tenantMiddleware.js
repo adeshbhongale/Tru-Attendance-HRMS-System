@@ -51,8 +51,8 @@ exports.tenantContext = async (req, res, next) => {
     }
   }
 
-  // Global/Admin fallback to primary active company
-  if (!company && (isGlobalUser(req.user) || String(req.user.role || '').toLowerCase().includes('admin'))) {
+  // Global superadmin fallback to primary active company (never bind non-global users to another tenant)
+  if (!company && isGlobalUser(req.user)) {
     company = await Company.findOne({ status: { $nin: ['SUSPENDED', 'INACTIVE', 'inactive'] } }).select('_id status').lean();
     if (company) {
       companyId = company._id;
@@ -82,7 +82,12 @@ exports.requireCompany = exports.tenantContext;
 // Prevent malicious payload tampering of companyId
 exports.sanitizeTenantPayload = (req, res, next) => {
   if (req.tenant?.companyId) {
-    if (req.body) req.body.companyId = req.tenant.companyId;
+    if (req.body && typeof req.body === 'object') {
+      req.body.companyId = req.tenant.companyId;
+      if (!isGlobalUser(req.user) && Object.prototype.hasOwnProperty.call(req.body, 'company')) {
+        req.body.company = req.tenant.companyId;
+      }
+    }
     if (req.query && !isGlobalUser(req.user)) req.query.companyId = req.tenant.companyId;
   }
 

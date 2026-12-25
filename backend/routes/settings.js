@@ -32,6 +32,6 @@ router.delete('/locations/:id', authorize('admin', 'superadmin', 'company_admin'
 router.get('/role-config', getRoleConfig);
 router.put('/role-config', authorize('admin'), updateRoleConfig);
 
-router.post('/seed-db', authorize('admin'), seedDatabase);
+router.post('/seed-db', authorize('superadmin'), seedDatabase);
 
 module.exports = router;

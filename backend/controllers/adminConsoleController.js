@@ -1612,25 +1612,42 @@ exports.assignEmployeesToResponsibility = async (req, res) => {
 exports.getAllEmployeesAcrossCompanies = async (req, res) => {
   try {
     const { search } = req.query;
+    const uRole = String(req.user?.role || '').toLowerCase();
+    const uRoleCode = String(req.user?.roleCode || '').toUpperCase();
+    const isGlobalSuperAdmin =
+      req.user?.isSuperAdmin === true ||
+      req.user?.scope === 'GLOBAL' ||
+      ['superadmin', 'super_admin'].includes(uRole) ||
+      uRoleCode === 'TCSA1';
+
     const filter = { status: { $in: ['active', 'ACTIVE'] } };
+    if (!isGlobalSuperAdmin) {
+      const cid = req.tenant?.companyId || req.user?.companyId || null;
+      if (!cid) return res.status(403).json({ success: false, message: 'Company context required.' });
+      filter.$and = [{ $or: [{ companyId: cid }, { company: cid }] }];
+    }
 
     if (search) {
       const searchRegex = new RegExp(search, 'i');
-      filter.$or = [
-        { name: searchRegex },
-        { fullName: searchRegex },
-        { email: searchRegex },
-        { employeeId: searchRegex },
-        { roleCode: searchRegex }
-      ];
+      const searchCond = {
+        $or: [
+          { name: searchRegex },
+          { fullName: searchRegex },
+          { email: searchRegex },
+          { employeeId: searchRegex },
+          { employeeIdCode: searchRegex },
+          { roleCode: searchRegex }
+        ]
+      };
+      if (filter.$and) filter.$and.push(searchCond);
+      else Object.assign(filter, searchCond);
     }
 
     const employees = await User.find(filter)
       .populate('company', 'name code')
-      .populate('department', 'name code')
       .populate('levelRef')
       .populate('gradeRef')
-      .select('_id id name fullName email employeeId employeeCode role roleCode departmentAdminType company companyId status')
+      .select('_id id name fullName email employeeId employeeIdCode employeeCode department role roleCode departmentAdminType company companyId status')
       .sort('name');
 
     res.json({

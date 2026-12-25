@@ -1004,7 +1004,7 @@ const EmployeeDetails = () => {
                         <span className="text-[11px] font-bold text-slate-800">{log.punchIn?.time ? new Date(log.punchIn.time).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '--:--'}</span>
                         <div className="text-[9px] text-slate-400 text-center max-w-[150px] break-words">{log.punchIn?.location?.address || 'NA'}</div>
                         <div className={`px-2 py-0.5 rounded-full text-[8px] font-bold tracking-tighter ${log.punchIn?.isOutside ? 'bg-red-50 text-red-500' : 'bg-green-50 text-green-600'}`}>
-                          {log.punchIn?.isOutside ? 'Outside fenced area' : 'Inside fenced area' || 'NA'}
+                          {log.punchIn?.time ? (log.punchIn?.isOutside ? 'Outside fenced area' : 'Inside fenced area') : 'NA'}
                         </div>
                       </div>
                     </td>
@@ -1024,7 +1024,7 @@ const EmployeeDetails = () => {
                         <span className="text-[11px] font-bold text-slate-800">{log.punchOut?.time ? new Date(log.punchOut.time).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '--:--'}</span>
                         <div className="text-[9px] text-slate-400 text-center max-w-[150px] break-words">{log.punchOut?.location?.address || 'NA'}</div>
                         <div className={`px-2 py-0.5 rounded-full text-[8px] font-bold tracking-tighter ${log.punchOut?.isOutside ? 'bg-red-50 text-red-500' : 'bg-green-50 text-green-600'}`}>
-                          {log.punchOut?.isOutside ? 'Outside fenced area' : 'Inside fenced area' || ' '}
+                          {log.punchOut?.time ? (log.punchOut?.isOutside ? 'Outside fenced area' : 'Inside fenced area') : 'NA'}
                         </div>
                       </div>
                     </td>

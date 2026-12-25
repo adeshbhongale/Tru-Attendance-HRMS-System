@@ -431,7 +431,7 @@ const ManagementApproversSection = ({
         {/* Left: Employee Search & Selection Checklist */}
         <div className="lg:col-span-5 flex flex-col gap-3">
           <div className="flex items-center justify-between">
-            <span className="text-xs font-bold uppercase tracking-wider text-slate-500">
+            <span className="text-xs font-bold tracking-wider text-slate-500">
               Select Management Users
             </span>
             <span className="text-[11px] text-slate-400">
@@ -532,7 +532,7 @@ const ManagementApproversSection = ({
           {/* Selected Users & Optional Approver Mapping */}
           <div className="flex flex-col gap-2">
             <div className="flex items-center justify-between">
-              <span className="text-xs font-bold uppercase tracking-wider text-slate-500">
+              <span className="text-xs font-bold tracking-wider text-slate-500">
                 Configured Approvers &amp; Optional Alternates
               </span>
               <span className="text-[11px] text-slate-400">

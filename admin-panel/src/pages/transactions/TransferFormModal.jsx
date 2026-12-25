@@ -88,7 +88,8 @@ const TransferFormModal = ({ isOpen, onClose, barcode, onSuccess }) => {
     setError('');
     setSubmitting(true);
     try {
-      const res = await api.post(`/barcodes/${targetBarcode}/transfer`, {
+      const res = await api.post('/barcodes/transfer', {
+        barcode: targetBarcode,
         targetUserId,
         remarks: remarks.trim() + (requiresMgmtApproval ? ' [Requires Mgmt Approval]' : ''),
         requiresMgmtApproval,

@@ -21,11 +21,11 @@ const getInternalReceipts = async (req, res) => {
       .populate({
         path: 'transaction',
         populate: [
-          { path: 'sender', select: 'fullName employeeId', populate: { path: 'department', select: 'name' } },
-          { path: 'receiver', select: 'fullName employeeId' },
+          { path: 'requester', select: 'fullName name employeeId employeeIdCode department' },
+          { path: 'receiver', select: 'fullName name employeeId employeeIdCode' },
         ],
       })
-      .populate('receiver', 'fullName employeeId')
+      .populate('receiver', 'fullName name employeeId employeeIdCode')
       .sort({ createdAt: -1 })
       .skip((page - 1) * limit)
       .limit(parseInt(limit));
@@ -233,11 +233,11 @@ const getReceipt = async (req, res) => {
       .populate({
         path: 'transaction',
         populate: [
-          { path: 'sender', populate: [{ path: 'department', select: 'name' }, { path: 'designation', select: 'name' }] },
-          { path: 'receiver', populate: [{ path: 'department', select: 'name' }] },
+          { path: 'requester', select: 'fullName name employeeId employeeIdCode department designation' },
+          { path: 'receiver', select: 'fullName name employeeId employeeIdCode department' },
         ],
       })
-      .populate('receiver', 'fullName employeeId');
+      .populate('receiver', 'fullName name employeeId employeeIdCode');
 
     if (!receipt) {
       receipt = await ExternalReceipt.findOne({ _id: req.params.id, companyId: req.tenant.companyId })
@@ -262,11 +262,11 @@ const exportReceiptToExcel = async (req, res) => {
       .populate({
         path: 'transaction',
         populate: [
-          { path: 'sender', select: 'fullName employeeId', populate: { path: 'department', select: 'name' } },
-          { path: 'receiver', select: 'fullName employeeId' },
+          { path: 'requester', select: 'fullName name employeeId employeeIdCode department' },
+          { path: 'receiver', select: 'fullName name employeeId employeeIdCode' },
         ],
       })
-      .populate('receiver', 'fullName employeeId');
+      .populate('receiver', 'fullName name employeeId employeeIdCode');
 
     let isInternal = true;
     if (!receipt) {
@@ -448,11 +448,11 @@ const exportReceiptToPDF = async (req, res) => {
       .populate({
         path: 'transaction',
         populate: [
-          { path: 'sender', select: 'fullName employeeId', populate: { path: 'department', select: 'name' } },
-          { path: 'receiver', select: 'fullName employeeId' },
+          { path: 'requester', select: 'fullName name employeeId employeeIdCode department' },
+          { path: 'receiver', select: 'fullName name employeeId employeeIdCode' },
         ],
       })
-      .populate('receiver', 'fullName employeeId');
+      .populate('receiver', 'fullName name employeeId employeeIdCode');
 
     let isInternal = true;
     if (!receipt) {

@@ -8,6 +8,7 @@ const ExpenseAuditLog = require('../models/ExpenseAuditLog');
 const CityClassification = require('../models/CityClassification');
 const { ensureExpenseMasters } = require('../services/seedExpenseMasters');
 const access = require('../services/expenseAccess');
+const approverService = require('../services/approverService');
 const { computePayable, formatINR, approvalKindFor } = require('../services/claimRules');
 const { round2, roundRupee } = require('../services/calculationEngine');
 const pettyCash = require('../services/pettyCashService');
@@ -1817,12 +1818,22 @@ const EXCLUDED_USER_STATUSES = new Set([
   'INACTIVE', 'SUSPENDED', 'LOCKED', 'DISABLED', 'TERMINATED',
 ]);
 
-function isExcludedAdminUser(user) {
+function isExcludedAdminUser(user, configuredLeadershipIds = null) {
   if (!user) return true;
   if (user.scope === 'GLOBAL') return true;
 
   const status = String(user.status || '').trim().toUpperCase();
   if (EXCLUDED_USER_STATUSES.has(status)) return true;
+
+  // Explicitly exclude BOD / Directors (CEO is never treated as BOD by isDirectorRoleUser)
+  if (approverService.isDirectorRoleUser(user)) return true;
+
+  // Always include CEO, configured VPs/Leadership, and VP/Management executives in the employee filter
+  if (approverService.isCeoUser(user)) return false;
+  if (configuredLeadershipIds && configuredLeadershipIds.has(String(user._id))) return false;
+  const levelName = String(user.levelRef?.name || user.levelName || '').trim();
+  if (/(^|\b)(vp|avp|vice\s*president|ceo)(\b|$)/i.test(levelName)) return false;
+  if (approverService.isManagementUser(user)) return false;
 
   const role = String(user.role || '').trim().toLowerCase();
   if (EXCLUDED_ADMIN_ROLES.has(role)) return true;
@@ -1906,13 +1917,35 @@ exports.getReportFilterOptions = async (req, res) => {
       userFilter.status = { $nin: ['INACTIVE', 'inactive', 'DISABLED', 'disabled', 'TERMINATED', 'terminated', 'SUSPENDED', 'suspended', 'LOCKED', 'locked'] };
     }
 
-    const users = await User.find(userFilter)
-      .select('name employeeIdCode department designation reportsTo workingPlace role roleCode departmentAdminType adminType status scope')
-      .populate('reportsTo', 'name')
-      .populate('workingPlace', 'name')
-      .lean();
+    const [users, leadership] = await Promise.all([
+      User.find(userFilter)
+        .select('name fullName email employeeIdCode department designation reportsTo workingPlace role roleCode departmentAdminType adminType status scope levelRef levelName effectiveCategory responsibilityCodes isTeamLead canManageTeam')
+        .populate('reportsTo', 'name')
+        .populate('workingPlace', 'name')
+        .populate('levelRef', 'name code category canManageTeam')
+        .lean(),
+      companyId && companyId !== 'ALL'
+        ? approverService.getCompanyLeadership(companyId).catch(() => null)
+        : Promise.resolve(null),
+    ]);
 
-    const eligibleEmployees = users.filter((u) => !isExcludedAdminUser(u));
+    const configuredLeadershipIds = new Set();
+    if (leadership) {
+      if (leadership.ceo?._id) configuredLeadershipIds.add(String(leadership.ceo._id));
+      if (leadership.cfo?._id) configuredLeadershipIds.add(String(leadership.cfo._id));
+      if (leadership.defaultVp?._id) configuredLeadershipIds.add(String(leadership.defaultVp._id));
+      (leadership.departmentalVps || []).forEach((d) => {
+        if (d?.vp?._id) configuredLeadershipIds.add(String(d.vp._id));
+      });
+      (leadership.crossVpApprovals || []).forEach((c) => {
+        if (c?.vp?._id) configuredLeadershipIds.add(String(c.vp._id));
+        (c?.approverVps || []).forEach((av) => {
+          if (av?._id) configuredLeadershipIds.add(String(av._id));
+        });
+      });
+    }
+
+    const eligibleEmployees = users.filter((u) => !isExcludedAdminUser(u, configuredLeadershipIds));
 
     const uniqBy = (arr, key) => [...new Map(arr.filter(Boolean).map((x) => [String(x[key]), x])).values()];
     const byName = (a, b) => String(a.name || '').localeCompare(String(b.name || ''));

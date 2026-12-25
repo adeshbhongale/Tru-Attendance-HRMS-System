@@ -636,7 +636,7 @@ const materialApi = {
       return res.data;
     } catch (err) {
       try {
-        const res2 = await api.get('/my-approvers');
+        const res2 = await api.get('/material/my-approvers');
         return res2.data;
       } catch (err2) {
         return { success: false, message: toResult(err2).message, data: null };

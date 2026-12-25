@@ -521,7 +521,7 @@ const MaterialReports = () => {
               className="bg-white rounded-xl border border-slate-200/80 shadow-2xs px-3.5 py-3 flex items-center justify-between gap-2.5"
             >
               <div className="min-w-0">
-                <p className="text-[10px] font-bold text-slate-500 uppercase tracking-wider truncate">{kpi.label}</p>
+                <p className="text-[10px] font-bold text-slate-500 tracking-wider truncate">{kpi.label}</p>
                 <p className="text-lg font-bold text-slate-900 leading-tight mt-0.5">{kpi.value}</p>
                 <p className="text-[10px] text-slate-400 mt-0.5 truncate">{kpi.sub}</p>
               </div>
@@ -742,7 +742,7 @@ const MaterialReports = () => {
               {mode === 'rdc_only' && (
                 <table className="w-full min-w-[1180px] text-left border-collapse">
                   <thead>
-                    <tr className="bg-slate-100/90 text-[11px] font-bold uppercase tracking-wider text-slate-600">
+                    <tr className="bg-slate-100/90 text-[11px] font-bold tracking-wider text-slate-600">
                       <th className="py-3 px-3.5 border-b border-r border-slate-200 whitespace-nowrap">RDC No.</th>
                       <th className="py-3 px-3.5 border-b border-r border-slate-200 whitespace-nowrap">Date</th>
                       <th className="py-3 px-3.5 border-b border-r border-slate-200 whitespace-nowrap min-w-[155px]">Requester</th>
@@ -822,7 +822,7 @@ const MaterialReports = () => {
               {mode === 'with_dc_invoice' && (
                 <table className="w-full min-w-[1380px] text-left border-collapse">
                   <thead>
-                    <tr className="bg-slate-100/90 text-[11px] font-bold uppercase tracking-wider text-slate-600">
+                    <tr className="bg-slate-100/90 text-[11px] font-bold tracking-wider text-slate-600">
                       <th className="py-3 px-3.5 border-b border-r border-slate-200 whitespace-nowrap">RDC No.</th>
                       <th className="py-3 px-3.5 border-b border-r border-slate-200 whitespace-nowrap">Date</th>
                       <th className="py-3 px-3.5 border-b border-r border-slate-200 whitespace-nowrap">Barcode</th>
@@ -867,7 +867,7 @@ const MaterialReports = () => {
                               {d.barcode}
                             </button>
                           ) : (
-                            <span className="text-slate-400 font-normal italic">{d.barcode}</span>
+                            <span className="text-slate-400 font-normal">{d.barcode}</span>
                           )}
                         </td>
                         <td className="py-3.5 px-3.5 border-b border-r border-slate-200 align-top font-semibold text-slate-800 leading-relaxed break-words max-w-[240px]">
@@ -876,12 +876,12 @@ const MaterialReports = () => {
                         <td className="py-3.5 px-3.5 border-b border-r border-slate-200 align-top">
                           <div className="space-y-1.5">
                             <div>
-                              <span className="text-[10px] font-bold uppercase tracking-wide text-slate-400 mr-1.5">Req:</span>
+                              <span className="text-[10px] font-bold tracking-wide text-slate-400 mr-1.5">Req:</span>
                               <span className="font-semibold text-slate-800 leading-snug">{d.requesterName}</span>
                             </div>
                             {d.currentOwnerName && d.currentOwnerName !== '—' && d.currentOwnerName !== d.requesterName && (
                               <div className="leading-snug break-words">
-                                <span className="text-[10px] font-bold uppercase tracking-wide text-indigo-500 mr-1.5">Owner:</span>
+                                <span className="text-[10px] font-bold tracking-wide text-indigo-500 mr-1.5">Owner:</span>
                                 <span className="font-semibold text-indigo-700">{d.currentOwnerName}</span>
                               </div>
                             )}
@@ -966,7 +966,7 @@ const MaterialReports = () => {
               {mode === 'employee_summary' && (
                 <table className="w-full min-w-[1040px] text-left border-collapse">
                   <thead>
-                    <tr className="bg-slate-100/90 text-[11px] font-bold uppercase tracking-wider text-slate-600">
+                    <tr className="bg-slate-100/90 text-[11px] font-bold tracking-wider text-slate-600">
                       <th className="py-3 px-4 border-b border-r border-slate-200 whitespace-nowrap min-w-[190px]">Employee</th>
                       <th className="py-3 px-3.5 border-b border-r border-slate-200 whitespace-nowrap min-w-[155px]">Department</th>
                       <th className="py-3 px-3 border-b border-r border-slate-200 text-center whitespace-nowrap">Total RDCs</th>

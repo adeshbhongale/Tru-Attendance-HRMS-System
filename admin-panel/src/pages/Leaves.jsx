@@ -116,7 +116,8 @@ const isSameDayAppliedLeave = (item) => {
     const fetchLeaveTypes = async () => {
         try {
             const res = await api.get('/leave-types');
-            setLeaveTypes(res.data.data.filter(lt => lt.status === 'active'));
+            const list = Array.isArray(res.data?.data) ? res.data.data : [];
+            setLeaveTypes(list.filter(lt => lt.status === 'active'));
         } catch (err) {
             console.error('Failed to load leave types');
         }

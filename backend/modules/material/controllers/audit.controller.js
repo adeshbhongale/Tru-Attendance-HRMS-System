@@ -74,7 +74,6 @@ exports.getMaterialMovementActivities = async (req, res) => {
 
       Transaction.find(req.tenant.companyId ? { companyId: req.tenant.companyId } : {})
         .populate('requester', 'fullName name employeeId department')
-        .populate('department', 'name')
         .populate('store', 'fullName name employeeId')
         .populate('assignedStoreUser', 'fullName name employeeId role')
         .populate('dispatchedBy', 'fullName name employeeId role')

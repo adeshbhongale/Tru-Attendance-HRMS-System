@@ -14,15 +14,15 @@ const ONE_HOUR_MS = 60 * 60 * 1000;
 // @access  Public
 exports.register = async (req, res, next) => {
   try {
-    const { name, email, password, mobile, role } = req.body;
+    const { name, email, password, mobile } = req.body;
 
-    // Create user
+    // Never allow public self-registration to escalate to admin/superadmin roles
     const user = await User.create({
       name,
       email,
       password,
       mobile,
-      role,
+      role: 'employee',
     });
 
     await sendTokenResponse(user, 201, res);
@@ -309,10 +309,15 @@ exports.logout = async (req, res, next) => {
 // @route   POST /api/auth/me
 // @access  Private
 exports.getMe = async (req, res, next) => {
+  try {
   const user = await User.findById(req.user.id)
     .populate('shift')
     .populate('reportsTo', 'fullName name email role roleCode designation department')
     .populate('approver', 'fullName name email role roleCode designation department');
+
+  if (!user) {
+    return res.status(404).json({ success: false, message: 'User not found' });
+  }
 
   // --- Self-Healing Logic for Shift Changes ---
   // If user was marked 'Absent' today, but admin changed the shift and the NEW window is still open,
@@ -452,6 +457,10 @@ exports.getMe = async (req, res, next) => {
     },
     shiftStatus
   });
+  } catch (err) {
+    console.error('[Auth] getMe error:', err);
+    res.status(500).json({ success: false, message: 'Failed to load user profile' });
+  }
 };
 
 // @desc    Update user details

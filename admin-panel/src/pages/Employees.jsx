@@ -418,7 +418,7 @@ const Employees = () => {
       if (incomplete.length > 0) {
         const missing = incomplete.map(([k]) => k.charAt(0).toUpperCase() + k.slice(1)).join(', ');
         toast.error(`Incomplete Setup: Please configure ${missing} before adding staff.`, { duration: 5000 });
-        navigate('/settings');
+        navigate('/departments');
         return;
       }
     }

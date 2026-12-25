@@ -69,7 +69,8 @@ const ReturnFormModal = ({ isOpen, onClose, barcode, onSuccess }) => {
     setSubmitting(true);
     try {
       const targetBarcode = typeof barcode === 'object' ? barcode.barcode : barcode;
-      const res = await api.post(`/barcodes/${targetBarcode}/return`, {
+      const res = await api.post('/barcodes/return', {
+        barcode: targetBarcode,
         remarks,
         quantity: qty,
         gps: coords,

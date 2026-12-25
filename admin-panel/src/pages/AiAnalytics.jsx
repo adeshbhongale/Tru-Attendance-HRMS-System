@@ -119,13 +119,17 @@ const AiAnalytics = () => {
     const cachedData = localStorage.getItem('ai_leaderboard_cache');
     const cachedFallback = localStorage.getItem('ai_leaderboard_fallback');
     if (cachedData) {
-      const parsed = JSON.parse(cachedData);
-      const hasSuggestions = parsed.length > 0 && parsed[0].suggestions;
-      if (hasSuggestions) {
-        setData(parsed);
-        setIsFallback(cachedFallback === 'true');
-        setLoading(false);
-        return;
+      try {
+        const parsed = JSON.parse(cachedData);
+        const hasSuggestions = Array.isArray(parsed) && parsed.length > 0 && parsed[0]?.suggestions;
+        if (hasSuggestions) {
+          setData(parsed);
+          setIsFallback(cachedFallback === 'true');
+          setLoading(false);
+          return;
+        }
+      } catch {
+        localStorage.removeItem('ai_leaderboard_cache');
       }
     }
     fetchAIStats();

@@ -594,6 +594,12 @@ exports.getAdminEmployeeStats = async (req, res) => {
   try {
     const { userId } = req.params;
     const { startDate, endDate } = req.query;
+    if (req.tenant?.companyId) {
+      const targetUser = await User.findOne({ _id: userId, $or: [{ companyId: req.tenant.companyId }, { company: req.tenant.companyId }] }).select('_id').lean();
+      if (!targetUser) {
+        return res.status(404).json({ success: false, message: 'Employee not found in your company.' });
+      }
+    }
     const result = await statsService.getEmployeeFullStats(userId, startDate, endDate);
     res.json({
       success: true,
@@ -1517,7 +1523,8 @@ exports.getAttendanceDashboard = async (req, res) => {
           const dateStr = tempDate.toISOString().split('T')[0];
           const dayName = tempDate.toLocaleDateString('en-US', { weekday: 'long', timeZone: 'UTC' });
           const isSunday = (settings?.weeklyOffs || ['Sunday']).includes(dayName);
-          const isHoliday = holidayDatesSet.has(dateStr);
+          const groupDayHolidays = holidaysByDate.get(dateStr) || [];
+          const isHoliday = groupDayHolidays.length > 0;
 
           const dayMidnight = new Date(tempDate);
           dayMidnight.setUTCHours(23, 59, 59, 999);
@@ -1725,6 +1732,12 @@ exports.getEmployeePersonalDetails = async (req, res) => {
   try {
     const { startDate, endDate } = req.query;
     const { userId } = req.params;
+    if (req.tenant?.companyId) {
+      const targetUser = await User.findOne({ _id: userId, $or: [{ companyId: req.tenant.companyId }, { company: req.tenant.companyId }] }).select('_id').lean();
+      if (!targetUser) {
+        return res.status(404).json({ success: false, message: 'Employee not found in your company.' });
+      }
+    }
     const result = await statsService.getEmployeeFullStats(userId, startDate, endDate);
     const { user, stats } = result;
     const recordsRaw = await Attendance.find({ user: userId, companyId: req.tenant.companyId }).sort({ date: -1 });
@@ -2637,6 +2650,12 @@ const _getTrackDetailsInternal = async (userId, query, reqUser) => {
 // GET /api/reports/track-details/:userId
 exports.getEmployeeTrackDetails = async (req, res) => {
   try {
+    if (req.tenant?.companyId) {
+      const targetUser = await User.findOne({ _id: req.params.userId, $or: [{ companyId: req.tenant.companyId }, { company: req.tenant.companyId }] }).select('_id').lean();
+      if (!targetUser) {
+        return res.status(404).json({ success: false, message: 'Employee not found in your company.' });
+      }
+    }
     const result = await _getTrackDetailsInternal(req.params.userId, req.query, req.user);
     if (!result || !result.exists) {
       return res.json({ success: true, data: { exists: false, message: 'No tracking data' } });
@@ -2732,6 +2751,7 @@ exports.getTripDetails = async (req, res) => {
       .filter(p => p.latitude !== undefined && p.longitude !== undefined && p.latitude !== null && p.longitude !== null);
 
     // Calculate statistics
+    const geoService = require('../services/geoTrackingService');
     const routeForDistance = snappedRoute.length >= 2 ? snappedRoute : rawRoute;
     const totalDistance = geoService.calculateTotalDistance(routeForDistance);
 

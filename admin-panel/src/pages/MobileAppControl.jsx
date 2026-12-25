@@ -410,7 +410,12 @@ const MobileAppControl = () => {
   })();
   const userRole = (user.role || '').toLowerCase();
   const userRoleCode = (user.roleCode || '').toUpperCase();
-  const isSuperAdmin = userRole === 'superadmin' || userRoleCode === 'TCSA1' || user.isSuperAdmin === true;
+  const isSuperAdmin =
+    userRole === 'superadmin' ||
+    userRole === 'super_admin' ||
+    userRoleCode === 'TCSA1' ||
+    user.scope === 'GLOBAL' ||
+    user.isSuperAdmin === true;
 
   useEffect(() => {
     if (isSuperAdmin) {
@@ -550,7 +555,7 @@ const MobileAppControl = () => {
           This configuration page is strictly restricted to Super Administrators. You do not have permission to view or manage mobile app access rules.
         </p>
         <button
-          onClick={() => navigate('/dashboard')}
+          onClick={() => navigate('/')}
           className="px-6 py-2.5 bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs rounded-xl shadow-md transition-all active:scale-95"
         >
           Return to Dashboard

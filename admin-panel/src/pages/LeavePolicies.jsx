@@ -147,7 +147,6 @@ const LeavePolicies = () => {
   const filteredPolicies = useMemo(() => {
     const list = activePolicyFilter === 'all' ? policies : policies.filter((p) => p.status === activePolicyFilter);
     return [...list].sort((a, b) => (a.sequenceOrder || 999) - (b.sequenceOrder || 999));
-    return policies.filter((p) => p.status === activePolicyFilter);
   }, [policies, activePolicyFilter]);
 
   const totalPages = Math.ceil(filteredPolicies.length / itemsPerPage);

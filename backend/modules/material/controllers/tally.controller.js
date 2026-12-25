@@ -1,3 +1,4 @@
+const axios = require('axios');
 const xml2js = require('xml2js');
 const {
   ACTIVE_COMPANIES_XML: COMPANY_QUERY_XML,

@@ -126,8 +126,9 @@ app.get('/', (req, res) => {
   res.status(200).json({ success: true, message: 'Geo-Attendance HRMS System Server is running.' });
 });
 
-// Debug: Cache stats endpoint for monitoring query reduction
-app.get('/api/debug/cache-stats', (req, res) => {
+// Debug: Cache stats endpoint (restricted to Super Admin)
+const { protect: debugProtect, authorize: debugAuthorize } = require('./middleware/auth');
+app.get('/api/debug/cache-stats', debugProtect, debugAuthorize('superadmin'), (req, res) => {
   res.status(200).json({ success: true, data: trackingCache.getStats() });
 });
 

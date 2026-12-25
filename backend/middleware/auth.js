@@ -45,13 +45,14 @@ exports.protect = async (req, res, next) => {
       return res.status(401).json({ success: false, message: 'Session expired or revoked. Please log in again.' });
     }
 
-    // Attach tenant companyId
-    const effectiveCompanyId = user.companyId?._id || user.companyId || user.company || null;
+    // Attach tenant companyId (preserve populated company doc to avoid redundant DB query)
+    const populatedCompany = user.companyId && typeof user.companyId === 'object' && user.companyId._id ? user.companyId : null;
+    const effectiveCompanyId = populatedCompany?._id || user.companyId || user.company || null;
     user.companyId = effectiveCompanyId;
 
     // Check company status for non-superadmin users
-    if (effectiveCompanyId && user.scope !== 'GLOBAL' && user.role !== 'superadmin' && user.role !== 'TCSA1') {
-      const company = user.companyId?._id ? user.companyId : await Company.findById(effectiveCompanyId);
+    if (effectiveCompanyId && user.scope !== 'GLOBAL' && !['superadmin', 'super_admin', 'TCSA1'].includes(user.role)) {
+      const company = populatedCompany || await Company.findById(effectiveCompanyId).select('_id status').lean();
       if (company && (company.status === 'SUSPENDED' || company.status === 'INACTIVE' || company.status === 'inactive')) {
         return res.status(403).json({ success: false, message: 'Company account is inactive or suspended. Access denied.' });
       }

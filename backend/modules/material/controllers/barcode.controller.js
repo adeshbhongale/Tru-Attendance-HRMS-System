@@ -3303,15 +3303,30 @@ exports.listBarcodes = async (req, res) => {
     const pageNum = Math.max(1, parseInt(page) || 1);
     const limitNum = Math.max(1, parseInt(limit) || 50);
 
-    const [barcodes, total] = await Promise.all([
+    const [barcodesRaw, total, depts] = await Promise.all([
       Barcode.find(filter)
         .populate('owner', 'fullName employeeId name')
-        .populate('ownerDepartment', 'name')
         .sort({ createdAt: -1 })
         .skip((pageNum - 1) * limitNum)
-        .limit(limitNum),
+        .limit(limitNum)
+        .lean(),
       Barcode.countDocuments(filter),
+      require('../../../models/Department').find(req.tenant?.companyId ? { companyId: req.tenant.companyId } : {}).select('_id name').lean().catch(() => []),
     ]);
+    const deptNameMap = new Map(depts.map((d) => [String(d._id), d.name]));
+    const barcodes = barcodesRaw.map((b) => {
+      const rawDept = b.ownerDepartment;
+      if (rawDept && typeof rawDept === 'string' && deptNameMap.has(rawDept)) {
+        return { ...b, ownerDepartment: { _id: rawDept, name: deptNameMap.get(rawDept) } };
+      }
+      if (rawDept && typeof rawDept === 'object' && rawDept._id && !rawDept.name && deptNameMap.has(String(rawDept._id))) {
+        return { ...b, ownerDepartment: { _id: rawDept._id, name: deptNameMap.get(String(rawDept._id)) } };
+      }
+      if (rawDept && typeof rawDept === 'string') {
+        return { ...b, ownerDepartment: { name: rawDept } };
+      }
+      return b;
+    });
 
     res.json({ data: barcodes, barcodes, total, page: pageNum });
   } catch (error) {

@@ -265,22 +265,17 @@ exports.updateLocation = async (req, res, next) => {
   try {
     const { syncLocationUpdate } = require('../services/officeSetupSyncService');
     let companyId = req.tenant?.companyId || req.user?.companyId || req.user?.company || req.headers['x-company-id'] || null;
-    const query = companyId ? { _id: req.params.id, companyId } : { _id: req.params.id };
+    const query = companyId
+      ? { _id: req.params.id, $or: [{ companyId }, { companyId: null }] }
+      : { _id: req.params.id };
 
-    const existingLoc = (await Location.findOne(query).lean()) || (await Location.findById(req.params.id).lean());
+    const existingLoc = await Location.findOne(query).lean();
+    if (!existingLoc) return res.status(404).json({ success: false, message: 'Location not found' });
 
-    let location = await Location.findOneAndUpdate(query, req.body, {
+    const location = await Location.findOneAndUpdate(query, req.body, {
       new: true,
       runValidators: true,
     });
-
-    // Fallback if companyId mismatch on legacy record
-    if (!location) {
-      location = await Location.findByIdAndUpdate(req.params.id, req.body, {
-        new: true,
-        runValidators: true,
-      });
-    }
 
     if (!location) return res.status(404).json({ success: false, message: 'Location not found' });
     const effectiveCompanyId = companyId || location.companyId || existingLoc?.companyId || null;
@@ -310,12 +305,11 @@ exports.updateLocation = async (req, res, next) => {
 exports.deleteLocation = async (req, res, next) => {
   try {
     let companyId = req.tenant?.companyId || req.user?.companyId || req.user?.company || req.headers['x-company-id'] || null;
-    const query = companyId ? { _id: req.params.id, companyId } : { _id: req.params.id };
+    const query = companyId
+      ? { _id: req.params.id, $or: [{ companyId }, { companyId: null }] }
+      : { _id: req.params.id };
 
-    let location = await Location.findOneAndDelete(query);
-    if (!location) {
-      location = await Location.findByIdAndDelete(req.params.id);
-    }
+    const location = await Location.findOneAndDelete(query);
 
     if (!location) return res.status(404).json({ success: false, message: 'Location not found' });
     if (companyId) trackingCache.invalidateGeofences(companyId);
@@ -330,6 +324,12 @@ exports.deleteLocation = async (req, res, next) => {
 // @access  Private/Admin
 exports.seedDatabase = async (req, res, next) => {
   try {
+    if (process.env.NODE_ENV === 'production' && process.env.ALLOW_SEED_DB !== 'true') {
+      return res.status(403).json({
+        success: false,
+        message: 'Database seeding is disabled in production.',
+      });
+    }
     const { fork } = require('child_process');
     const path = require('path');
     const scriptPath = path.join(__dirname, '../scripts/seed_comprehensive.js');

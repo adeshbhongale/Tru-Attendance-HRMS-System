@@ -198,6 +198,9 @@ export function resolveNotificationTarget(data = {}) {
   const requestId = data?.requestId || meta?.requestId || null;
   const tab = data?.tab || meta?.tab || null;
   let screen = data?.screen || meta?.screen || null;
+  if (screen === 'PettyCashManagement') {
+    screen = 'PettyCashWallet';
+  }
 
   // Material Movement notifications: always open PendingTransactionsScreen and auto-open the matching request box (Pending OR History)
   const rawActionType = String(meta?.actionType || data?.actionType || '').toLowerCase().trim();

@@ -190,7 +190,6 @@ exports.getDashboard = async (req, res) => {
       Transaction.countDocuments({ ...txnFilter, status: 'closed' }),
       Transaction.find(txnFilter)
         .populate('requester', 'fullName employeeId')
-        .populate('department', 'name')
         .sort({ createdAt: -1 })
         .limit(5),
       Notification.countDocuments({ user: userId, read: false, ...(req.tenant.companyId ? { companyId: req.tenant.companyId } : {}) }),

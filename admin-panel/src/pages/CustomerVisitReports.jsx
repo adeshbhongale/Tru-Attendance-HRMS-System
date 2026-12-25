@@ -104,7 +104,7 @@ const CustomerVisitReports = () => {
       setLoading(true);
       const url = `/visits/reports?startDate=${startDate}&endDate=${endDate}`;
       const res = await api.get(url);
-      setReports(res.data.data);
+      setReports(Array.isArray(res.data?.data) ? res.data.data : []);
       setCurrentPage(1);
     } catch (err) {
       toast.error('Failed to load visit reports');

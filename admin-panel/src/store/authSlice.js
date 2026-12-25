@@ -1,6 +1,21 @@
 import { createSlice } from '@reduxjs/toolkit';
 
-const ADMIN_ROLES = ['admin', 'super_admin', 'company_admin'];
+const ADMIN_ROLES = [
+  'admin',
+  'super_admin',
+  'superadmin',
+  'company_admin',
+  'companyadmin',
+  'hr',
+  'hr_admin',
+  'store',
+  'store_admin',
+  'store_manager',
+  'accounts',
+  'account_admin',
+  'accounts_admin',
+  'finance',
+];
 
 const getUserFromStorage = () => {
   try {
@@ -11,8 +26,13 @@ const getUserFromStorage = () => {
     if (!parsed) return null;
 
     const roleLower = (parsed.role || parsed.roleCode || '').toLowerCase();
-    const isGlobal = parsed.scope === 'GLOBAL';
-    const isAllowedRole = isGlobal || ADMIN_ROLES.includes(roleLower) || roleLower.includes('admin');
+    const roleCodeUpper = String(parsed.roleCode || '').toUpperCase();
+    const isGlobal = parsed.scope === 'GLOBAL' || parsed.isSuperAdmin === true;
+    const isAllowedRole =
+      isGlobal ||
+      ADMIN_ROLES.includes(roleLower) ||
+      roleLower.includes('admin') ||
+      ['TCCA1', 'TCSA1', 'STORE_ADMIN', 'HR_ADMIN', 'ACCOUNT_ADMIN', 'ACCOUNTS_ADMIN'].includes(roleCodeUpper);
 
     if (!isAllowedRole) {
       localStorage.removeItem('user');
@@ -20,7 +40,7 @@ const getUserFromStorage = () => {
       return null;
     }
     return parsed;
-  } catch (_) {
+  } catch {
     return null;
   }
 };

@@ -39,22 +39,23 @@ const globalSearch = async (req, res) => {
 
     const [transactions, employees, externalReceipts] = await Promise.all([
       Transaction.find(searchFilter)
-        .populate('sender', 'fullName employeeId')
-        .populate('receiver', 'fullName employeeId')
+        .populate('requester', 'fullName name employeeId employeeIdCode')
+        .populate('receiver', 'fullName name employeeId employeeIdCode')
         .limit(10)
-        .select('transactionId status documentType documentNumber createdAt'),
+        .select('transactionId status documentType documentNumber requester receiver createdAt'),
 
       User.find({
         companyId: req.tenant.companyId,
         $or: [
+          { name: searchRegex },
           { fullName: searchRegex },
+          { employeeIdCode: searchRegex },
           { employeeId: searchRegex },
           { email: searchRegex },
         ],
       })
-        .populate('department', 'name')
         .limit(10)
-        .select('fullName employeeId email department status profilePhoto'),
+        .select('name fullName employeeIdCode employeeId email department status profilePhoto'),
 
       ExternalReceipt.find({
         companyId: req.tenant.companyId,

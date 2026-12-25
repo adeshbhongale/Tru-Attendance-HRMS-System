@@ -271,6 +271,20 @@ roleCode = await generateRoleCode(orgCode, levelDoc, gradeCode, deptPrefix, targ
 
         const generatedEmployeeId = requestedEmpId || `EMP${Date.now().toString().slice(-4)}`;
 
+        // Prevent privilege escalation to Global Super Admin by non-SuperAdmin callers
+        const callerRoleLower = String(req.user?.role || '').toLowerCase();
+        const callerRoleCodeUpper = String(req.user?.roleCode || '').toUpperCase();
+        const callerIsSuperAdmin =
+            req.user?.isSuperAdmin === true ||
+            req.user?.scope === 'GLOBAL' ||
+            ['superadmin', 'super_admin'].includes(callerRoleLower) ||
+            callerRoleCodeUpper === 'TCSA1';
+        const reqRoleLower = String(role || 'employee').toLowerCase();
+        const reqRoleCodeUpper = String(roleCode || '').toUpperCase();
+        if (!callerIsSuperAdmin && (['superadmin', 'super_admin'].includes(reqRoleLower) || ['TCSA1', 'SUPER_ADMIN'].includes(reqRoleCodeUpper))) {
+            return res.status(403).json({ success: false, message: 'Only a Super Admin can create Super Admin accounts.' });
+        }
+
         const employeeData = {
             companyId: targetCompanyId,
             company: targetCompanyId,
@@ -413,9 +427,29 @@ exports.updateEmployee = async (req, res, next) => {
             }
         }
 
+        const updCallerRole = String(req.user?.role || '').toLowerCase();
+        const updCallerCode = String(req.user?.roleCode || '').toUpperCase();
+        const updCallerIsSuperAdmin =
+            req.user?.isSuperAdmin === true ||
+            req.user?.scope === 'GLOBAL' ||
+            ['superadmin', 'super_admin'].includes(updCallerRole) ||
+            updCallerCode === 'TCSA1';
+        const updCallerIsTopAdmin =
+            updCallerIsSuperAdmin ||
+            ['company_admin', 'companyadmin'].includes(updCallerRole) ||
+            updCallerCode === 'TCCA1';
+
+        if (!updCallerIsSuperAdmin) {
+            const targetRoleLower = String(req.body.role || '').toLowerCase();
+            const targetRoleCodeUpper = String(req.body.roleCode || '').toUpperCase();
+            if (['superadmin', 'super_admin'].includes(targetRoleLower) || ['TCSA1', 'SUPER_ADMIN'].includes(targetRoleCodeUpper)) {
+                return res.status(403).json({ success: false, message: 'Only a Super Admin can assign Super Admin role or code.' });
+            }
+        }
+
         const allowedFields = [
           'name', 'email', 'mobile', 'employeeIdCode', 'department', 'designation', 'shift', 'workingPlace', 'holidayPolicyId', 'gender', 'status', 'employmentStatus', 'payrollEnabled',
-          'joiningDate', 'leavingDate', 'roleLevel', 'roleGrade', 'roleCode', 'role', 'company', 'levelRef', 'gradeRef', 'reportsTo',
+          'joiningDate', 'leavingDate', 'roleLevel', 'roleGrade', 'roleCode', 'role', ...(updCallerIsSuperAdmin ? ['company'] : []), 'levelRef', 'gradeRef', 'reportsTo',
           'approver', 'responsibilities', 'responsibilityCodes', 'dataScope', 'address', 'dob', 'bloodGroup',
           'referenceName1', 'referenceNumber1', 'referenceName2', 'referenceNumber2', 'documents'
         ];
@@ -550,7 +584,7 @@ exports.updateEmployee = async (req, res, next) => {
 
         // Material Movement Exit Clearance check before deactivating/terminating an employee
         const wasAlreadyInactive = ['inactive', 'terminated', 'suspended', 'locked'].includes(String(employee.status || '').toLowerCase());
-        const isSuperOverride = req.body.forceExit === true || req.body.forceExit === 'true';
+        const isSuperOverride = updCallerIsTopAdmin && (req.body.forceExit === true || req.body.forceExit === 'true');
         if (isDeactivated && !wasAlreadyInactive && !isSuperOverride) {
             const clearance = await computeEmployeeMaterialClearance(employee._id, req.tenant.companyId);
             if (!clearance.cleared) {

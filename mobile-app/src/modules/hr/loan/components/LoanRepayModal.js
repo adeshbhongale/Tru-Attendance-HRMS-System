@@ -82,13 +82,9 @@ const LoanRepayModal = ({ visible, loan, outstandingAmount = 0, onClose, onSubmi
 
   const handlePickScreenshot = async () => {
     try {
-      const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
-      if (!perm.granted) {
-        Alert.alert('Permission Required', 'Please allow photo library access to upload the payment screenshot.');
-        return;
-      }
+      // Uses Android system Photo Picker (zero runtime permissions required)
       const picked = await ImagePicker.launchImageLibraryAsync({
-        mediaTypes: ImagePicker.MediaTypeOptions.Images,
+        mediaTypes: ['images'],
         quality: 0.85,
         base64: true,
       });

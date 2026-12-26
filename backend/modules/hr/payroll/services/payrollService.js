@@ -732,7 +732,7 @@ async function buildRowsForEmployees({
       companyId,
       status: 'PAID',
     })
-      .select('employee user employeeCode monthlyEmi tenureMonths accountsApproval.paidAt applicationDate createdAt')
+      .select('employee user employeeCode monthlyEmi tenureMonths accountsApproval.paidAt applicationDate createdAt deferments')
       .lean(),
   ]);
 
@@ -752,10 +752,20 @@ async function buildRowsForEmployees({
   }
 
   const activeLoanEmiMap = new Map();
+  const loanDefermentMap = new Map();
+  const loanDeferredThisMonthSet = new Set();
+  const prevDeferMonth = month === 1 ? 12 : month - 1;
+  const prevDeferYear = month === 1 ? year - 1 : year;
+
   for (const loan of paidLoans) {
     const emi = Number(loan.monthlyEmi) || 0;
     const tenure = Number(loan.tenureMonths) || 0;
     if (emi <= 0 || tenure <= 0) continue;
+
+    const activeDeferments = (loan.deferments || []).filter(
+      (d) => String(d.status || '').toUpperCase() === 'ACTIVE'
+    );
+    const effectiveTenure = tenure + activeDeferments.length;
 
     const paidDate = loan.accountsApproval?.paidAt || loan.applicationDate || loan.createdAt;
     if (!paidDate) continue;
@@ -763,7 +773,7 @@ async function buildRowsForEmployees({
     const paidYear = istDate.getUTCFullYear();
     const paidMonth = istDate.getUTCMonth() + 1;
     const monthsElapsed = (year - paidYear) * 12 + (month - paidMonth);
-    if (monthsElapsed < 0 || monthsElapsed >= tenure) continue;
+    if (monthsElapsed < 0 || monthsElapsed >= effectiveTenure) continue;
 
     let targetEmpKey = loan.employee ? String(loan.employee) : null;
     if (!targetEmpKey || !employees.some((e) => String(e._id) === targetEmpKey)) {
@@ -774,7 +784,22 @@ async function buildRowsForEmployees({
     }
     if (!targetEmpKey) continue;
 
-    activeLoanEmiMap.set(targetEmpKey, (activeLoanEmiMap.get(targetEmpKey) || 0) + Math.round(emi));
+    const isDeferredThisMonth = activeDeferments.some(
+      (d) => Number(d.month) === Number(month) && Number(d.year) === Number(year)
+    );
+    if (isDeferredThisMonth) {
+      loanDeferredThisMonthSet.add(targetEmpKey);
+    } else {
+      activeLoanEmiMap.set(targetEmpKey, (activeLoanEmiMap.get(targetEmpKey) || 0) + Math.round(emi));
+    }
+
+    const prevMonthDeferment = activeDeferments.find(
+      (d) => Number(d.month) === prevDeferMonth && Number(d.year) === prevDeferYear
+    );
+    if (prevMonthDeferment) {
+      const charge = Math.round(Number(prevMonthDeferment.chargeAmount) || 500);
+      loanDefermentMap.set(targetEmpKey, (loanDefermentMap.get(targetEmpKey) || 0) + charge);
+    }
   }
 
   // Only compute attendance/leaves for employees that don't already have a frozen locked snapshot
@@ -1053,7 +1078,7 @@ async function buildRowsForEmployees({
     const hra = isPermanentRow ? (entry?.hra ?? 0) : 0;
     const washingAllowance = isPermanentRow ? (entry?.washingAllowance ?? 0) : 0;
     const otherAllowance = isPermanentRow ? (entry?.otherAllowance ?? 0) : 0;
-    const loanDeferment = 0;
+    const loanDeferment = loanDefermentMap.get(empKey) ?? 0;
 
     row.accountsPaid = Boolean(entry?.accountsPaid);
     row.accountsPaidAt = entry?.accountsPaidAt || null;
@@ -1065,7 +1090,7 @@ async function buildRowsForEmployees({
     row.washingAllowance = washingAllowance;
     row.otherAllowance = otherAllowance;
     row.loanDeferment = loanDeferment;
-    row.loanDeferredThisMonth = false;
+    row.loanDeferredThisMonth = loanDeferredThisMonthSet.has(empKey);
     row.incentive = row.incentive ?? entry?.incentive ?? 0;
     row.salaryOnHold = Boolean(entry?.salaryOnHold);
     row.salarySlab =

@@ -17,6 +17,49 @@ const loanNotifications = require('../services/loanNotifications');
 
 const fail = (res, status, message) => res.status(status).json({ success: false, message });
 
+function assertLoanCompanyAccess(req, loan, res) {
+  const companyId = access.resolveCompanyId(req);
+  if (companyId && companyId !== 'ALL' && String(loan.companyId) !== String(companyId)) {
+    fail(res, 403, 'Access denied for this company.');
+    return false;
+  }
+  return true;
+}
+
+function computeLoanEmiSummary(principalInput, annualRateInput, tenureMonthsInput) {
+  const principal = Math.max(0, Math.round(Number(principalInput) || 0));
+  const annualRate = Number(annualRateInput) || 14;
+  const tenureMonths = Math.max(1, Math.round(Number(tenureMonthsInput) || 1));
+  const monthlyRate = annualRate / 12 / 100;
+  let monthlyEmi = 0;
+  if (principal > 0) {
+    if (monthlyRate === 0) {
+      monthlyEmi = Math.ceil(principal / tenureMonths);
+    } else {
+      const gf = Math.pow(1 + monthlyRate, tenureMonths);
+      const raw = (principal * monthlyRate * gf) / (gf - 1);
+      monthlyEmi = Number.isFinite(raw) ? Math.ceil(raw) : principal;
+    }
+  }
+  let opening = principal;
+  let totalInterest = 0;
+  let totalPayable = 0;
+  for (let m = 1; m <= tenureMonths; m += 1) {
+    const isLast = m === tenureMonths;
+    const interest = monthlyRate > 0 ? Math.round(opening * monthlyRate) : 0;
+    const emi = isLast ? opening + interest : Math.min(monthlyEmi, opening + interest);
+    const principalPart = isLast ? opening : Math.max(0, emi - interest);
+    totalInterest += interest;
+    totalPayable += emi;
+    opening = Math.max(0, opening - principalPart);
+  }
+  return {
+    monthlyEmi,
+    totalInterest: Math.round(totalInterest),
+    totalPayable: Math.round(totalPayable),
+  };
+}
+
 const POPULATE = [
   { path: 'user', select: 'name fullName employeeIdCode department designation role roleCode salarySlab' },
   { path: 'vpApproval.approver', select: 'name fullName employeeIdCode department designation role roleCode' },
@@ -270,6 +313,11 @@ exports.submitLoanApplication = async (req, res) => {
       .select('_id basicPay joiningDate')
       .lean();
 
+    const roundedReqAmt = Math.round(reqAmt);
+    const roundedTenure = Math.round(tenure);
+    const resolvedRate = Number(interestRate) || 14;
+    const serverSummary = computeLoanEmiSummary(roundedReqAmt, resolvedRate, roundedTenure);
+
     const doc = await LoanApplication.create({
       companyId,
       applicationNo: formatApplicationNo(applicationNo),
@@ -282,12 +330,12 @@ exports.submitLoanApplication = async (req, res) => {
       department: String(department || req.user.department || '').trim(),
       joiningDate: joiningDate || employeeDoc?.joiningDate || req.user.joiningDate || null,
       monthlyGrossSalary: Number(monthlyGrossSalary ?? employeeDoc?.basicPay ?? 0) || 0,
-      requestedAmount: Math.round(reqAmt),
-      tenureMonths: Math.round(tenure),
-      interestRate: Number(interestRate) || 14,
-      monthlyEmi: Math.round(Number(monthlyEmi) || 0),
-      totalInterest: Math.round(Number(totalInterest) || 0),
-      totalPayable: Math.round(Number(totalPayable) || 0),
+      requestedAmount: roundedReqAmt,
+      tenureMonths: roundedTenure,
+      interestRate: resolvedRate,
+      monthlyEmi: Math.round(Number(monthlyEmi) || 0) > 0 ? Math.round(Number(monthlyEmi)) : serverSummary.monthlyEmi,
+      totalInterest: Math.round(Number(totalInterest) || 0) > 0 ? Math.round(Number(totalInterest)) : serverSummary.totalInterest,
+      totalPayable: Math.round(Number(totalPayable) || 0) > 0 ? Math.round(Number(totalPayable)) : serverSummary.totalPayable,
       status: 'VP_PENDING',
       vpApproval: {
         approver: vpUser._id,
@@ -472,10 +520,7 @@ exports.approveLoan = async (req, res) => {
     const loan = await LoanApplication.findById(id);
     if (!loan) return fail(res, 404, 'Loan application not found.');
 
-    const companyId = access.resolveCompanyId(req);
-    if (companyId && companyId !== 'ALL' && String(loan.companyId) !== String(companyId)) {
-      return fail(res, 403, 'Access denied for this company.');
-    }
+    if (!assertLoanCompanyAccess(req, loan, res)) return;
 
     const uid = String(req.user._id);
     const remark = String(req.body?.remark || '').trim().slice(0, 500);
@@ -543,6 +588,12 @@ exports.approveLoan = async (req, res) => {
       loan.ceoApproval.remark = remark;
       loan.ceoApproval.amount = sanctioned;
       loan.sanctionedAmount = sanctioned;
+      if (sanctioned !== loan.requestedAmount || !loan.monthlyEmi) {
+        const recalculated = computeLoanEmiSummary(sanctioned, loan.interestRate, loan.tenureMonths);
+        loan.monthlyEmi = recalculated.monthlyEmi;
+        loan.totalInterest = recalculated.totalInterest;
+        loan.totalPayable = recalculated.totalPayable;
+      }
       loan.accountsApproval = { status: 'PENDING' };
       loan.status = 'ACCOUNTS_PENDING';
       await loan.save();
@@ -582,6 +633,7 @@ exports.rejectLoan = async (req, res) => {
 
     const loan = await LoanApplication.findById(id);
     if (!loan) return fail(res, 404, 'Loan application not found.');
+    if (!assertLoanCompanyAccess(req, loan, res)) return;
 
     const remark = String(req.body?.remark || '').trim().slice(0, 500);
     if (remark.length < 3) {
@@ -643,6 +695,7 @@ exports.markLoanPaid = async (req, res) => {
 
     const loan = await LoanApplication.findById(id);
     if (!loan) return fail(res, 404, 'Loan application not found.');
+    if (!assertLoanCompanyAccess(req, loan, res)) return;
 
     if (loan.status !== 'ACCOUNTS_PENDING') {
       return fail(res, 409, `Loan must be in ACCOUNTS_PENDING status before payment (current: ${loan.status}).`);
@@ -710,6 +763,7 @@ exports.submitFullRepayment = async (req, res) => {
 
     const loan = await LoanApplication.findById(id);
     if (!loan) return fail(res, 404, 'Loan application not found.');
+    if (!assertLoanCompanyAccess(req, loan, res)) return;
 
     if (String(loan.user) !== String(req.user._id)) {
       return fail(res, 403, 'You can only repay your own loan.');
@@ -783,6 +837,7 @@ exports.verifyFullRepayment = async (req, res) => {
 
     const loan = await LoanApplication.findById(id);
     if (!loan) return fail(res, 404, 'Loan application not found.');
+    if (!assertLoanCompanyAccess(req, loan, res)) return;
 
     if (loan.status !== 'PAID' || loan.fullRepaymentRequest?.status !== 'PENDING_VERIFICATION') {
       return fail(res, 409, 'No pending full repayment verification found for this loan.');
@@ -810,6 +865,13 @@ exports.verifyFullRepayment = async (req, res) => {
         stage: 'FULL_REPAY_REJECTED',
       });
       return res.json({ success: true, message: 'Full repayment proof rejected.', data: populated });
+    }
+
+    for (const c of loan.insufficientSalaryCarryForwards || []) {
+      if (c.status === 'PENDING') {
+        c.status = 'RECOVERED';
+        c.recoveredAt = now;
+      }
     }
 
     loan.fullRepaymentRequest.status = 'VERIFIED';
@@ -847,6 +909,7 @@ exports.submitPartialRepayment = async (req, res) => {
 
     const loan = await LoanApplication.findById(id);
     if (!loan) return fail(res, 404, 'Loan application not found.');
+    if (!assertLoanCompanyAccess(req, loan, res)) return;
 
     if (String(loan.user) !== String(req.user._id)) {
       return fail(res, 403, 'You can only repay your own loan.');
@@ -942,6 +1005,7 @@ exports.verifyPartialRepayment = async (req, res) => {
 
     const loan = await LoanApplication.findById(id);
     if (!loan) return fail(res, 404, 'Loan application not found.');
+    if (!assertLoanCompanyAccess(req, loan, res)) return;
 
     const pendingItem = (loan.partialRepayments || []).find(
       (p) => p.status === 'PENDING_VERIFICATION' && (!req.body?.repayId || String(p._id) === String(req.body.repayId))
@@ -1016,6 +1080,7 @@ exports.downloadSanctionLetterPdf = async (req, res) => {
 
     const loan = await LoanApplication.findById(id).populate(POPULATE).lean();
     if (!loan) return fail(res, 404, 'Loan application not found.');
+    if (!assertLoanCompanyAccess(req, loan, res)) return;
 
     const isOwner = String(loan.user?._id || loan.user) === String(req.user._id);
     const isAuthorizedStaff =
@@ -1078,6 +1143,7 @@ exports.requestLoanDeferment = async (req, res) => {
 
     const loan = await LoanApplication.findById(id);
     if (!loan) return fail(res, 404, 'Loan application not found.');
+    if (!assertLoanCompanyAccess(req, loan, res)) return;
 
     if (String(loan.user) !== String(req.user._id)) {
       return fail(res, 403, 'You can only request an EMI deferment for your own loan.');
@@ -1206,6 +1272,7 @@ exports.decideLoanDeferment = async (req, res) => {
 
     const loan = await LoanApplication.findById(id);
     if (!loan) return fail(res, 404, 'Loan application not found.');
+    if (!assertLoanCompanyAccess(req, loan, res)) return;
 
     const action = String(req.body?.action || '').trim().toUpperCase();
     if (!['APPROVE', 'REJECT'].includes(action)) {
@@ -1314,6 +1381,7 @@ exports.cancelLoanDeferment = async (req, res) => {
 
     const loan = await LoanApplication.findById(id);
     if (!loan) return fail(res, 404, 'Loan application not found.');
+    if (!assertLoanCompanyAccess(req, loan, res)) return;
 
     const remark = String(req.body?.remark || '').trim().slice(0, 500);
     if (remark.length < 3) {
@@ -1366,6 +1434,7 @@ exports.markLoanResigned = async (req, res) => {
 
     const loan = await LoanApplication.findById(id);
     if (!loan) return fail(res, 404, 'Loan application not found.');
+    if (!assertLoanCompanyAccess(req, loan, res)) return;
     if (loan.status !== 'PAID') {
       return fail(res, 409, `Only active PAID loans can be marked resigned (current: ${loan.status}).`);
     }
@@ -1435,6 +1504,7 @@ exports.addExtendedNoticeCharge = async (req, res) => {
 
     const loan = await LoanApplication.findById(id);
     if (!loan) return fail(res, 404, 'Loan application not found.');
+    if (!assertLoanCompanyAccess(req, loan, res)) return;
     if (loan.status !== 'PAID' || !loan.resignation?.isResigned) {
       return fail(res, 409, 'Loan must be active (PAID) and marked resigned before extending notice period.');
     }
@@ -1494,6 +1564,7 @@ exports.settleLoanFnfByAccounts = async (req, res) => {
 
     const loan = await LoanApplication.findById(id);
     if (!loan) return fail(res, 404, 'Loan application not found.');
+    if (!assertLoanCompanyAccess(req, loan, res)) return;
     if (loan.status !== 'PAID' || !loan.resignation?.isResigned) {
       return fail(res, 409, 'Loan must be active (PAID) and marked resigned for FnF settlement.');
     }

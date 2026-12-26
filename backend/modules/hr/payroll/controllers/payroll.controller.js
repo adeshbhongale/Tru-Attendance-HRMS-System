@@ -15,7 +15,10 @@ const {
   resolvePayrollSettingsForMonth,
   extractRowSnapshot,
 } = require('../services/payrollService');
-const { closeCompletedLoansForVerifiedPayroll } = require('../../loan/services/loanClosureService');
+const {
+  closeCompletedLoansForVerifiedPayroll,
+  recordPaidLoanInstallmentForPayroll,
+} = require('../../loan/services/loanClosureService');
 const {
   buildPayslipData,
   generatePayslipPdfBuffer,
@@ -1499,6 +1502,22 @@ exports.markPayrollEmployeePaid = async (req, res) => {
     entry.accountsPaymentRemark = cleanRemark;
     entry.loanEmiDeducted = Math.round(Number(row?.loan) || 0);
     await entry.save();
+
+    // Record EMI clearance / insufficient-salary carry-forward & auto-close completed loans
+    await recordPaidLoanInstallmentForPayroll({
+      req,
+      companyId,
+      employee,
+      month: m,
+      year: y,
+      loanAmount: entry.loanEmiDeducted,
+      insufficientSalaryForLoan: Boolean(row?.insufficientSalaryForLoan),
+      carriedForwardLoanEmi: Number(row?.carriedForwardLoanEmi) || 0,
+      payrollEntryId: entry._id,
+      paidAt: now,
+      paidBy: req.user._id,
+      proofUrl,
+    });
 
     return res.json({
       success: true,

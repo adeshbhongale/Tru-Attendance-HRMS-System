@@ -165,6 +165,8 @@ const OtherApprovalsScreen = ({ navigation }) => {
   const [loanAmount, setLoanAmount] = useState("");
   const [loanRemark, setLoanRemark] = useState("");
   const [loanPayRef, setLoanPayRef] = useState("");
+  const [loanPayProof, setLoanPayProof] = useState(null);
+  const [loanPayUploading, setLoanPayUploading] = useState(false);
   const [loanBusy, setLoanBusy] = useState(false);
 
   // Dept. VP Sunday / Holiday Work Pay modal state: { mode: 'APPROVE' | 'REJECT', rec }
@@ -2022,8 +2024,10 @@ const OtherApprovalsScreen = ({ navigation }) => {
                         ? 'Accounts Payment'
                         : st === 'PAID'
                           ? 'Paid'
-                          : 'Rejected';
-              const stageColor = st === 'PAID'
+                          : st === 'CLOSED'
+                            ? 'Closed'
+                            : 'Rejected';
+              const stageColor = st === 'PAID' || st === 'CLOSED'
                 ? '#059669'
                 : st === 'REJECTED'
                   ? '#dc2626'
@@ -2032,7 +2036,7 @@ const OtherApprovalsScreen = ({ navigation }) => {
                     : st === 'ACCOUNTS_PENDING'
                       ? '#0284c7'
                       : '#4f46e5';
-              const stageBg = st === 'PAID'
+              const stageBg = st === 'PAID' || st === 'CLOSED'
                 ? '#d1fae5'
                 : st === 'REJECTED'
                   ? '#fee2e2'
@@ -2141,6 +2145,7 @@ const OtherApprovalsScreen = ({ navigation }) => {
                             setLoanAmount(String(loan.vpApproval?.amount || loan.requestedAmount || ''));
                             setLoanRemark('');
                             setLoanPayRef('');
+                            setLoanPayProof(null);
                           }}
                         >
                           <CheckCircle2 size={15} color="#fff" />
@@ -2261,12 +2266,77 @@ const OtherApprovalsScreen = ({ navigation }) => {
               />
             )}
             {loanModal?.mode === 'payment' && (
-              <TextInput
-                style={styles.remarkInput}
-                placeholder="Payment Reference / UTR (optional)"
-                value={loanPayRef}
-                onChangeText={setLoanPayRef}
-              />
+              <>
+                <TextInput
+                  style={styles.remarkInput}
+                  placeholder="Payment Reference / UTR (optional)"
+                  value={loanPayRef}
+                  onChangeText={setLoanPayRef}
+                />
+                <TouchableOpacity
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    gap: 8,
+                    paddingVertical: 10,
+                    paddingHorizontal: 12,
+                    borderRadius: 10,
+                    borderWidth: 1,
+                    borderColor: loanPayProof?.url ? '#10b981' : '#cbd5e1',
+                    backgroundColor: loanPayProof?.url ? '#ecfdf5' : '#f8fafc',
+                    marginBottom: 10,
+                  }}
+                  disabled={loanPayUploading || loanBusy}
+                  onPress={async () => {
+                    try {
+                      const picked = await ImagePicker.launchImageLibraryAsync({
+                        mediaTypes: ['images'],
+                        quality: 0.85,
+                      });
+                      if (picked.canceled || !picked.assets?.length) return;
+                      const asset = picked.assets[0];
+                      setLoanPayUploading(true);
+                      const upRes = await expenseApi.uploadFile(
+                        {
+                          uri: asset.uri,
+                          name: asset.fileName || `loan_disburse_${Date.now()}.jpg`,
+                          type: asset.mimeType || 'image/jpeg',
+                        },
+                        undefined,
+                        'receipt'
+                      );
+                      if (!upRes?.success || !upRes?.data?.url) {
+                        Alert.alert('Upload Failed', upRes?.message || 'Unable to upload payment screenshot.');
+                        return;
+                      }
+                      setLoanPayProof({
+                        url: upRes.data.url,
+                        name: upRes.data.name || asset.fileName || 'Payment Screenshot',
+                        type: upRes.data.type || asset.mimeType || 'image/jpeg',
+                        size: upRes.data.size || asset.fileSize || 0,
+                      });
+                    } catch (e) {
+                      Alert.alert('Upload Failed', e?.message || 'Unable to upload payment screenshot.');
+                    } finally {
+                      setLoanPayUploading(false);
+                    }
+                  }}
+                >
+                  {loanPayUploading ? (
+                    <ActivityIndicator size="small" color="#4f46e5" />
+                  ) : (
+                    <ImageIcon size={16} color={loanPayProof?.url ? '#059669' : '#4f46e5'} />
+                  )}
+                  <Text style={{ fontSize: 12, fontWeight: '700', color: loanPayProof?.url ? '#047857' : '#334155' }}>
+                    {loanPayUploading
+                      ? 'Uploading screenshot...'
+                      : loanPayProof?.url
+                        ? `Uploaded: ${loanPayProof.name || 'Payment Screenshot'}`
+                        : 'Upload Payment Screenshot (Required)'}
+                  </Text>
+                </TouchableOpacity>
+              </>
             )}
             <TextInput
               style={[styles.remarkInput, { minHeight: 72, textAlignVertical: 'top' }]}
@@ -2298,6 +2368,10 @@ const OtherApprovalsScreen = ({ navigation }) => {
                     );
                     return;
                   }
+                  if (loanModal.mode === 'payment' && !loanPayProof?.url) {
+                    Alert.alert('Screenshot Required', 'Please upload a payment confirmation screenshot before marking the loan as paid.');
+                    return;
+                  }
                   setLoanBusy(true);
                   try {
                     const res = loanModal.mode === 'reject'
@@ -2311,7 +2385,12 @@ const OtherApprovalsScreen = ({ navigation }) => {
                             : loanModal.mode === 'reject_partial_repay'
                               ? await loanApi.verifyPartialRepayment(loanModal.loan._id, { action: 'REJECT', repayId: loanModal.partial?._id, remark: text })
                               : loanModal.mode === 'payment'
-                                ? await loanApi.markLoanPaid(loanModal.loan._id, { paymentReference: loanPayRef.trim(), remark: text })
+                                ? await loanApi.markLoanPaid(loanModal.loan._id, {
+                                    paymentReference: loanPayRef.trim(),
+                                    paymentProofUrl: loanPayProof.url,
+                                    paymentProof: loanPayProof,
+                                    remark: text,
+                                  })
                                 : await loanApi.approveLoan(loanModal.loan._id, text, loanAmount);
                     if (!res?.success) {
                       Alert.alert('Failed', res?.message || 'Unable to process loan action.');

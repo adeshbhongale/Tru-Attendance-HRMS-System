@@ -85,6 +85,14 @@ const EmployeeSchema = new mongoose.Schema({
     type: Boolean,
     default: true,
   },
+  leaveBenefitsEnabled: {
+    type: Boolean,
+    default: null,
+  },
+  leaveBenefitsUpdatedAt: {
+    type: Date,
+    default: null,
+  },
   profileImage: {
     type: String,
     default: '',

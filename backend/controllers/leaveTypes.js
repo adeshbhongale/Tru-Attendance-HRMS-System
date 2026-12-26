@@ -4,6 +4,20 @@ const LeavePolicyRule = require('../models/LeavePolicyRule');
 const policyService = require('../services/leave/policyService');
 const periodService = require('../services/leave/periodService');
 
+const canManageLeaveBenefitsRole = (user) => {
+  if (!user) return false;
+  const role = String(user.role || '').trim().toLowerCase().replace(/[-\s]/g, '_');
+  const roleCode = String(user.roleCode || '').trim().toUpperCase().replace(/[-\s]/g, '_');
+  const deptAdminType = String(user.departmentAdminType || user.adminType || '').trim().toLowerCase();
+  return (
+    user.isSuperAdmin === true ||
+    user.scope === 'GLOBAL' ||
+    deptAdminType === 'hr' ||
+    ['superadmin', 'super_admin', 'company_admin', 'companyadmin', 'admin', 'hr_admin', 'hr'].includes(role) ||
+    ['TCSA1', 'TCCA1', 'SUPER_ADMIN', 'SUPERADMIN', 'COMPANY_ADMIN', 'COMPANYADMIN', 'ADMIN', 'HR_ADMIN', 'HR', 'TCSF2A'].includes(roleCode)
+  );
+};
+
 // Normalize and reorder sequenceOrder (1..N) across a company's leave types & policies.
 // When `targetId` is given a `requestedOrder` (e.g. 1), it is placed at that 1-based
 // position and all other leave types shift cleanly so sequence numbers are unique (1, 2, 3...).
@@ -81,6 +95,11 @@ exports.createLeaveType = async (req, res, next) => {
     }
 
     const hasLimit = req.body.hasLimit !== false;
+    const requestedLeaveBenefits = req.body.applicableForLeaveBenefits === true || req.body.applicableForLeaveBenefits === 'true';
+    if (requestedLeaveBenefits && !canManageLeaveBenefitsRole(req.user)) {
+      return res.status(403).json({ success: false, message: 'Only Company Admin, Super Admin, or HR Admin can configure Leave Benefits applicability.' });
+    }
+    const applicableForLeaveBenefits = canManageLeaveBenefitsRole(req.user) ? requestedLeaveBenefits : false;
     const allowedDays = Array.isArray(req.body.allowedDays) ? req.body.allowedDays : [];
     const maxAdvanceDays = (req.body.maxAdvanceDays !== undefined && req.body.maxAdvanceDays !== null && req.body.maxAdvanceDays !== '')
       ? Math.max(0, Number(req.body.maxAdvanceDays) || 0)
@@ -89,7 +108,7 @@ exports.createLeaveType = async (req, res, next) => {
     const initialSeq = req.body.sequenceOrder !== undefined && req.body.sequenceOrder !== ''
       ? Math.max(1, Number(req.body.sequenceOrder))
       : existingCount + 1;
-    const leaveType = await LeaveType.create({ ...req.body, hasLimit, allowedDays, maxAdvanceDays, sequenceOrder: initialSeq, companyId });
+    const leaveType = await LeaveType.create({ ...req.body, hasLimit, applicableForLeaveBenefits, allowedDays, maxAdvanceDays, sequenceOrder: initialSeq, companyId });
 
     // Auto-create associated LeavePolicy & default company rule if not exists
     let policy = await LeavePolicy.findOne({ companyId, leaveTypeRef: leaveType._id });
@@ -137,9 +156,25 @@ exports.updateLeaveType = async (req, res, next) => {
     const companyId = req.tenant?.companyId || req.companyId || null;
     const query = companyId ? { _id: req.params.id, companyId } : { _id: req.params.id };
 
+    const existingType = await LeaveType.findOne(query).lean();
+    if (!existingType) return res.status(404).json({ success: false, message: 'Leave type not found' });
+
+    const updateBody = { ...req.body };
+    if (req.body.applicableForLeaveBenefits !== undefined) {
+      const nextLeaveBenefits = req.body.applicableForLeaveBenefits === true || req.body.applicableForLeaveBenefits === 'true';
+      if (!canManageLeaveBenefitsRole(req.user)) {
+        if (nextLeaveBenefits !== Boolean(existingType.applicableForLeaveBenefits)) {
+          return res.status(403).json({ success: false, message: 'Only Company Admin, Super Admin, or HR Admin can change Leave Benefits applicability.' });
+        }
+        delete updateBody.applicableForLeaveBenefits;
+      } else {
+        updateBody.applicableForLeaveBenefits = nextLeaveBenefits;
+      }
+    }
+
     const leaveType = await LeaveType.findOneAndUpdate(
       query,
-      req.body,
+      updateBody,
       { new: true, runValidators: true }
     );
     if (!leaveType) return res.status(404).json({ success: false, message: 'Leave type not found' });

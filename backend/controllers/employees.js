@@ -23,6 +23,7 @@ const { getStartOfDayIST } = require('../utils/timezone');
 const CompanySetting = require('../models/CompanySetting');
 const { generateRoleCode } = require('../middleware/rbac');
 const trackingCache = require('../services/trackingCache');
+const { resolveLeaveBenefitsEnabled } = require('../services/leaveBalanceService');
 
 const VALID_EMPLOYMENT_STATUSES = {
     training: 'Training',
@@ -151,6 +152,7 @@ exports.getEmployees = async (req, res, next) => {
         const employeesWithStatus = employees.map(emp => ({
             ...emp,
             fullName: emp.fullName || emp.name,
+            leaveBenefitsEnabled: resolveLeaveBenefitsEnabled(emp),
             isOnline: onlineUserIds.has(emp._id.toString()),
             approvedLeaves: leaveMap[emp._id.toString()] || 0
         }));
@@ -214,10 +216,17 @@ exports.addEmployee = async (req, res, next) => {
             return res.status(400).json({ success: false, message: `${field} already exists in this company's records.` });
         }
 
-        const { name, department, designation, shift, workingPlace, holidayPolicyId, gender, status, employmentStatus, payrollEnabled, password, joiningDate, role, roleLevel, roleGrade, levelRef, gradeRef, reportsTo, approver, responsibilities, responsibilityCodes, dataScope, address, dob, bloodGroup, referenceName1, referenceNumber1, referenceName2, referenceNumber2, documents } = req.body;
+        const { name, department, designation, shift, workingPlace, holidayPolicyId, gender, status, employmentStatus, payrollEnabled, leaveBenefitsEnabled, password, joiningDate, role, roleLevel, roleGrade, levelRef, gradeRef, reportsTo, approver, responsibilities, responsibilityCodes, dataScope, address, dob, bloodGroup, referenceName1, referenceNumber1, referenceName2, referenceNumber2, documents } = req.body;
         const normalizedEmploymentStatus = normalizeEmploymentStatus(employmentStatus, 'Training');
         const normalizedPayrollEnabled =
           payrollEnabled === undefined ? true : payrollEnabled === true || payrollEnabled === 'true';
+        const hasExplicitLeaveBenefits =
+          leaveBenefitsEnabled === true || leaveBenefitsEnabled === false ||
+          leaveBenefitsEnabled === 'true' || leaveBenefitsEnabled === 'false';
+        const normalizedLeaveBenefitsEnabled = hasExplicitLeaveBenefits
+          ? (leaveBenefitsEnabled === true || leaveBenefitsEnabled === 'true')
+          : null;
+        const leaveBenefitsUpdatedAt = hasExplicitLeaveBenefits ? new Date() : null;
 
         // Cross-company manager validation
         if (reportsTo) {
@@ -301,6 +310,8 @@ roleCode = await generateRoleCode(orgCode, levelDoc, gradeCode, deptPrefix, targ
             status: status || 'ACTIVE',
             employmentStatus: normalizedEmploymentStatus,
             payrollEnabled: normalizedPayrollEnabled,
+            leaveBenefitsEnabled: normalizedLeaveBenefitsEnabled,
+            leaveBenefitsUpdatedAt,
             role: role || 'employee',
             roleLevel: finalRoleLevel || roleLevel || null,
             roleGrade: roleGrade || null,
@@ -373,6 +384,8 @@ roleCode = await generateRoleCode(orgCode, levelDoc, gradeCode, deptPrefix, targ
             status: 'ACTIVE',
             employmentStatus: normalizedEmploymentStatus,
             payrollEnabled: normalizedPayrollEnabled,
+            leaveBenefitsEnabled: normalizedLeaveBenefitsEnabled,
+            leaveBenefitsUpdatedAt,
         }).catch(err => console.log('[Employee Record Warning]:', err.message));
 
         if (req.file) {
@@ -448,7 +461,7 @@ exports.updateEmployee = async (req, res, next) => {
         }
 
         const allowedFields = [
-          'name', 'email', 'mobile', 'employeeIdCode', 'department', 'designation', 'shift', 'workingPlace', 'holidayPolicyId', 'gender', 'status', 'employmentStatus', 'payrollEnabled',
+          'name', 'email', 'mobile', 'employeeIdCode', 'department', 'designation', 'shift', 'workingPlace', 'holidayPolicyId', 'gender', 'status', 'employmentStatus', 'payrollEnabled', 'leaveBenefitsEnabled',
           'joiningDate', 'leavingDate', 'roleLevel', 'roleGrade', 'roleCode', 'role', ...(updCallerIsSuperAdmin ? ['company'] : []), 'levelRef', 'gradeRef', 'reportsTo',
           'approver', 'responsibilities', 'responsibilityCodes', 'dataScope', 'address', 'dob', 'bloodGroup',
           'referenceName1', 'referenceNumber1', 'referenceName2', 'referenceNumber2', 'documents'
@@ -481,6 +494,15 @@ exports.updateEmployee = async (req, res, next) => {
                 } else if (field === 'payrollEnabled') {
                     updateData.payrollEnabled =
                       req.body.payrollEnabled === true || req.body.payrollEnabled === 'true';
+                } else if (field === 'leaveBenefitsEnabled') {
+                    const val = req.body.leaveBenefitsEnabled;
+                    if (val === true || val === 'true') {
+                        updateData.leaveBenefitsEnabled = true;
+                        updateData.leaveBenefitsUpdatedAt = new Date();
+                    } else if (val === false || val === 'false') {
+                        updateData.leaveBenefitsEnabled = false;
+                        updateData.leaveBenefitsUpdatedAt = new Date();
+                    }
                 } else if (field === 'documents') {
                     try {
                         updateData.documents = typeof req.body.documents === 'string' ? JSON.parse(req.body.documents) : req.body.documents;
@@ -596,6 +618,22 @@ exports.updateEmployee = async (req, res, next) => {
             }
         }
 
+        // If joiningDate was changed without an explicit manual toggle in this request,
+        // clear manual override so leave benefits auto-adjust to the new joiningDate (ON >= 3m, OFF < 3m).
+        const toDateKey = (d) => {
+            if (!d) return '';
+            const dt = new Date(d);
+            return isNaN(dt.getTime()) ? '' : dt.toISOString().slice(0, 10);
+        };
+        if (
+            updateData.joiningDate !== undefined &&
+            toDateKey(updateData.joiningDate) !== toDateKey(employee.joiningDate) &&
+            updateData.leaveBenefitsEnabled === undefined
+        ) {
+            updateData.leaveBenefitsEnabled = null;
+            updateData.leaveBenefitsUpdatedAt = null;
+        }
+
         Object.assign(employee, updateData);
         await employee.save();
 
@@ -603,6 +641,10 @@ exports.updateEmployee = async (req, res, next) => {
         const hrSyncFields = {};
         if (updateData.employmentStatus) hrSyncFields.employmentStatus = updateData.employmentStatus;
         if (updateData.payrollEnabled !== undefined) hrSyncFields.payrollEnabled = updateData.payrollEnabled;
+        if (updateData.leaveBenefitsEnabled !== undefined) {
+            hrSyncFields.leaveBenefitsEnabled = updateData.leaveBenefitsEnabled;
+            hrSyncFields.leaveBenefitsUpdatedAt = updateData.leaveBenefitsUpdatedAt;
+        }
         if (updateData.status) {
             const st = String(updateData.status).toUpperCase();
             if (['ACTIVE', 'INACTIVE', 'TERMINATED'].includes(st)) hrSyncFields.status = st;

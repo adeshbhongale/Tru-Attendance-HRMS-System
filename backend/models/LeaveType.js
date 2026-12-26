@@ -68,6 +68,10 @@ const LeaveTypeSchema = new mongoose.Schema({
     type: Boolean,
     default: false,
   },
+  applicableForLeaveBenefits: {
+    type: Boolean,
+    default: false,
+  },
   status: {
     type: String,
     enum: ['active', 'inactive'],

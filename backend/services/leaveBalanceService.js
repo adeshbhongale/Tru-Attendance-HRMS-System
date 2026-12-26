@@ -17,6 +17,52 @@ exports.getPeriodWindow = periodService.getPeriodWindow;
 exports.getHalfYearWindow = periodService.getHalfYearWindow;
 exports.resolveLeaveType = validationService.resolveLeaveType;
 
+const getThreeMonthEligibleDate = (joiningDate) => {
+  if (!joiningDate) return null;
+  const join = new Date(joiningDate);
+  if (isNaN(join.getTime())) return null;
+  const eligibleDate = new Date(join.getTime());
+  eligibleDate.setMonth(eligibleDate.getMonth() + 3);
+  return eligibleDate;
+};
+
+const hasCrossedThreeMonths = (joiningDate, refDate = new Date()) => {
+  const eligibleDate = getThreeMonthEligibleDate(joiningDate);
+  if (!eligibleDate) return false;
+  const ref = new Date(refDate);
+  if (isNaN(ref.getTime())) return false;
+  return ref.getTime() >= eligibleDate.getTime();
+};
+
+const resolveLeaveBenefitsEnabled = (user, refDate = new Date()) => {
+  if (!user) return false;
+  const eligibleDate = getThreeMonthEligibleDate(user.joiningDate);
+  const ref = new Date(refDate);
+  const crossedThreeMonths = Boolean(eligibleDate && !isNaN(ref.getTime()) && ref.getTime() >= eligibleDate.getTime());
+
+  const updatedAt = user.leaveBenefitsUpdatedAt ? new Date(user.leaveBenefitsUpdatedAt) : null;
+  const hasManualOverride =
+    typeof user.leaveBenefitsEnabled === 'boolean' &&
+    updatedAt &&
+    !isNaN(updatedAt.getTime());
+
+  if (hasManualOverride) {
+    if (user.leaveBenefitsEnabled === false && crossedThreeMonths && updatedAt.getTime() < eligibleDate.getTime()) {
+      return true;
+    }
+    return user.leaveBenefitsEnabled;
+  }
+
+  return crossedThreeMonths;
+};
+
+exports.hasCrossedThreeMonths = hasCrossedThreeMonths;
+exports.resolveLeaveBenefitsEnabled = resolveLeaveBenefitsEnabled;
+
+const isBlockedByLeaveBenefits = (user, lt) =>
+  Boolean(lt?.applicableForLeaveBenefits) && !resolveLeaveBenefitsEnabled(user);
+exports.isBlockedByLeaveBenefits = isBlockedByLeaveBenefits;
+
 // Check if user has completed at least `minMonths` continuous service by `refDate`
 const hasCompletedServiceMonths = (joiningDate, minMonths, refDate = new Date()) => {
   const reqMonths = Number(minMonths) || 0;
@@ -266,10 +312,15 @@ exports.getEmployeeQuotas = async (userId, companyId, refDate = new Date()) => {
       isIneligible = false;
     }
 
-    const cleanLimit = isUnlimited ? 'No Limit' : Math.round((Number(limit) || 0) * 2) / 2;
+    const blockedByLeaveBenefits = isBlockedByLeaveBenefits(user, lt);
+    if (blockedByLeaveBenefits) {
+      isIneligible = true;
+    }
+
+    const cleanLimit = blockedByLeaveBenefits ? 0 : (isUnlimited ? 'No Limit' : Math.round((Number(limit) || 0) * 2) / 2);
     const cleanUsed = Math.round((Number(sumDays(approvedLeaves, context, lt, period)) || 0) * 2) / 2;
     const cleanPending = Math.round((Number(sumDays(pendingLeaves, context, lt, period)) || 0) * 2) / 2;
-    const cleanBalance = isUnlimited ? 'No Limit' : Math.max(0, Math.round((cleanLimit - cleanUsed) * 2) / 2);
+    const cleanBalance = blockedByLeaveBenefits ? 0 : (isUnlimited ? 'No Limit' : Math.max(0, Math.round((cleanLimit - cleanUsed) * 2) / 2));
     const encashMinYears = Number(policy?.encashmentMinYears) || 0;
     const encashmentEligible = encashMinYears > 0
       ? hasCompletedServiceMonths(user?.joiningDate, encashMinYears * 12, refDate)
@@ -279,6 +330,7 @@ exports.getEmployeeQuotas = async (userId, companyId, refDate = new Date()) => {
       name: lt.name,
       code: lt.code,
       isPaid: Boolean(lt.isPaid),
+      applicableForLeaveBenefits: Boolean(lt.applicableForLeaveBenefits),
       hasLimit: !isUnlimited,
       limit: cleanLimit,
       carryForwardDays,
@@ -410,18 +462,24 @@ exports.getEmployeesQuotasMap = async (userIds, companyId, refDate = new Date())
         isIneligible = false;
       }
 
+      const blockedByLeaveBenefits = isBlockedByLeaveBenefits(user, lt);
+      if (blockedByLeaveBenefits) {
+        isIneligible = true;
+      }
+
       const userApproved = approvedLeaves.filter((l) => l.user && l.user.toString() === key);
       const userPending = pendingLeaves.filter((l) => l.user && l.user.toString() === key);
 
-      const cleanLimit = isUnlimited ? 'No Limit' : Math.round((Number(limit) || 0) * 2) / 2;
+      const cleanLimit = blockedByLeaveBenefits ? 0 : (isUnlimited ? 'No Limit' : Math.round((Number(limit) || 0) * 2) / 2);
       const cleanUsed = Math.round((Number(sumDays(userApproved, context, lt, period)) || 0) * 2) / 2;
       const cleanPending = Math.round((Number(sumDays(userPending, context, lt, period)) || 0) * 2) / 2;
-      const cleanBalance = isUnlimited ? 'No Limit' : Math.max(0, Math.round((cleanLimit - cleanUsed) * 2) / 2);
+      const cleanBalance = blockedByLeaveBenefits ? 0 : (isUnlimited ? 'No Limit' : Math.max(0, Math.round((cleanLimit - cleanUsed) * 2) / 2));
 
       rows.push({
         name: lt.name,
         code: lt.code,
         isPaid: Boolean(lt.isPaid),
+        applicableForLeaveBenefits: Boolean(lt.applicableForLeaveBenefits),
         hasLimit: !isUnlimited,
         limit: cleanLimit,
         limitType: periodService.periodLabelFromPeriodType(
@@ -454,6 +512,18 @@ exports.getEmployeesQuotasMap = async (userIds, companyId, refDate = new Date())
 // falls back to legacy LeaveType.limit / HR LeaveBalance override.
 exports.canApplyForLeave = async (userId, companyId, lt, requestedDays, refDate = new Date(), excludeLeaveId = null) => {
   const user = await require('../models/User').findById(userId).lean();
+  if (isBlockedByLeaveBenefits(user, lt)) {
+    return {
+      allowed: false,
+      reason: 'leave_benefits_disabled',
+      hasLimit: true,
+      limit: 0,
+      used: 0,
+      pending: 0,
+      remaining: 0,
+      message: `${lt.name} is applicable only for employees with Leave Benefits enabled.`,
+    };
+  }
   const context = await exports.getCompanyLeaveContext(companyId, user);
 
   const excludeFilter = excludeLeaveId ? { _id: { $ne: excludeLeaveId } } : {};

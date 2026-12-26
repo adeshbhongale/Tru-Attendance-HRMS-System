@@ -150,6 +150,14 @@ const UserSchema = new mongoose.Schema({
     type: Boolean,
     default: true,
   },
+  leaveBenefitsEnabled: {
+    type: Boolean,
+    default: null,
+  },
+  leaveBenefitsUpdatedAt: {
+    type: Date,
+    default: null,
+  },
   profileImage: String,
   joiningDate: {
     type: Date,

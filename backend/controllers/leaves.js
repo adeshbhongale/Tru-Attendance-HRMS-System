@@ -178,6 +178,14 @@ exports.applyLeave = async (req, res, next) => {
     if (!lt) {
       return res.status(404).json({ success: false, message: 'Leave type not found or inactive' });
     }
+    if (leaveBalanceService.isBlockedByLeaveBenefits(req.user, lt)) {
+      return res.status(400).json({
+        success: false,
+        code: 'LEAVE_BENEFITS_DISABLED',
+        title: 'Leave Benefits Required',
+        message: `${lt.name} is applicable only for employees with Leave Benefits enabled.`,
+      });
+    }
 
     // Duration rules enforcement (Half Day, Full Day, Multiple Days)
     const allowed = lt.allowedDurations || ['Full Day', 'Half Day', 'Multiple Days'];
@@ -1175,6 +1183,14 @@ exports.updateLeave = async (req, res, next) => {
       updateData.leaveTypeRef = ltForUpdate._id;
     }
     if (ltForUpdate) {
+      if (leaveBalanceService.isBlockedByLeaveBenefits(req.user, ltForUpdate)) {
+        return res.status(400).json({
+          success: false,
+          code: 'LEAVE_BENEFITS_DISABLED',
+          title: 'Leave Benefits Required',
+          message: `${ltForUpdate.name} is applicable only for employees with Leave Benefits enabled.`,
+        });
+      }
       const effectiveAllowedDays = await getEffectiveAllowedDays(req.user, companyId, ltForUpdate);
       const dayRuleError = validateAllowedDaysForRange(calcStart, calcEnd, effectiveAllowedDays, ltForUpdate.name);
       if (dayRuleError) {

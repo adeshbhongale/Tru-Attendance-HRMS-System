@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import toast from 'react-hot-toast';
+import { useSelector } from 'react-redux';
 import api from '../api/axios';
 
 const SCOPE_TYPES = [
@@ -43,6 +44,26 @@ const resolveMaxAdvance = (lt, pol) => {
 };
 
 const LeaveTypes = () => {
+  const { user } = useSelector((state) => state.auth || {});
+  const userRole = (user?.role || '').trim().toLowerCase().replace(/[-\s]/g, '_');
+  const userRoleCode = (user?.roleCode || '').trim().toUpperCase().replace(/[-\s]/g, '_');
+  const deptAdminType = (user?.departmentAdminType || user?.adminType || '').trim().toLowerCase();
+  const canManageLeaveBenefits =
+    userRole === 'superadmin' ||
+    userRole === 'super_admin' ||
+    userRoleCode === 'TCSA1' ||
+    user?.scope === 'GLOBAL' ||
+    userRole === 'company_admin' ||
+    userRole === 'companyadmin' ||
+    userRole === 'admin' ||
+    userRoleCode === 'TCCA1' ||
+    userRole === 'hr_admin' ||
+    userRole === 'hr' ||
+    userRoleCode === 'HR_ADMIN' ||
+    userRoleCode === 'HR' ||
+    userRoleCode === 'TCSF2A' ||
+    deptAdminType === 'hr';
+
   const [leaveTypes, setLeaveTypes] = useState([]);
   const [policies, setPolicies] = useState([]);
   const [meta, setMeta] = useState({ levels: [], grades: [], departments: [], roles: [], employees: [], leaveYearCycle: 'APRIL_MARCH', activeYearWindow: null, activeHalfWindow: null });
@@ -88,6 +109,7 @@ const LeaveTypes = () => {
     allowedDurations: ['Full Day', 'Half Day', 'Multiple Days'],
     allowedDays: [],
     isPaid: false,
+    applicableForLeaveBenefits: false,
     maxAdvanceDays: 0,
     status: 'active'
   });
@@ -193,6 +215,7 @@ const LeaveTypes = () => {
         allowedDurations: type.allowedDurations && type.allowedDurations.length > 0 ? type.allowedDurations : ['Full Day', 'Half Day', 'Multiple Days'],
         allowedDays: effectiveAllowedDays,
         isPaid: Boolean(type.isPaid),
+        applicableForLeaveBenefits: Boolean(type.applicableForLeaveBenefits),
         maxAdvanceDays: effectiveMaxAdvance,
         status: type.status || 'active'
       });
@@ -257,6 +280,7 @@ const LeaveTypes = () => {
         allowedDurations: ['Full Day', 'Half Day', 'Multiple Days'],
         allowedDays: [],
         isPaid: false,
+        applicableForLeaveBenefits: false,
         maxAdvanceDays: 0,
         status: 'active'
       });
@@ -311,6 +335,23 @@ const LeaveTypes = () => {
     }
   };
 
+  const handleLeaveBenefitsToggle = async (lt) => {
+    if (!canManageLeaveBenefits) return;
+    const nextVal = !lt.applicableForLeaveBenefits;
+    setLeaveTypes(prev =>
+      prev.map(item => (item._id === lt._id ? { ...item, applicableForLeaveBenefits: nextVal } : item))
+    );
+    try {
+      await api.put(`/leave-types/${lt._id}`, { applicableForLeaveBenefits: nextVal });
+      toast.success(`${lt.name} ${nextVal ? 'marked applicable' : 'removed'} for Leave Benefits`);
+    } catch (err) {
+      setLeaveTypes(prev =>
+        prev.map(item => (item._id === lt._id ? { ...item, applicableForLeaveBenefits: !nextVal } : item))
+      );
+      toast.error(err.response?.data?.message || 'Failed to update leave benefits setting');
+    }
+  };
+
   const handleSaveTypeAndPolicy = async (e) => {
     e.preventDefault();
     try {
@@ -331,6 +372,11 @@ const LeaveTypes = () => {
         carryForward: policyFormData.carryForward,
         maxCarryForward: Number(policyFormData.maxCarryForward) || 0
       };
+      if (canManageLeaveBenefits) {
+        payload.applicableForLeaveBenefits = Boolean(formData.applicableForLeaveBenefits);
+      } else {
+        delete payload.applicableForLeaveBenefits;
+      }
 
       if (editingType) {
         const res = await api.put(`/leave-types/${editingType._id}`, payload);
@@ -726,13 +772,14 @@ const LeaveTypes = () => {
   const paginatedData = filteredLeaveTypes.slice((currentPage - 1) * itemsPerPage, currentPage * itemsPerPage);
 
   const exportToCSV = () => {
-    const headers = ['Name', 'Code', 'Pay Type', 'Limit', 'Period Type', 'Carry Forward', 'Max Carry Forward', 'Rules Count', 'Status'];
+    const headers = ['Name', 'Code', 'Pay Type', 'Leave Benefits', 'Limit', 'Period Type', 'Carry Forward', 'Max Carry Forward', 'Rules Count', 'Status'];
     const data = filteredLeaveTypes.map(lt => {
       const pol = policyByType(lt._id);
       return [
         lt.name,
         lt.code,
         lt.isPaid ? 'Paid' : 'Unpaid',
+        lt.applicableForLeaveBenefits ? 'Applicable' : 'Standard',
         lt.hasLimit === false ? 'No Limit' : lt.limit,
         pol?.periodType || lt.limitType,
         pol?.carryForward ? 'Yes' : 'No',
@@ -872,6 +919,7 @@ const LeaveTypes = () => {
                   <th className="px-6 py-4 text-[10px] font-extrabold text-indigo-600 tracking-widest border border-slate-200 text-center">LEAVE NAME & CODE</th>
                   <th className="px-6 py-4 text-center text-[10px] font-extrabold text-indigo-600 tracking-widest border border-slate-200">STANDARD LIMIT</th>
                   <th className="px-6 py-4 text-center text-[10px] font-extrabold text-indigo-600 tracking-widest border border-slate-200">PAY TYPE</th>
+                  <th className="px-4 py-4 text-center text-[10px] font-extrabold text-indigo-600 tracking-widest border border-slate-200">LEAVE BENEFITS</th>
                   <th className="px-6 py-4 text-center text-[10px] font-extrabold text-indigo-600 tracking-widest border border-slate-200">PERIOD TYPE</th>
                   <th className="px-6 py-4 text-center text-[10px] font-extrabold text-indigo-600 tracking-widest border border-slate-200">CARRY FORWARD</th>
                   <th className="px-6 py-4 text-center text-[10px] font-extrabold text-indigo-600 tracking-widest border border-slate-200">POLICY RULES</th>
@@ -940,6 +988,52 @@ const LeaveTypes = () => {
                           <option value="paid" className="bg-white text-slate-800 font-bold">Paid</option>
                           <option value="unpaid" className="bg-white text-slate-800 font-bold">Unpaid</option>
                         </select>
+                      </td>
+                      <td className="px-4 py-5 text-center border border-slate-200">
+                        {canManageLeaveBenefits ? (
+                          <button
+                            type="button"
+                            role="switch"
+                            aria-checked={Boolean(lt.applicableForLeaveBenefits)}
+                            aria-label={`Leave benefits applicability for ${lt.name}`}
+                            disabled={saving}
+                            onClick={() => handleLeaveBenefitsToggle(lt)}
+                            title={
+                              lt.applicableForLeaveBenefits
+                                ? 'Applicable for Leave Benefits (shown when employee Leave Benefits toggle is ON)'
+                                : 'Not restricted to Leave Benefits (standard leave type)'
+                            }
+                            className={`inline-flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl text-[11px] font-bold border transition-all cursor-pointer disabled:opacity-60 ${
+                              lt.applicableForLeaveBenefits
+                                ? 'bg-indigo-50 text-indigo-700 border-indigo-200 hover:border-indigo-300'
+                                : 'bg-slate-50 text-slate-500 border-slate-200 hover:border-slate-300'
+                            }`}
+                          >
+                            <span>{lt.applicableForLeaveBenefits ? 'ON' : 'OFF'}</span>
+                            <span
+                              className={`relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition-colors ${
+                                lt.applicableForLeaveBenefits ? 'bg-indigo-600' : 'bg-slate-300'
+                              }`}
+                            >
+                              <span
+                                className={`inline-block h-3 w-3 transform rounded-full bg-white shadow-xs transition-transform ${
+                                  lt.applicableForLeaveBenefits ? 'translate-x-3.5' : 'translate-x-0.5'
+                                }`}
+                              />
+                            </span>
+                          </button>
+                        ) : (
+                          <span
+                            title="Only Company Admin, Super Admin, or HR Admin can change Leave Benefits applicability"
+                            className={`px-2.5 py-1 rounded-full text-[10px] font-bold border ${
+                              lt.applicableForLeaveBenefits
+                                ? 'bg-indigo-50 text-indigo-700 border-indigo-200'
+                                : 'bg-slate-50 text-slate-400 border-slate-200'
+                            }`}
+                          >
+                            {lt.applicableForLeaveBenefits ? 'Applicable' : 'Standard'}
+                          </span>
+                        )}
                       </td>
                       <td className="px-6 py-5 text-center border border-slate-200">
                         {(() => {
@@ -1031,7 +1125,7 @@ const LeaveTypes = () => {
                 })}
                 {filteredLeaveTypes.length === 0 && (
                   <tr>
-                    <td colSpan={9} className="px-6 py-12 text-center text-slate-400 font-bold text-sm">
+                    <td colSpan={10} className="px-6 py-12 text-center text-slate-400 font-bold text-sm">
                       No leave types configured yet. Click "Add Leave Type" to get started.
                     </td>
                   </tr>
@@ -1195,6 +1289,42 @@ const LeaveTypes = () => {
                         Unpaid
                       </button>
                     </div>
+                  </div>
+
+                  {/* Applicable for Leave Benefits Toggle (Company Admin & Super Admin only) */}
+                  <div className="p-3.5 bg-slate-50 rounded-2xl border border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-left">
+                    <div>
+                      <label className="text-[10px] font-bold text-slate-500 tracking-wider block">
+                        Applicable for Leave Benefits
+                      </label>
+                      <p className="text-[11px] text-slate-400 font-medium m-0">
+                        {canManageLeaveBenefits
+                          ? 'When ON, this leave type is shown & applicable only to employees whose Leave Benefits toggle is ON.'
+                          : 'Only Company Admin, Super Admin, or HR Admin can decide Leave Benefits applicability.'}
+                      </p>
+                    </div>
+                    {canManageLeaveBenefits ? (
+                      <div className="flex bg-white p-1 rounded-xl border border-slate-200 shadow-xs self-start sm:self-auto shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => setFormData({ ...formData, applicableForLeaveBenefits: true })}
+                          className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${formData.applicableForLeaveBenefits ? 'bg-indigo-600 text-white shadow-sm' : 'text-slate-500 hover:text-slate-800'}`}
+                        >
+                          ON
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setFormData({ ...formData, applicableForLeaveBenefits: false })}
+                          className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${!formData.applicableForLeaveBenefits ? 'bg-slate-600 text-white shadow-sm' : 'text-slate-500 hover:text-slate-800'}`}
+                        >
+                          OFF
+                        </button>
+                      </div>
+                    ) : (
+                      <span className={`px-3 py-1.5 rounded-xl text-xs font-bold border shrink-0 ${formData.applicableForLeaveBenefits ? 'bg-indigo-50 text-indigo-700 border-indigo-200' : 'bg-white text-slate-400 border-slate-200'}`}>
+                        {formData.applicableForLeaveBenefits ? 'ON' : 'OFF'}
+                      </span>
+                    )}
                   </div>
 
                   {/* Leave Limit Mode Toggle */}

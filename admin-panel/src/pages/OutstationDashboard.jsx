@@ -68,7 +68,7 @@ const getTodayISTYMD = () => {
     const m = parts.find((p) => p.type === 'month')?.value;
     const d = parts.find((p) => p.type === 'day')?.value;
     if (y && m && d) return `${y}-${m}-${d}`;
-  } catch (_) {}
+  } catch (_) { }
   const now = new Date();
   const y = now.getFullYear();
   const m = String(now.getMonth() + 1).padStart(2, '0');
@@ -488,7 +488,7 @@ const OutstationDashboard = () => {
             <Navigation size={22} />
           </div>
           <div>
-            <h1 className="text-xl sm:text-2xl font-black text-slate-900 tracking-tight m-0">
+            <h1 className="text-xl sm:text-2xl font-bold text-slate-900 tracking-tight m-0">
               Outstation Dashboard
             </h1>
             <p className="text-xs font-semibold text-slate-500 m-0 mt-0.5">
@@ -504,11 +504,10 @@ const OutstationDashboard = () => {
                 type="button"
                 disabled={loading || togglingGate}
                 onClick={handleToggleOutstationGate}
-                className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-2xl text-xs font-extrabold transition-all cursor-pointer shadow-xs disabled:opacity-50 ${
-                  outstationEnabled
-                    ? 'bg-emerald-600 hover:bg-emerald-700 text-white'
-                    : 'bg-rose-600 hover:bg-rose-700 text-white'
-                }`}
+                className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-2xl text-xs font-extrabold transition-all cursor-pointer shadow-xs disabled:opacity-50 ${outstationEnabled
+                  ? 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                  : 'bg-rose-600 hover:bg-rose-700 text-white'
+                  }`}
                 title="Turn Outstation Food & Lodging rules ON or OFF (Company Admin & Super Admin only)"
               >
                 {togglingGate ? <Loader2 size={14} className="animate-spin" /> : <Power size={14} />}
@@ -517,11 +516,10 @@ const OutstationDashboard = () => {
               <button
                 type="button"
                 onClick={() => setShowRulesPanel((v) => !v)}
-                className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-2xl text-xs font-extrabold border transition-all cursor-pointer ${
-                  showRulesPanel
-                    ? 'bg-purple-600 text-white border-purple-600 shadow-sm'
-                    : 'bg-white text-purple-700 border-purple-200 hover:bg-purple-50'
-                }`}
+                className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-2xl text-xs font-extrabold border transition-all cursor-pointer ${showRulesPanel
+                  ? 'bg-purple-600 text-white border-purple-600 shadow-sm'
+                  : 'bg-white text-purple-700 border-purple-200 hover:bg-purple-50'
+                  }`}
               >
                 <Settings2 size={15} />
                 <span>{showRulesPanel ? 'Hide Outstation Rules' : 'Edit Outstation Rules'}</span>
@@ -544,8 +542,8 @@ const OutstationDashboard = () => {
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <div className="bg-white rounded-3xl border border-slate-200/80 p-4 shadow-xs flex items-center justify-between">
           <div>
-            <p className="text-[11px] font-extrabold text-slate-400 uppercase tracking-wider m-0">Total Employees</p>
-            <p className="text-2xl font-black text-slate-900 mt-1 mb-0">{summary.totalEmployees}</p>
+            <p className="text-[11px] font-extrabold text-slate-400 tracking-wider m-0">Total Employees</p>
+            <p className="text-2xl font-bold text-slate-900 mt-1 mb-0">{summary.totalEmployees}</p>
             <p className="text-[10px] font-bold text-slate-400 mt-0.5 m-0">Active staff (BOD excluded)</p>
           </div>
           <div className="w-11 h-11 rounded-2xl bg-slate-100 text-slate-700 flex items-center justify-center">
@@ -555,8 +553,8 @@ const OutstationDashboard = () => {
 
         <div className="bg-white rounded-3xl border border-purple-200/80 p-4 shadow-xs flex items-center justify-between">
           <div>
-            <p className="text-[11px] font-extrabold text-purple-500 uppercase tracking-wider m-0">Outstation Active</p>
-            <p className="text-2xl font-black text-purple-700 mt-1 mb-0">{summary.outstationCount}</p>
+            <p className="text-[11px] font-extrabold text-purple-500 tracking-wider m-0">Outstation Active</p>
+            <p className="text-2xl font-bold text-purple-700 mt-1 mb-0">{summary.outstationCount}</p>
             <p className="text-[10px] font-bold text-purple-400 mt-0.5 m-0">Food &amp; Lodging unlocked</p>
           </div>
           <div className="w-11 h-11 rounded-2xl bg-purple-50 text-purple-600 flex items-center justify-center">
@@ -566,8 +564,8 @@ const OutstationDashboard = () => {
 
         <div className="bg-white rounded-3xl border border-emerald-200/80 p-4 shadow-xs flex items-center justify-between">
           <div>
-            <p className="text-[11px] font-extrabold text-emerald-600 uppercase tracking-wider m-0">Normal Status</p>
-            <p className="text-2xl font-black text-emerald-700 mt-1 mb-0">{summary.normalCount}</p>
+            <p className="text-[11px] font-extrabold text-emerald-600 tracking-wider m-0">Normal Status</p>
+            <p className="text-2xl font-bold text-emerald-700 mt-1 mb-0">{summary.normalCount}</p>
             <p className="text-[10px] font-bold text-emerald-500 mt-0.5 m-0">At / near base workplace</p>
           </div>
           <div className="w-11 h-11 rounded-2xl bg-emerald-50 text-emerald-600 flex items-center justify-center">
@@ -577,8 +575,8 @@ const OutstationDashboard = () => {
 
         <div className="bg-white rounded-3xl border border-indigo-200/80 p-4 shadow-xs flex items-center justify-between">
           <div>
-            <p className="text-[11px] font-extrabold text-indigo-500 uppercase tracking-wider m-0">Active Policy Rule</p>
-            <p className="text-sm font-black text-indigo-900 mt-1 mb-0">
+            <p className="text-[11px] font-extrabold text-indigo-500 tracking-wider m-0">Active Policy Rule</p>
+            <p className="text-sm font-bold text-indigo-900 mt-1 mb-0">
               Req ≥ {savedRules.requestDistanceKm} km · Auto ≥ {savedRules.distanceThresholdKm} km
             </p>
             <p className="text-[10px] font-bold text-slate-500 mt-0.5 m-0">
@@ -600,7 +598,7 @@ const OutstationDashboard = () => {
           <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-100">
             <div>
               <div className="flex items-center gap-2">
-                <span className="text-sm font-black text-slate-900">Outstation Food &amp; Lodging Rules</span>
+                <span className="text-sm font-bold text-slate-900">Outstation Food &amp; Lodging Rules</span>
                 <span className="px-2 py-0.5 rounded-full text-[10px] font-extrabold bg-purple-50 text-purple-700 border border-purple-200">
                   Company Admin &amp; Super Admin Only
                 </span>
@@ -613,11 +611,10 @@ const OutstationDashboard = () => {
               type="button"
               disabled={loading || togglingGate}
               onClick={handleToggleOutstationGate}
-              className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-extrabold transition-all cursor-pointer disabled:opacity-50 ${
-                outstationEnabled
-                  ? 'bg-emerald-600 hover:bg-emerald-700 text-white'
-                  : 'bg-rose-600 hover:bg-rose-700 text-white'
-              }`}
+              className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-extrabold transition-all cursor-pointer disabled:opacity-50 ${outstationEnabled
+                ? 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                : 'bg-rose-600 hover:bg-rose-700 text-white'
+                }`}
             >
               {togglingGate ? <Loader2 size={13} className="animate-spin" /> : <Power size={13} />}
               <span>{outstationEnabled ? 'Outstation Gate: ON' : 'Outstation Gate: OFF'}</span>
@@ -772,9 +769,8 @@ const OutstationDashboard = () => {
                           key={lvl._id}
                           type="button"
                           onClick={() => toggleExemptLevel(lvl._id)}
-                          className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl text-left text-xs font-bold cursor-pointer ${
-                            checked ? 'bg-purple-50 text-purple-900 border border-purple-200' : 'hover:bg-slate-50 text-slate-700 border border-transparent'
-                          }`}
+                          className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl text-left text-xs font-bold cursor-pointer ${checked ? 'bg-purple-50 text-purple-900 border border-purple-200' : 'hover:bg-slate-50 text-slate-700 border border-transparent'
+                            }`}
                         >
                           <div className="flex items-center gap-2 min-w-0">
                             <span className={`w-4 h-4 rounded-md border flex items-center justify-center shrink-0 ${checked ? 'bg-purple-600 border-purple-600 text-white' : 'bg-white border-slate-300'}`}>
@@ -817,15 +813,14 @@ const OutstationDashboard = () => {
                 key={tab.id}
                 type="button"
                 onClick={() => setStatusFilter(tab.id)}
-                className={`px-3.5 py-2 rounded-xl text-xs font-extrabold transition-all cursor-pointer ${
-                  statusFilter === tab.id
-                    ? tab.id === 'OUTSTATION'
-                      ? 'bg-purple-600 text-white shadow-xs'
-                      : tab.id === 'NORMAL'
-                        ? 'bg-emerald-600 text-white shadow-xs'
-                        : 'bg-slate-900 text-white shadow-xs'
-                    : 'bg-slate-100 text-slate-600 hover:bg-slate-200/80'
-                }`}
+                className={`px-3.5 py-2 rounded-xl text-xs font-extrabold transition-all cursor-pointer ${statusFilter === tab.id
+                  ? tab.id === 'OUTSTATION'
+                    ? 'bg-purple-600 text-white shadow-xs'
+                    : tab.id === 'NORMAL'
+                      ? 'bg-emerald-600 text-white shadow-xs'
+                      : 'bg-slate-900 text-white shadow-xs'
+                  : 'bg-slate-100 text-slate-600 hover:bg-slate-200/80'
+                  }`}
               >
                 {tab.label}
               </button>
@@ -875,7 +870,7 @@ const OutstationDashboard = () => {
           ) : (
             <table className="w-full text-left border-collapse">
               <thead>
-                <tr className="bg-slate-50/90 border-b border-slate-200/80 text-[11px] font-extrabold text-slate-500 uppercase tracking-wider">
+                <tr className="bg-slate-50/90 border-b border-slate-200/80 text-[11px] font-extrabold text-slate-500 tracking-wider">
                   <th className="py-3.5 px-5">Employee</th>
                   <th className="py-3.5 px-4">Working Place</th>
                   <th className="py-3.5 px-4">Current Location</th>
@@ -899,11 +894,10 @@ const OutstationDashboard = () => {
                       <td className="py-3.5 px-5">
                         <div className="flex items-center gap-3">
                           <div
-                            className={`w-9 h-9 rounded-xl font-black text-xs flex items-center justify-center shrink-0 ${
-                              isOut
-                                ? 'bg-purple-100 text-purple-700 border border-purple-200'
-                                : 'bg-slate-100 text-slate-700 border border-slate-200'
-                            }`}
+                            className={`w-9 h-9 rounded-xl font-bold text-xs flex items-center justify-center shrink-0 ${isOut
+                              ? 'bg-purple-100 text-purple-700 border border-purple-200'
+                              : 'bg-slate-100 text-slate-700 border border-slate-200'
+                              }`}
                           >
                             {getInitials(emp.name)}
                           </div>
@@ -961,22 +955,21 @@ const OutstationDashboard = () => {
                             </div>
                           </div>
                         ) : (
-                          <span className="text-[11px] font-semibold text-slate-400 italic">No location recorded</span>
+                          <span className="text-[11px] font-semibold text-slate-400">No location recorded</span>
                         )}
                       </td>
 
                       {/* Distance from Working Place */}
                       <td className="py-3.5 px-4 text-right whitespace-nowrap">
                         <span
-                          className={`inline-flex items-center justify-end px-2.5 py-1 rounded-lg font-extrabold text-xs tabular-nums ${
-                            emp.distanceMeters === null
-                              ? 'text-slate-400 bg-slate-50'
-                              : isBeyondThreshold
-                                ? 'bg-purple-50 text-purple-700 border border-purple-200'
-                                : isInRequestZone
-                                  ? 'bg-indigo-50 text-indigo-700 border border-indigo-200'
-                                  : 'bg-slate-100 text-slate-700'
-                          }`}
+                          className={`inline-flex items-center justify-end px-2.5 py-1 rounded-lg font-extrabold text-xs tabular-nums ${emp.distanceMeters === null
+                            ? 'text-slate-400 bg-slate-50'
+                            : isBeyondThreshold
+                              ? 'bg-purple-50 text-purple-700 border border-purple-200'
+                              : isInRequestZone
+                                ? 'bg-indigo-50 text-indigo-700 border border-indigo-200'
+                                : 'bg-slate-100 text-slate-700'
+                            }`}
                         >
                           {formatDistance(emp.distanceKm, emp.distanceMeters)}
                         </span>
@@ -1055,7 +1048,7 @@ const OutstationDashboard = () => {
           <div className="bg-white rounded-3xl border border-slate-200 shadow-2xl w-full max-w-md p-6 space-y-4">
             <div className="flex items-start justify-between gap-3">
               <div>
-                <h3 className="text-base font-black text-slate-900 m-0">
+                <h3 className="text-base font-bold text-slate-900 m-0">
                   {statusModal.targetStatus === 'OUTSTATION' ? 'Mark Employee as Outstation' : 'Set Employee Status to Normal'}
                 </h3>
                 <p className="text-xs font-semibold text-slate-500 mt-1 mb-0">
@@ -1137,11 +1130,10 @@ const OutstationDashboard = () => {
                       key={opt.id}
                       type="button"
                       onClick={() => setCutoffChoice(opt.id)}
-                      className={`w-full text-left p-3 rounded-2xl border transition-all cursor-pointer ${
-                        cutoffChoice === opt.id
-                          ? 'bg-purple-50 border-purple-400'
-                          : 'bg-slate-50 border-slate-200 hover:bg-white'
-                      }`}
+                      className={`w-full text-left p-3 rounded-2xl border transition-all cursor-pointer ${cutoffChoice === opt.id
+                        ? 'bg-purple-50 border-purple-400'
+                        : 'bg-slate-50 border-slate-200 hover:bg-white'
+                        }`}
                     >
                       <div className="text-xs font-extrabold text-slate-900">{opt.title}</div>
                       <div className="text-[11px] font-semibold text-slate-500 mt-0.5">{opt.desc}</div>
@@ -1167,11 +1159,10 @@ const OutstationDashboard = () => {
                 hhmmToMinutes(effectiveTimeInput, 600) < hhmmToMinutes(savedRules.returnZeroFoodCutoffTime || '10:00', 600);
               return (
                 <div className="space-y-2.5">
-                  <div className={`p-3 rounded-2xl border text-xs ${
-                    isBeforeReturnCutoff
-                      ? 'bg-rose-50 border-rose-200 text-rose-800'
-                      : 'bg-blue-50 border-blue-200 text-blue-900'
-                  }`}>
+                  <div className={`p-3 rounded-2xl border text-xs ${isBeforeReturnCutoff
+                    ? 'bg-rose-50 border-rose-200 text-rose-800'
+                    : 'bg-blue-50 border-blue-200 text-blue-900'
+                    }`}>
                     {isBeforeReturnCutoff ? (
                       <p className="font-bold m-0">
                         Return time ({formatHHMM12h(effectiveTimeInput)}) is before {savedRules.returnZeroFoodCutoffLabel} → Food limit for {formatYMDDisplay(effectiveDateInput)} will be <strong>₹0</strong>.
@@ -1182,13 +1173,12 @@ const OutstationDashboard = () => {
                       </p>
                     )}
                   </div>
-                  <div className={`p-3.5 rounded-2xl border text-xs space-y-1 ${
-                    daysLeft < 0
-                      ? 'bg-rose-50 border-rose-200 text-rose-800'
-                      : isBackdated
-                        ? 'bg-amber-50 border-amber-200 text-amber-900'
-                        : 'bg-emerald-50 border-emerald-200 text-emerald-900'
-                  }`}>
+                  <div className={`p-3.5 rounded-2xl border text-xs space-y-1 ${daysLeft < 0
+                    ? 'bg-rose-50 border-rose-200 text-rose-800'
+                    : isBackdated
+                      ? 'bg-amber-50 border-amber-200 text-amber-900'
+                      : 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                    }`}>
                     {daysLeft < 0 ? (
                       <p className="font-bold m-0">
                         Claim window ended on {formatYMDDisplay(deadlineYmd)}. Food &amp; Lodging will hide immediately for this employee.
@@ -1219,11 +1209,10 @@ const OutstationDashboard = () => {
                 type="button"
                 disabled={updatingStatusId === statusModal.employee.employeeId}
                 onClick={handleConfirmStatusChange}
-                className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-extrabold text-white shadow-sm cursor-pointer disabled:opacity-50 ${
-                  statusModal.targetStatus === 'OUTSTATION'
-                    ? 'bg-purple-600 hover:bg-purple-700'
-                    : 'bg-emerald-600 hover:bg-emerald-700'
-                }`}
+                className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-extrabold text-white shadow-sm cursor-pointer disabled:opacity-50 ${statusModal.targetStatus === 'OUTSTATION'
+                  ? 'bg-purple-600 hover:bg-purple-700'
+                  : 'bg-emerald-600 hover:bg-emerald-700'
+                  }`}
               >
                 {updatingStatusId === statusModal.employee.employeeId && <Loader2 size={13} className="animate-spin" />}
                 <span>{statusModal.targetStatus === 'OUTSTATION' ? 'Confirm Outstation' : 'Confirm Normal'}</span>

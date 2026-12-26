@@ -82,6 +82,17 @@ const Employees = () => {
   const [saving, setSaving] = useState(false);
   const [updatingEmploymentStatusIds, setUpdatingEmploymentStatusIds] = useState({});
   const [updatingPayrollIds, setUpdatingPayrollIds] = useState({});
+  const [updatingLeaveBenefitsIds, setUpdatingLeaveBenefitsIds] = useState({});
+  const [leaveBenefitsTouched, setLeaveBenefitsTouched] = useState(false);
+
+  const hasCrossedThreeMonths = (joiningDate) => {
+    if (!joiningDate) return false;
+    const join = new Date(joiningDate);
+    if (isNaN(join.getTime())) return false;
+    const eligible = new Date(join.getTime());
+    eligible.setMonth(eligible.getMonth() + 3);
+    return Date.now() >= eligible.getTime();
+  };
   const [confirmData, setConfirmData] = useState({ show: false, type: '', action: null, message: '' });
   const [showPassword, setShowPassword] = useState(false);
   const [resetPasswordEnabled, setResetPasswordEnabled] = useState(false);
@@ -131,7 +142,35 @@ const Employees = () => {
     setCurrentPage(1);
   }, [searchTerm, filters, selectedDate]);
 
+  const isConsoleAdminAccount = (emp) => {
+    if (!emp) return false;
+    const role = String(emp.role || '').trim().toLowerCase().replace(/[-\s]/g, '_');
+    const roleCode = String(emp.roleCode || '').trim().toUpperCase().replace(/[-\s]/g, '_');
+    const designation = String(emp.designation || '').trim().toLowerCase();
+    const deptAdminType = String(emp.departmentAdminType || emp.adminType || '').trim().toLowerCase();
+
+    if (emp.scope === 'GLOBAL' || emp.isSuperAdmin === true) return true;
+    if ([
+      'superadmin', 'super_admin', 'company_admin', 'companyadmin',
+      'hr_admin', 'hr', 'store_admin', 'store', 'store_manager',
+      'account_admin', 'accounts_admin', 'accounts', 'finance', 'department_admin'
+    ].includes(role)) return true;
+    if ([
+      'ADMIN', 'SUPER_ADMIN', 'SUPERADMIN', 'COMPANY_ADMIN', 'COMPANYADMIN',
+      'TCSA1', 'TCCA1', 'HR_ADMIN', 'STORE_ADMIN', 'ACCOUNT_ADMIN', 'ACCOUNTS_ADMIN'
+    ].includes(roleCode)) return true;
+    if (['hr', 'store', 'accounts', 'account', 'finance'].includes(deptAdminType)) return true;
+    if ([
+      'super administrator', 'super admin', 'company admin', 'company administrator',
+      'hr admin', 'account admin', 'accounts admin', 'store admin'
+    ].includes(designation)) return true;
+    if (role === 'admin' && (!roleCode || roleCode === 'ADMIN')) return true;
+    return false;
+  };
+
   const filteredEmployees = employees.filter(emp => {
+    if (isConsoleAdminAccount(emp)) return false;
+
     const searchLower = (searchTerm || '').toLowerCase().trim();
     const matchesSearch = !searchLower ||
       (emp.name || '').toLowerCase().includes(searchLower) ||
@@ -200,6 +239,7 @@ const Employees = () => {
     role: '',
     status: '',
     employmentStatus: 'Training',
+    leaveBenefitsEnabled: false,
     joiningDate: new Date().toISOString().split('T')[0],
     roleLevel: '',
     roleGrade: '',
@@ -427,6 +467,7 @@ const Employees = () => {
     setShowPassword(false);
     setActiveModalDropdown(null);
     setShowJoiningCalendar(false);
+    setLeaveBenefitsTouched(false);
 
     const safeFormatDate = (d, fallback = '') => {
       if (!d) return fallback;
@@ -461,6 +502,7 @@ const Employees = () => {
         role: emp.role || 'employee',
         status: emp.status || 'active',
         employmentStatus: emp.employmentStatus || 'Training',
+        leaveBenefitsEnabled: emp.leaveBenefitsEnabled === true,
         profileImage: emp.profileImage || '',
         joiningDate: safeFormatDate(emp.joiningDate, safeFormatDate(emp.createdAt, new Date().toISOString().split('T')[0])),
         roleLevel: emp.roleLevel || '',
@@ -497,6 +539,7 @@ const Employees = () => {
         role: 'employee',
         status: 'active',
         employmentStatus: 'Training',
+        leaveBenefitsEnabled: false,
         profileImage: '',
         joiningDate: new Date().toISOString().split('T')[0],
         roleLevel: '',
@@ -730,6 +773,8 @@ const Employees = () => {
         if (key === 'profileImage' && typeof formData[key] === 'string') return;
         // When editing, do not add password here; handled explicitly below
         if (editingEmployee && key === 'password') return;
+        // Only send leaveBenefitsEnabled when explicitly toggled so 3-month default rule applies automatically
+        if (key === 'leaveBenefitsEnabled' && !leaveBenefitsTouched) return;
         if (key === 'documents') {
           data.append('documents', JSON.stringify(formData.documents || []));
           return;
@@ -841,6 +886,36 @@ const Employees = () => {
       toast.error(err.response?.data?.message || 'Failed to update payroll setting');
     } finally {
       setUpdatingPayrollIds(prev => {
+        const next = { ...prev };
+        delete next[emp._id];
+        return next;
+      });
+    }
+  };
+
+  const handleToggleLeaveBenefits = async (emp) => {
+    const prevVal = emp.leaveBenefitsEnabled === true;
+    const nextVal = !prevVal;
+
+    setEmployees(prev =>
+      prev.map(item =>
+        item._id === emp._id ? { ...item, leaveBenefitsEnabled: nextVal } : item
+      )
+    );
+    setUpdatingLeaveBenefitsIds(prev => ({ ...prev, [emp._id]: true }));
+
+    try {
+      await api.put(`/employees/${emp._id}`, { leaveBenefitsEnabled: nextVal });
+      toast.success(`Leave benefits turned ${nextVal ? 'ON' : 'OFF'} for ${emp.name}`);
+    } catch (err) {
+      setEmployees(prev =>
+        prev.map(item =>
+          item._id === emp._id ? { ...item, leaveBenefitsEnabled: prevVal } : item
+        )
+      );
+      toast.error(err.response?.data?.message || 'Failed to update leave benefits setting');
+    } finally {
+      setUpdatingLeaveBenefitsIds(prev => {
         const next = { ...prev };
         delete next[emp._id];
         return next;
@@ -1035,7 +1110,7 @@ const Employees = () => {
                 <th className="px-4 py-4 text-[10px] font-extrabold text-indigo-600 tracking-widest text-center border border-slate-200">Contacts</th>
                 <th className="px-4 py-4 text-[10px] font-extrabold text-indigo-600 tracking-widest text-center border border-slate-200">Location</th>
                 <th className="px-4 py-4 text-[10px] font-extrabold text-indigo-600 tracking-widest text-center border border-slate-200">Joined</th>
-                <th className="px-4 py-4 text-[10px] font-extrabold text-indigo-600 tracking-widest text-center border border-slate-200">Employment Status / Payroll</th>
+                <th className="px-4 py-4 text-[10px] font-extrabold text-indigo-600 tracking-widest text-center border border-slate-200">Employment Status / Payroll / Leave Benefits</th>
                 <th className="px-4 py-4 text-[10px] font-extrabold text-indigo-600 tracking-widest text-center border border-slate-200">Status</th>
                 <th className="px-2 py-4 text-[10px] font-extrabold text-indigo-600 tracking-widest text-center border border-slate-200">Actions</th>
               </tr>
@@ -1169,6 +1244,7 @@ const Employees = () => {
                               ? 'bg-amber-50 text-amber-800 border-amber-200 focus:border-amber-400'
                               : 'bg-sky-50 text-sky-700 border-sky-200 focus:border-sky-400';
                           const isPayrollEnabled = emp.payrollEnabled !== false;
+                          const isLeaveBenefitsEnabled = emp.leaveBenefitsEnabled === true;
                           return (
                             <div className="flex flex-col items-center gap-1.5">
                               <select
@@ -1209,6 +1285,37 @@ const Employees = () => {
                                   <span
                                     className={`inline-block h-2.5 w-2.5 transform rounded-full bg-white shadow-xs transition-transform ${
                                       isPayrollEnabled ? 'translate-x-3' : 'translate-x-0.5'
+                                    }`}
+                                  />
+                                </span>
+                              </button>
+                              <button
+                                type="button"
+                                role="switch"
+                                aria-checked={isLeaveBenefitsEnabled}
+                                aria-label={`Leave benefits for ${emp.name}`}
+                                disabled={Boolean(updatingLeaveBenefitsIds[emp._id])}
+                                onClick={() => handleToggleLeaveBenefits(emp)}
+                                title={
+                                  isLeaveBenefitsEnabled
+                                    ? 'Leave Benefits ON — click to turn OFF'
+                                    : 'Leave Benefits OFF — click to turn ON'
+                                }
+                                className={`inline-flex items-center justify-between gap-1.5 w-full px-2 py-1 rounded-lg text-[10px] font-bold border transition-all cursor-pointer disabled:opacity-60 ${
+                                  isLeaveBenefitsEnabled
+                                    ? 'bg-indigo-50/80 text-indigo-700 border-indigo-200 hover:border-indigo-300'
+                                    : 'bg-slate-100 text-slate-500 border-slate-200 hover:border-slate-300'
+                                }`}
+                              >
+                                <span>Leave Benefits {isLeaveBenefitsEnabled ? 'ON' : 'OFF'}</span>
+                                <span
+                                  className={`relative inline-flex h-3.5 w-6 shrink-0 items-center rounded-full transition-colors ${
+                                    isLeaveBenefitsEnabled ? 'bg-indigo-600' : 'bg-slate-300'
+                                  }`}
+                                >
+                                  <span
+                                    className={`inline-block h-2.5 w-2.5 transform rounded-full bg-white shadow-xs transition-transform ${
+                                      isLeaveBenefitsEnabled ? 'translate-x-3' : 'translate-x-0.5'
                                     }`}
                                   />
                                 </span>
@@ -1398,7 +1505,13 @@ const Employees = () => {
                                 <CalendarPicker
                                   selectedDate={formData.joiningDate}
                                   onSelect={(date) => {
-                                    setFormData({ ...formData, joiningDate: date });
+                                    setFormData(prev => ({
+                                      ...prev,
+                                      joiningDate: date,
+                                      ...(!leaveBenefitsTouched
+                                        ? { leaveBenefitsEnabled: hasCrossedThreeMonths(date) }
+                                        : {}),
+                                    }));
                                     setShowJoiningCalendar(false);
                                   }}
                                   onClose={() => setShowJoiningCalendar(false)}
@@ -1751,6 +1864,41 @@ const Employees = () => {
                           <option value="Probation">Probation</option>
                           <option value="Permanent">Permanent</option>
                         </select>
+                      </div>
+
+                      <div className="space-y-3">
+                        <label className="text-[11px] font-bold text-slate-400 tracking-widest ml-1">
+                          Leave Benefits
+                        </label>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={Boolean(formData.leaveBenefitsEnabled)}
+                          onClick={() => {
+                            setLeaveBenefitsTouched(true);
+                            setFormData({ ...formData, leaveBenefitsEnabled: !formData.leaveBenefitsEnabled });
+                          }}
+                          className={`w-full px-5 py-4 rounded-2xl border-2 transition-all flex items-center justify-between cursor-pointer ${
+                            formData.leaveBenefitsEnabled
+                              ? 'bg-indigo-50 border-indigo-200 text-indigo-700'
+                              : 'bg-slate-50 border-transparent text-slate-600 hover:border-indigo-100'
+                          }`}
+                        >
+                          <span className="text-sm font-bold">
+                            Leave Benefits {formData.leaveBenefitsEnabled ? 'ON' : 'OFF'}
+                          </span>
+                          <span
+                            className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors ${
+                              formData.leaveBenefitsEnabled ? 'bg-indigo-600' : 'bg-slate-300'
+                            }`}
+                          >
+                            <span
+                              className={`inline-block h-4 w-4 transform rounded-full bg-white shadow transition-transform ${
+                                formData.leaveBenefitsEnabled ? 'translate-x-6' : 'translate-x-1'
+                              }`}
+                            />
+                          </span>
+                        </button>
                       </div>
 
                       {/* Company Admin Created Levels / Roles */}

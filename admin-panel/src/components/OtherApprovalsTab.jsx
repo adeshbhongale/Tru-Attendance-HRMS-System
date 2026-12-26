@@ -135,7 +135,10 @@ const OtherApprovalsTab = ({
   }, [selectedCompanyId, statusTab, onPendingCountChange]);
 
   useEffect(() => {
-    loadApprovals();
+    const timerId = setTimeout(() => {
+      loadApprovals();
+    }, 0);
+    return () => clearTimeout(timerId);
   }, [loadApprovals]);
 
   // Build category pills dynamically so future approval types automatically appear

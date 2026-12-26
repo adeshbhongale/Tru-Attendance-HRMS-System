@@ -70,10 +70,6 @@ const PayslipPreviewModal = ({
   const [addrSpacings, setAddrSpacings] = useState(() => DEFAULT_ADDRESS_LINES.map(() => 0));
 
   useEffect(() => {
-    setActiveIndex(0);
-  }, [open, payslips.length, payslip]);
-
-  useEffect(() => {
     if (!open) return;
     let cancelled = false;
     const compute = () => {
@@ -92,6 +88,11 @@ const PayslipPreviewModal = ({
   }, [open]);
 
   if (!open || list.length === 0) return null;
+
+  const handleClose = () => {
+    setActiveIndex(0);
+    onClose?.();
+  };
 
   const safeIndex = Math.min(activeIndex, list.length - 1);
   const current = list[safeIndex];
@@ -175,7 +176,7 @@ const PayslipPreviewModal = ({
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/55 backdrop-blur-xs p-4"
-      onClick={onClose}
+      onClick={handleClose}
     >
       <div
         className="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-4xl max-h-[92vh] flex flex-col overflow-hidden"
@@ -232,7 +233,7 @@ const PayslipPreviewModal = ({
             </button>
             <button
               type="button"
-              onClick={onClose}
+              onClick={handleClose}
               aria-label="Close payslip preview"
               className="p-2 rounded-xl text-slate-500 hover:text-slate-900 hover:bg-slate-200/70 transition-colors cursor-pointer"
             >

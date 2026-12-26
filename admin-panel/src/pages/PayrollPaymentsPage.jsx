@@ -44,7 +44,7 @@ const fmtDateTime = (val) => {
 const PayrollPaymentsPage = () => {
   const { user } = useSelector((state) => state.auth);
   const selectedCompanyId = (() => {
-    try { return localStorage.getItem('selectedCompanyId') || ''; } catch (_) { return ''; }
+    try { return localStorage.getItem('selectedCompanyId') || ''; } catch { return ''; }
   })();
 
   const [month, setMonth] = useState(() => new Date().getMonth() + 1);
@@ -104,7 +104,10 @@ const PayrollPaymentsPage = () => {
   }, [reqConfig]);
 
   useEffect(() => {
-    fetchPayrollPayments();
+    const timerId = setTimeout(() => {
+      fetchPayrollPayments();
+    }, 0);
+    return () => clearTimeout(timerId);
   }, [fetchPayrollPayments]);
 
   const departments = useMemo(() => {
@@ -174,7 +177,7 @@ const PayrollPaymentsPage = () => {
         upRes = await api.post('/expense/uploads', formData, {
           headers: { 'Content-Type': 'multipart/form-data' },
         });
-      } catch (_) {
+      } catch {
         upRes = await api.post('/upload', formData, {
           headers: { 'Content-Type': 'multipart/form-data' },
         });

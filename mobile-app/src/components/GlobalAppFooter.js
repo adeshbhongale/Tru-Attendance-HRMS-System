@@ -284,6 +284,13 @@ const GlobalAppFooter = ({ navigation, currentScreen }) => {
     animFrameRef.current = requestAnimationFrame(step);
   };
 
+  useEffect(() => () => {
+    if (animFrameRef.current) {
+      cancelAnimationFrame(animFrameRef.current);
+      animFrameRef.current = null;
+    }
+  }, []);
+
   // PanResponder for continuous 360° circular drag spinning
   const panResponder = useRef(
     PanResponder.create({

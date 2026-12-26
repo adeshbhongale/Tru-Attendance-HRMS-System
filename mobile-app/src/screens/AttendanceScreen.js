@@ -39,6 +39,8 @@ import api from '../api/axios';
 // import { useSidebar } from '../context/SidebarContext'; // SIDEBAR COMMENTED OUT
 import HRModuleFooter from '../components/HRModuleFooter';
 import LivenessCameraModal from '../components/LivenessCameraModal';
+import OutstationStatusOverlay from '../components/OutstationStatusOverlay';
+import expenseApi from '../modules/hr/expense/api/expenseApi';
 import {
   isDeviceOnline,
   isOfflineOrServerUnavailableError,
@@ -225,6 +227,55 @@ const AttendanceScreen = ({ navigation }) => {
   const successTimerRef = useRef(null);
 
   const [todayAttendance, setTodayAttendance] = useState(initialSnap?.todayAttendance || null);
+  const [outstationState, setOutstationState] = useState(null);
+  const lastOutstationFetchRef = useRef({ time: 0, lat: null, lng: null, punchInKey: null, isOut: null });
+
+  const refreshOutstationState = async (coordsOverride = null) => {
+    try {
+      const lat = location?.coords?.latitude ?? location?.latitude;
+      const lng = location?.coords?.longitude ?? location?.longitude;
+      const c = coordsOverride || (lat != null && lng != null ? { lat, lng } : null);
+      lastOutstationFetchRef.current = {
+        time: Date.now(),
+        lat: c?.lat ?? null,
+        lng: c?.lng ?? null,
+        punchInKey: todayAttendance?.punchIn?.time || null,
+        isOut: Boolean(todayAttendance?.isOutstation),
+      };
+      const res = await expenseApi.getOutstationStatus(c);
+      if (res?.success && res?.data) {
+        setOutstationState(res.data);
+      }
+    } catch (_) {}
+  };
+
+  useEffect(() => {
+    const prev = lastOutstationFetchRef.current;
+    const punchInKey = todayAttendance?.punchIn?.time || null;
+    const isOut = Boolean(todayAttendance?.isOutstation);
+    const curLat = location?.coords?.latitude ?? location?.latitude ?? null;
+    const curLng = location?.coords?.longitude ?? location?.longitude ?? null;
+
+    const isFirstFetch = prev.time === 0;
+    const attendanceChanged = prev.punchInKey !== punchInKey || prev.isOut !== isOut;
+    const gotFirstGps = prev.lat == null && curLat != null && curLng != null;
+    if (isFirstFetch || attendanceChanged || gotFirstGps) {
+      refreshOutstationState(curLat != null && curLng != null ? { lat: curLat, lng: curLng } : null);
+      return;
+    }
+
+    // Re-check on GPS coordinate updates when user moves >= 200m (or >= 60s elapsed) so both
+    // the Request Outstation card (>= requestDistanceKm) and Near-Workplace popup stay accurate
+    if (curLat != null && curLng != null) {
+      const movedMeters = prev.lat != null && prev.lng != null
+        ? haversineDistance(prev.lat, prev.lng, curLat, curLng)
+        : Infinity;
+      const elapsedMs = Date.now() - prev.time;
+      if (movedMeters >= 200 || elapsedMs >= 60000) {
+        refreshOutstationState({ lat: curLat, lng: curLng });
+      }
+    }
+  }, [todayAttendance?.punchIn?.time, todayAttendance?.isOutstation, location?.latitude, location?.longitude, outstationState?.isOutstationActive]);
   const [office, setOffice] = useState(initialSnap?.office || null);
   const [distance, setDistance] = useState(0);
   const [refreshing, setRefreshing] = useState(false);
@@ -462,6 +513,11 @@ const AttendanceScreen = ({ navigation }) => {
             if (fix) finish(fix, 'watchPositionAsync');
           }
         );
+        if (resolved && watchSub) {
+          try { watchSub.remove(); } catch (_) {}
+          watchSub = null;
+          return;
+        }
       } catch (watchErr) {
         // silent
       }
@@ -1635,19 +1691,16 @@ const AttendanceScreen = ({ navigation }) => {
                       </>
                     )}
                   </View>
-                  {/* Subtle Outstation Indicator */}
-                  {(todayAttendance?.isOutstation || (office && distance >= (office.outstationThreshold || 150000))) && (
+                  {/* Subtle Outstation Indicator (shown ONLY when approved Outstation session is ACTIVE) */}
+                  {outstationState?.isOutstationActive && (
                     <View className="mt-2.5 pt-2 border-t border-slate-100 flex-row items-center justify-between">
                       <View className="flex-row items-center flex-1 mr-5">
                         <View className="w-1.5 h-1.5 rounded-full bg-purple-600 mr-1.5" />
                         <Text className="text-[11px] font-bold text-purple-800">Outstation Duty</Text>
                         <Text className="text-[10px] text-slate-400 font-medium ml-1" numberOfLines={1}>
-                          · {todayAttendance?.outstationDistanceKm || Math.round(distance / 1000)} km from office
+                          · {outstationState?.activeSession?.maxDistanceKm || todayAttendance?.outstationDistanceKm || Math.round(distance / 1000)} km from office
                         </Text>
                       </View>
-                      {/* <View className="bg-purple-50 border border-purple-200/60 px-1.5 py-0.5 rounded">
-                        <Text className="text-[9px] font-bold text-purple-700 ml-2">150+ km</Text>
-                      </View> */}
                     </View>
                   )}
                 </>
@@ -2481,6 +2534,22 @@ const AttendanceScreen = ({ navigation }) => {
           <Text className="text-white font-bold text-sm text-center flex-1">{toast.message}</Text>
         </View>
       )}
+
+      {/* Outstation Request Card / Pending Banner / Near-Workplace Close Popup */}
+      <OutstationStatusOverlay
+        outstationState={outstationState}
+        coords={(location?.coords?.latitude ?? location?.latitude) != null && (location?.coords?.longitude ?? location?.longitude) != null
+          ? { lat: location?.coords?.latitude ?? location?.latitude, lng: location?.coords?.longitude ?? location?.longitude }
+          : null}
+        showBanner={false}
+        bannerStyle={{ marginHorizontal: 16, marginTop: 6, marginBottom: 6 }}
+        onStateUpdated={(next) => {
+          setOutstationState(next);
+          if (!next?.isOutstationActive && todayAttendance?.isOutstation) {
+            setTodayAttendance((prev) => (prev ? { ...prev, isOutstation: false, outstationDistanceKm: 0 } : prev));
+          }
+        }}
+      />
 
       {/* HR Module Footer */}
       <HRModuleFooter navigation={navigation} currentScreen="attendance" />

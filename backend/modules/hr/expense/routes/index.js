@@ -48,7 +48,20 @@ router.get('/employees', master.employeeOptions);
 
 // Mobile form configuration (types per mode, receipt / remark / full-payment limits)
 router.get('/claim-config', claim.getClaimConfig);
-// Super Admin claim submission switch (ON/OFF) & normal claim max past-day limit
+// Outstation status, near-workplace prompt close & dismissal (Dashboard, Attendance, Claims)
+router.get('/outstation-status', claim.getOutstationStatus);
+router.post('/outstation-status/close', claim.closeOutstationStatus);
+router.post('/outstation-status/dismiss-prompt', claim.dismissOutstationPrompt);
+// Outstation conversion requests (Employee apply beyond dynamic km -> Reporting Manager / Admin Other Approvals)
+router.post('/outstation-requests', claim.submitOutstationRequest);
+router.get('/outstation-requests/my', claim.getMyOutstationRequests);
+router.get('/outstation-requests/team', claim.getTeamOutstationRequests);
+router.post('/outstation-requests/:id/approve', claim.approveOutstationRequest);
+router.post('/outstation-requests/:id/reject', claim.rejectOutstationRequest);
+// Admin Panel Outstation Dashboard & manual employee status override (Company Admin & Super Admin)
+router.get('/outstation/dashboard', master.getOutstationDashboard);
+router.put('/outstation/employees/:userId/status', master.updateEmployeeOutstationStatus);
+// Super Admin claim submission switch (ON/OFF) & normal claim max past-day limit & outstation rules
 router.get('/claim-control', master.getClaimControl);
 router.put('/claim-control', master.updateClaimControl);
 // Travel modes + subtypes with the employee's Level Entitlement for each (all modes visible to all)

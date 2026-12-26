@@ -179,7 +179,7 @@ const TransactionDetailPage = () => {
       try {
         await api.delete(`/transactions/${id}`);
         alert('Material request deleted successfully.');
-        navigate('/materials');
+        navigate('/material-movement-dashboard');
       } catch (err) {
         alert(err.response?.data?.message || 'Failed to delete transaction request.');
       }
@@ -364,13 +364,17 @@ const TransactionDetailPage = () => {
   }
 
   const isSender = txn.requester?._id === user?._id || txn.requester === user?._id;
-  const isAdmin = activeRole.role === 'super_admin';
-  const isStore = activeRole.role === 'super_admin' || (activeRole.role === 'department_admin' && activeRole.adminType === 'store');
+  const isSuperAdmin = ['super_admin', 'superadmin'].includes(activeRole.role) || user?.scope === 'GLOBAL' || String(user?.roleCode || '').toUpperCase() === 'TCSA1';
+  const isAdmin = isSuperAdmin || ['company_admin', 'companyadmin', 'admin'].includes(activeRole.role);
+  const canDelete = ['submitted', 'draft'].includes(String(txn.status || '').toLowerCase()) && (isSender || isSuperAdmin);
+  const isStore = isAdmin
+    || ['store_admin', 'store', 'store_manager'].includes(activeRole.role)
+    || (activeRole.role === 'department_admin' && activeRole.adminType === 'store');
   const canApprove = (
-    activeRole.role === 'super_admin' ||
+    isAdmin ||
     (activeRole.role === 'team_lead' && txn.status === 'submitted') ||
     (activeRole.role === 'department_admin' && activeRole.adminType === 'management' && ['submitted', 'tl_approved'].includes(txn.status))
-  ) && (!isSender || activeRole.role === 'super_admin') && ['submitted', 'tl_approved'].includes(txn.status);
+  ) && (!isSender || isAdmin) && ['submitted', 'tl_approved'].includes(txn.status);
 
   const unifiedTimeline = buildUnifiedTimeline();
 
@@ -422,7 +426,7 @@ const TransactionDetailPage = () => {
             </div>
           )}
 
-          {isAdmin && (
+          {canDelete && (
             <Button size="sm" variant="danger" onClick={handleDeleteRequest}>
               Delete Voucher
             </Button>

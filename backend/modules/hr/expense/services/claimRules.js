@@ -9,6 +9,7 @@ const { calculateItem, round2, roundRupee } = require('./calculationEngine');
 const { getISTDateComponents, createDateFromIST } = require('../../../../utils/timezone');
 const food = require('./foodEntitlementService');
 const travelPolicy = require('./travelPolicyService');
+const outstationService = require('../../../../services/outstationService');
 
 /**
  * Expense claim rule engine.
@@ -555,6 +556,7 @@ function resolvePolicyConfig(policy) {
     approvalLimitRules: Array.isArray(p.approvalLimitRules) ? p.approvalLimitRules : [],
     payLimitConfig: resolvePayLimitConfig(p, { policy: p }),
     cfoApprovalConfig: resolveCfoApprovalConfig(p, { policy: p }),
+    outstationRules: outstationService.resolveOutstationRules(p),
     approvalRequired: !!p.approvalRequired,
   };
 }
@@ -2069,7 +2071,26 @@ async function calculateAmounts({ input, typeConfig, employees, policy, entitlem
         const ln = getEmployeeLevelNumber(emp);
         const gc = getEmployeeGradeCode(emp);
         const ent = findEntitlement(entitlements, ln, gc, destinationClass, entryCode);
-        return (ent && ent.amount > 0) ? ent.amount : 0;
+        const baseCap = (ent && ent.amount > 0) ? ent.amount : 0;
+        if (entryCode === 'FOOD') {
+          const overrideCap = foodContext?.normalCapOverride?.[String(emp._id)];
+          if (overrideCap !== null && overrideCap !== undefined && Number.isFinite(Number(overrideCap))) {
+            return baseCap > 0 ? round2(Math.min(baseCap, Math.max(0, Number(overrideCap)))) : round2(Math.max(0, Number(overrideCap)));
+          }
+        }
+        return baseCap;
+      });
+
+      const empHasCap = ordered.map((emp, idx) => {
+        if (!isCombinedLimitType) return false;
+        if (empDailyCaps[idx] > 0) return true;
+        if (entryCode === 'FOOD') {
+          const overrideCap = foodContext?.normalCapOverride?.[String(emp._id)];
+          if (overrideCap !== null && overrideCap !== undefined && Number.isFinite(Number(overrideCap))) {
+            return true;
+          }
+        }
+        return false;
       });
 
       const entryReceipts = Array.isArray(entry.receipts) && entry.receipts.length > 0
@@ -2081,7 +2102,7 @@ async function calculateAmounts({ input, typeConfig, employees, policy, entitlem
       let excessShares = [];
 
       if (ordered.length > 1) {
-        const hasCaps = isCombinedLimitType && empDailyCaps.some(cap => cap > 0);
+        const hasCaps = isCombinedLimitType && empHasCap.some(Boolean);
         if (hasCaps) {
           const remCaps = ordered.map((_, i) => Math.max(0, round2(empDailyCaps[i] - (priorAllowedPerEmp[i][entryCode] || 0))));
           const combinedRemaining = round2(remCaps.reduce((s, c) => s + c, 0));
@@ -2187,6 +2208,8 @@ async function calculateAmounts({ input, typeConfig, employees, policy, entitlem
         const priorKm = entryKmBucket ? (priorKmPerEmp[i][entryKmBucket] || 0) : 0;
         const priorOtherKm = entryKmBucket ? (otherClaimsKmPerEmp[i][entryKmBucket] || 0) : 0;
 
+        const foodOverride = entryCode === 'FOOD' ? foodContext?.normalCapOverride?.[String(emp._id)] : null;
+        const foodOverrideNote = entryCode === 'FOOD' ? (foodContext?.normalCapNote?.[String(emp._id)] || '') : '';
         const calc = await calculateItem({
           item,
           employeeLevelNumber: levelNumber,
@@ -2202,11 +2225,13 @@ async function calculateAmounts({ input, typeConfig, employees, policy, entitlem
           priorOtherClaimsKm: entryCode === 'CONVEYANCE' ? priorOtherKm : 0,
           sameDateEntryIndex: currentTypeIndex,
           sameDateEntriesCount: currentTypeCount,
+          overrideFoodDailyLimit: foodOverride !== undefined ? foodOverride : null,
+          overrideFoodLimitNote: foodOverrideNote,
         });
 
         const isConvDailyCapped = entryCode === 'CONVEYANCE' && calc.ruleCode === 'CONVEYANCE_DAILY_KM_CAP';
         if (ordered.length > 1) {
-          if (isCombinedLimitType && empDailyCaps[i] > 0) {
+          if (isCombinedLimitType && empHasCap[i]) {
             calc.policyLimit = empDailyCaps[i];
             calc.allowedAmount = allowedShares[i];
             calc.excessAmount = excessShares[i];

@@ -917,6 +917,17 @@ exports.getTrackingStats = async (req, res) => {
     });
 
     const { resolveOutstationDistanceMeters, getCachedOutstationDistanceMeters } = require('../utils/googleMaps');
+    const outstationService = require('../services/outstationService');
+    const OutstationSession = require('../models/OutstationSession');
+    const outstationCfg = await outstationService.getCompanyOutstationConfig(req.tenant?.companyId);
+    const activeOutstationByUser = new Map();
+    if (isToday && req.tenant?.companyId) {
+      const activeSessions = await OutstationSession.find({ companyId: req.tenant.companyId, status: 'ACTIVE' })
+        .select('userId maxDistanceKm startDistanceKm')
+        .lean()
+        .catch(() => []);
+      activeSessions.forEach((s) => activeOutstationByUser.set(String(s.userId), s));
+    }
     if (isToday) {
       // Warm outstation road-distance cache asynchronously instead of blocking dashboard load up to 2.5s;
       // below we read already-stored liveStatus.isOutstation / cached road distance instantly.
@@ -1145,7 +1156,11 @@ exports.getTrackingStats = async (req, res) => {
         let resolvedIsOutstation = false;
         let resolvedOutstationDist = 0;
         if (isToday) {
-          if (liveStatus && typeof liveStatus.isOutstation === 'boolean') {
+          const activeSession = activeOutstationByUser.get(userIdStr) || null;
+          if (activeSession) {
+            resolvedIsOutstation = true;
+            resolvedOutstationDist = activeSession.maxDistanceKm || activeSession.startDistanceKm || liveStatus?.outstationDistanceKm || att?.outstationDistanceKm || 0;
+          } else if (liveStatus && typeof liveStatus.isOutstation === 'boolean') {
             resolvedIsOutstation = liveStatus.isOutstation;
             resolvedOutstationDist = liveStatus.outstationDistanceKm || 0;
           } else {
@@ -1153,22 +1168,15 @@ exports.getTrackingStats = async (req, res) => {
             resolvedOutstationDist = att?.outstationDistanceKm || 0;
           }
           const outstationWp = assignedWorkingPlaceDoc || activeWorkingLocation;
-          if (matchedLocationDoc || (att && !att.isOutside && !isLiveFromToday)) {
+          if (!activeSession && (matchedLocationDoc || (att && !att.isOutside && !isLiveFromToday))) {
             resolvedIsOutstation = false;
             resolvedOutstationDist = 0;
           } else if (latestLat != null && latestLng != null && outstationWp?.latitude != null && outstationWp?.longitude != null) {
             const currentDistM = getCachedOutstationDistanceMeters(latestLat, latestLng, Number(outstationWp.latitude), Number(outstationWp.longitude));
-            if (currentDistM >= 150000) {
+            if (currentDistM >= outstationCfg.distanceThresholdMeters) {
               resolvedIsOutstation = true;
               resolvedOutstationDist = Math.round(currentDistM / 1000);
-            } else if (currentDistM < 150000) {
-              resolvedIsOutstation = false;
-              resolvedOutstationDist = 0;
-            }
-          }
-          if (false && resolvedIsOutstation && latestLat != null && latestLng != null && activeWorkingLocation?.latitude && activeWorkingLocation?.longitude) {
-            const currentDistM = calcMetersDist(latestLat, latestLng, Number(activeWorkingLocation.latitude), Number(activeWorkingLocation.longitude));
-            if (currentDistM < 150000) {
+            } else if (!activeSession && currentDistM < outstationCfg.distanceThresholdMeters) {
               resolvedIsOutstation = false;
               resolvedOutstationDist = 0;
             }
@@ -2537,7 +2545,11 @@ const _getTrackDetailsInternal = async (userId, query, reqUser) => {
       const Location = require('../models/Location');
       const User = require('../models/User');
       const userObj = await User.findById(userId).populate('workingPlace');
-      employeeOffice = userObj?.workingPlace || (await Location.findOne({ name: 'Office Main' }) || await Location.findOne());
+      const userCompId = userObj?.companyId || userObj?.company || null;
+      const locScope = userCompId ? { companyId: userCompId } : {};
+      employeeOffice = userObj?.workingPlace
+        || (await Location.findOne({ ...locScope, name: 'Office Main' }))
+        || (await Location.findOne(locScope).sort({ createdAt: 1 }));
     } catch (dbErr) {
       console.error('[Reports] Failed to fetch employee office details:', dbErr.message);
     }

@@ -84,7 +84,7 @@ test.before(async () => {
   await ensureExpenseMasters(otherCompanyId);
   await ExpensePolicy.updateMany(
     { companyId: { $in: [companyId, otherCompanyId] } },
-    { $set: { 'claimRules.normalClaimMaxPastDays': null } }
+    { $set: { 'claimRules.normalClaimMaxPastDays': null, 'outstationRules.enabled': false } }
   );
 });
 

@@ -40,6 +40,9 @@ async function calculateItem({
   // Daily KM consumption already used on this date (shared across CONVEYANCE + TRAVEL KM_RATE)
   priorKmOnDate = 0,
   priorOtherClaimsKm = 0,
+  // Optional outstation after-cutoff food cap (e.g. after 2:00 PM Day 1 limit)
+  overrideFoodDailyLimit = null,
+  overrideFoodLimitNote = '',
 }) {
   const expenseTypeCode = (item.expenseType || 'OTHER').toUpperCase();
   const requested = round2(item.requestedAmount ?? item.amount ?? 0);
@@ -218,8 +221,12 @@ async function calculateItem({
     }
 
     case 'FOOD': {
-      const baseEnt = baseEntitlement ? baseEntitlement.amount : 0;
-      if (baseEnt > 0) {
+      const rawBaseEnt = baseEntitlement ? baseEntitlement.amount : 0;
+      const hasOverride = overrideFoodDailyLimit !== null && overrideFoodDailyLimit !== undefined && Number.isFinite(Number(overrideFoodDailyLimit));
+      const baseEnt = hasOverride
+        ? (rawBaseEnt > 0 ? Math.min(rawBaseEnt, round2(Math.max(0, Number(overrideFoodDailyLimit)))) : round2(Math.max(0, Number(overrideFoodDailyLimit))))
+        : rawBaseEnt;
+      if (baseEnt > 0 || hasOverride) {
         // Date-accumulated daily limit enforcement
         const remainingDailyLimit = Math.max(0, round2(baseEnt - priorAllowedOnDate));
         allowed = Math.min(requested, remainingDailyLimit);
@@ -228,6 +235,9 @@ async function calculateItem({
         breakdown.rule = ruleCode;
         breakdown.sourceValues = {
           dailyEntitlement: baseEnt,
+          locationDailyEntitlement: rawBaseEnt,
+          afterCutoffApplied: hasOverride,
+          afterCutoffNote: overrideFoodLimitNote || '',
           priorAllowedOnDate,
           priorClaimedOnDate,
           remainingDailyLimit,
@@ -239,13 +249,13 @@ async function calculateItem({
 
         if (sameDateEntriesCount > 1 || priorOtherClaims > 0) {
           formula = `MIN(actual ₹${requested}, remaining daily entitlement ₹${remainingDailyLimit})`;
-          breakdown.steps.push(`Daily Food Entitlement: ₹${baseEnt}/day (${itemDate ? `Date: ${itemDate}, ` : ''}Entry ${sameDateEntryIndex} of ${sameDateEntriesCount})`);
+          breakdown.steps.push(`Daily Food Entitlement: ₹${baseEnt}/day${overrideFoodLimitNote ? ` (${overrideFoodLimitNote})` : ''} (${itemDate ? `Date: ${itemDate}, ` : ''}Entry ${sameDateEntryIndex} of ${sameDateEntriesCount})`);
           if (priorOtherClaims > 0) breakdown.steps.push(`Already claimed for this date in other claims: ₹${priorOtherClaims}`);
           breakdown.steps.push(`Previously allowed today: ₹${priorAllowedOnDate} -> Remaining daily budget: ₹${remainingDailyLimit}`);
           breakdown.steps.push(`MIN(${requested}, ${remainingDailyLimit}) = ${allowed}`);
         } else {
           formula = 'MIN(actual, daily entitlement)';
-          breakdown.steps.push(`Daily Food Entitlement: ₹${baseEnt}/day`);
+          breakdown.steps.push(`Daily Food Entitlement: ₹${baseEnt}/day${overrideFoodLimitNote ? ` (${overrideFoodLimitNote})` : ''}`);
           breakdown.steps.push(`MIN(${requested}, ${baseEnt}) = ${allowed}`);
         }
       } else {
@@ -399,11 +409,17 @@ async function calculateItem({
       }
     }
   } else if (expenseTypeCode === 'FOOD') {
-    const limitVal = baseEntitlement ? baseEntitlement.amount : allowed;
+    const hasEffectiveFoodLimit = Boolean(baseEntitlement) || Boolean(breakdown.sourceValues?.afterCutoffApplied);
+    const limitVal = breakdown.sourceValues?.dailyEntitlement !== undefined
+      ? breakdown.sourceValues.dailyEntitlement
+      : (baseEntitlement ? baseEntitlement.amount : allowed);
+    const cutoffNote = breakdown.sourceValues?.afterCutoffNote ? ` (${breakdown.sourceValues.afterCutoffNote})` : '';
     policyLimit = limitVal;
-    limitText = baseEntitlement ? `₹${limitVal}/day` : `Actuals (No limit)`;
-    if (!baseEntitlement) {
+    limitText = hasEffectiveFoodLimit ? `₹${limitVal}/day${cutoffNote}` : `Actuals (No limit)`;
+    if (!hasEffectiveFoodLimit) {
       plainExplanation = `Food expense of ₹${allowed} is fully allowed based on eligible actuals.`;
+    } else if (limitVal === 0 && breakdown.sourceValues?.afterCutoffApplied) {
+      plainExplanation = `₹0 food is allowed for this day${cutoffNote}. Therefore, ₹0 is allowed and ₹${excess} is excess.`;
     } else if (priorOtherClaims > 0) {
       const remLimit = breakdown.sourceValues?.remainingDailyLimit ?? Math.max(0, round2(limitVal - priorAllowedOnDate));
       const inClaim = round2(priorAllowedOnDate - priorOtherClaims);

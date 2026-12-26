@@ -249,6 +249,7 @@ test.before(async () => {
   activePolicy.approvalLimitRules = [{ roleName: 'Team Lead', levelNumber: 7, maxAmount: 500, status: 'active' }];
   activePolicy.conveyanceDailyKmLimits = { twoWheeler: 100, car: 100, eBike: 100, eCar: 100 };
   activePolicy.claimRules = { ...(activePolicy.claimRules || {}), normalClaimMaxPastDays: 365 };
+  activePolicy.outstationRules = { ...(activePolicy.outstationRules || {}), enabled: false };
   await activePolicy.save();
   // Seed low FOOD & LODGING entitlements for ALL levels/cities so claims above ₹200 / ₹500 produce excess
   await ExpenseEntitlement.updateMany(

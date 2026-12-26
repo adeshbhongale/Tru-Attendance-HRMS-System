@@ -84,11 +84,13 @@ const SearchableDropdown = ({
     window.addEventListener('scroll', handleScrollOrResize, true);
     window.addEventListener('resize', handleScrollOrResize);
 
+    let focusTimer = null;
     if (searchable) {
-      setTimeout(() => searchInputRef.current?.focus(), 60);
+      focusTimer = setTimeout(() => searchInputRef.current?.focus(), 60);
     }
 
     return () => {
+      if (focusTimer) clearTimeout(focusTimer);
       document.removeEventListener('mousedown', handleClickOutside);
       window.removeEventListener('scroll', handleScrollOrResize, true);
       window.removeEventListener('resize', handleScrollOrResize);

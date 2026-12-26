@@ -544,68 +544,65 @@ exports.processTrackingBatch = async (userId, batch, socketIo, companyId = null)
           autoNotif.triggerGeofenceEntry(resolvedUserId, locName, socketIo);
         }
 
-        // Outstation evaluation (>= 150 km / 150,000 meters from assigned working place / base office)
+        // Dynamic Outstation evaluation:
+        // - >= actual Outstation Distance (default 150 km) -> automatically activates Outstation session
+        // - < actual Outstation Distance (e.g. 50–149 km request zone) -> preserves any manager-approved ACTIVE session
         if (latestLat && latestLng && geofenceList && geofenceList.length > 0) {
+          const outstationService = require('./outstationService');
+          const outCfg = await outstationService.getCompanyOutstationConfig(resolvedCompanyId);
           const baseLoc = geofenceList[0];
-          const { calculateDistance } = require('../utils/geofence');
           const distFromBase = await resolveOutstationDistanceMeters(latestLat, latestLng, baseLoc.latitude, baseLoc.longitude);
-          const isOutstationNow = distFromBase >= 150000;
+          const distKm = Math.round(distFromBase / 1000);
+          const isOutstationNow = distFromBase >= outCfg.distanceThresholdMeters;
           const currentlyOutstation = attendance.isOutstation === true || liveStatus?.isOutstation === true;
-          if (isOutstationNow && !currentlyOutstation) {
-            const distKm = Math.round(distFromBase / 1000);
-            atomicUpdate.$set.isOutstation = true;
-            atomicUpdate.$set.wasOutstation = true;
-            atomicUpdate.$set.outstationDistanceKm = distKm;
-            atomicUpdate.$set.outstationDetectedAt = new Date();
-            attendance.isOutstation = true;
-            attendance.outstationDistanceKm = distKm;
-            if (liveStatus) {
-              liveStatus.isOutstation = true;
-              liveStatus.outstationDistanceKm = distKm;
-            }
-            if (cache?.liveStatus && resolvedUserId && resolvedCompanyId) {
-              cache.liveStatus.update(resolvedUserId.toString(), resolvedCompanyId.toString(), {
+
+          if (isOutstationNow) {
+            const actRes = await outstationService.activateOutstationIfNeeded({
+              companyId: resolvedCompanyId,
+              userId: resolvedUserId,
+              distanceMeters: distFromBase,
+              timestamp: new Date(),
+              source: 'LIVE_TRACKING',
+              attendanceId: attendance._id,
+              config: outCfg,
+            }).catch(() => ({ activated: false, session: null }));
+            if (!currentlyOutstation || actRes?.activated) {
+              atomicUpdate.$set.isOutstation = true;
+              atomicUpdate.$set.wasOutstation = true;
+              atomicUpdate.$set.outstationDistanceKm = distKm;
+              atomicUpdate.$set.outstationDetectedAt = actRes?.session?.startedAt || new Date();
+              attendance.isOutstation = true;
+              attendance.outstationDistanceKm = distKm;
+              if (liveStatus) {
+                liveStatus.isOutstation = true;
+                liveStatus.outstationDistanceKm = distKm;
+              }
+              if (cache?.liveStatus && resolvedUserId && resolvedCompanyId) {
+                cache.liveStatus.update(resolvedUserId.toString(), resolvedCompanyId.toString(), {
+                  isOutstation: true,
+                  outstationDistanceKm: distKm,
+                }).catch(() => {});
+              }
+              const outAlert = {
+                userId: resolvedUserId,
+                name: user?.name || liveStatus?.name || 'Employee',
                 isOutstation: true,
-                outstationDistanceKm: distKm
-              }).catch(() => {});
+                distanceKm: distKm,
+                timestamp: new Date(),
+              };
+              if (socketIo && resolvedCompanyId) {
+                socketIo.to(`company:${resolvedCompanyId}:admin`).emit('employeeOutstationAlert', outAlert);
+              }
             }
-            const outAlert = {
-              userId: resolvedUserId,
-              name: user?.name || liveStatus?.name || 'Employee',
-              isOutstation: true,
-              distanceKm: distKm,
-              timestamp: new Date()
-            };
-            if (socketIo && resolvedCompanyId) {
-              socketIo.to(`company:${resolvedCompanyId}:admin`).emit('employeeOutstationAlert', outAlert);
-            }
-          } else if (!isOutstationNow && currentlyOutstation) {
-            // Employee returned to working location (< 150 km) - automatically clear outstation
-            atomicUpdate.$set.isOutstation = false;
-            atomicUpdate.$set.outstationDistanceKm = 0;
-            atomicUpdate.$set.outstationDetectedAt = null;
-            atomicUpdate.$set.outstationReturnedAt = new Date();
-            attendance.isOutstation = false;
-            attendance.outstationDistanceKm = 0;
-            if (liveStatus) {
-              liveStatus.isOutstation = false;
-              liveStatus.outstationDistanceKm = 0;
-            }
-            if (cache?.liveStatus && resolvedUserId && resolvedCompanyId) {
-              cache.liveStatus.update(resolvedUserId.toString(), resolvedCompanyId.toString(), {
-                isOutstation: false,
-                outstationDistanceKm: 0
-              }).catch(() => {});
-            }
-            const clearAlert = {
-              userId: resolvedUserId,
-              name: user?.name || liveStatus?.name || 'Employee',
-              isOutstation: false,
-              distanceKm: 0,
-              timestamp: new Date()
-            };
-            if (socketIo && resolvedCompanyId) {
-              socketIo.to(`company:${resolvedCompanyId}:admin`).emit('employeeOutstationAlert', clearAlert);
+          } else {
+            const activeSess = await outstationService.getActiveSession(resolvedCompanyId, resolvedUserId).catch(() => null);
+            if (activeSess && (!attendance.isOutstation || distKm > (attendance.outstationDistanceKm || 0))) {
+              atomicUpdate.$set.isOutstation = true;
+              atomicUpdate.$set.wasOutstation = true;
+              atomicUpdate.$set.outstationDistanceKm = Math.max(distKm, activeSess.maxDistanceKm || 0);
+              atomicUpdate.$set.outstationDetectedAt = activeSess.startedAt || attendance.outstationDetectedAt || new Date();
+              attendance.isOutstation = true;
+              attendance.outstationDistanceKm = atomicUpdate.$set.outstationDistanceKm;
             }
           }
         }

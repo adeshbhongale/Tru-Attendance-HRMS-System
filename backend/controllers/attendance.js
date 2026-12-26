@@ -290,14 +290,68 @@ exports.punchIn = async (req, res, next) => {
     isLate = status === 'Late';
     lateTime = isLate ? statsService.calculateLateTime({ date: targetDate, punchIn: { time: now }, halfDaySession }, user.shift) : 0;
 
-    // Outstation Evaluation: >= 150 km (150,000 meters) from assigned workingPlace
+    // Dynamic Outstation Evaluation (Super Admin configurable threshold, default 150 km)
+    const outstationService = require('../services/outstationService');
+    const outstationCfg = await outstationService.getCompanyOutstationConfig(req.tenant.companyId);
     const assignedWorkplace = user?.workingPlace || officeMain;
     const outstationDistMeters = (assignedWorkplace && assignedWorkplace.latitude != null && assignedWorkplace.longitude != null)
       ? await resolveOutstationDistanceMeters(latitude, longitude, assignedWorkplace.latitude, assignedWorkplace.longitude)
       : minDistance;
-    const isOutstation = outstationDistMeters >= 150000;
-    const outstationDistanceKm = isOutstation ? Math.round(outstationDistMeters / 1000) : 0;
-    const outstationDetectedAt = isOutstation ? now : null;
+
+    // Check proximity to the employee's ASSIGNED workplace directly (independent of isManagementExempt
+    // or other company branch geofences, so AVP/MANAGEMENT and multi-branch outstation travel work accurately).
+    const assignedWorkplaceStraightDistM = (assignedWorkplace && assignedWorkplace.latitude != null && assignedWorkplace.longitude != null)
+      ? outstationService.haversineMeters(latitude, longitude, assignedWorkplace.latitude, assignedWorkplace.longitude)
+      : Infinity;
+    const isInsideAssignedWorkplace = Boolean(
+      assignedWorkplace
+      && assignedWorkplace.latitude != null
+      && assignedWorkplace.longitude != null
+      && assignedWorkplaceStraightDistM <= (Number(assignedWorkplace.radius) || 200)
+    );
+
+    let isOutstation = false;
+    let outstationDistanceKm = 0;
+    let outstationDetectedAt = null;
+    let outstationAutoClosed = false;
+
+    if (isInsideAssignedWorkplace) {
+      // Punched in INSIDE assigned workplace -> automatically close any active Outstation session
+      const closeRes = await outstationService.closeActiveOutstation({
+        companyId: req.tenant.companyId,
+        userId,
+        reason: 'WORKPLACE_PUNCH_IN',
+        timestamp: now,
+        io: req.app.get('io'),
+        userName: user.name,
+        config: outstationCfg,
+      }).catch(() => ({ closed: false }));
+      outstationAutoClosed = Boolean(closeRes?.closed);
+    } else if (Number.isFinite(outstationDistMeters) && outstationDistMeters >= outstationCfg.distanceThresholdMeters) {
+      // Beyond actual Outstation Distance (default 150 km) -> automatically activate Outstation session
+      const actRes = await outstationService.activateOutstationIfNeeded({
+        companyId: req.tenant.companyId,
+        userId,
+        distanceMeters: outstationDistMeters,
+        timestamp: now,
+        source: 'PUNCH_IN',
+        config: outstationCfg,
+      }).catch(() => ({ isOutstation: true, session: null }));
+      isOutstation = true;
+      outstationDistanceKm = Math.round(outstationDistMeters / 1000);
+      outstationDetectedAt = actRes?.session?.startedAt || now;
+    } else {
+      // Below actual Outstation Distance (including Request Distance range 50–149 km):
+      // do NOT auto-activate (requires Reporting Manager approval via Outstation Request).
+      // Preserve any already-approved ACTIVE session.
+      const activeSession = await outstationService.getActiveSession(req.tenant.companyId, userId).catch(() => null);
+      if (activeSession) {
+        isOutstation = true;
+        const liveDistKm = Number.isFinite(outstationDistMeters) ? Math.round(outstationDistMeters / 1000) : 0;
+        outstationDistanceKm = Math.max(liveDistKm, activeSession.maxDistanceKm || activeSession.startDistanceKm || 0);
+        outstationDetectedAt = activeSession.startedAt || now;
+      }
+    }
 
     const attendance = await Attendance.create({
       companyId: req.tenant.companyId,
@@ -345,6 +399,7 @@ exports.punchIn = async (req, res, next) => {
       success: true,
       message: 'Punched in successfully',
       data: resData,
+      outstationAutoClosed,
     });
 
     // Asynchronous Cloudinary upload in background (zero delay for client)
@@ -422,10 +477,6 @@ exports.punchIn = async (req, res, next) => {
             stops: 0,
             _hasFirstLocationToday: false,
             movementState: isOutside ? 'Idle' : 'Inside Office',
-          }).catch(() => { });
-          if (false) trackingCache.liveStatus.update(user._id.toString(), req.tenant.companyId.toString(), {
-            isOutstation,
-            outstationDistanceKm
           }).catch(() => { });
         }
       } catch (_) { }
@@ -657,49 +708,33 @@ exports.punchOut = async (req, res, next) => {
     attendance.totalDistance = attendance.distance;
     attendance.currentDistance = attendance.distance;
 
+    const outstationServiceOut = require('../services/outstationService');
+    const outstationCfgOut = await outstationServiceOut.getCompanyOutstationConfig(req.tenant.companyId);
     const assignedWorkplaceOut = user?.workingPlace || officeMain;
     const outstationDistMetersOut = (assignedWorkplaceOut && assignedWorkplaceOut.latitude != null && assignedWorkplaceOut.longitude != null)
       ? await resolveOutstationDistanceMeters(latitude, longitude, assignedWorkplaceOut.latitude, assignedWorkplaceOut.longitude)
       : minDistance;
-    if (outstationDistMetersOut < 150000 && attendance.isOutstation) {
-      attendance.isOutstation = false;
-      attendance.outstationDistanceKm = 0;
-      attendance.outstationReturnedAt = new Date();
+
+    // On Punch-Out: do NOT auto-clear an active Outstation session.
+    // If employee crossed actual Outstation Distance (>= distanceThresholdMeters, default 150 km), auto-activate it.
+    if (Number.isFinite(outstationDistMetersOut) && outstationDistMetersOut >= outstationCfgOut.distanceThresholdMeters) {
+      const punchOutTs = attendance.punchOut?.time || new Date();
+      const actOut = await outstationServiceOut.activateOutstationIfNeeded({
+        companyId: req.tenant.companyId,
+        userId,
+        distanceMeters: outstationDistMetersOut,
+        timestamp: punchOutTs,
+        source: 'PUNCH_IN',
+        attendanceId: attendance._id,
+        config: outstationCfgOut,
+      }).catch(() => ({ session: null }));
+      attendance.isOutstation = true;
+      attendance.wasOutstation = true;
+      attendance.outstationDistanceKm = Math.round(outstationDistMetersOut / 1000);
+      attendance.outstationDetectedAt = attendance.outstationDetectedAt || actOut?.session?.startedAt || punchOutTs;
     }
 
     await attendance.save();
-
-    if (outstationDistMetersOut < 150000) {
-      try {
-        const { LiveEmployeeStatus } = require('../models/Tracking');
-        if (LiveEmployeeStatus && req.tenant?.companyId) {
-          LiveEmployeeStatus.findOneAndUpdate(
-            { companyId: req.tenant.companyId, userId },
-            { $set: { isOutstation: false, outstationDistanceKm: 0 } }
-          ).catch(() => { });
-        }
-        const trackingCache = require('../services/trackingCache');
-        if (trackingCache?.liveStatus && req.tenant?.companyId) {
-          trackingCache.liveStatus.update(userId.toString(), req.tenant.companyId.toString(), {
-            isOutstation: false,
-            outstationDistanceKm: 0
-          }).catch(() => { });
-        }
-        const io = req.app.get('io');
-        if (io) {
-          const clearAlert = {
-            userId,
-            name: user.name,
-            isOutstation: false,
-            distanceKm: 0,
-            timestamp: new Date()
-          };
-          if (req.tenant?.companyId) {
-            io.to(`company:${req.tenant.companyId}:admin`).emit('employeeOutstationAlert', clearAlert);
-          }
-        }
-      } catch (_) { }
-    }
 
     try {
       const trackingCache = require('../services/trackingCache');
@@ -961,7 +996,8 @@ exports.getAdminOtherApprovals = async (req, res) => {
     const categoryParam = String(req.query.category || 'ALL').trim().toUpperCase();
 
     const { PettyCashRequest, PettyCashReturnRequest } = require('../modules/hr/expense/models/PettyCash');
-    const [epoDocs, hwrDocs, brkDocs, tlAdvDocs, tlRetDocs] = await Promise.all([
+    const OutstationRequest = require('../models/OutstationRequest');
+    const [epoDocs, hwrDocs, brkDocs, tlAdvDocs, tlRetDocs, outReqDocs] = await Promise.all([
       Attendance.find({
         ...companyFilter,
         'earlyPunchOutRequest.isEarly': true,
@@ -1017,6 +1053,16 @@ exports.getAdminOtherApprovals = async (req, res) => {
       })
         .populate('employeeId', 'name employeeIdCode department designation')
         .populate('recipientEmployeeId', 'name employeeIdCode department designation')
+        .populate('companyId', 'name companyName')
+        .sort({ createdAt: -1 })
+        .limit(300)
+        .lean(),
+      OutstationRequest.find({
+        ...companyFilter,
+        status: { $in: ['PENDING', 'APPROVED', 'REJECTED'] },
+      })
+        .populate('userId', 'name employeeIdCode department designation')
+        .populate('approverId', 'name employeeIdCode')
         .populate('companyId', 'name companyName')
         .sort({ createdAt: -1 })
         .limit(300)
@@ -1260,6 +1306,49 @@ exports.getAdminOtherApprovals = async (req, res) => {
       });
     }
 
+    for (const doc of outReqDocs || []) {
+      const st = String(doc.status || 'PENDING').toUpperCase();
+      const compObj = doc.companyId;
+      const empObj = doc.userId || {};
+      const appObj = doc.approverId || {};
+      allNormalized.push({
+        id: `OUT_REQ_${doc._id}`,
+        requestId: String(doc._id),
+        companyId: compObj?._id ? String(compObj._id) : (compObj ? String(compObj) : null),
+        category: 'OUTSTATION_REQUEST',
+        categoryLabel: 'Outstation Request',
+        routedToRole: 'Reporting Manager',
+        approverId: appObj?._id ? String(appObj._id) : (doc.approverId ? String(doc.approverId) : null),
+        approverName: appObj?.name || doc.approverName || 'Company Admin',
+        status: st,
+        isPending: st === 'PENDING',
+        companyName: compObj?.companyName || compObj?.name || '',
+        employee: {
+          _id: empObj?._id ? String(empObj._id) : null,
+          name: empObj?.name || 'Unknown',
+          employeeIdCode: empObj?.employeeIdCode || '',
+          department: empObj?.department || '',
+          designation: empObj?.designation || '',
+        },
+        date: doc.requestedAt || doc.createdAt,
+        requestedAt: doc.requestedAt || doc.createdAt,
+        decidedAt: doc.decidedAt || null,
+        decidedByName: doc.decidedByName || '',
+        reason: doc.reason || '',
+        remarks: doc.decisionRemarks || '',
+        meta: {
+          customerName: doc.customerName || '',
+          requestedDateIST: doc.requestedDateIST || '',
+          requestedTimeIST: doc.requestedTimeIST || '',
+          distanceKm: doc.distanceKm ?? null,
+          thresholdKmUsed: doc.thresholdKmUsed ?? 50,
+          gpsAddress: doc.gpsAddress || '',
+          gpsLat: doc.gpsLat ?? null,
+          gpsLng: doc.gpsLng ?? null,
+        },
+      });
+    }
+
     const pendingItemsAll = allNormalized.filter((i) => i.isPending);
     const countsByCategory = {
       ALL: pendingItemsAll.length,
@@ -1268,6 +1357,7 @@ exports.getAdminOtherApprovals = async (req, res) => {
       HOLIDAY_WORK: pendingItemsAll.filter((i) => i.category === 'HOLIDAY_WORK').length,
       TL_PETTY_CASH_ADVANCE: pendingItemsAll.filter((i) => i.category === 'TL_PETTY_CASH_ADVANCE').length,
       TL_PETTY_CASH_RETURN: pendingItemsAll.filter((i) => i.category === 'TL_PETTY_CASH_RETURN').length,
+      OUTSTATION_REQUEST: pendingItemsAll.filter((i) => i.category === 'OUTSTATION_REQUEST').length,
     };
 
     let filtered = allNormalized;

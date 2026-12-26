@@ -12,6 +12,7 @@ import {
   StatusBar,
 } from 'react-native';
 import { CameraView, useCameraPermissions } from 'expo-camera';
+import * as Location from 'expo-location';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { X, Camera, MapPin, Check, RefreshCw } from 'lucide-react-native';
 import { ZoomableImage } from './MaterialImageZoomModal';
@@ -32,6 +33,7 @@ const GeoCameraModal = ({
   const cameraRef = useRef(null);
   const webVideoRef = useRef(null);
   const webStreamRef = useRef(null);
+  const locationDeclinedRef = useRef(false);
   const [webStreamAvailable, setWebStreamAvailable] = useState(false);
   const [photoUri, setPhotoUri] = useState(null);
   const [photoBase64, setPhotoBase64] = useState(null);
@@ -110,25 +112,32 @@ const GeoCameraModal = ({
   };
 
   useEffect(() => {
+    let cancelled = false;
     if (visible) {
+      locationDeclinedRef.current = false;
       setPhotoUri(null);
       setPhotoBase64(null);
       setLocation(null);
       setAddress('');
       setIsCameraReady(false);
 
-      if (Platform.OS === 'web') {
-        startWebCamera();
-      } else {
-        requestPermissionsOnMount();
-      }
-      fetchLocationInBackground();
+      (async () => {
+        if (Platform.OS === 'web') {
+          await startWebCamera();
+        } else {
+          await requestPermissionsOnMount();
+        }
+        if (!cancelled) {
+          fetchLocationInBackground();
+        }
+      })();
     } else {
       if (Platform.OS === 'web') {
         stopWebCamera();
       }
     }
     return () => {
+      cancelled = true;
       if (Platform.OS === 'web') {
         stopWebCamera();
       }
@@ -162,9 +171,35 @@ const GeoCameraModal = ({
   };
 
   const fetchLocationInBackground = async () => {
+    if (locationDeclinedRef.current) return;
     try {
       setLoadingLoc(true);
-      const geo = await getFastMaterialGeoTag({ requirePermissionAlert: false });
+      if (Platform.OS !== 'web' && typeof Location.getForegroundPermissionsAsync === 'function') {
+        const perm = await Location.getForegroundPermissionsAsync();
+        if (perm?.status !== 'granted') {
+          const userAgreed = await new Promise((resolve) => {
+            Alert.alert(
+              'Location Access Disclosure',
+              'This app collects your location while capturing verification photos so material dispatch and receipt records include accurate GPS coordinates and address proof.',
+              [
+                { text: 'Not Now', style: 'cancel', onPress: () => resolve(false) },
+                { text: 'Continue', onPress: () => resolve(true) },
+              ],
+              { cancelable: false }
+            );
+          });
+          if (!userAgreed) {
+            locationDeclinedRef.current = true;
+            return;
+          }
+          const req = await Location.requestForegroundPermissionsAsync();
+          if (req?.status !== 'granted') {
+            locationDeclinedRef.current = true;
+            return;
+          }
+        }
+      }
+      const geo = await getFastMaterialGeoTag({ requirePermissionAlert: false, skipPermissionRequest: true });
       if (geo) {
         setLocation({
           latitude: geo.latitude,
@@ -173,23 +208,9 @@ const GeoCameraModal = ({
           timestamp: Date.now(),
         });
         if (geo.address) setAddress(geo.address);
-      } else if (!location) {
-        setLocation({
-          latitude: 18.5204,
-          longitude: 73.8567,
-          accuracy: 15,
-          timestamp: Date.now(),
-        });
       }
     } catch (_) {
-      if (!location) {
-        setLocation({
-          latitude: 18.5204,
-          longitude: 73.8567,
-          accuracy: 15,
-          timestamp: Date.now(),
-        });
-      }
+      // Do not substitute fabricated GPS coordinates on location lookup failure
     } finally {
       setLoadingLoc(false);
     }
@@ -236,7 +257,7 @@ const GeoCameraModal = ({
         }
       }
 
-      if (!location) {
+      if (!location && !locationDeclinedRef.current) {
         fetchLocationInBackground();
       }
     } catch (err) {
@@ -257,7 +278,14 @@ const GeoCameraModal = ({
     setSubmitting(true);
     try {
       // 1. Resolve fast cached/live GPS & address BEFORE upload so Cloudinary burns the Expense-style geo-tag onto the photo
-      const liveGeo = location
+      const fallbackUnavailableGeo = {
+        latitude: null,
+        longitude: null,
+        accuracy: null,
+        address: 'Location unavailable',
+        capturedAt: new Date().toISOString(),
+      };
+      const liveGeo = (location && location.latitude != null && location.longitude != null)
         ? {
             latitude: location.latitude,
             longitude: location.longitude,
@@ -265,28 +293,27 @@ const GeoCameraModal = ({
             address: address || (await resolveFastAddress(location.latitude, location.longitude)),
             capturedAt: new Date().toISOString(),
           }
-        : (await getFastMaterialGeoTag({ requirePermissionAlert: false })) || {
-            latitude: 18.5204,
-            longitude: 73.8567,
-            accuracy: 15,
-            address: '18.52040, 73.85670',
-            capturedAt: new Date().toISOString(),
-          };
+        : (!locationDeclinedRef.current
+            ? (await getFastMaterialGeoTag({ requirePermissionAlert: false, skipPermissionRequest: true })) || fallbackUnavailableGeo
+            : fallbackUnavailableGeo);
 
+      const hasValidCoords = liveGeo.latitude != null && liveGeo.longitude != null
+        && Number.isFinite(Number(liveGeo.latitude)) && Number.isFinite(Number(liveGeo.longitude));
       const finalLocation = {
-        latitude: liveGeo.latitude,
-        longitude: liveGeo.longitude,
-        accuracy: liveGeo.accuracy ?? 15,
+        latitude: hasValidCoords ? Number(liveGeo.latitude) : null,
+        longitude: hasValidCoords ? Number(liveGeo.longitude) : null,
+        accuracy: hasValidCoords ? (liveGeo.accuracy ?? 15) : null,
       };
       const finalAddress = liveGeo.address || '';
 
-      // 2. Upload image with geoTag so Cloudinary stamps Lat/Long + Address + Date/Time IST onto the photo
+      // 2. Upload image with geoTag ONLY when real GPS coordinates exist (never coerce null -> 0,0)
       const upRes = await uploadGeoTaggedPhoto({
         uri: photoUri,
         base64: photoBase64,
         name: `GeoPhoto_${Date.now()}.jpg`,
         type: 'image/jpeg',
-        geoTag: liveGeo,
+        geoTag: hasValidCoords ? liveGeo : null,
+        skipGeoFallback: true,
       });
       const hostedUrl = upRes.url || photoUri;
       const uploaded = Boolean(upRes.uploaded);
@@ -308,8 +335,8 @@ const GeoCameraModal = ({
           photoUrl: hostedUrl,
           url: hostedUrl,
           uploaded,
-          geoTag: liveGeo,
-          coordinates: [finalLocation.longitude, finalLocation.latitude],
+          geoTag: hasValidCoords ? liveGeo : null,
+          coordinates: hasValidCoords ? [finalLocation.longitude, finalLocation.latitude] : null,
           gps: {
             latitude: finalLocation.latitude,
             longitude: finalLocation.longitude,

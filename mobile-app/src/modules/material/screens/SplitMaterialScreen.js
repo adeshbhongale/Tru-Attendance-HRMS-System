@@ -151,8 +151,8 @@ const SplitMaterialScreen = ({ route, navigation }) => {
         childItems: childItemsList,
         reason: reason.trim(),
         gps: {
-          lat: firstGps.latitude || firstGps.lat || 18.5204,
-          lng: firstGps.longitude || firstGps.lng || 73.8567,
+          lat: firstGps.latitude || firstGps.lat || null,
+          lng: firstGps.longitude || firstGps.lng || null,
           address: firstGps.address || 'Address unavailable',
         },
         photos: capturedPhotos.map((p) => ({

@@ -305,7 +305,7 @@ const ConvertMaterialScreen = ({ route, navigation }) => {
       url: geoData.photoUrl,
       capturedAt: geoData.capturedAt || new Date().toISOString(),
       coordinates: geoData.coordinates || [],
-      gps: geoData.gps || (geoData.coordinates ? { lat: geoData.coordinates[1], lng: geoData.coordinates[0], address: 'MIDC Kolhapur, India' } : { lat: 18.5204, lng: 73.8567, address: 'MIDC Kolhapur, India' }),
+      gps: geoData.gps || (geoData.coordinates ? { lat: geoData.coordinates[1], lng: geoData.coordinates[0], address: '' } : { lat: null, lng: null, address: '' }),
     };
     setClosePhotos((prev) => [...prev, newPhoto]);
     setCameraModalVisible(false);
@@ -479,8 +479,8 @@ const ConvertMaterialScreen = ({ route, navigation }) => {
       setSubmitting(true);
       const firstGps = closePhotos[0]?.gps || {};
       const latestGps = {
-        lat: firstGps.latitude || firstGps.lat || closePhotos[0]?.coordinates?.[1] || 18.5204,
-        lng: firstGps.longitude || firstGps.lng || closePhotos[0]?.coordinates?.[0] || 73.8567,
+        lat: firstGps.latitude || firstGps.lat || closePhotos[0]?.coordinates?.[1] || null,
+        lng: firstGps.longitude || firstGps.lng || closePhotos[0]?.coordinates?.[0] || null,
         address: firstGps.address || 'MIDC Kolhapur, Maharashtra, India',
       };
 

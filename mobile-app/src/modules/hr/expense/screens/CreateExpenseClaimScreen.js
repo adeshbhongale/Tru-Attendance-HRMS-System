@@ -58,6 +58,8 @@ import {
   View,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
+import * as Location from "expo-location";
+import OutstationStatusOverlay from "../../../../components/OutstationStatusOverlay";
 import { openProofDocument, resolveProofImageUrl } from "../../../../utils/imageUrl";
 import expenseApi, { newRequestId } from "../api/expenseApi";
 import { getLivePhotoGeoTag } from "../api/geoTag";
@@ -439,6 +441,8 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
   const [galleryPickerSheet, setGalleryPickerSheet] = useState(null); // null | { kind: 'attachment'|'serviceReport', targetEntryIndex, targetField }
   const [claimsEnabled, setClaimsEnabled] = useState(true);
   const [normalClaimMaxPastDays, setNormalClaimMaxPastDays] = useState(2);
+  const [outstationState, setOutstationState] = useState(null);
+  const [latestCoords, setLatestCoords] = useState(null);
 
   const getMinNormalClaimDate = () => {
     if (normalClaimMaxPastDays === null) return null;
@@ -1066,12 +1070,17 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
   }, []);
 
   const availableNormalExpenseTypes = useMemo(() => {
+    const allowFood = Boolean(editClaimId) || outstationState?.canClaimFoodAndLodging !== false;
     const map = new Map();
-    NORMAL_EXPENSE_TYPES.forEach((t) => map.set(t.code, t));
+    NORMAL_EXPENSE_TYPES.forEach((t) => {
+      if (t.code === "FOOD" && !allowFood) return;
+      map.set(t.code, t);
+    });
     (Array.isArray(dynamicExpenseTypes) ? dynamicExpenseTypes : []).forEach((dt) => {
       if (!dt || dt.status === "inactive") return;
       const code = normalizeClaimTypeCode(dt.code);
       if (!code || code === "LODGING") return;
+      if (code === "FOOD" && !allowFood) return;
       if (!map.has(code)) {
         map.set(code, {
           code,
@@ -1081,7 +1090,7 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
       }
     });
     return Array.from(map.values());
-  }, [dynamicExpenseTypes, normalizeClaimTypeCode]);
+  }, [dynamicExpenseTypes, normalizeClaimTypeCode, outstationState?.canClaimFoodAndLodging, editClaimId]);
 
   const isTypePayLimitApplicable = useCallback(
     (code) => {
@@ -2089,15 +2098,42 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
 
     const init = async () => {
       try {
+        let coords = null;
+        try {
+          const fgPerm = typeof Location.getForegroundPermissionsAsync === "function"
+            ? await Location.getForegroundPermissionsAsync()
+            : { status: "denied" };
+          if (fgPerm.status === "granted") {
+            let pos = await Location.getLastKnownPositionAsync().catch(() => null);
+            const posAgeMs = pos?.timestamp ? Date.now() - pos.timestamp : Infinity;
+            if (!pos?.coords || posAgeMs > 2 * 60 * 1000) {
+              const livePos = await Promise.race([
+                Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced }).catch(() => null),
+                new Promise((resolve) => setTimeout(() => resolve(null), 4000)),
+              ]);
+              if (livePos?.coords) pos = livePos;
+            }
+            if (pos?.coords) {
+              coords = { lat: pos.coords.latitude, lng: pos.coords.longitude };
+              if (isMounted) setLatestCoords(coords);
+            }
+          }
+        } catch {
+          /* non-fatal */
+        }
+
         const [cities, , pol, fetchedTypes, cfgRes] = await Promise.all([
           expenseApi.getCities(),
           expenseApi.searchCustomers(),
           expenseApi.getActivePolicy().catch(() => null),
           expenseApi.getTypes().catch(() => []),
-          expenseApi.getClaimConfig(isLodging ? "LODGING" : "NORMAL").catch(() => null),
+          expenseApi.getClaimConfig(isLodging ? "LODGING" : "NORMAL", coords).catch(() => null),
         ]);
 
         if (isMounted) {
+          if (cfgRes?.success && cfgRes?.data?.outstationState) {
+            setOutstationState(cfgRes.data.outstationState);
+          }
           if (cfgRes?.success && cfgRes?.data && typeof cfgRes.data.shouldBypassApproval === "boolean") {
             setServerBypassApproval(cfgRes.data.shouldBypassApproval);
           }
@@ -4604,6 +4640,14 @@ const CreateExpenseClaimScreen = ({ navigation, route }) => {
         style={{ flex: 1 }}
       >
         <ScrollView ref={scrollViewRef} contentContainerStyle={styles.scrollContent} keyboardShouldPersistTaps="handled">
+          {/* Active Outstation Banner + Near-Workplace Close Popup (hidden completely for normal/expired users) */}
+          <OutstationStatusOverlay
+            outstationState={outstationState}
+            coords={latestCoords}
+            showBanner={true}
+            onStateUpdated={(next) => setOutstationState(next)}
+          />
+
           {/* Rejection Notice Banner */}
           {isEditingRejectedClaim ? (
             <View style={{

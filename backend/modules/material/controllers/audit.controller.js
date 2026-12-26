@@ -347,7 +347,7 @@ exports.getMaterialMovementActivities = async (req, res) => {
     const totalReceives = await Transaction.countDocuments({ status: { $in: ['active', 'closed'] }, ...(req.tenant.companyId ? { companyId: req.tenant.companyId } : {}) });
     const totalTransfers = await Transfer.countDocuments(req.tenant.companyId ? { companyId: req.tenant.companyId } : {});
     const totalReturns = await Return.countDocuments(req.tenant.companyId ? { companyId: req.tenant.companyId } : {});
-    const tallySyncedCount = await Transaction.countDocuments({ documentNumber: { $exists: true, $ne: null, $ne: '' }, ...(req.tenant.companyId ? { companyId: req.tenant.companyId } : {}) });
+    const tallySyncedCount = await Transaction.countDocuments({ documentNumber: { $exists: true, $nin: [null, ''] }, ...(req.tenant.companyId ? { companyId: req.tenant.companyId } : {}) });
 
     res.json({
       success: true,

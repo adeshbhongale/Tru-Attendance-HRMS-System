@@ -41,7 +41,51 @@ export const expenseApi = {
   },
 
   /** Types + limits for the NORMAL or LODGING form. */
-  getClaimConfig: (mode = "NORMAL") => call(() => api.get("/expense/claim-config", { params: { mode } })),
+  getClaimConfig: (mode = "NORMAL", coords = null) =>
+    call(() =>
+      api.get("/expense/claim-config", {
+        params: {
+          mode,
+          ...(coords?.lat != null && coords?.lng != null ? { lat: coords.lat, lng: coords.lng } : {}),
+        },
+      })
+    ),
+
+  /** Outstation status + near-workplace close prompt state (Dashboard, Attendance, Claims). */
+  getOutstationStatus: (coords = null) =>
+    call(() =>
+      api.get("/expense/outstation-status", {
+        params: coords?.lat != null && coords?.lng != null ? { lat: coords.lat, lng: coords.lng } : {},
+      })
+    ),
+
+  /** Employee confirms "Yes, Close Outstation" from the near-workplace popup. */
+  closeOutstationStatus: (coords = null) =>
+    call(() => api.post("/expense/outstation-status/close", coords || {})),
+
+  /** Employee taps "No, I'm Still Outstation" on the near-workplace popup. */
+  dismissOutstationPrompt: () =>
+    call(() => api.post("/expense/outstation-status/dismiss-prompt")),
+
+  /** Employee submits an Outstation conversion request (when distance >= dynamic requestDistanceKm). */
+  submitOutstationRequest: (payload) =>
+    call(() => api.post("/expense/outstation-requests", payload)),
+
+  /** Employee's own Outstation requests history. */
+  getMyOutstationRequests: () =>
+    call(() => api.get("/expense/outstation-requests/my")),
+
+  /** Reporting Manager's team Outstation requests (Mobile Other Approvals). */
+  getTeamOutstationRequests: (status = "PENDING") =>
+    call(() => api.get("/expense/outstation-requests/team", { params: { status } })),
+
+  /** Reporting Manager approves an Outstation request. */
+  approveOutstationRequest: (id, remarks = "") =>
+    call(() => api.post(`/expense/outstation-requests/${id}/approve`, { remarks })),
+
+  /** Reporting Manager rejects an Outstation request (remarks required). */
+  rejectOutstationRequest: (id, remarks) =>
+    call(() => api.post(`/expense/outstation-requests/${id}/reject`, { remarks })),
 
   getTypes: async () => {
     try {

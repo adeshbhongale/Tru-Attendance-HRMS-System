@@ -1,4 +1,5 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import * as DocumentPicker from 'expo-document-picker';
 import * as ImagePicker from 'expo-image-picker';
 import {
   Calendar,
@@ -343,8 +344,8 @@ const StoreDispatchScreen = ({ route, navigation }) => {
         url: geoData.photoUrl || geoData.url,
         capturedAt: new Date().toISOString(),
         metadata: {
-          lat: gpsObj.latitude || gpsObj.lat || (Array.isArray(geoData.coordinates) ? geoData.coordinates[1] : 18.5204),
-          lng: gpsObj.longitude || gpsObj.lng || (Array.isArray(geoData.coordinates) ? geoData.coordinates[0] : 73.8567),
+          lat: gpsObj.latitude || gpsObj.lat || (Array.isArray(geoData.coordinates) ? geoData.coordinates[1] : null),
+          lng: gpsObj.longitude || gpsObj.lng || (Array.isArray(geoData.coordinates) ? geoData.coordinates[0] : null),
           accuracy: gpsObj.accuracy || 10,
           address: gpsObj.address || 'MIDC Store',
           capturedAt: new Date().toISOString(),
@@ -413,7 +414,54 @@ const StoreDispatchScreen = ({ route, navigation }) => {
         'Choose document source:',
         [
           {
-            text: 'Choose from Device Gallery / Files',
+            text: 'PDF / Document',
+            onPress: async () => {
+              try {
+                const docRes = await DocumentPicker.getDocumentAsync({
+                  type: ['application/pdf', 'image/*', 'application/msword', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'],
+                  copyToCacheDirectory: true,
+                });
+                if (!docRes.canceled && docRes.assets && docRes.assets.length > 0) {
+                  const asset = docRes.assets[0];
+                  let docUrl = asset.uri;
+                  const docName = asset.name || `Document_${Date.now()}`;
+                  const docMime = asset.mimeType || 'application/pdf';
+                  const isImageDoc = docMime.startsWith('image/');
+                  try {
+                    if (isImageDoc) {
+                      const upRes = await uploadGeoTaggedPhoto({
+                        uri: asset.uri,
+                        name: docName,
+                        type: docMime,
+                      });
+                      if (upRes && upRes.url) docUrl = upRes.url;
+                    } else {
+                      const formData = new FormData();
+                      formData.append('file', { uri: asset.uri, name: docName, type: docMime });
+                      const upRes = await materialApi.uploadFile(formData);
+                      if (upRes && (upRes.url || upRes.secure_url)) {
+                        docUrl = upRes.url || upRes.secure_url;
+                      }
+                    }
+                  } catch (_) { }
+                  setDocPhotos((prev) => [
+                    ...prev,
+                    {
+                      url: docUrl,
+                      name: docName,
+                      type: isImageDoc ? 'image' : 'document',
+                      mime: docMime,
+                      uploadedAt: new Date().toISOString(),
+                    },
+                  ]);
+                }
+              } catch (err) {
+                console.warn('Document picker notice:', err);
+              }
+            },
+          },
+          {
+            text: 'Gallery Photo',
             onPress: async () => {
               try {
                 const res = await ImagePicker.launchImageLibraryAsync({
@@ -453,11 +501,12 @@ const StoreDispatchScreen = ({ route, navigation }) => {
             },
           },
           {
-            text: 'Capture Gate Pass Camera Photo',
+            text: 'Gate Pass Camera',
             onPress: () => setOpenDocGeoCamera(true),
           },
-          { text: 'Cancel', style: 'cancel' },
-        ]
+          ...(Platform.OS === 'ios' ? [{ text: 'Cancel', style: 'cancel' }] : []),
+        ],
+        { cancelable: true }
       );
     }
   };
@@ -472,8 +521,8 @@ const StoreDispatchScreen = ({ route, navigation }) => {
       mime: 'image/jpeg',
       uploadedAt: new Date().toISOString(),
       metadata: {
-        lat: gpsObj.latitude || gpsObj.lat || (Array.isArray(geoData.coordinates) ? geoData.coordinates[1] : 18.5204),
-        lng: gpsObj.longitude || gpsObj.lng || (Array.isArray(geoData.coordinates) ? geoData.coordinates[0] : 73.8567),
+        lat: gpsObj.latitude || gpsObj.lat || (Array.isArray(geoData.coordinates) ? geoData.coordinates[1] : null),
+        lng: gpsObj.longitude || gpsObj.lng || (Array.isArray(geoData.coordinates) ? geoData.coordinates[0] : null),
         accuracy: gpsObj.accuracy || 10,
         address: gpsObj.address || 'MIDC Store Gate',
         capturedAt: new Date().toISOString(),

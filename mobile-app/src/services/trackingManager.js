@@ -263,6 +263,10 @@ export const startTrackingSession = async (tripId) => {
   } catch (_) { }
 
   try {
+    // Re-attach network & remote-tracking listeners in case stopTrackingSession detached them on prior punch-out
+    setupNetInfoListener();
+    setupRemoteTrackingListener();
+
     // 1. Verify permissions without forcing unexpected OS dialogs if revoked
     if (typeof Location.getForegroundPermissionsAsync === 'function') {
       const { status: fg } = await Location.getForegroundPermissionsAsync();

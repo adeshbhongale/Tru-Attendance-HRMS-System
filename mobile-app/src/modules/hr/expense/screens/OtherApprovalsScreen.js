@@ -12,6 +12,8 @@ import {
   FileText,
   Image as ImageIcon,
   Inbox,
+  MapPin,
+  Navigation,
   ShieldAlert,
   ShieldCheck,
   Tag,
@@ -127,6 +129,7 @@ const OtherApprovalsScreen = ({ navigation }) => {
   const [breakRequests, setBreakRequests] = useState([]);
   const [enhancedDeferRequests, setEnhancedDeferRequests] = useState([]);
   const [enhancementApprovals, setEnhancementApprovals] = useState([]);
+  const [outstationRequests, setOutstationRequests] = useState([]);
   const [tlWalletSummary, setTlWalletSummary] = useState({ balance: 0, reservedAdvance: 0, availableForAdvance: 0, negative: false });
   const [pendingCount, setPendingCount] = useState(0);
   const [loading, setLoading] = useState(true);
@@ -177,6 +180,11 @@ const OtherApprovalsScreen = ({ navigation }) => {
   const [enhStepRemark, setEnhStepRemark] = useState("");
   const [enhStepBusy, setEnhStepBusy] = useState(false);
 
+  // Reporting Manager Outstation Request modal state: { mode: 'APPROVE' | 'REJECT', rec }
+  const [outReqModal, setOutReqModal] = useState(null);
+  const [outReqRemark, setOutReqRemark] = useState("");
+  const [outReqBusy, setOutReqBusy] = useState(false);
+
   // Petty Cash Enhance / Return / Defer details modal: { kind: 'ENHANCEMENT_APPROVAL' | 'TL_ADVANCE' | 'TL_RETURN' | 'ENHANCED_DEFER', item }
   const [pcDetailModal, setPcDetailModal] = useState(null);
 
@@ -199,6 +207,7 @@ const OtherApprovalsScreen = ({ navigation }) => {
           setBreakRequests([]);
           setEnhancedDeferRequests([]);
           setEnhancementApprovals([]);
+          setOutstationRequests([]);
           setPendingCount(0);
           setLoading(false);
           setRefreshing(false);
@@ -207,7 +216,7 @@ const OtherApprovalsScreen = ({ navigation }) => {
       }
     } catch (_) {}
 
-    const [res, pcRes, pcRetRes, epoRes, hwrRes, brkRes, deferRes, enhAppRes] = await Promise.all([
+    const [res, pcRes, pcRetRes, epoRes, hwrRes, brkRes, deferRes, enhAppRes, outReqRes] = await Promise.all([
       expenseApi.getMyApprovals(status),
       expenseApi.getTeamLeadPettyCashRequests(status),
       expenseApi.getTeamLeadPettyCashReturnRequests(status),
@@ -216,6 +225,7 @@ const OtherApprovalsScreen = ({ navigation }) => {
       expenseApi.getBreakApprovals(status),
       expenseApi.getReportingManagerDeferRequests(status),
       expenseApi.getEnhancementApprovals(status),
+      expenseApi.getTeamOutstationRequests(status === "DECIDED" ? "HISTORY" : status),
     ]);
     if (res.success) {
       if (res.isAccessBlocked) {
@@ -228,6 +238,7 @@ const OtherApprovalsScreen = ({ navigation }) => {
         setBreakRequests([]);
         setEnhancedDeferRequests([]);
         setEnhancementApprovals([]);
+        setOutstationRequests([]);
         setPendingCount(0);
       } else {
         setIsAccessBlocked(false);
@@ -239,6 +250,7 @@ const OtherApprovalsScreen = ({ navigation }) => {
         const brkList = brkRes.success && Array.isArray(brkRes.data) ? brkRes.data : [];
         const deferList = deferRes.success && Array.isArray(deferRes.data) ? deferRes.data : [];
         const enhAppList = enhAppRes.success && Array.isArray(enhAppRes.data) ? enhAppRes.data : [];
+        const outReqList = outReqRes.success && Array.isArray(outReqRes.data) ? outReqRes.data : [];
         setPcRequests(pcList);
         setPcReturnRequests(pcRetList);
         setEarlyPunchOutRequests(epoList);
@@ -246,6 +258,7 @@ const OtherApprovalsScreen = ({ navigation }) => {
         setBreakRequests(brkList);
         setEnhancedDeferRequests(deferList);
         setEnhancementApprovals(enhAppList);
+        setOutstationRequests(outReqList);
         if (pcRes.success && pcRes.walletSummary) {
           setTlWalletSummary(pcRes.walletSummary);
         }
@@ -257,9 +270,10 @@ const OtherApprovalsScreen = ({ navigation }) => {
         const brkPending = brkRes.success ? (brkRes.pendingCount || 0) : (res.breakPendingCount || 0);
         const deferPending = deferRes.success ? (deferRes.pendingCount || 0) : (res.enhancedDeferPendingCount || 0);
         const enhAppPending = enhAppRes.success ? (enhAppRes.pendingCount || 0) : (res.enhancementApprovalPendingCount || 0);
-        setPendingCount(res.claimPendingCount !== undefined ? claimPending + pcAdvPending + pcRetPending + epoPending + hwrPending + brkPending + deferPending + enhAppPending : (res.pendingCount || 0));
+        const outReqPending = outReqRes.success ? (outReqRes.pendingCount || 0) : (res.outstationRequestPendingCount || 0);
+        setPendingCount(res.claimPendingCount !== undefined ? claimPending + pcAdvPending + pcRetPending + epoPending + hwrPending + brkPending + deferPending + enhAppPending + outReqPending : (res.pendingCount || 0));
       }
-    } else if (pcRes.success || pcRetRes.success || epoRes.success || hwrRes.success || brkRes.success || deferRes.success || enhAppRes.success) {
+    } else if (pcRes.success || pcRetRes.success || epoRes.success || hwrRes.success || brkRes.success || deferRes.success || enhAppRes.success || outReqRes.success) {
       setIsAccessBlocked(false);
       setItems([]);
       setPcRequests(pcRes.success && Array.isArray(pcRes.data) ? pcRes.data : []);
@@ -269,6 +283,7 @@ const OtherApprovalsScreen = ({ navigation }) => {
       setBreakRequests(brkRes.success && Array.isArray(brkRes.data) ? brkRes.data : []);
       setEnhancedDeferRequests(deferRes.success && Array.isArray(deferRes.data) ? deferRes.data : []);
       setEnhancementApprovals(enhAppRes.success && Array.isArray(enhAppRes.data) ? enhAppRes.data : []);
+      setOutstationRequests(outReqRes.success && Array.isArray(outReqRes.data) ? outReqRes.data : []);
       if (pcRes.success && pcRes.walletSummary) setTlWalletSummary(pcRes.walletSummary);
       setPendingCount(
         (pcRes.success ? (pcRes.pendingCount || 0) : 0) +
@@ -277,7 +292,8 @@ const OtherApprovalsScreen = ({ navigation }) => {
         (hwrRes.success ? (hwrRes.pendingCount || 0) : 0) +
         (brkRes.success ? (brkRes.pendingCount || 0) : 0) +
         (deferRes.success ? (deferRes.pendingCount || 0) : 0) +
-        (enhAppRes.success ? (enhAppRes.pendingCount || 0) : 0)
+        (enhAppRes.success ? (enhAppRes.pendingCount || 0) : 0) +
+        (outReqRes.success ? (outReqRes.pendingCount || 0) : 0)
       );
     } else {
       setError(res.message || "Unable to load approvals.");
@@ -1443,6 +1459,151 @@ const OtherApprovalsScreen = ({ navigation }) => {
     );
   };
 
+  // ── Reporting Manager Outstation Request actions ──
+  const openOutReqModal = (mode, rec) => {
+    setOutReqModal({ mode, rec });
+    setOutReqRemark("");
+  };
+
+  const closeOutReqModal = () => {
+    setOutReqModal(null);
+    setOutReqRemark("");
+  };
+
+  const handleSubmitOutReqDecision = async () => {
+    if (!outReqModal) return;
+    const { mode, rec } = outReqModal;
+    const text = outReqRemark.trim();
+    if (mode === "REJECT" && text.length < 2) {
+      Alert.alert("Reason Required", "Please enter a reason for rejecting this Outstation request.");
+      return;
+    }
+    try {
+      setOutReqBusy(true);
+      const res =
+        mode === "APPROVE"
+          ? await expenseApi.approveOutstationRequest(rec._id, text)
+          : await expenseApi.rejectOutstationRequest(rec._id, text);
+      if (res?.success) {
+        closeOutReqModal();
+        Alert.alert(
+          mode === "APPROVE" ? "Outstation Approved" : "Outstation Rejected",
+          mode === "APPROVE"
+            ? `${rec.userId?.name || "Employee"} is now marked as Outstation.`
+            : "Outstation request rejected. Employee status remains Normal."
+        );
+        load(tab, false);
+      } else {
+        Alert.alert("Action Failed", res?.message || "Could not process Outstation request.");
+      }
+    } finally {
+      setOutReqBusy(false);
+    }
+  };
+
+  const renderOutstationRequestCard = (r) => {
+    const emp = r.userId && typeof r.userId === "object" ? r.userId : {};
+    const who = emp.name || "Employee";
+    const empCode = emp.employeeIdCode;
+    const empMeta = [emp.designation, emp.department].filter(Boolean).join(" • ");
+    const st = String(r.status || "PENDING").toUpperCase();
+    const isPending = st === "PENDING";
+    const statusPill =
+      st === "APPROVED"
+        ? { label: "Approved • Outstation", color: "#059669", bg: "#d1fae5" }
+        : st === "REJECTED"
+          ? { label: "Rejected • Normal", color: "#dc2626", bg: "#fee2e2" }
+          : { label: "Pending", color: "#d97706", bg: "#fef3c7" };
+
+    return (
+      <View key={`outreq_${r._id}`} style={styles.card}>
+        <View style={[styles.cardAccent, { backgroundColor: "#7c3aed" }]} />
+        <View style={styles.cardBody}>
+          <View style={styles.rowBetween}>
+            <View style={[styles.kindPill, { backgroundColor: "#f3e8ff" }]}>
+              <Navigation size={12} color="#6d28d9" />
+              <Text style={[styles.kindText, { color: "#6d28d9" }]}>Outstation Request</Text>
+            </View>
+            <View style={[styles.kindPill, { backgroundColor: statusPill.bg }]}>
+              <Text style={[styles.kindText, { color: statusPill.color }]}>{statusPill.label}</Text>
+            </View>
+          </View>
+
+          <View style={[styles.rowBetween, { marginTop: 10 }]}>
+            <View style={{ flex: 1 }}>
+              <Text style={styles.claimNo} numberOfLines={1}>{who}</Text>
+              <View style={styles.whoRow}>
+                <User size={12} color="#64748b" />
+                <Text style={styles.whoText} numberOfLines={1}>
+                  {empCode || "Employee"}{empMeta ? ` • ${empMeta}` : ""}
+                </Text>
+              </View>
+              <View style={[styles.whoRow, { marginTop: 2 }]}>
+                <Calendar size={11} color="#94a3b8" />
+                <Text style={[styles.dateText, { fontSize: 11, marginTop: 0 }]}>
+                  {fmtDate(r.requestedAt || r.createdAt)} · {fmtTime(r.requestedAt || r.createdAt)}
+                </Text>
+              </View>
+            </View>
+          </View>
+
+          <View style={styles.amountRow}>
+            <View style={styles.amountBox}>
+              <Text style={styles.amountLabel}>Distance</Text>
+              <Text style={[styles.amountValue, { color: "#6d28d9" }]}>
+                {r.distanceKm != null ? `${Number(r.distanceKm).toFixed(1)} km` : "—"}
+              </Text>
+            </View>
+            <View style={[styles.amountBox, { flex: 1.8, borderRightWidth: 0 }]}>
+              <Text style={styles.amountLabel}>Customer Name</Text>
+              <Text style={styles.amountValue} numberOfLines={1}>{r.customerName || "—"}</Text>
+            </View>
+          </View>
+
+          {r.gpsAddress ? (
+            <View style={[styles.whoRow, { marginTop: 6 }]}>
+              <MapPin size={12} color="#6d28d9" />
+              <Text style={[styles.whoText, { flex: 1 }]} numberOfLines={2}>
+                {r.gpsAddress}
+              </Text>
+            </View>
+          ) : null}
+
+          {r.reason ? (
+            <Text style={styles.reasonText}>
+              <Text style={{ fontWeight: "800" }}>Reason: </Text>{r.reason}
+            </Text>
+          ) : null}
+
+          {r.decisionRemarks ? (
+            <Text style={[styles.reasonText, { marginTop: 4, color: "#475569" }]}>
+              <Text style={{ fontWeight: "800" }}>Remark: </Text>{r.decisionRemarks}
+            </Text>
+          ) : null}
+
+          {isPending && (
+            <View style={styles.actionRow}>
+              <TouchableOpacity
+                style={[styles.actionBtn, styles.rejectBtn]}
+                onPress={() => openOutReqModal("REJECT", r)}
+              >
+                <XCircle size={15} color="#dc2626" />
+                <Text style={[styles.actionText, { color: "#dc2626" }]}>Reject</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[styles.actionBtn, styles.approveBtn]}
+                onPress={() => openOutReqModal("APPROVE", r)}
+              >
+                <CheckCircle2 size={15} color="#fff" />
+                <Text style={[styles.actionText, { color: "#fff" }]}>Approve</Text>
+              </TouchableOpacity>
+            </View>
+          )}
+        </View>
+      </View>
+    );
+  };
+
   // ── Dept. VP Sunday / Holiday Work Pay actions ──
   const openHwrModal = (mode, rec) => {
     setHwrModal({ mode, rec });
@@ -1960,7 +2121,7 @@ const OtherApprovalsScreen = ({ navigation }) => {
             </View>
           ) : null}
 
-          {!error && items.length === 0 && pcRequests.length === 0 && pcReturnRequests.length === 0 && earlyPunchOutRequests.length === 0 && holidayWorkRequests.length === 0 && breakRequests.length === 0 && enhancedDeferRequests.length === 0 && enhancementApprovals.length === 0 ? (
+          {!error && items.length === 0 && pcRequests.length === 0 && pcReturnRequests.length === 0 && earlyPunchOutRequests.length === 0 && holidayWorkRequests.length === 0 && breakRequests.length === 0 && enhancedDeferRequests.length === 0 && enhancementApprovals.length === 0 && outstationRequests.length === 0 ? (
             <View style={styles.empty}>
               <View style={styles.emptyIcon}>
                 <Inbox size={30} color="#6366f1" />
@@ -1984,6 +2145,10 @@ const OtherApprovalsScreen = ({ navigation }) => {
             };
             const maxTs = (...vals) => Math.max(0, ...vals.map(toTs));
             const mergedHistory = [
+              ...outstationRequests.map((r) => ({
+                sortTs: maxTs(r.requestedAt, r.decidedAt, r.createdAt),
+                render: () => renderOutstationRequestCard(r),
+              })),
               ...enhancementApprovals.map((r) => ({
                 sortTs: maxTs(r.createdAt, r.rmApproval?.decidedAt, r.vpApproval?.decidedAt, r.reviewedAt),
                 render: () => renderEnhancementApprovalCard(r),
@@ -2020,6 +2185,7 @@ const OtherApprovalsScreen = ({ navigation }) => {
             return mergedHistory.map((entry) => entry.render());
           })() : (
             <>
+              {outstationRequests.map(renderOutstationRequestCard)}
               {enhancementApprovals.map(renderEnhancementApprovalCard)}
               {enhancedDeferRequests.map(renderEnhancedDeferCard)}
               {breakRequests.map(renderBreakRequestCard)}
@@ -2572,6 +2738,72 @@ const OtherApprovalsScreen = ({ navigation }) => {
                 ) : (
                   <Text style={[styles.actionText, { color: "#fff" }]}>
                     {breakModal?.mode === "REJECT" ? "Reject Break" : "Approve & Start"}
+                  </Text>
+                )}
+              </TouchableOpacity>
+            </View>
+          </View>
+        </KeyboardAvoidingView>
+      </Modal>
+
+      {/* Reporting Manager Outstation Request Approve / Reject Modal */}
+      <Modal visible={!!outReqModal} transparent animationType="fade" onRequestClose={closeOutReqModal}>
+        <KeyboardAvoidingView
+          style={styles.modalBackdrop}
+          behavior={Platform.OS === "ios" ? "padding" : undefined}
+        >
+          <View style={styles.modalCard}>
+            <View
+              style={[
+                styles.modalIcon,
+                { backgroundColor: outReqModal?.mode === "REJECT" ? "#fee2e2" : "#ede9fe" },
+              ]}
+            >
+              {outReqModal?.mode === "REJECT" ? (
+                <XCircle size={26} color="#dc2626" />
+              ) : (
+                <Navigation size={24} color="#6d28d9" />
+              )}
+            </View>
+            <Text style={styles.modalTitle}>
+              {outReqModal?.mode === "REJECT" ? "Reject Outstation Request" : "Approve Outstation Request"}
+            </Text>
+            <Text style={styles.modalSub}>
+              {outReqModal?.rec?.userId?.name || "Employee"} · Customer: {outReqModal?.rec?.customerName || "—"}
+              {outReqModal?.mode === "REJECT"
+                ? " — Employee status will remain Normal."
+                : " — Approving will convert employee status to Outstation."}
+            </Text>
+            <TextInput
+              style={styles.modalInput}
+              placeholder={
+                outReqModal?.mode === "REJECT"
+                  ? "Reason for rejection (required)"
+                  : "Approval remark (optional)"
+              }
+              placeholderTextColor="#94a3b8"
+              value={outReqRemark}
+              onChangeText={setOutReqRemark}
+              multiline
+              maxLength={500}
+            />
+            <View style={styles.modalActions}>
+              <TouchableOpacity style={[styles.modalBtn, styles.modalCancel]} onPress={closeOutReqModal} disabled={outReqBusy}>
+                <Text style={[styles.actionText, { color: "#475569" }]}>Cancel</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[
+                  styles.modalBtn,
+                  { backgroundColor: outReqModal?.mode === "REJECT" ? "#dc2626" : "#6d28d9" },
+                ]}
+                onPress={handleSubmitOutReqDecision}
+                disabled={outReqBusy}
+              >
+                {outReqBusy ? (
+                  <ActivityIndicator size="small" color="#fff" />
+                ) : (
+                  <Text style={[styles.actionText, { color: "#fff" }]}>
+                    {outReqModal?.mode === "REJECT" ? "Reject" : "Approve Outstation"}
                   </Text>
                 )}
               </TouchableOpacity>

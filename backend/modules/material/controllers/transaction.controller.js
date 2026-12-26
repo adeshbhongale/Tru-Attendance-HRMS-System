@@ -1209,12 +1209,14 @@ exports.getTransaction = async (req, res) => {
     if (!transaction && id) {
       try {
         const ReturnModel = require('../models/Return');
+        const tenantScope = companyId ? { companyId } : {};
         let retDoc = null;
         if (mongoose.Types.ObjectId.isValid(id)) {
-          retDoc = await ReturnModel.findById(id);
+          retDoc = await ReturnModel.findOne({ _id: id, ...tenantScope });
         }
         if (!retDoc) {
           retDoc = await ReturnModel.findOne({
+            ...tenantScope,
             $or: [
               { transactionId: id },
               { bulkReturnId: id },
@@ -1223,7 +1225,7 @@ exports.getTransaction = async (req, res) => {
           });
         }
         if (!retDoc) {
-          const bcDoc = await Barcode.findOne({ barcode: id });
+          const bcDoc = await Barcode.findOne({ barcode: id, ...tenantScope });
           if (bcDoc && bcDoc.transactionId) {
             retDoc = { transactionId: bcDoc.transactionId };
           }
@@ -1252,12 +1254,14 @@ exports.getTransaction = async (req, res) => {
     if (!transaction && id) {
       try {
         const ReturnModel = require('../models/Return');
+        const tenantScope = companyId ? { companyId } : {};
         let retDoc = null;
         if (mongoose.Types.ObjectId.isValid(id)) {
-          retDoc = await ReturnModel.findById(id).populate('fromUser', 'name fullName employeeId email');
+          retDoc = await ReturnModel.findOne({ _id: id, ...tenantScope }).populate('fromUser', 'name fullName employeeId email');
         }
         if (!retDoc) {
           retDoc = await ReturnModel.findOne({
+            ...tenantScope,
             $or: [
               { transactionId: id },
               { bulkReturnId: id },
@@ -1267,7 +1271,7 @@ exports.getTransaction = async (req, res) => {
         }
 
         if (retDoc) {
-          const retBarcode = await Barcode.findOne({ barcode: retDoc.barcode }).populate('owner', 'name fullName employeeId').lean();
+          const retBarcode = await Barcode.findOne({ barcode: retDoc.barcode, ...tenantScope }).populate('owner', 'name fullName employeeId').lean();
           const syntheticTxn = {
             _id: retDoc._id,
             transactionId: retDoc.transactionId || id,
@@ -2918,9 +2922,12 @@ exports.receiveTransaction = async (req, res) => {
       return res.status(400).json({ message: `Transaction cannot be received while in "${transaction.status}" status. Materials must be dispatched to requester first.` });
     }
 
-    // Validate mandatory GPS coordinates (no hardcoded fallback coordinates)
-    const lat = Number(receiverGeo?.lat ?? receiverGeo?.latitude);
-    const lng = Number(receiverGeo?.lng ?? receiverGeo?.longitude);
+    // Validate mandatory GPS coordinates (no hardcoded fallback coordinates; reject null/empty -> 0 coercion)
+    const rawLat = receiverGeo?.lat ?? receiverGeo?.latitude;
+    const rawLng = receiverGeo?.lng ?? receiverGeo?.longitude;
+    const hasCoords = rawLat !== null && rawLat !== undefined && rawLat !== '' && rawLng !== null && rawLng !== undefined && rawLng !== '';
+    const lat = hasCoords ? Number(rawLat) : NaN;
+    const lng = hasCoords ? Number(rawLng) : NaN;
     if (!receiverGeo || !Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) {
       return res.status(400).json({ message: 'Valid GPS coordinates (lat, lng) are required to confirm material receipt.' });
     }
@@ -3921,7 +3928,7 @@ exports.deleteTransaction = async (req, res) => {
     // Check if the current user is the owner (requester) of the transaction, or a super admin
     const requesterId = (transaction.requester?._id || transaction.requester)?.toString();
     const isOwner = requesterId === req.user._id.toString();
-    const isSuperAdmin = req.user.role === 'super_admin';
+    const isSuperAdmin = ['super_admin', 'superadmin'].includes(String(req.user?.role || '').toLowerCase()) || req.user?.scope === 'GLOBAL';
 
     if (!isOwner && !isSuperAdmin) {
       return res.status(403).json({ message: 'You are not authorized to delete this transaction request.' });

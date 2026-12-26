@@ -107,12 +107,14 @@ const MaterialMovementDashboardPage = () => {
         bcList = auditRes.data.barcodes;
       }
 
-      const userRole = String(user?.role || activeRole?.role || '').toLowerCase();
-      const adminType = String(user?.departmentAdminType || user?.adminType || activeRole?.adminType || '').toLowerCase();
-      const isCentralRole = ['super_admin', 'superadmin', 'admin', 'company_admin'].includes(userRole) ||
+      const userRole = String(user?.role || activeRole?.role || '').trim().toLowerCase().replace(/[-\s]/g, '_');
+      const roleCode = String(user?.roleCode || activeRole?.roleCode || '').trim().toUpperCase();
+      const adminType = String(user?.departmentAdminType || user?.adminType || activeRole?.adminType || '').trim().toLowerCase();
+      const isCentralRole = ['super_admin', 'superadmin', 'admin', 'company_admin', 'companyadmin'].includes(userRole) ||
+        ['TCSA1', 'TCCA1', 'TCSTR1'].includes(roleCode) ||
         user?.scope === 'GLOBAL' ||
         (userRole === 'department_admin' && ['store', 'management', 'accounts', ''].includes(adminType)) ||
-        ['store', 'store_admin', 'management', 'accounts'].includes(userRole);
+        ['store', 'store_admin', 'store_manager', 'management', 'accounts'].includes(userRole);
 
       if (!isCentralRole) {
         txnsList = txnsList.filter(t => {
@@ -984,7 +986,7 @@ const MaterialMovementDashboardPage = () => {
                 const txnBcs = getBarcodesForTxn(t);
                 const activeBcs = txnBcs.filter(b => ['active', 'issued'].includes((b.status || '').toLowerCase()));
                 const isPendingApproval = ['submitted', 'tl_approved', 'mgt_approved'].includes((t.status || '').toLowerCase());
-                const isApproverRole = ['super_admin', 'admin', 'company_admin', 'team_lead'].includes(activeRole.role) ||
+                const isApproverRole = ['super_admin', 'superadmin', 'admin', 'company_admin', 'companyadmin', 'team_lead'].includes(activeRole.role) ||
                   (activeRole.role === 'department_admin' && activeRole.adminType === 'management');
 
                 const isExpanded = expandedTxnId === t._id;

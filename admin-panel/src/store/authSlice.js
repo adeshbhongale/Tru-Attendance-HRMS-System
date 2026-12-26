@@ -104,6 +104,9 @@ const authSlice = createSlice({
       state.unreadCount = 0;
       localStorage.removeItem('user');
       localStorage.removeItem('token');
+      localStorage.removeItem('selectedCompanyId');
+      localStorage.removeItem('selectedCompanyName');
+      localStorage.removeItem('selectedCompanyCode');
     },
   },
 });

@@ -468,8 +468,8 @@ const TransferMaterialScreen = ({ route, navigation }) => {
         materialCondition: materialCondition === 'other' ? customCondition.trim() : (materialCondition || 'good'),
         documents: transferDocuments,
         gps: photoMeta
-          ? { lat: photoMeta.latitude || photoMeta.lat || 18.5204, lng: photoMeta.longitude || photoMeta.lng || 73.8567 }
-          : { lat: 18.5204, lng: 73.8567 },
+          ? { lat: photoMeta.latitude || photoMeta.lat || null, lng: photoMeta.longitude || photoMeta.lng || null }
+          : { lat: null, lng: null },
         photos: capturedPhotos.map((url) => ({ url, capturedAt: new Date().toISOString() })),
       };
 

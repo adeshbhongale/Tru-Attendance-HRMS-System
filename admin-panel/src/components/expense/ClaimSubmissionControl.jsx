@@ -37,21 +37,29 @@ const ClaimSubmissionControl = ({ reqConfig, companyId, onUpdated }) => {
   const [levelsDropdownOpen, setLevelsDropdownOpen] = useState(false);
   const levelsDropdownRef = useRef(null);
 
-  const buildConfig = useCallback(() => {
-    const cid = companyId && String(companyId).toUpperCase() !== 'ALL' ? String(companyId) : '';
-    if (!cid) return reqConfig || {};
-    return {
-      ...(reqConfig || {}),
-      params: { ...(reqConfig?.params || {}), companyId: cid },
-      headers: { ...(reqConfig?.headers || {}), 'x-company-id': cid },
-    };
-  }, [companyId, reqConfig]);
+  const reqConfigRef = useRef(reqConfig);
+  useEffect(() => {
+    reqConfigRef.current = reqConfig;
+  }, [reqConfig]);
 
-  const loadControl = useCallback(async () => {
+  const buildConfig = useCallback((extra = {}) => {
+    const base = reqConfigRef.current || {};
+    const cid = companyId && String(companyId).toUpperCase() !== 'ALL' ? String(companyId) : '';
+    if (!cid) return { ...base, ...extra };
+    return {
+      ...base,
+      ...extra,
+      params: { ...(base?.params || {}), companyId: cid },
+      headers: { ...(base?.headers || {}), 'x-company-id': cid },
+    };
+  }, [companyId]);
+
+  const loadControl = useCallback(async (signal) => {
     if (!isSuperAdmin) return;
     try {
       setLoading(true);
-      const res = await api.get('/expense/claim-control', buildConfig());
+      const res = await api.get('/expense/claim-control', buildConfig(signal ? { signal } : {}));
+      if (signal?.aborted) return;
       const d = res?.data?.data || {};
       const enabled = d.claimsEnabled !== false;
       const accReq = d.accountsApprovalRequired !== false;
@@ -73,15 +81,18 @@ const ClaimSubmissionControl = ({ reqConfig, companyId, onUpdated }) => {
       setDaysInput(maxDays === null ? '' : String(maxDays));
       setAvailableLevels(levels);
       setSelectedExemptLevelIds([...new Set(exemptIds)]);
-    } catch {
+    } catch (err) {
+      if (err?.code === 'ERR_CANCELED' || signal?.aborted) return;
       // Keep safe defaults
     } finally {
-      setLoading(false);
+      if (!signal?.aborted) setLoading(false);
     }
   }, [isSuperAdmin, buildConfig]);
 
   useEffect(() => {
-    loadControl();
+    const controller = new AbortController();
+    loadControl(controller.signal);
+    return () => controller.abort();
   }, [loadControl]);
 
   useEffect(() => {

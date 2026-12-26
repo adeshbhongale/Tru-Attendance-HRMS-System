@@ -1334,3 +1334,34 @@ exports.exportEmployees = async (req, res, next) => {
         res.status(400).json({ success: false, message: err.message });
     }
 };
+
+// @desc    Get single employee profile (tenant-scoped, safe fields)
+// @route   GET /api/employees/me  |  GET /api/employees/:id
+// @access  Private
+exports.getEmployeeById = async (req, res) => {
+    try {
+        const companyId = req.tenant?.companyId;
+        const targetId = req.params.id === 'me' || !req.params.id
+            ? String(req.user?._id || req.user?.id || '')
+            : String(req.params.id);
+        if (!mongoose.Types.ObjectId.isValid(targetId)) {
+            return res.status(400).json({ success: false, message: 'Invalid employee ID' });
+        }
+        const filter = { _id: targetId };
+        if (companyId) {
+            filter.$or = [{ companyId }, { company: companyId }];
+        }
+        const emp = await User.findOne(filter)
+            .select('name fullName email mobile employeeId employeeIdCode role roleCode designation department status levelRef roleLevel reportsTo approver workingPlace profileImage')
+            .populate('levelRef', 'name code category levelNumber')
+            .populate('reportsTo', 'name fullName employeeIdCode email designation role')
+            .populate('workingPlace', 'name address latitude longitude radius')
+            .lean();
+        if (!emp) {
+            return res.status(404).json({ success: false, message: 'Employee not found' });
+        }
+        return res.status(200).json({ success: true, data: emp });
+    } catch (err) {
+        return res.status(500).json({ success: false, message: err.message });
+    }
+};

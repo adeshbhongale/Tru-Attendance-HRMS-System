@@ -269,7 +269,12 @@ exports.myApprovals = async (req, res) => {
       ...(companyId && companyId !== 'ALL' ? { companyId } : {}),
       breaks: { $elemMatch: { approver: uid, status: { $in: ['PENDING', 'APPROVED', 'REJECTED', 'COMPLETED'] } } },
     };
-    const [claims, pendingCount, isApprover, isFinanceHead, headRec, pettyCashAdvPendingCount, pettyCashRetPendingCount, earlyPunchOutPendingCount, holidayWorkPayPendingCount, breakPendingCount, enhancedDeferPendingCount, enhancementApprovalPendingCount, isAdvanceProvider, hasAnyPcReq, hasAnyPcRetReq, hasAnyEpoReq, hasAnyHolidayWorkReq, hasAnyBreakReq, hasAnyDeferReq, hasAnyEnhApproval] = await Promise.all([
+    const OutstationRequest = require('../../../../models/OutstationRequest');
+    const outReqBase = {
+      ...(companyId && companyId !== 'ALL' ? { companyId } : {}),
+      approverId: uid,
+    };
+    const [claims, pendingCount, isApprover, isFinanceHead, headRec, pettyCashAdvPendingCount, pettyCashRetPendingCount, earlyPunchOutPendingCount, holidayWorkPayPendingCount, breakPendingCount, enhancedDeferPendingCount, enhancementApprovalPendingCount, outstationRequestPendingCount, isAdvanceProvider, hasAnyPcReq, hasAnyPcRetReq, hasAnyEpoReq, hasAnyHolidayWorkReq, hasAnyBreakReq, hasAnyDeferReq, hasAnyEnhApproval, hasAnyOutstationReq] = await Promise.all([
       ExpenseClaim.find(filter)
         .populate(POPULATE)
         .sort(decided ? { updatedAt: -1, submittedAt: -1, createdAt: -1 } : { submittedAt: 1, createdAt: 1 })
@@ -286,6 +291,7 @@ exports.myApprovals = async (req, res) => {
       Attendance.countDocuments(breakBase),
       EnhancedPettyCashDeferRequest.countDocuments({ ...deferBase, status: 'PENDING' }),
       PettyCashRequest.countDocuments(enhApprovalBase),
+      OutstationRequest.countDocuments({ ...outReqBase, status: 'PENDING' }),
       PettyCashWallet.exists({ ...(companyId && companyId !== 'ALL' ? { companyId } : {}), employeeId: uid, isAdvanceProvider: true }),
       PettyCashRequest.exists(pcBase),
       PettyCashReturnRequest.exists(pcRetBase),
@@ -294,6 +300,7 @@ exports.myApprovals = async (req, res) => {
       Attendance.exists(breakAnyBase),
       EnhancedPettyCashDeferRequest.exists(deferBase),
       PettyCashRequest.exists(enhApprovalAny),
+      OutstationRequest.exists(outReqBase),
     ]);
     const pettyCashPendingCount = pettyCashAdvPendingCount + pettyCashRetPendingCount + enhancedDeferPendingCount + enhancementApprovalPendingCount;
     const data = claims.map((c) => {
@@ -343,7 +350,7 @@ exports.myApprovals = async (req, res) => {
       );
       data.sort((a, b) => latestClaimTs(b) - latestClaimTs(a));
     }
-    const totalPending = pendingCount + pettyCashPendingCount + earlyPunchOutPendingCount + holidayWorkPayPendingCount + breakPendingCount;
+    const totalPending = pendingCount + pettyCashPendingCount + earlyPunchOutPendingCount + holidayWorkPayPendingCount + breakPendingCount + outstationRequestPendingCount;
     res.json({
       success: true,
       data,
@@ -357,7 +364,8 @@ exports.myApprovals = async (req, res) => {
       earlyPunchOutPendingCount,
       holidayWorkPayPendingCount,
       breakPendingCount,
-      isApprover: Boolean(isApprover || isFinanceHead || isAdvanceProvider || hasAnyPcReq || hasAnyPcRetReq || hasAnyEpoReq || hasAnyHolidayWorkReq || hasAnyBreakReq || hasAnyDeferReq || hasAnyEnhApproval || totalPending > 0),
+      outstationRequestPendingCount,
+      isApprover: Boolean(isApprover || isFinanceHead || isAdvanceProvider || hasAnyPcReq || hasAnyPcRetReq || hasAnyEpoReq || hasAnyHolidayWorkReq || hasAnyBreakReq || hasAnyDeferReq || hasAnyEnhApproval || hasAnyOutstationReq || totalPending > 0),
     });
   } catch (err) {
     res.status(err.status || 500).json({ success: false, message: err.message });

@@ -222,8 +222,8 @@ const MergeMaterialScreen = ({ route, navigation }) => {
         targetTransactionId: filterTxnId || undefined,
         reason: reason.trim(),
         gps: {
-          lat: gps.latitude || gps.lat || 18.5204,
-          lng: gps.longitude || gps.lng || 73.8567,
+          lat: gps.latitude || gps.lat || null,
+          lng: gps.longitude || gps.lng || null,
           address: gps.address || 'Address unavailable',
         },
         photos: [{ url: geoPayload.photoUrl, capturedAt: new Date().toISOString() }],
@@ -528,8 +528,8 @@ const MergeMaterialScreen = ({ route, navigation }) => {
                 </TouchableOpacity>
                 <View style={styles.photoInfoOverlay} pointerEvents="none">
                   <Text style={styles.photoGpsText}>
-                    GPS: {geoPayload.gps?.latitude || geoPayload.coordinates?.[1] || 18.5204},{' '}
-                    {geoPayload.gps?.longitude || geoPayload.coordinates?.[0] || 73.8567}
+                    GPS: {geoPayload.gps?.latitude ?? geoPayload.coordinates?.[1] ?? 'N/A'},{' '}
+                    {geoPayload.gps?.longitude ?? geoPayload.coordinates?.[0] ?? 'N/A'}
                   </Text>
                   <Text style={styles.photoAddressText} numberOfLines={1}>
                     {geoPayload.gps?.address || 'Verification location recorded'}

@@ -108,6 +108,7 @@ export const resolveFastAddress = async (latitude, longitude) => {
 export const getFastMaterialGeoTag = async ({
   forceFresh = false,
   requirePermissionAlert = false,
+  skipPermissionRequest = false,
 } = {}) => {
   const now = Date.now();
   if (!forceFresh && cachedGeo && now - cachedGeo.ts < LOCATION_CACHE_TTL_MS) {
@@ -175,6 +176,9 @@ export const getFastMaterialGeoTag = async ({
         const currentPerm = await Location.getForegroundPermissionsAsync().catch(() => null);
         let status = currentPerm?.status;
         if (status !== 'granted') {
+          if (skipPermissionRequest) {
+            return null;
+          }
           const req = await Location.requestForegroundPermissionsAsync();
           status = req?.status;
         }
@@ -279,18 +283,29 @@ export const uploadGeoTaggedPhoto = async ({
   name,
   type = 'image/jpeg',
   geoTag = null,
+  skipGeoFallback = false,
   onProgress,
 } = {}) => {
-  const resolvedGeo =
-    geoTag && Number.isFinite(Number(geoTag.latitude)) && Number.isFinite(Number(geoTag.longitude))
-      ? {
-          latitude: Number(geoTag.latitude),
-          longitude: Number(geoTag.longitude),
-          accuracy: geoTag.accuracy ?? null,
-          address: geoTag.address || (await resolveFastAddress(Number(geoTag.latitude), Number(geoTag.longitude))),
-          capturedAt: geoTag.capturedAt || new Date().toISOString(),
-        }
-      : await getFastMaterialGeoTag({ requirePermissionAlert: false });
+  const hasValidGeoTag =
+    geoTag &&
+    geoTag.latitude !== null &&
+    geoTag.latitude !== undefined &&
+    geoTag.latitude !== '' &&
+    geoTag.longitude !== null &&
+    geoTag.longitude !== undefined &&
+    geoTag.longitude !== '' &&
+    Number.isFinite(Number(geoTag.latitude)) &&
+    Number.isFinite(Number(geoTag.longitude));
+
+  const resolvedGeo = hasValidGeoTag
+    ? {
+        latitude: Number(geoTag.latitude),
+        longitude: Number(geoTag.longitude),
+        accuracy: geoTag.accuracy ?? null,
+        address: geoTag.address || (await resolveFastAddress(Number(geoTag.latitude), Number(geoTag.longitude))),
+        capturedAt: geoTag.capturedAt || new Date().toISOString(),
+      }
+    : (skipGeoFallback ? null : await getFastMaterialGeoTag({ requirePermissionAlert: false }));
 
   const fileName = name || `Photo_${Date.now()}.jpg`;
   const mime = type || 'image/jpeg';

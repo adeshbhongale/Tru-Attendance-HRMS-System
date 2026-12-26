@@ -10,6 +10,7 @@ const { round2, roundRupee } = require('../services/calculationEngine');
 const rules = require('../services/claimRules');
 const food = require('../services/foodEntitlementService');
 const travelPolicy = require('../services/travelPolicyService');
+const outstationService = require('../../../../services/outstationService');
 const { withEmployeeLocks } = require('../services/entitlementLock');
 const access = require('../services/expenseAccess');
 const approvers = require('../services/approverService');
@@ -74,6 +75,41 @@ async function checkDraftPastDateExpiry(claim, user, companyId) {
   const today = rules.todayDateOnly();
   const minAllowed = rules.addDays(today, -maxPastDays);
   if (parsed < minAllowed) {
+    // Mirror evaluateClaim: pure-Food Normal drafts covered by an active or grace-window Outstation trip remain submittable
+    if (mode === 'NORMAL' && cfg.outstationRules?.enabled) {
+      const empClaims = Array.isArray(claim.employeeClaims) ? claim.employeeClaims : [];
+      const allItems = empClaims.flatMap((ec) => (Array.isArray(ec?.items) ? ec.items : []));
+      const isPureFoodNormal = allItems.length > 0 && allItems.every((it) => String(it?.expenseType || '').toUpperCase() === 'FOOD');
+      if (isPureFoodNormal) {
+        const empIds = empClaims
+          .map((ec) => String(ec?.employee?.employeeId?._id || ec?.employee?.employeeId || ec?.employeeId?._id || ec?.employeeId || ''))
+          .filter(Boolean);
+        if (empIds.length > 0) {
+          const todayIST = outstationService.toISTDateKey(new Date());
+          const dateKey = food.dateKey(parsed);
+          const [empDocs, sessionsByEmp] = await Promise.all([
+            rules.loadEmployees(cid, empIds).catch(() => []),
+            outstationService.getQualifyingSessionsForUsers({ companyId: cid, userIds: empIds, todayIST }),
+          ]);
+          const empMap = new Map(empDocs.map((e) => [String(e._id), e]));
+          const allCovered = empIds.every((eid) => {
+            const empObj = empMap.get(eid) || { _id: eid };
+            const exempt = outstationService.isUserOutstationExempt(empObj, cfg.outstationRules);
+            const ev = outstationService.evaluateEmployeeOutstationDates({
+              sessions: sessionsByEmp.get(eid) || [],
+              dateKeys: [dateKey],
+              todayIST,
+              isExempt: exempt,
+              enabled: cfg.outstationRules.enabled,
+            });
+            return ev.eligible;
+          });
+          if (allCovered) {
+            return { expired: false, message: '' };
+          }
+        }
+      }
+    }
     const label = isDayAllowanceDraft ? 'Day Allowance claim' : 'normal claim';
     const msg = maxPastDays === 0
       ? `Cannot submit this draft: for a ${label}, you can only submit claims for today's date.`
@@ -164,7 +200,7 @@ async function loadTravelEntitlements(companyId, policyId) {
  * Daily food limit per employee and date for the lodging Food section. The policy in force on
  * each date is used, so a policy change inside the range applies its own rate from its start date.
  */
-async function buildFoodRows({ companyId, employees, dates, destinationClass, basePolicy, excludeClaimId }) {
+async function buildFoodRows({ companyId, employees, dates, destinationClass, basePolicy, excludeClaimId, outstationEvalByEmp = null, outstationRules = null }) {
   const policyFor = new Map();
   const entsFor = new Map();
   const first = dates.length ? await rules.getPolicyForDate(companyId, dates[0]) : basePolicy;
@@ -183,26 +219,96 @@ async function buildFoodRows({ companyId, employees, dates, destinationClass, ba
   const consumption = await food.getFoodConsumption({
     companyId, employeeIds: employees.map((e) => e._id), from: dates[0], to: dates[dates.length - 1], excludeClaimId,
   });
+
+  // Resolve outstation after-cutoff caps per employee & date if not precomputed by caller
+  const cfg = outstationRules || await outstationService.getCompanyOutstationConfig(companyId);
+  let evalMap = outstationEvalByEmp;
+  if (!evalMap && cfg.enabled && dates.length) {
+    const todayIST = outstationService.toISTDateKey(new Date());
+    const sessionsByEmp = await outstationService.getQualifyingSessionsForUsers({
+      companyId,
+      userIds: employees.map((e) => e._id),
+      todayIST,
+    });
+    const dateKeys = dates.map((d) => food.dateKey(d));
+    evalMap = new Map();
+    employees.forEach((emp) => {
+      const empId = String(emp._id);
+      const exempt = outstationService.isUserOutstationExempt(emp, cfg);
+      evalMap.set(empId, outstationService.evaluateEmployeeOutstationDates({
+        sessions: sessionsByEmp.get(empId) || [],
+        dateKeys,
+        todayIST,
+        isExempt: exempt,
+        enabled: cfg.enabled,
+      }));
+    });
+  }
+
   const daily = {};
   employees.forEach((emp) => {
+    const empId = String(emp._id);
     const ln = getEmployeeLevelNumber(emp);
     const gc = getEmployeeGradeCode(emp);
-    const used = consumption.get(String(emp._id)) || new Map();
-    daily[String(emp._id)] = dates.map((d) => {
+    const used = consumption.get(empId) || new Map();
+    const empEval = evalMap ? evalMap.get(empId) : null;
+    daily[empId] = dates.map((d) => {
       const key = food.dateKey(d);
       const p = policyFor.get(key);
       const ent = findEntitlement(entsFor.get(String(p?._id || '')) || [], ln, gc, destinationClass, 'FOOD');
-      return { date: d, dailyLimit: round2(ent ? ent.amount : 0), priorConsumed: round2(used.get(key) || 0) };
+      const locationDailyLimit = round2(ent ? ent.amount : 0);
+      const isZeroFoodReturnDay = Boolean(cfg.enabled && empEval && empEval.zeroFoodDates && empEval.zeroFoodDates.has(key));
+      const isAfterCutoffDay = Boolean(!isZeroFoodReturnDay && cfg.enabled && empEval && empEval.afterCutoffDates && empEval.afterCutoffDates.has(key));
+      const returnSess = isZeroFoodReturnDay ? empEval?.sessionByDate?.get(key) : null;
+      const returnCutoffLbl = outstationService.formatCutoffTime12h(returnSess?.returnCutoffTimeUsed || cfg.returnZeroFoodCutoffTime || '10:00');
+      const effectiveDailyLimit = isZeroFoodReturnDay
+        ? 0
+        : (isAfterCutoffDay
+            ? (locationDailyLimit > 0 ? round2(Math.min(locationDailyLimit, cfg.afterCutoffFoodLimit)) : round2(cfg.afterCutoffFoodLimit))
+            : locationDailyLimit);
+      return {
+        date: d,
+        dailyLimit: effectiveDailyLimit,
+        locationDailyLimit,
+        afterCutoffApplied: isAfterCutoffDay,
+        closedBeforeMorningCutoff: isZeroFoodReturnDay,
+        note: isZeroFoodReturnDay ? `₹0 food allowed because Outstation closed before ${returnCutoffLbl}.` : '',
+        priorConsumed: round2(used.get(key) || 0),
+      };
     });
   });
   return daily;
+}
+
+function buildExistingOutstationSnapshot(claimDoc) {
+  if (!claimDoc) return null;
+  const claimMode = String(claimDoc.claimMode || 'NORMAL').toUpperCase();
+  const hadFood = claimMode === 'LODGING'
+    ? true
+    : (
+        String(claimDoc.claimType || '').toUpperCase() === 'FOOD'
+        || (Array.isArray(claimDoc.entries) && claimDoc.entries.some((e) => String(e?.expenseType || '').toUpperCase() === 'FOOD'))
+        || (Array.isArray(claimDoc.employeeClaims) && claimDoc.employeeClaims.some((ec) => (ec.items || []).some((it) => String(it?.expenseType || '').toUpperCase() === 'FOOD')))
+      );
+  const employeeIds = new Set(
+    (claimDoc.employeeClaims || [])
+      .map((ec) => String(ec?.employee?.employeeId?._id || ec?.employee?.employeeId || ''))
+      .filter(Boolean)
+  );
+  const dates = claimMode === 'LODGING'
+    ? (claimDoc.fromDate && claimDoc.toDate && claimDoc.toDate >= claimDoc.fromDate
+        ? food.enumerateDates(claimDoc.fromDate, claimDoc.toDate)
+        : (claimDoc.fromDate ? [claimDoc.fromDate] : []))
+    : (claimDoc.claimDate ? [claimDoc.claimDate] : []);
+  const dateKeys = new Set(dates.map((d) => food.dateKey(d)).filter(Boolean));
+  return { claimMode, hadFood, employeeIds, dateKeys };
 }
 
 /**
  * Validate + calculate a claim payload. Never writes to the database.
  * Returns { errors, warnings, data, policy, policyConfig }.
  */
-async function evaluateClaim(req, input, { submit, companyId, excludeClaimId, existingClaimDate = null }) {
+async function evaluateClaim(req, input, { submit, companyId, excludeClaimId, existingClaimDate = null, existingOutstationSnapshot = null }) {
   const actor = access.userId(req);
   if (actor) {
     input.employeeIds = (input.employeeIds || []).map((id) => (id === 'self' || id === 'me' ? String(actor) : String(id)));
@@ -318,14 +424,70 @@ async function evaluateClaim(req, input, { submit, companyId, excludeClaimId, ex
 
   const currentActivePolicy = await getActivePolicy(companyId);
   const currentActiveConfig = rules.resolvePolicyConfig(currentActivePolicy || policy);
+  const outstationCfg = currentActiveConfig.outstationRules || await outstationService.getCompanyOutstationConfig(companyId);
   const configuredMaxPastDaysNormal = currentActiveConfig.claimRules.normalClaimMaxPastDays;
   const parsedExistingDate = existingClaimDate ? rules.parseDateOnly(existingClaimDate) : null;
   const isExemptFromNormalPastLimit = rules.isUserExemptFromNormalPastDays(effectiveActorUser, currentActiveConfig.claimRules);
   const activeInputDate = input.claimMode === 'LODGING' && input.lodgingType === 'DAY_ALLOWANCE'
     ? input.fromDate
     : input.claimDate;
+
+  // Evaluate Outstation eligibility for Food & Lodging claims (per employee, supporting multi-employee claims)
+  const hasNormalFoodEntry = input.claimMode === 'NORMAL'
+    && (
+      String(input.expenseType || '').toUpperCase() === 'FOOD'
+      || (input.entries || []).some((e) => String(e?.expenseType || '').toUpperCase() === 'FOOD')
+    );
+  const requiresOutstationGate = Boolean(outstationCfg?.enabled) && (input.claimMode === 'LODGING' || hasNormalFoodEntry);
+  const outstationEvalByEmp = new Map();
+  let isCoveredOutstationFoodWithinGrace = false;
+
+  const canExemptExistingPair = Boolean(
+    excludeClaimId &&
+    existingOutstationSnapshot &&
+    existingOutstationSnapshot.hadFood &&
+    existingOutstationSnapshot.claimMode === input.claimMode
+  );
+
+  if (requiresOutstationGate && employees.length > 0) {
+    const todayIST = outstationService.toISTDateKey(new Date());
+    const targetDates = input.claimMode === 'LODGING'
+      ? (input.fromDate && input.toDate && input.toDate >= input.fromDate ? food.enumerateDates(input.fromDate, input.toDate) : (input.fromDate ? [input.fromDate] : []))
+      : (input.claimDate ? [input.claimDate] : []);
+    const targetDateKeys = targetDates.map((d) => food.dateKey(d));
+    const sessionsByEmp = await outstationService.getQualifyingSessionsForUsers({
+      companyId,
+      userIds: employees.map((e) => e._id),
+      todayIST,
+      includeHistoricalDates: canExemptExistingPair ? [...existingOutstationSnapshot.dateKeys] : [],
+    });
+    for (const emp of employees) {
+      const empId = String(emp._id);
+      const exempt = outstationService.isUserOutstationExempt(emp, outstationCfg);
+      const evalRes = outstationService.evaluateEmployeeOutstationDates({
+        sessions: sessionsByEmp.get(empId) || [],
+        dateKeys: targetDateKeys,
+        todayIST,
+        isExempt: exempt,
+        enabled: outstationCfg.enabled,
+        ignoreWindowForDates: (canExemptExistingPair && existingOutstationSnapshot.employeeIds.has(empId))
+          ? existingOutstationSnapshot.dateKeys
+          : null,
+      });
+      outstationEvalByEmp.set(empId, evalRes);
+    }
+    if (hasNormalFoodEntry && targetDateKeys.length > 0) {
+      const isPureFoodNormal = (input.entries || []).length > 0
+        && (input.entries || []).every((e) => String(e?.expenseType || '').toUpperCase() === 'FOOD');
+      if (isPureFoodNormal && employees.every((emp) => outstationEvalByEmp.get(String(emp._id))?.eligible)) {
+        isCoveredOutstationFoodWithinGrace = true;
+      }
+    }
+  }
+
   const skipNormalPastLimit =
     isExemptFromNormalPastLimit ||
+    isCoveredOutstationFoodWithinGrace ||
     Boolean(
       parsedExistingDate &&
       activeInputDate &&
@@ -341,6 +503,31 @@ async function evaluateClaim(req, input, { submit, companyId, excludeClaimId, ex
     maxPastDaysNormal: skipNormalPastLimit ? null : configuredMaxPastDaysNormal,
   });
   if (submit) errors.push(...travelErrors);
+
+  // Enforce Outstation gate on Food & Lodging claims (server-side, per employee)
+  // When editing/resubmitting an already-submitted/rejected Food or Lodging claim, ONLY exempt
+  // (employeeId, dateKey) pairs that were already Food/Lodging on the original claim — never allow
+  // type-switching a non-Food claim to Food, expanding dates, or adding non-outstation co-employees.
+  if (requiresOutstationGate && employees.length > 0 && !access.isSuperAdmin(req.user)) {
+    for (const emp of employees) {
+      const empId = String(emp._id);
+      const evalRes = outstationEvalByEmp.get(empId);
+      if (evalRes && !evalRes.eligible) {
+        const remainingIneligible = canExemptExistingPair && existingOutstationSnapshot.employeeIds.has(empId)
+          ? evalRes.ineligibleDates.filter((dk) => !existingOutstationSnapshot.dateKeys.has(dk))
+          : evalRes.ineligibleDates;
+        if (remainingIneligible.length > 0) {
+          const who = employees.length > 1 ? `${emp.name} is` : 'You are';
+          const claimLabel = input.claimMode === 'LODGING' ? 'Lodging' : 'Food';
+          errors.push({
+            field: input.claimMode === 'LODGING' ? 'fromDate' : 'claimDate',
+            code: 'OUTSTATION_REQUIRED',
+            message: `${claimLabel} claims are only allowed during an active Outstation trip or within ${outstationCfg.postCloseClaimDays} day(s) after Outstation closes (for trip dates). ${who} not eligible for: ${remainingIneligible.join(', ')}.`,
+          });
+        }
+      }
+    }
+  }
 
   // Stay with relative needs a valid configured percentage (never silently defaulted here)
   if (submit && input.claimMode === 'LODGING' && input.stayType === 'WITH_RELATIVE' && rules.resolveRelativeStayPercent(policy) === null) {
@@ -521,15 +708,36 @@ async function evaluateClaim(req, input, { submit, companyId, excludeClaimId, ex
   const entitlements = await getEntitlements(companyId, policy._id, relevantTypeCodes, destinationClass);
 
   // Shared food entitlement (date-wise, across every claim type) + travel Level Entitlements
-  const foodContext = { normalPrior: {}, daily: {} };
+  const foodContext = { normalPrior: {}, normalCapOverride: {}, normalCapNote: {}, daily: {} };
   const normalFood = input.claimMode === 'NORMAL' && input.claimDate && (input.entries || []).some((e) => String(e.expenseType).toUpperCase() === 'FOOD');
   if (normalFood) {
     const used = await food.getFoodConsumption({ companyId, employeeIds: employees.map((e) => e._id), from: input.claimDate, to: input.claimDate, excludeClaimId });
-    employees.forEach((e) => { foodContext.normalPrior[String(e._id)] = (used.get(String(e._id)) || new Map()).get(food.dateKey(input.claimDate)) || 0; });
+    const claimDateKey = food.dateKey(input.claimDate);
+    employees.forEach((e) => {
+      const empId = String(e._id);
+      foodContext.normalPrior[empId] = (used.get(empId) || new Map()).get(claimDateKey) || 0;
+      const empEval = outstationEvalByEmp.get(empId);
+      if (outstationCfg?.enabled && empEval && empEval.zeroFoodDates && empEval.zeroFoodDates.has(claimDateKey)) {
+        const retSess = empEval.sessionByDate?.get(claimDateKey);
+        const retLbl = outstationService.formatCutoffTime12h(retSess?.returnCutoffTimeUsed || outstationCfg.returnZeroFoodCutoffTime || '10:00');
+        foodContext.normalCapOverride[empId] = 0;
+        foodContext.normalCapNote[empId] = `Outstation closed before ${retLbl} — ₹0 food allowed for this day`;
+      } else if (outstationCfg?.enabled && empEval && empEval.afterCutoffDates && empEval.afterCutoffDates.has(claimDateKey)) {
+        foodContext.normalCapOverride[empId] = outstationCfg.afterCutoffFoodLimit;
+        foodContext.normalCapNote[empId] = `Outstation after ${outstationCfg.cutoffLabel}`;
+      }
+    });
   }
   if (hasFood) {
     foodContext.daily = await buildFoodRows({
-      companyId, employees, dates: food.enumerateDates(input.fromDate, input.toDate), destinationClass, basePolicy: policy, excludeClaimId,
+      companyId,
+      employees,
+      dates: food.enumerateDates(input.fromDate, input.toDate),
+      destinationClass,
+      basePolicy: policy,
+      excludeClaimId,
+      outstationEvalByEmp,
+      outstationRules: outstationCfg,
     });
   }
   const travelEntitlements = travelEntries.length ? await loadTravelEntitlements(companyId, policy._id) : [];
@@ -1413,6 +1621,47 @@ exports.myClaims = async (req, res) => {
   }
 };
 
+function claimInvolvesFoodOrLodging(claim) {
+  if (!claim) return false;
+  const mode = String(claim.claimMode || '').trim().toUpperCase();
+  if (mode === 'LODGING' || mode === 'LOGGING') return true;
+  if (claim.includeFood || (Array.isArray(claim.foodEntries) && claim.foodEntries.length > 0)) return true;
+  const isFL = (t) => ['FOOD', 'FOOD_DA', 'FOOD_EXPENSE', 'MEAL', 'DA', 'DAILY_ALLOWANCE', 'LODGING', 'LOGGING', 'LODGING_EXPENSE', 'STAY', 'HOTEL', 'ACCOMMODATION'].includes(String(t || '').trim().toUpperCase());
+  if (isFL(claim.claimType) || isFL(claim.expenseType)) return true;
+  if (Array.isArray(claim.entries) && claim.entries.some((e) => e && isFL(e.expenseType))) return true;
+  if (Array.isArray(claim.employeeClaims) && claim.employeeClaims.some((ec) => Array.isArray(ec?.items) && ec.items.some((it) => it && isFL(it.expenseType)))) return true;
+  return false;
+}
+
+function extractClaimEmployeeIds(claim) {
+  return Array.from(new Set([
+    ...(Array.isArray(claim?.employeeClaims)
+      ? claim.employeeClaims.map((ec) => String(ec?.employee?.employeeId?._id || ec?.employee?.employeeId || '')).filter(Boolean)
+      : []),
+    String(claim?.submittedBy?._id || claim?.submittedBy || ''),
+  ].filter(Boolean)));
+}
+
+function extractClaimDateKeys(claim) {
+  const keys = [];
+  const pushDate = (val) => {
+    if (!val) return;
+    if (typeof val === 'string' && /^\d{4}-\d{2}-\d{2}/.test(val.trim())) {
+      keys.push(val.trim().slice(0, 10));
+      return;
+    }
+    const d = new Date(val);
+    if (!Number.isNaN(d.getTime())) keys.push(outstationService.toISTDateKey(d));
+  };
+  if (String(claim?.claimMode || '').toUpperCase() === 'LODGING') {
+    pushDate(claim?.fromDate || claim?.trip?.fromDate);
+    pushDate(claim?.toDate || claim?.trip?.toDate);
+  } else {
+    pushDate(claim?.claimDate || claim?.trip?.fromDate || claim?.createdAt);
+  }
+  return Array.from(new Set(keys)).sort();
+}
+
 /** GET /api/expense/claims/:id */
 exports.getClaim = async (req, res) => {
   try {
@@ -1430,10 +1679,40 @@ exports.getClaim = async (req, res) => {
         : 'You are not authorized to view this expense claim.');
     }
     await attachFinanceHeadPreview(claim);
-    const [accountsApprovalRequired, draftExpiry] = await Promise.all([
+    const claimCompanyId = String(claim.companyId?._id || claim.companyId || '');
+    const needOutstationInfo = claimInvolvesFoodOrLodging(claim);
+    const savedSnapshot =
+      needOutstationInfo &&
+      claim.outstationSnapshotByEmployee &&
+      typeof claim.outstationSnapshotByEmployee === 'object' &&
+      Object.keys(claim.outstationSnapshotByEmployee).length > 0
+        ? claim.outstationSnapshotByEmployee
+        : null;
+    const outstationUserIds = needOutstationInfo && !savedSnapshot ? extractClaimEmployeeIds(claim) : [];
+    const claimDateKeys = needOutstationInfo && !savedSnapshot ? extractClaimDateKeys(claim) : [];
+    const [accountsApprovalRequired, draftExpiry, fallbackOutstationInfo] = await Promise.all([
       access.isAccountsApprovalRequired(claim.companyId),
-      checkDraftPastDateExpiry(claim, req.user, String(claim.companyId?._id || claim.companyId || '')),
+      checkDraftPastDateExpiry(claim, req.user, claimCompanyId),
+      needOutstationInfo && !savedSnapshot && outstationUserIds.length > 0
+        ? outstationService
+            .getClaimOutstationSummary({
+              companyId: claimCompanyId,
+              userIds: outstationUserIds,
+              claimDates: claimDateKeys,
+              useLiveDistance: false,
+            })
+            .catch(() => null)
+        : Promise.resolve(null),
     ]);
+    if (needOutstationInfo) {
+      const resolvedInfo = savedSnapshot || fallbackOutstationInfo;
+      if (resolvedInfo && Object.keys(resolvedInfo).length > 0) {
+        claim.outstationInfoByEmployee = resolvedInfo;
+      }
+    } else {
+      delete claim.outstationSnapshotByEmployee;
+      delete claim.outstationInfoByEmployee;
+    }
     res.json({
       success: true,
       data: userShare(
@@ -1540,6 +1819,32 @@ exports.getClaimConfig = async (req, res) => {
     const effectiveClaimRules = isExemptPastDays
       ? { ...activeClaimRules, normalClaimMaxPastDays: null, normalClaimPastDaysExempt: true }
       : activeClaimRules;
+    const outstationState = await outstationService.getUserOutstationClaimState({
+      companyId,
+      user: effectiveActor,
+      currentLat: req.query.lat,
+      currentLng: req.query.lng,
+    }).catch(() => ({
+      enabled: true,
+      isOutstationActive: false,
+      activeSession: null,
+      canClaimFoodAndLodging: true,
+      shouldPromptCloseOutstation: false,
+      nearWorkplaceDistanceMeters: null,
+      eligibleDateRanges: [],
+      thresholdKm: 150,
+      cutoffTime: '14:00',
+      cutoffLabel: '2:00 PM',
+      afterCutoffFoodLimit: 200,
+      postCloseClaimDays: 2,
+      nearWorkplaceRadiusMeters: 2000,
+    }));
+    const visibleTypes = outstationState.canClaimFoodAndLodging
+      ? types
+      : types.filter((t) => {
+          const c = String(t.code || '').toUpperCase();
+          return c !== 'FOOD' && c !== 'LODGING';
+        });
     res.json({
       success: true,
       data: {
@@ -1559,7 +1864,9 @@ exports.getClaimConfig = async (req, res) => {
         conveyanceRates: policy?.conveyanceRates || null,
         conveyanceDailyKmLimits: policy?.conveyanceDailyKmLimits || null,
         conveyanceOptions: policy ? travelPolicy.getEffectiveConveyanceOptions(policy) : null,
-        types,
+        types: visibleTypes,
+        outstationState,
+        lodgingAllowed: Boolean(outstationState.canClaimFoodAndLodging),
         // NORMAL form: active travel modes + subtypes (visibility is never limited by entitlement)
         travelModes,
         // LODGING form: Food section proof rule
@@ -1717,8 +2024,11 @@ exports.previewClaim = async (req, res) => {
     const input = rules.normalizeInput(req.body);
     const excludeClaimId = mongoose.Types.ObjectId.isValid(req.body.claimId) ? req.body.claimId : undefined;
     let existingClaimDate = null;
+    let existingOutstationSnapshot = null;
     if (excludeClaimId) {
-      const existingDoc = await ExpenseClaim.findById(excludeClaimId).select('claimDate fromDate lodgingType status submittedAt paymentStatus').lean();
+      const existingDoc = await ExpenseClaim.findById(excludeClaimId)
+        .select('claimMode claimType claimDate fromDate toDate lodgingType status submittedAt paymentStatus entries employeeClaims')
+        .lean();
       const existingBs = existingDoc ? access.businessStatus(existingDoc) : 'DRAFT';
       // NEVER exempt a saved DRAFT from normalClaimMaxPastDays — only already-submitted PENDING or REJECTED claims keep their original date.
       const existingHadBeenSubmitted = Boolean(
@@ -1728,14 +2038,15 @@ exports.previewClaim = async (req, res) => {
         existingClaimDate = existingDoc?.lodgingType === 'DAY_ALLOWANCE'
           ? (existingDoc.fromDate || existingDoc.claimDate || null)
           : (existingDoc?.claimDate || null);
+        existingOutstationSnapshot = buildExistingOutstationSnapshot(existingDoc);
       }
     }
 
     // First calculate amounts & policy entitlements with submit: false so draft claims and claims with pending receipts can preview calculation
-    const calcResult = await evaluateClaim(req, input, { submit: false, companyId, excludeClaimId, existingClaimDate });
+    const calcResult = await evaluateClaim(req, input, { submit: false, companyId, excludeClaimId, existingClaimDate, existingOutstationSnapshot });
 
     // Also evaluate full submission requirements to detect any submission-blocking errors
-    const submitResult = await evaluateClaim(req, input, { submit: true, companyId, excludeClaimId, existingClaimDate });
+    const submitResult = await evaluateClaim(req, input, { submit: true, companyId, excludeClaimId, existingClaimDate, existingOutstationSnapshot });
 
     const errors = (submitResult.errors && submitResult.errors.length)
       ? submitResult.errors
@@ -2035,6 +2346,19 @@ exports.createClaim = async (req, res) => {
           }],
         });
         applyData(claim, result.data);
+        if (claimInvolvesFoodOrLodging(claim)) {
+          const snap = await outstationService
+            .getClaimOutstationSummary({
+              companyId,
+              userIds: extractClaimEmployeeIds(claim),
+              claimDates: extractClaimDateKeys(claim),
+              useLiveDistance: true,
+            })
+            .catch(() => null);
+          if (snap && Object.keys(snap).length > 0) {
+            claim.outstationSnapshotByEmployee = snap;
+          }
+        }
         let submission = null;
         if (submit) submission = await finalizeSubmission(req, claim, result);
 
@@ -2140,6 +2464,7 @@ exports.updateClaim = async (req, res) => {
         companyId,
         excludeClaimId: claim._id,
         existingClaimDate: hadBeenSubmitted ? origSubmittedDate : null,
+        existingOutstationSnapshot: hadBeenSubmitted ? buildExistingOutstationSnapshot(claim) : null,
       });
       if (result.errors.length) return { result };
 
@@ -2161,6 +2486,29 @@ exports.updateClaim = async (req, res) => {
       const before = access.snapshot(claim);
       const loadedStatus = claim.status;
       applyData(claim, result.data);
+      if (claimInvolvesFoodOrLodging(claim)) {
+        const existingSnap =
+          claim.outstationSnapshotByEmployee && typeof claim.outstationSnapshotByEmployee === 'object'
+            ? claim.outstationSnapshotByEmployee
+            : {};
+        const missingIds = extractClaimEmployeeIds(claim).filter((uid) => !existingSnap[uid]);
+        if (missingIds.length > 0) {
+          const addedSnap = await outstationService
+            .getClaimOutstationSummary({
+              companyId,
+              userIds: missingIds,
+              claimDates: extractClaimDateKeys(claim),
+              useLiveDistance: true,
+            })
+            .catch(() => null);
+          if (addedSnap && Object.keys(addedSnap).length > 0) {
+            claim.outstationSnapshotByEmployee = { ...existingSnap, ...addedSnap };
+            claim.markModified('outstationSnapshotByEmployee');
+          }
+        }
+      } else {
+        claim.outstationSnapshotByEmployee = undefined;
+      }
 
       // Keep original Applied Date (submittedAt) fixed; record edits/resubmissions in editedAt.
       if (hadBeenSubmitted) {
@@ -2299,6 +2647,7 @@ exports.submitClaim = async (req, res) => {
           existingClaimDate: wasRejected
             ? (claim.lodgingType === 'DAY_ALLOWANCE' ? (claim.fromDate || claim.claimDate || null) : (claim.claimDate || null))
             : null,
+          existingOutstationSnapshot: wasRejected ? buildExistingOutstationSnapshot(claim) : null,
         });
         if (result.errors.length) return { result };
         applyData(claim, result.data);
@@ -2491,6 +2840,193 @@ exports.deleteClaim = async (req, res) => {
     res.json({ success: true, message: 'Claim deleted successfully.' });
   } catch (err) {
     res.status(err.status || 500).json({ success: false, message: err.message });
+  }
+};
+
+/**
+ * GET /api/expense/outstation-status?lat=&lng=
+ * Lightweight status endpoint for Mobile Dashboard, Attendance, and Expense Claims pages.
+ */
+exports.getOutstationStatus = async (req, res) => {
+  try {
+    const companyId = await companyFor(req);
+    if (!companyId) return fail(res, 400, 'Company context missing.');
+    const state = await outstationService.getUserOutstationClaimState({
+      companyId,
+      user: req.user,
+      currentLat: req.query.lat,
+      currentLng: req.query.lng,
+    });
+    return res.json({ success: true, data: state });
+  } catch (err) {
+    return fail(res, err.status || 500, err.message);
+  }
+};
+
+/**
+ * POST /api/expense/outstation-status/close
+ * Employee confirms "Yes, Close Outstation" from the near-workplace popup.
+ */
+exports.closeOutstationStatus = async (req, res) => {
+  try {
+    const companyId = await companyFor(req);
+    if (!companyId) return fail(res, 400, 'Company context missing.');
+    const userId = access.userId(req);
+    if (!userId) return fail(res, 401, 'Authentication required.');
+    const closeRes = await outstationService.closeActiveOutstation({
+      companyId,
+      userId,
+      reason: 'USER_CONFIRMED_NEAR_WORKPLACE',
+      timestamp: new Date(),
+      io: req.app?.get ? req.app.get('io') : null,
+      userName: req.user?.name || '',
+    });
+    const state = await outstationService.getUserOutstationClaimState({
+      companyId,
+      user: req.user,
+      currentLat: req.body?.lat,
+      currentLng: req.body?.lng,
+    });
+    return res.json({
+      success: true,
+      closed: Boolean(closeRes.closed),
+      message: closeRes.closed ? 'Outstation status closed.' : 'No active Outstation status found.',
+      data: state,
+    });
+  } catch (err) {
+    return fail(res, err.status || 500, err.message);
+  }
+};
+
+/**
+ * POST /api/expense/outstation-status/dismiss-prompt
+ * Employee taps "No, I'm Still Outstation" on the near-workplace popup (audit counter only).
+ */
+exports.dismissOutstationPrompt = async (req, res) => {
+  try {
+    const companyId = await companyFor(req);
+    if (!companyId) return fail(res, 400, 'Company context missing.');
+    const userId = access.userId(req);
+    if (!userId) return fail(res, 401, 'Authentication required.');
+    await outstationService.dismissNearWorkplacePrompt({ companyId, userId });
+    return res.json({ success: true });
+  } catch (err) {
+    return fail(res, err.status || 500, err.message);
+  }
+};
+
+/**
+ * POST /api/expense/outstation-requests
+ * Employee applies to convert status to Outstation when beyond dynamic requestDistanceKm.
+ */
+exports.submitOutstationRequest = async (req, res) => {
+  try {
+    const companyId = await companyFor(req);
+    if (!companyId) return fail(res, 400, 'Company context missing.');
+    const created = await outstationService.submitOutstationRequest({
+      companyId,
+      user: req.user,
+      customerName: req.body?.customerName,
+      reason: req.body?.reason,
+      lat: req.body?.lat,
+      lng: req.body?.lng,
+      address: req.body?.address,
+      io: req.app?.get ? req.app.get('io') : null,
+    });
+    const state = await outstationService.getUserOutstationClaimState({
+      companyId,
+      user: req.user,
+      currentLat: req.body?.lat,
+      currentLng: req.body?.lng,
+    });
+    return res.status(201).json({
+      success: true,
+      message: 'Outstation request submitted to your Reporting Manager for approval.',
+      data: created,
+      outstationState: state,
+    });
+  } catch (err) {
+    return fail(res, err.status || 500, err.message);
+  }
+};
+
+/**
+ * GET /api/expense/outstation-requests/my
+ */
+exports.getMyOutstationRequests = async (req, res) => {
+  try {
+    const companyId = await companyFor(req);
+    if (!companyId) return fail(res, 400, 'Company context missing.');
+    const userId = access.userId(req);
+    const items = await outstationService.getMyOutstationRequests({ companyId, userId, limit: req.query?.limit });
+    return res.json({ success: true, data: items });
+  } catch (err) {
+    return fail(res, err.status || 500, err.message);
+  }
+};
+
+/**
+ * GET /api/expense/outstation-requests/team?status=PENDING|HISTORY|ALL
+ * Reporting Manager's pending/decided Outstation requests (Mobile Other Approvals).
+ */
+exports.getTeamOutstationRequests = async (req, res) => {
+  try {
+    const companyId = await companyFor(req);
+    if (!companyId) return fail(res, 400, 'Company context missing.');
+    const result = await outstationService.getTeamOutstationRequests({
+      companyId,
+      approverUser: req.user,
+      status: req.query?.status || 'PENDING',
+    });
+    return res.json({ success: true, data: result.items, pendingCount: result.pendingCount });
+  } catch (err) {
+    return fail(res, err.status || 500, err.message);
+  }
+};
+
+/**
+ * POST /api/expense/outstation-requests/:id/approve
+ */
+exports.approveOutstationRequest = async (req, res) => {
+  try {
+    const companyId = await companyFor(req).catch(() => null);
+    const result = await outstationService.approveOutstationRequest({
+      companyId,
+      requestId: req.params.id,
+      approverUser: req.user,
+      remarks: req.body?.remarks || '',
+      io: req.app?.get ? req.app.get('io') : null,
+    });
+    return res.json({
+      success: true,
+      message: 'Outstation request approved. Employee status is now Outstation.',
+      data: result,
+    });
+  } catch (err) {
+    return fail(res, err.status || 500, err.message);
+  }
+};
+
+/**
+ * POST /api/expense/outstation-requests/:id/reject
+ */
+exports.rejectOutstationRequest = async (req, res) => {
+  try {
+    const companyId = await companyFor(req).catch(() => null);
+    const result = await outstationService.rejectOutstationRequest({
+      companyId,
+      requestId: req.params.id,
+      approverUser: req.user,
+      remarks: req.body?.remarks || req.body?.reason || '',
+      io: req.app?.get ? req.app.get('io') : null,
+    });
+    return res.json({
+      success: true,
+      message: 'Outstation request rejected. Employee status remains Normal.',
+      data: result,
+    });
+  } catch (err) {
+    return fail(res, err.status || 500, err.message);
   }
 };
 

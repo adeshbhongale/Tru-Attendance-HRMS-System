@@ -122,8 +122,8 @@ const BarcodeScannerModal = ({ visible, onClose, onScanSuccess, title = 'Scan Ba
 
       if (Platform.OS === 'web') {
         startWebCamera();
-      } else {
-        requestPermissionsOnMount();
+      } else if (permission && permission.granted) {
+        // Camera already granted; ready immediately. If not granted yet, let the user read the in-app disclosure first.
       }
     } else {
       setTorch(false);

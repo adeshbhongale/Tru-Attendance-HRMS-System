@@ -397,17 +397,21 @@ io.on('connection', (socket) => {
   const enterpriseTracking = require('./services/enterpriseTrackingService');
   socket.on('trackingBatch', async (payload, ack) => {
     try {
-      // Use authenticated user ID, fallback to payload for backward compat (#11 fix)
-      const userId = socket.user?.id || payload?.userId;
-      const { batch } = payload;
-      if (userId && batch) {
+      // Strictly require authenticated socket user to prevent GPS/Outstation spoofing
+      const userId = socket.user?.id;
+      const { batch } = payload || {};
+      if (!userId) {
+        if (typeof ack === 'function') ack({ success: false, error: 'Authentication required' });
+        return;
+      }
+      if (batch) {
         const result = await enterpriseTracking.processTrackingBatch(userId, batch, io);
         if (typeof ack === 'function') {
           ack(result || { success: true });
         }
       } else {
         if (typeof ack === 'function') {
-          ack({ success: false, error: 'Missing userId or batch' });
+          ack({ success: false, error: 'Missing batch' });
         }
       }
     } catch (err) {
@@ -422,7 +426,7 @@ io.on('connection', (socket) => {
   socket.on('heartbeat', async (data) => {
     try {
       const trackingHealthService = require('./services/trackingHealthService');
-      const userId = socket.user?.id || data?.userId;
+      const userId = socket.user?.id;
       if (userId) {
         await trackingHealthService.processHeartbeat(userId, data, socket.user?.companyId || null);
       }
@@ -435,7 +439,7 @@ io.on('connection', (socket) => {
   socket.on('trackingHealthUpdate', async (data) => {
     try {
       const trackingHealthService = require('./services/trackingHealthService');
-      const userId = socket.user?.id || data?.userId;
+      const userId = socket.user?.id;
       if (userId) {
         await trackingHealthService.processHealthUpdate(userId, data, socket.user?.companyId || null);
       }

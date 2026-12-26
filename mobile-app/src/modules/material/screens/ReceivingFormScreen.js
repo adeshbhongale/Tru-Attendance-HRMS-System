@@ -584,8 +584,8 @@ const ReceivingFormScreen = ({ route, navigation }) => {
       setSubmitting(true);
 
       const receiverGeo = {
-        lat: (firstGps && (firstGps.latitude || firstGps.lat)) || 18.5204,
-        lng: (firstGps && (firstGps.longitude || firstGps.lng)) || 73.8567,
+        lat: (firstGps && (firstGps.latitude || firstGps.lat)) || null,
+        lng: (firstGps && (firstGps.longitude || firstGps.lng)) || null,
         address: (firstGps && firstGps.address) || 'Address unavailable',
       };
       const targetTxId = id || (txn && (txn._id || txn.id || txn.transactionId));

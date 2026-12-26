@@ -102,10 +102,6 @@ router.route('/selectable-subordinates')
 router.route('/assign-subordinates')
   .post(adminConsole.assignSubordinates);
 
-// Enterprise Org Chart Tree Generator
-router.route('/org-chart-tree')
-  .get(adminConsole.getOrgChartTree);
-
 // All Employees Across All Tenant Companies (for Super Admin Console Workflow Policies)
 router.route('/all-employees')
   .get(adminConsole.getAllEmployeesAcrossCompanies);

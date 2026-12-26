@@ -20,15 +20,15 @@ router.use(protect);
 router.get('/tally-sync/diff', authorize('admin'), getTallyVendorDiff);
 router.post('/tally-sync/apply', authorize('admin'), syncVendorsFromTally);
 
-router.post('/upload-document', uploadVendorDocument);
+router.post('/upload-document', authorize('admin'), uploadVendorDocument);
 
 router.route('/')
   .get(getVendors)
-  .post(createVendor);
+  .post(authorize('admin'), createVendor);
 
 router.route('/:id')
   .get(getVendorById)
-  .put(updateVendor)
-  .delete(deleteVendor);
+  .put(authorize('admin'), updateVendor)
+  .delete(authorize('admin'), deleteVendor);
 
 module.exports = router;

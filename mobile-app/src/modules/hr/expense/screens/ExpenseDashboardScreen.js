@@ -26,7 +26,9 @@ import {
   View,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
+import * as Location from "expo-location";
 import HRModuleFooter from "../../../../components/HRModuleFooter";
+import OutstationStatusOverlay from "../../../../components/OutstationStatusOverlay";
 import expenseApi from "../api/expenseApi";
 import ExpenseHeader from "../components/ExpenseHeader";
 
@@ -177,6 +179,8 @@ const ExpenseDashboardScreen = ({ navigation }) => {
   const [error, setError] = useState(null);
   const [activePolicy, setActivePolicy] = useState(null);
   const [wallet, setWallet] = useState(null);
+  const [outstationState, setOutstationState] = useState(null);
+  const [latestCoords, setLatestCoords] = useState(null);
   const [page, setPage] = useState(1);
   const [hasMore, setHasMore] = useState(false);
   const [totalFiltered, setTotalFiltered] = useState(0);
@@ -213,7 +217,31 @@ const ExpenseDashboardScreen = ({ navigation }) => {
       }
       setCurrentUserId(uid ? String(uid) : null);
 
-      const [claimsRes, policy, walletRes] = await Promise.all([
+      let coords = null;
+      try {
+        const fgPerm = typeof Location.getForegroundPermissionsAsync === "function"
+          ? await Location.getForegroundPermissionsAsync()
+          : { status: "denied" };
+        if (fgPerm.status === "granted") {
+          let pos = await Location.getLastKnownPositionAsync().catch(() => null);
+          const posAgeMs = pos?.timestamp ? Date.now() - pos.timestamp : Infinity;
+          if (!pos?.coords || posAgeMs > 2 * 60 * 1000) {
+            const livePos = await Promise.race([
+              Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced }).catch(() => null),
+              new Promise((resolve) => setTimeout(() => resolve(null), 4000)),
+            ]);
+            if (livePos?.coords) pos = livePos;
+          }
+          if (pos?.coords) {
+            coords = { lat: pos.coords.latitude, lng: pos.coords.longitude };
+            setLatestCoords(coords);
+          }
+        }
+      } catch {
+        /* non-fatal */
+      }
+
+      const [claimsRes, policy, walletRes, outStatusRes] = await Promise.all([
         expenseApi.getMyClaims("ALL", {
           page: 1,
           limit: PAGE_SIZE,
@@ -222,8 +250,10 @@ const ExpenseDashboardScreen = ({ navigation }) => {
         }),
         expenseApi.getActivePolicy(),
         expenseApi.getMyPettyCashWallet(),
+        expenseApi.getOutstationStatus(coords),
       ]);
       if (walletRes?.success) setWallet(walletRes.data);
+      if (outStatusRes?.success && outStatusRes?.data) setOutstationState(outStatusRes.data);
 
       if (claimsRes && claimsRes.success === false) {
         setError(claimsRes.message || "Unable to load expense claims. Please check your network connection.");
@@ -502,7 +532,15 @@ const ExpenseDashboardScreen = ({ navigation }) => {
           </View>
         )}
 
-        {/* Action Buttons: Normal Claim & Lodging Claim in Button UI */}
+        {/* Active Outstation Banner + Near-Workplace Close Popup (hidden completely for normal/expired users) */}
+        <OutstationStatusOverlay
+          outstationState={outstationState}
+          coords={latestCoords}
+          showBanner={true}
+          onStateUpdated={(next) => setOutstationState(next)}
+        />
+
+        {/* Action Buttons: Normal Claim & Lodging Claim (Lodging only shown when allowed by Outstation / grace / exempt) */}
         <View style={styles.buttonsRow}>
           <TouchableOpacity
             style={[styles.normalClaimBtn, !claimsEnabled && { opacity: 0.5 }]}
@@ -516,17 +554,19 @@ const ExpenseDashboardScreen = ({ navigation }) => {
             <Text style={styles.claimBtnText}>Normal Expense Claim</Text>
           </TouchableOpacity>
 
-          <TouchableOpacity
-            style={[styles.lodgingClaimBtn, !claimsEnabled && { opacity: 0.5 }]}
-            onPress={() => {
-              if (!claimsEnabled) return showClaimsPausedAlert();
-              navigation.navigate("CreateExpenseClaim", { mode: "LODGING" });
-            }}
-            activeOpacity={0.85}
-          >
-            <BedDouble size={18} color="#ffffff" />
-            <Text style={styles.claimBtnText}>Lodging Expense Claim</Text>
-          </TouchableOpacity>
+          {outstationState?.canClaimFoodAndLodging !== false && (
+            <TouchableOpacity
+              style={[styles.lodgingClaimBtn, !claimsEnabled && { opacity: 0.5 }]}
+              onPress={() => {
+                if (!claimsEnabled) return showClaimsPausedAlert();
+                navigation.navigate("CreateExpenseClaim", { mode: "LODGING" });
+              }}
+              activeOpacity={0.85}
+            >
+              <BedDouble size={18} color="#ffffff" />
+              <Text style={styles.claimBtnText}>Lodging Expense Claim</Text>
+            </TouchableOpacity>
+          )}
         </View>
 
         <Text style={styles.sectionTitle}>My Claims</Text>

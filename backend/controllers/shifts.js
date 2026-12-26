@@ -121,17 +121,24 @@ exports.assignShift = async (req, res, next) => {
   try {
     const { shiftId, userIds, department } = req.body;
 
+    if (!shiftId) {
+      return res.status(400).json({ success: false, message: 'Please provide shiftId' });
+    }
+    const shift = await Shift.findOne({ _id: shiftId, companyId: req.tenant.companyId });
+    if (!shift) {
+      return res.status(404).json({ success: false, message: 'Shift not found in this company' });
+    }
+
     if (department) {
-      await User.updateMany({ companyId: req.tenant.companyId, department }, { shift: shiftId });
+      await User.updateMany({ companyId: req.tenant.companyId, department }, { shift: shift._id });
     } else if (userIds && userIds.length > 0) {
-      await User.updateMany({ companyId: req.tenant.companyId, _id: { $in: userIds } }, { shift: shiftId });
+      await User.updateMany({ companyId: req.tenant.companyId, _id: { $in: userIds } }, { shift: shift._id });
     } else {
       return res.status(400).json({ success: false, message: 'Please provide userIds or department' });
     }
 
     // Notify assigned employees
     try {
-      const shift = await Shift.findById(shiftId);
       if (shift && userIds && userIds.length > 0) {
         const autoNotif = require('../services/autoNotificationService');
         const io = req.app.get('io');

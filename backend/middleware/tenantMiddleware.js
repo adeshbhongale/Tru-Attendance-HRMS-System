@@ -5,10 +5,16 @@
 const mongoose = require('mongoose');
 const Company = require('../models/Company');
 
-const isGlobalUser = (user) => user?.scope === 'GLOBAL' || user?.role === 'superadmin' || user?.role === 'TCSA1' || user?.roleCode === 'TCSA1';
+const isGlobalUser = (user) =>
+  user?.scope === 'GLOBAL'
+  || user?.role === 'superadmin'
+  || user?.role === 'super_admin'
+  || user?.role === 'TCSA1'
+  || user?.roleCode === 'TCSA1';
 
 // Resolve one trusted request tenant. Only a global user may select a target company.
 exports.tenantContext = async (req, res, next) => {
+  try {
   if (!req.user) {
     return res.status(401).json({
       success: false,
@@ -75,6 +81,9 @@ exports.tenantContext = async (req, res, next) => {
     scope: req.user.scope || 'COMPANY',
   };
   next();
+  } catch (err) {
+    return next(err);
+  }
 };
 
 exports.requireCompany = exports.tenantContext;

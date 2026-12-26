@@ -17,6 +17,7 @@ import {
   Layers,
   LogOut,
   MapPin,
+  Navigation,
   Network,
   Package,
   Receipt,
@@ -59,10 +60,10 @@ const Sidebar = ({ isOpen, toggleSidebar }) => {
   const userRoleCode = (user?.roleCode || '').trim().toUpperCase().replace(/[-\s]/g, '_');
 
   const isSuperAdmin = userRole === 'superadmin' || userRole === 'super_admin' || userRoleCode === 'TCSA1' || user?.scope === 'GLOBAL';
-  const isCompanyAdmin = userRole === 'company_admin' || userRole === 'admin' || userRoleCode === 'TCCA1';
-  const isHRAdmin = userRole === 'hr_admin' || userRoleCode === 'HR_ADMIN';
-  const isStoreAdmin = userRole === 'store_admin' || userRoleCode === 'STORE_ADMIN';
-  const isAccountAdmin = userRole === 'account_admin' || userRole === 'accounts_admin' || userRoleCode === 'ACCOUNT_ADMIN' || userRoleCode === 'ACCOUNTS_ADMIN';
+  const isCompanyAdmin = userRole === 'company_admin' || userRole === 'companyadmin' || userRole === 'admin' || userRoleCode === 'TCCA1';
+  const isHRAdmin = userRole === 'hr_admin' || userRole === 'hr' || userRoleCode === 'HR_ADMIN';
+  const isStoreAdmin = userRole === 'store_admin' || userRole === 'store' || userRole === 'store_manager' || userRoleCode === 'STORE_ADMIN';
+  const isAccountAdmin = userRole === 'account_admin' || userRole === 'accounts_admin' || userRole === 'accounts' || userRole === 'finance' || userRoleCode === 'ACCOUNT_ADMIN' || userRoleCode === 'ACCOUNTS_ADMIN';
 
   // Real-time listeners (stay mounted once per user session, not torn down on route change)
   useEffect(() => {
@@ -250,6 +251,7 @@ const Sidebar = ({ isOpen, toggleSidebar }) => {
     { name: 'Payroll', icon: <IndianRupee size={18} />, path: '/payroll' },
     { name: 'Material Movement', icon: <ArrowRightLeft size={18} />, path: '/material-movement-dashboard' },
     { name: 'Tracking Dashboard', icon: <Activity size={18} />, path: '/tracking-dashboard' },
+    { name: 'Outstation Dashboard', icon: <Navigation size={18} />, path: '/outstation-dashboard' },
     { name: 'Customer Visit', icon: <MapPin size={18} />, path: '/visits-dashboard' },
     { name: 'Expense Dashboard', icon: <Receipt size={18} />, path: '/expense-dashboard' },
     { name: 'Petty Cash Wallet', icon: <Wallet size={18} />, path: '/petty-cash' },
@@ -287,7 +289,7 @@ const Sidebar = ({ isOpen, toggleSidebar }) => {
     }
     if (isCompanyAdmin) return navItems;
     if (isHRAdmin) {
-      return navItems.filter(item => ['Dashboard', 'Pending Approvals', 'Employees', 'Org Chart', 'Attendance', 'Shifts', 'Leaves', 'Payroll', 'Reports', 'Tracking Dashboard', 'Customer Visit', 'Expense Dashboard', 'Petty Cash Wallet', 'Notifications'].includes(item.name));
+      return navItems.filter(item => ['Dashboard', 'Pending Approvals', 'Employees', 'Org Chart', 'Attendance', 'Shifts', 'Leaves', 'Payroll', 'Reports', 'Tracking Dashboard', 'Outstation Dashboard', 'Customer Visit', 'Expense Dashboard', 'Petty Cash Wallet', 'Notifications'].includes(item.name));
     }
     if (isStoreAdmin) {
       return navItems.filter(item => ['Dashboard', 'Pending Approvals', 'Material Movement'].includes(item.name));
@@ -330,7 +332,7 @@ const Sidebar = ({ isOpen, toggleSidebar }) => {
     if (isAccountAdmin) {
       return settingsItems.filter(item => ['/customers', '/vendors', '/products', '/tally-configuration'].includes(item.path));
     }
-    return settingsItems;
+    return [];
   })();
 
   return (

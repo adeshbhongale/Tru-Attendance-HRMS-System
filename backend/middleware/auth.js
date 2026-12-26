@@ -84,7 +84,7 @@ exports.authorize = (...roles) => {
     const userScope = req.user?.scope;
 
     const adminRoles = [
-      'admin', 'superadmin', 'tcsa1', 'company_admin', 'tcca1',
+      'admin', 'superadmin', 'super_admin', 'tcsa1', 'company_admin', 'tcca1',
       'hr', 'hr_admin', 'tcsf2a', 'store', 'store_admin', 'store_manager', 'tcstr1',
       'accounts', 'account_admin', 'finance', 'tcacc1'
     ];
@@ -95,7 +95,7 @@ exports.authorize = (...roles) => {
         return adminRoles.includes(userRole) || adminRoles.includes(userRoleCode.toLowerCase()) || userRole.includes('admin') || userRole.includes('hr') || userRole.includes('store') || userRole.includes('account');
       }
       if (targetRole === 'superadmin') {
-        return userRole === 'superadmin' || userRoleCode === 'TCSA1' || userScope === 'GLOBAL';
+        return userRole === 'superadmin' || userRole === 'super_admin' || userRoleCode === 'TCSA1' || userScope === 'GLOBAL';
       }
       return userRole === targetRole || userRoleCode.toLowerCase() === targetRole;
     });

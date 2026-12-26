@@ -5,6 +5,7 @@ import { useSelector } from 'react-redux';
 import { Navigate, Route, BrowserRouter as Router, Routes, useLocation, useNavigate } from 'react-router-dom';
 import api from './api/axios';
 import Sidebar from './components/Sidebar';
+import socket from './socket';
 
 // Pages
 import AdminConsole from './pages/AdminConsole';
@@ -35,6 +36,7 @@ import MaterialMovementAudit from './pages/MaterialMovementAudit';
 import MaterialMovementDashboardPage from './pages/MaterialMovementDashboardPage';
 import MaterialReports from './pages/MaterialReports';
 import OrgChart from './pages/OrgChart';
+import OutstationDashboard from './pages/OutstationDashboard';
 import PayrollPage from './pages/PayrollPage';
 import PendingApprovals from './pages/PendingApprovals';
 import Products from './pages/Products';
@@ -73,10 +75,10 @@ const AppContent = () => {
   const userRole = (user?.role || '').trim().toLowerCase().replace(/[-\s]/g, '_');
   const userRoleCode = (user?.roleCode || '').trim().toUpperCase().replace(/[-\s]/g, '_');
   const isSuperAdmin = userRole === 'superadmin' || userRole === 'super_admin' || userRoleCode === 'TCSA1' || user?.scope === 'GLOBAL';
-  const isCompanyAdmin = userRole === 'company_admin' || userRole === 'admin' || userRoleCode === 'TCCA1';
-  const isHRAdmin = userRole === 'hr_admin' || userRoleCode === 'HR_ADMIN';
-  const isStoreAdmin = userRole === 'store_admin' || userRoleCode === 'STORE_ADMIN';
-  const isAccountAdmin = userRole === 'account_admin' || userRole === 'accounts_admin' || userRoleCode === 'ACCOUNT_ADMIN' || userRoleCode === 'ACCOUNTS_ADMIN';
+  const isCompanyAdmin = userRole === 'company_admin' || userRole === 'companyadmin' || userRole === 'admin' || userRoleCode === 'TCCA1';
+  const isHRAdmin = userRole === 'hr_admin' || userRole === 'hr' || userRoleCode === 'HR_ADMIN';
+  const isStoreAdmin = userRole === 'store_admin' || userRole === 'store' || userRole === 'store_manager' || userRoleCode === 'STORE_ADMIN';
+  const isAccountAdmin = userRole === 'account_admin' || userRole === 'accounts_admin' || userRole === 'accounts' || userRole === 'finance' || userRoleCode === 'ACCOUNT_ADMIN' || userRoleCode === 'ACCOUNTS_ADMIN';
 
   // 9 Office setup pages allowed for HR Admin (and company/platform admin)
   const canAccessHRSetup = isSuperAdmin || isCompanyAdmin || isHRAdmin;
@@ -84,7 +86,7 @@ const AppContent = () => {
   // System Administration, Role Permissions, Mobile Control & Store Config (Blocked for HR Admin)
   const canAccessAdminConsole = isSuperAdmin || isCompanyAdmin;
   const canAccessRolePermissions = isSuperAdmin || isCompanyAdmin;
-  const canAccessMobileControl = isSuperAdmin || isCompanyAdmin;
+  const canAccessMobileControl = isSuperAdmin;
   const canAccessStoreConfig = isSuperAdmin || isCompanyAdmin || isStoreAdmin;
   const canAccessTallyConfig = isSuperAdmin || isCompanyAdmin || isStoreAdmin || isAccountAdmin;
 
@@ -103,6 +105,16 @@ const AppContent = () => {
 
   const [companies, setCompanies] = useState([]);
   const [selectedCompanyId, setSelectedCompanyId] = useState(() => localStorage.getItem('selectedCompanyId') || '');
+
+  useEffect(() => {
+    if (!isAuthenticated) {
+      setSelectedCompanyId('');
+      setCompanies([]);
+      try {
+        socket?.disconnect();
+      } catch (_) {}
+    }
+  }, [isAuthenticated]);
 
   useEffect(() => {
     if (!isAuthenticated || !isSuperAdmin) return;
@@ -221,6 +233,7 @@ const AppContent = () => {
             <Route path="/profile" element={isAuthenticated ? <Profile /> : <Navigate to="/login" />} />
             <Route path="/ai-analytics" element={isAuthenticated ? <AiAnalytics /> : <Navigate to="/login" />} />
             <Route path="/tracking-dashboard" element={isAuthenticated ? (!isStoreAdmin ? <TrackingDashboard /> : <Navigate to="/" />) : <Navigate to="/login" />} />
+            <Route path="/outstation-dashboard" element={isAuthenticated ? (canAccessHRSetup ? <OutstationDashboard /> : <Navigate to="/" />) : <Navigate to="/login" />} />
             <Route path="/employee/:userId" element={isAuthenticated ? <EmployeeDetails /> : <Navigate to="/login" />} />
             <Route path="/track-route/:userId" element={isAuthenticated ? (!isStoreAdmin ? <EmployeeTrackRoute /> : <Navigate to="/" />) : <Navigate to="/login" />} />
             <Route path="/track-data/:userId" element={isAuthenticated ? (!isStoreAdmin ? <EmployeeTrackData /> : <Navigate to="/" />) : <Navigate to="/login" />} />

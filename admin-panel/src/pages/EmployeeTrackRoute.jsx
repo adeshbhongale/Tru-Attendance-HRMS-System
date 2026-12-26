@@ -163,7 +163,7 @@ const EmployeeTrackRoute = () => {
           if (!prev) return prev;
 
           // Check if this log already exists (to prevent duplicates)
-          const isDuplicate = prev.logs.some(log =>
+          const isDuplicate = Array.isArray(prev.logs) && prev.logs.some(log =>
             new Date(log.time).getTime() === new Date(payload.time).getTime()
           );
           if (isDuplicate) return prev;
@@ -881,12 +881,37 @@ const EmployeeTrackRoute = () => {
   };
 
   useEffect(() => {
+    if (loading && leafletMap.current) {
+      try { leafletMap.current.remove(); } catch (_) {}
+      leafletMap.current = null;
+      hasFittedBounds.current = false;
+      window.currentLocationMarker = null;
+      window.officeBuildingMarker = null;
+    }
+  }, [loading]);
+
+  useEffect(() => {
+    let timerId = null;
     if (leafletLoaded && !loading) {
-      setTimeout(() => {
+      timerId = setTimeout(() => {
         initLeafletMap();
       }, 100);
     }
+    return () => {
+      if (timerId) clearTimeout(timerId);
+    };
   }, [leafletLoaded, loading, simulationPath]);
+
+  useEffect(() => {
+    return () => {
+      if (leafletMap.current) {
+        try { leafletMap.current.remove(); } catch (_) {}
+        leafletMap.current = null;
+      }
+      window.currentLocationMarker = null;
+      window.officeBuildingMarker = null;
+    };
+  }, []);
 
   // Update layers when toggling snapped/raw path
   useEffect(() => {

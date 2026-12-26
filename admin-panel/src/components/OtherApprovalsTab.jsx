@@ -7,6 +7,8 @@ import {
   ExternalLink,
   Eye,
   Loader2,
+  MapPin,
+  Navigation,
   RefreshCw,
   ShieldAlert,
   User,
@@ -14,7 +16,7 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import toast from 'react-hot-toast';
 import api from '../api/axios';
 import { getViewableProofUrl } from '../utils/proofUrl';
@@ -68,6 +70,11 @@ const CATEGORY_STYLE = {
     badge: 'bg-teal-50 text-teal-800 border-teal-200',
     Icon: CornerUpLeft,
   },
+  OUTSTATION_REQUEST: {
+    label: 'Outstation Request',
+    badge: 'bg-purple-50 text-purple-800 border-purple-200',
+    Icon: Navigation,
+  },
 };
 
 const STATUS_BADGE = {
@@ -94,6 +101,8 @@ const OtherApprovalsTab = ({
   const [countsByCategory, setCountsByCategory] = useState({});
   const [serverCanAction, setServerCanAction] = useState(canAction);
   const [loading, setLoading] = useState(true);
+  const loadSeqRef = useRef(0);
+  const loadAbortRef = useRef(null);
 
   // Decision modal state: { mode: 'APPROVE' | 'REJECT', item }
   const [decisionModal, setDecisionModal] = useState(null);
@@ -105,6 +114,12 @@ const OtherApprovalsTab = ({
   const effectiveCanAction = Boolean(canAction && serverCanAction);
 
   const loadApprovals = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
+    if (loadAbortRef.current) {
+      loadAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    loadAbortRef.current = controller;
     try {
       setLoading(true);
       const reqConfig = {
@@ -114,8 +129,10 @@ const OtherApprovalsTab = ({
           ...(selectedCompanyId ? { companyId: selectedCompanyId } : {}),
         },
         ...(selectedCompanyId ? { headers: { 'x-company-id': selectedCompanyId } } : {}),
+        signal: controller.signal,
       };
       const res = await api.get('/attendance/other-approvals/admin', reqConfig);
+      if (seq !== loadSeqRef.current || controller.signal.aborted) return;
       const data = Array.isArray(res.data?.data) ? res.data.data : [];
       const pCount = typeof res.data?.pendingCount === 'number' ? res.data.pendingCount : 0;
       setItems(data);
@@ -128,14 +145,22 @@ const OtherApprovalsTab = ({
         onPendingCountChange(pCount);
       }
     } catch (err) {
+      if (err?.code === 'ERR_CANCELED' || controller.signal.aborted || seq !== loadSeqRef.current) return;
       toast.error(err?.response?.data?.message || 'Failed to load Other Approvals');
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current && !controller.signal.aborted) {
+        setLoading(false);
+      }
     }
   }, [selectedCompanyId, statusTab, onPendingCountChange]);
 
   useEffect(() => {
     loadApprovals();
+    return () => {
+      if (loadAbortRef.current) {
+        loadAbortRef.current.abort();
+      }
+    };
   }, [loadApprovals]);
 
   // Build category pills dynamically so future approval types automatically appear
@@ -147,6 +172,7 @@ const OtherApprovalsTab = ({
       { id: 'HOLIDAY_WORK', label: 'Sunday / Holiday Work' },
       { id: 'TL_PETTY_CASH_ADVANCE', label: 'TL Petty Cash Advance' },
       { id: 'TL_PETTY_CASH_RETURN', label: 'TL Petty Cash Return' },
+      { id: 'OUTSTATION_REQUEST', label: 'Outstation Request' },
     ];
     const known = new Set(base.map((b) => b.id));
     for (const it of items) {
@@ -173,6 +199,8 @@ const OtherApprovalsTab = ({
         item.reason,
         item.remarks,
         item.companyName,
+        item.meta?.customerName,
+        item.meta?.gpsAddress,
       ]
         .filter(Boolean)
         .join(' ')
@@ -199,7 +227,8 @@ const OtherApprovalsTab = ({
       item.category === 'HOLIDAY_WORK' ||
       item.category === 'TL_PETTY_CASH_ADVANCE' ||
       item.category === 'TL_PETTY_CASH_RETURN' ||
-      (item.category === 'BREAK' && mode === 'REJECT');
+      (item.category === 'BREAK' && mode === 'REJECT') ||
+      (item.category === 'OUTSTATION_REQUEST' && mode === 'REJECT');
 
     if (remarksRequired && cleanRemarks.length < 3) {
       toast.error(
@@ -270,6 +299,20 @@ const OtherApprovalsTab = ({
         } else {
           await api.post(
             `/expense/petty-cash/team-lead/return-requests/${item.requestId}/reject`,
+            { remarks: cleanRemarks },
+            reqConfig
+          );
+        }
+      } else if (item.category === 'OUTSTATION_REQUEST') {
+        if (mode === 'APPROVE') {
+          await api.post(
+            `/expense/outstation-requests/${item.requestId}/approve`,
+            { remarks: cleanRemarks },
+            reqConfig
+          );
+        } else {
+          await api.post(
+            `/expense/outstation-requests/${item.requestId}/reject`,
             { remarks: cleanRemarks },
             reqConfig
           );
@@ -519,6 +562,35 @@ const OtherApprovalsTab = ({
                           </div>
                         </>
                       )}
+
+                      {item.category === 'OUTSTATION_REQUEST' && (
+                        <>
+                          <div>
+                            <p className="text-[10px] font-bold text-slate-400">Distance from Workplace</p>
+                            <p className="text-xs font-extrabold text-purple-700 mt-0.5">
+                              {item.meta?.distanceKm != null ? `${Number(item.meta.distanceKm).toFixed(1)} km` : '—'}
+                              <span className="text-[10px] text-slate-400 font-semibold ml-1">
+                                (Rule ≥ {item.meta?.thresholdKmUsed ?? 50} km)
+                              </span>
+                            </p>
+                          </div>
+                          <div>
+                            <p className="text-[10px] font-bold text-slate-400">Customer Name</p>
+                            <p className="text-xs font-extrabold text-slate-900 mt-0.5">
+                              {item.meta?.customerName || '—'}
+                            </p>
+                          </div>
+                          {item.meta?.gpsAddress && (
+                            <div className="col-span-2">
+                              <p className="text-[10px] font-bold text-slate-400">Detected GPS Location</p>
+                              <p className="text-xs font-semibold text-slate-700 mt-0.5 flex items-center gap-1">
+                                <MapPin size={12} className="text-purple-600 shrink-0" />
+                                <span>{item.meta.gpsAddress}</span>
+                              </p>
+                            </div>
+                          )}
+                        </>
+                      )}
                     </div>
 
                     {((Array.isArray(item.meta?.attachments) && item.meta.attachments.length > 0) ||
@@ -679,7 +751,7 @@ const OtherApprovalsTab = ({
               <div>
                 <label className="block text-xs font-extrabold text-slate-700 mb-1.5">
                   {decisionModal.mode === 'APPROVE' ? 'Approval Remarks' : 'Rejection Reason'}
-                  {decisionModal.item.category === 'BREAK' && decisionModal.mode === 'APPROVE'
+                  {(decisionModal.item.category === 'BREAK' || decisionModal.item.category === 'OUTSTATION_REQUEST') && decisionModal.mode === 'APPROVE'
                     ? ' (Optional)'
                     : ' (Required, min 3 chars)'}
                 </label>

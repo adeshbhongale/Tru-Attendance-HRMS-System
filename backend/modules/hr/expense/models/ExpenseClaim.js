@@ -167,6 +167,8 @@ const expenseClaimSchema = new mongoose.Schema(
     policyVersion: { type: String, default: '' },
     policyCode: { type: String, default: '' },
     policySnapshot: { type: mongoose.Schema.Types.Mixed, default: {} },
+    // Immutable historical Outstation snapshot captured at claim creation for Food/Lodging/Combined-with-Food claims
+    outstationSnapshotByEmployee: { type: mongoose.Schema.Types.Mixed, default: undefined },
     approvalRequired: { type: Boolean, default: false },
 
     // Grand totals across ALL employees.

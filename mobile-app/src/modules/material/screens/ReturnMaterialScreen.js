@@ -267,8 +267,8 @@ const ReturnMaterialScreen = ({ route, navigation }) => {
         condition: materialCondition,
         remarks: remarks.trim() || returnReasonCategory,
         gps: {
-          lat: firstGps.latitude || firstGps.lat || photosList[0]?.coordinates?.[1] || 18.5204,
-          lng: firstGps.longitude || firstGps.lng || photosList[0]?.coordinates?.[0] || 73.8567,
+          lat: firstGps.latitude || firstGps.lat || photosList[0]?.coordinates?.[1] || null,
+          lng: firstGps.longitude || firstGps.lng || photosList[0]?.coordinates?.[0] || null,
           address: firstGps.address || 'Address unavailable',
         },
         photos: photosList.map((p) => ({ url: p.url, capturedAt: p.capturedAt })),

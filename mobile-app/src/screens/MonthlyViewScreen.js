@@ -85,9 +85,7 @@ const MonthlyViewScreen = ({ navigation }) => {
   };
 
   const changeMonth = (offset) => {
-    const newDate = new Date(currentDate);
-    newDate.setMonth(newDate.getMonth() + offset);
-    setCurrentDate(newDate);
+    setCurrentDate(new Date(currentDate.getFullYear(), currentDate.getMonth() + offset, 1));
   };
 
   const renderCalendar = () => {

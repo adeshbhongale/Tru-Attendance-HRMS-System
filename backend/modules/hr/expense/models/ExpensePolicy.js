@@ -208,6 +208,33 @@ const ExpensePolicySchema = new mongoose.Schema({
     },
   },
 
+  // Dynamic Outstation & Food/Lodging Control (Super Admin & Company Admin configurable)
+  outstationRules: {
+    enabled: { type: Boolean, default: true },
+    // Dynamic distance threshold (km) beyond which employee can apply to convert to Outstation (requires RM approval)
+    requestDistanceKm: { type: Number, default: 50, min: 1, max: 2000 },
+    // Legacy/reference road distance threshold from assigned working place
+    distanceThresholdKm: { type: Number, default: 150, min: 1, max: 2000 },
+    // IST cutoff time (HH:mm 24h) on Day 1: before = full location limit; at/after = afterCutoffFoodLimit
+    cutoffTime: { type: String, default: '14:00', trim: true },
+    afterCutoffFoodLimit: { type: Number, default: 200, min: 0 },
+    // IST cutoff time (HH:mm 24h) on Return Day: closing Outstation before this time gives ₹0 food on that return day
+    returnZeroFoodCutoffTime: { type: String, default: '10:00', trim: true },
+    // Days after Outstation closes during which Food & Lodging can still be submitted for trip dates
+    postCloseClaimDays: { type: Number, default: 2, min: 0, max: 30 },
+    // Distance from assigned workplace within which punched-in active-outstation users see the close prompt
+    nearWorkplaceRadiusMeters: { type: Number, default: 2000, min: 100, max: 50000 },
+    // Levels silently exempt from Outstation gating & 2:00 PM cutoff (undefined = default VP/CEO/BOD)
+    exemptLevels: {
+      type: [{
+        levelId: { type: mongoose.Schema.Types.ObjectId, ref: 'Level', default: null },
+        name: { type: String, default: '', trim: true },
+        levelNumber: { type: Number, default: null },
+      }],
+      default: undefined,
+    },
+  },
+
   createdBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
   publishedAt: { type: Date, default: null },
   publishedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },

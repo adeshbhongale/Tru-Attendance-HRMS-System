@@ -349,7 +349,7 @@ const ReturnMultipleScreen = ({ route, navigation }) => {
         returnHandler: returnMethod === 'handler' ? selectedHandlerId : undefined,
         otherHandlerName: (returnMethod === 'handler' && selectedHandlerId === 'OTHER') ? otherHandlerName.trim() : undefined,
         photos: photosList,
-        coordinates: photosList[0]?.coordinates || [73.8567, 18.5204],
+        coordinates: photosList[0]?.coordinates || null,
         documents,
       };
 

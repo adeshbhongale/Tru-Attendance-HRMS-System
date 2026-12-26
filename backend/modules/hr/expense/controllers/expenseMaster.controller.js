@@ -485,7 +485,9 @@ exports.getClaimControl = async (req, res) => {
         .lean()
         .catch(() => []),
     ]);
-    const resolved = resolvePolicyConfig(policy).claimRules;
+    const fullResolved = resolvePolicyConfig(policy);
+    const resolved = fullResolved.claimRules;
+    const resolvedOutstation = fullResolved.outstationRules;
     const availableLevels = (rawLevels || []).map((l) => ({
       _id: String(l._id),
       levelId: String(l._id),
@@ -504,6 +506,15 @@ exports.getClaimControl = async (req, res) => {
         .map((l) => ({ levelId: l._id, name: l.name, levelNumber: l.levelNumber }));
     }
 
+    let outstationExemptLevels;
+    if (Array.isArray(resolvedOutstation?.exemptLevels)) {
+      outstationExemptLevels = resolvedOutstation.exemptLevels;
+    } else {
+      outstationExemptLevels = availableLevels
+        .filter((l) => isDefaultPastDaysExemptLevelName(l.name))
+        .map((l) => ({ levelId: l._id, name: l.name, levelNumber: l.levelNumber }));
+    }
+
     res.json({
       success: true,
       companyId: String(companyId),
@@ -512,6 +523,19 @@ exports.getClaimControl = async (req, res) => {
         accountsApprovalRequired: resolved.accountsApprovalRequired !== false,
         normalClaimMaxPastDays: resolved.normalClaimMaxPastDays,
         normalClaimPastDaysExemptLevels: exemptLevels,
+        outstationRules: {
+          enabled: resolvedOutstation.enabled !== false,
+          requestDistanceKm: resolvedOutstation.requestDistanceKm,
+          distanceThresholdKm: resolvedOutstation.distanceThresholdKm,
+          cutoffTime: resolvedOutstation.cutoffTime,
+          cutoffLabel: resolvedOutstation.cutoffLabel,
+          afterCutoffFoodLimit: resolvedOutstation.afterCutoffFoodLimit,
+          returnZeroFoodCutoffTime: resolvedOutstation.returnZeroFoodCutoffTime,
+          returnZeroFoodCutoffLabel: resolvedOutstation.returnZeroFoodCutoffLabel,
+          postCloseClaimDays: resolvedOutstation.postCloseClaimDays,
+          nearWorkplaceRadiusMeters: resolvedOutstation.nearWorkplaceRadiusMeters,
+          exemptLevels: outstationExemptLevels,
+        },
         availableLevels,
       },
     });
@@ -521,13 +545,30 @@ exports.getClaimControl = async (req, res) => {
 };
 
 /**
- * PUT /api/expense/claim-control (Super Admin ONLY)
- * Body: { claimsEnabled?: boolean, accountsApprovalRequired?: boolean, normalClaimMaxPastDays?: number | null | '', normalClaimPastDaysExemptLevels?: Array }
+ * PUT /api/expense/claim-control
+ * - Super Admin ONLY: claimsEnabled, accountsApprovalRequired, normalClaimMaxPastDays, normalClaimPastDaysExemptLevels
+ * - Super Admin & Company Admin ONLY: outstationRules
  */
 exports.updateClaimControl = async (req, res) => {
   try {
-    if (!access.isSuperAdmin(req.user)) {
-      return res.status(403).json({ success: false, message: 'Only Super Admin can update claim controls.' });
+    const isSuper = access.isSuperAdmin(req.user);
+    const isCompanyOrSuper = access.isCompanyAdmin(req.user); // true for Super Admin & Company Admin only
+    const hasSuperOnlyField = (
+      req.body?.claimsEnabled !== undefined
+      || req.body?.accountsApprovalRequired !== undefined
+      || req.body?.normalClaimMaxPastDays !== undefined
+      || req.body?.normalClaimPastDaysExemptLevels !== undefined
+    );
+    const hasOutstationField = req.body?.outstationRules !== undefined;
+
+    if (hasSuperOnlyField && !isSuper) {
+      return res.status(403).json({ success: false, message: 'Only Super Admin can update claim submission and date limit controls.' });
+    }
+    if (!isCompanyOrSuper) {
+      return res.status(403).json({ success: false, message: 'Only Super Admin or Company Admin can update outstation rules.' });
+    }
+    if (!hasSuperOnlyField && !hasOutstationField) {
+      return res.status(400).json({ success: false, message: 'No valid settings provided.' });
     }
     const companyId = await resolveTenantCompanyId(req);
     if (!companyId) return res.status(422).json({ success: false, message: 'Please select a company.' });
@@ -554,13 +595,57 @@ exports.updateClaimControl = async (req, res) => {
     const levelById = new Map(availableLevels.map((l) => [l._id, l]));
     const levelByName = new Map(availableLevels.map((l) => [l.name.toLowerCase(), l]));
 
-    const current = resolvePolicyConfig(policy).claimRules;
+    const fullCurrent = resolvePolicyConfig(policy);
+    const current = fullCurrent.claimRules;
+    const currentOutstation = fullCurrent.outstationRules;
+    const outstationService = require('../../../../services/outstationService');
     let nextEnabled = current.claimsEnabled !== false;
     let nextAccountsApprovalRequired = current.accountsApprovalRequired !== false;
     let nextMaxPastDays = current.normalClaimMaxPastDays;
     let nextExemptLevels = Array.isArray(current.normalClaimPastDaysExemptLevels)
       ? current.normalClaimPastDaysExemptLevels
       : undefined;
+    let nextOutstation = {
+      enabled: currentOutstation.enabled !== false,
+      requestDistanceKm: currentOutstation.requestDistanceKm,
+      distanceThresholdKm: currentOutstation.distanceThresholdKm,
+      cutoffTime: currentOutstation.cutoffTime,
+      afterCutoffFoodLimit: currentOutstation.afterCutoffFoodLimit,
+      returnZeroFoodCutoffTime: currentOutstation.returnZeroFoodCutoffTime,
+      postCloseClaimDays: currentOutstation.postCloseClaimDays,
+      nearWorkplaceRadiusMeters: currentOutstation.nearWorkplaceRadiusMeters,
+      exemptLevels: Array.isArray(currentOutstation.exemptLevels) ? currentOutstation.exemptLevels : undefined,
+    };
+
+    const parseLevelArray = (arr) => {
+      const dedup = new Map();
+      for (const item of arr) {
+        if (!item) continue;
+        const rawId = typeof item === 'string' ? item.trim() : String(item.levelId || item._id || '').trim();
+        const rawName = typeof item === 'string' ? '' : String(item.name || item.levelName || '').trim();
+        let matched = rawId && levelById.has(rawId) ? levelById.get(rawId) : null;
+        if (!matched && rawName && levelByName.has(rawName.toLowerCase())) {
+          matched = levelByName.get(rawName.toLowerCase());
+        }
+        if (!matched && typeof item === 'string' && levelByName.has(item.trim().toLowerCase())) {
+          matched = levelByName.get(item.trim().toLowerCase());
+        }
+        if (matched) {
+          dedup.set(matched._id, {
+            levelId: matched._id,
+            name: matched.name,
+            levelNumber: matched.levelNumber,
+          });
+        } else if (rawName) {
+          dedup.set(`name:${rawName.toLowerCase()}`, {
+            levelId: null,
+            name: rawName,
+            levelNumber: item.levelNumber ?? null,
+          });
+        }
+      }
+      return Array.from(dedup.values());
+    };
 
     if (req.body?.claimsEnabled !== undefined) {
       if (typeof req.body.claimsEnabled !== 'boolean') {
@@ -597,33 +682,81 @@ exports.updateClaimControl = async (req, res) => {
       if (!Array.isArray(req.body.normalClaimPastDaysExemptLevels)) {
         return res.status(400).json({ success: false, message: 'normalClaimPastDaysExemptLevels must be an array.' });
       }
-      const dedup = new Map();
-      for (const item of req.body.normalClaimPastDaysExemptLevels) {
-        if (!item) continue;
-        const rawId = typeof item === 'string' ? item.trim() : String(item.levelId || item._id || '').trim();
-        const rawName = typeof item === 'string' ? '' : String(item.name || item.levelName || '').trim();
-        let matched = rawId && levelById.has(rawId) ? levelById.get(rawId) : null;
-        if (!matched && rawName && levelByName.has(rawName.toLowerCase())) {
-          matched = levelByName.get(rawName.toLowerCase());
-        }
-        if (!matched && typeof item === 'string' && levelByName.has(item.trim().toLowerCase())) {
-          matched = levelByName.get(item.trim().toLowerCase());
-        }
-        if (matched) {
-          dedup.set(matched._id, {
-            levelId: matched._id,
-            name: matched.name,
-            levelNumber: matched.levelNumber,
-          });
-        } else if (rawName) {
-          dedup.set(`name:${rawName.toLowerCase()}`, {
-            levelId: null,
-            name: rawName,
-            levelNumber: item.levelNumber ?? null,
-          });
-        }
+      nextExemptLevels = parseLevelArray(req.body.normalClaimPastDaysExemptLevels);
+    }
+
+    if (req.body?.outstationRules !== undefined) {
+      const o = req.body.outstationRules;
+      if (!o || typeof o !== 'object') {
+        return res.status(400).json({ success: false, message: 'outstationRules must be an object.' });
       }
-      nextExemptLevels = Array.from(dedup.values());
+      if (o.enabled !== undefined) {
+        if (typeof o.enabled !== 'boolean') {
+          return res.status(400).json({ success: false, message: 'outstationRules.enabled must be true or false.' });
+        }
+        nextOutstation.enabled = o.enabled;
+      }
+      if (o.requestDistanceKm !== undefined) {
+        const reqKm = Number(o.requestDistanceKm);
+        if (!Number.isFinite(reqKm) || reqKm < 1 || reqKm > 2000) {
+          return res.status(400).json({ success: false, message: 'Outstation request distance must be between 1 and 2000 km.' });
+        }
+        nextOutstation.requestDistanceKm = Math.round(reqKm * 100) / 100;
+      }
+      if (o.distanceThresholdKm !== undefined) {
+        const km = Number(o.distanceThresholdKm);
+        if (!Number.isFinite(km) || km < 1 || km > 2000) {
+          return res.status(400).json({ success: false, message: 'Outstation distance limit must be between 1 and 2000 km.' });
+        }
+        nextOutstation.distanceThresholdKm = Math.round(km * 100) / 100;
+      }
+      if (nextOutstation.requestDistanceKm > nextOutstation.distanceThresholdKm) {
+        return res.status(400).json({
+          success: false,
+          message: `Request distance (${nextOutstation.requestDistanceKm} km) cannot be greater than Outstation distance (${nextOutstation.distanceThresholdKm} km).`,
+        });
+      }
+      if (o.cutoffTime !== undefined) {
+        const parsed = outstationService.parseCutoffTimeStrict(o.cutoffTime);
+        if (!parsed) {
+          return res.status(400).json({ success: false, message: 'Outstation cutoff time must be a valid time (e.g. 14:00 or 2:00 PM).' });
+        }
+        nextOutstation.cutoffTime = parsed.hhmm;
+      }
+      if (o.returnZeroFoodCutoffTime !== undefined) {
+        const parsedRet = outstationService.parseCutoffTimeStrict(o.returnZeroFoodCutoffTime);
+        if (!parsedRet) {
+          return res.status(400).json({ success: false, message: 'Return morning cutoff time must be a valid time (e.g. 10:00 or 10:00 AM).' });
+        }
+        nextOutstation.returnZeroFoodCutoffTime = parsedRet.hhmm;
+      }
+      if (o.afterCutoffFoodLimit !== undefined) {
+        const amt = Number(o.afterCutoffFoodLimit);
+        if (!Number.isFinite(amt) || amt < 0 || amt > 100000) {
+          return res.status(400).json({ success: false, message: 'After-cutoff food limit must be a valid amount (0 or higher).' });
+        }
+        nextOutstation.afterCutoffFoodLimit = Math.round(amt * 100) / 100;
+      }
+      if (o.postCloseClaimDays !== undefined) {
+        const days = Number(o.postCloseClaimDays);
+        if (!Number.isInteger(days) || days < 0 || days > 30) {
+          return res.status(400).json({ success: false, message: 'Post-outstation claim window must be a whole number between 0 and 30 days.' });
+        }
+        nextOutstation.postCloseClaimDays = days;
+      }
+      if (o.nearWorkplaceRadiusMeters !== undefined) {
+        const rad = Number(o.nearWorkplaceRadiusMeters);
+        if (!Number.isFinite(rad) || rad < 100 || rad > 50000) {
+          return res.status(400).json({ success: false, message: 'Near-workplace radius must be between 100 m and 50,000 m.' });
+        }
+        nextOutstation.nearWorkplaceRadiusMeters = Math.round(rad);
+      }
+      if (o.exemptLevels !== undefined) {
+        if (!Array.isArray(o.exemptLevels)) {
+          return res.status(400).json({ success: false, message: 'outstationRules.exemptLevels must be an array.' });
+        }
+        nextOutstation.exemptLevels = parseLevelArray(o.exemptLevels);
+      }
     }
 
     const before = {
@@ -631,6 +764,7 @@ exports.updateClaimControl = async (req, res) => {
       accountsApprovalRequired: current.accountsApprovalRequired !== false,
       normalClaimMaxPastDays: current.normalClaimMaxPastDays,
       normalClaimPastDaysExemptLevels: current.normalClaimPastDaysExemptLevels,
+      outstationRules: currentOutstation,
     };
 
     const nextClaimRules = {
@@ -645,9 +779,26 @@ exports.updateClaimControl = async (req, res) => {
       delete nextClaimRules.normalClaimPastDaysExemptLevels;
     }
 
+    const nextOutstationDoc = {
+      enabled: nextOutstation.enabled,
+      requestDistanceKm: nextOutstation.requestDistanceKm,
+      distanceThresholdKm: nextOutstation.distanceThresholdKm,
+      cutoffTime: nextOutstation.cutoffTime,
+      afterCutoffFoodLimit: nextOutstation.afterCutoffFoodLimit,
+      returnZeroFoodCutoffTime: nextOutstation.returnZeroFoodCutoffTime,
+      postCloseClaimDays: nextOutstation.postCloseClaimDays,
+      nearWorkplaceRadiusMeters: nextOutstation.nearWorkplaceRadiusMeters,
+    };
+    if (nextOutstation.exemptLevels !== undefined) {
+      nextOutstationDoc.exemptLevels = nextOutstation.exemptLevels;
+    }
+
     policy.claimRules = nextClaimRules;
+    policy.outstationRules = nextOutstationDoc;
     policy.markModified('claimRules');
+    policy.markModified('outstationRules');
     await policy.save();
+    outstationService.invalidateCompanyOutstationConfig(companyId);
 
     const responseExemptLevels = Array.isArray(nextExemptLevels)
       ? nextExemptLevels
@@ -655,19 +806,33 @@ exports.updateClaimControl = async (req, res) => {
           .filter((l) => isDefaultPastDaysExemptLevelName(l.name))
           .map((l) => ({ levelId: l._id, name: l.name, levelNumber: l.levelNumber }));
 
+    const responseOutstationExemptLevels = Array.isArray(nextOutstation.exemptLevels)
+      ? nextOutstation.exemptLevels
+      : availableLevels
+          .filter((l) => isDefaultPastDaysExemptLevelName(l.name))
+          .map((l) => ({ levelId: l._id, name: l.name, levelNumber: l.levelNumber }));
+
+    const responseOutstation = {
+      ...nextOutstationDoc,
+      cutoffLabel: outstationService.formatCutoffTime12h(nextOutstationDoc.cutoffTime),
+      returnZeroFoodCutoffLabel: outstationService.formatCutoffTime12h(nextOutstationDoc.returnZeroFoodCutoffTime),
+      exemptLevels: responseOutstationExemptLevels,
+    };
+
     await access.audit({
       req,
       action: 'CLAIM_CONTROL_UPDATED',
       entity: 'ExpensePolicy',
       entityId: String(policy._id),
       claim: { companyId },
-      description: `Super Admin updated claim controls: Claims ${nextEnabled ? 'ON' : 'OFF'}, Accounts Approval ${nextAccountsApprovalRequired ? 'ON' : 'OFF'}, Normal claim date limit ${nextMaxPastDays === null ? 'No limit' : `${nextMaxPastDays} day(s)`}, Exempt levels: ${responseExemptLevels.map((l) => l.name).join(', ') || 'None'}.`,
+      description: `Super Admin updated claim controls: Claims ${nextEnabled ? 'ON' : 'OFF'}, Accounts Approval ${nextAccountsApprovalRequired ? 'ON' : 'OFF'}, Normal claim date limit ${nextMaxPastDays === null ? 'No limit' : `${nextMaxPastDays} day(s)`}, Outstation ${nextOutstationDoc.enabled ? 'ON' : 'OFF'} (≥${nextOutstationDoc.distanceThresholdKm} km, cutoff ${responseOutstation.cutoffLabel}, after-cutoff ₹${nextOutstationDoc.afterCutoffFoodLimit}, window ${nextOutstationDoc.postCloseClaimDays}d).`,
       before,
       after: {
         claimsEnabled: nextEnabled,
         accountsApprovalRequired: nextAccountsApprovalRequired,
         normalClaimMaxPastDays: nextMaxPastDays,
         normalClaimPastDaysExemptLevels: responseExemptLevels,
+        outstationRules: responseOutstation,
       },
     });
 
@@ -679,11 +844,123 @@ exports.updateClaimControl = async (req, res) => {
         accountsApprovalRequired: nextAccountsApprovalRequired,
         normalClaimMaxPastDays: nextMaxPastDays,
         normalClaimPastDaysExemptLevels: responseExemptLevels,
+        outstationRules: responseOutstation,
         availableLevels,
       },
     });
   } catch (err) {
     res.status(500).json({ success: false, message: err.message });
+  }
+};
+
+/**
+ * GET /api/expense/outstation/dashboard
+ * Lists all company employees (excluding BOD) with Normal/Outstation status,
+ * assigned working place, current location, distance from working place, and active rules.
+ */
+exports.getOutstationDashboard = async (req, res) => {
+  try {
+    if (!access.isHR(req.user)) {
+      return res.status(403).json({ success: false, message: 'Not authorized to view Outstation Dashboard.' });
+    }
+    const companyId = await resolveTenantCompanyId(req);
+    if (!companyId) return res.status(400).json({ success: false, message: 'Company context missing.' });
+
+    const outstationService = require('../../../../services/outstationService');
+    const [dashboard, rawLevels] = await Promise.all([
+      outstationService.getCompanyOutstationDashboard({ companyId }),
+      Level.find({ $or: [{ companyId }, { company: companyId }], status: { $ne: 'inactive' } })
+        .select('_id name levelNumber category')
+        .sort({ levelNumber: 1 })
+        .lean()
+        .catch(() => []),
+    ]);
+
+    const availableLevels = (rawLevels || []).map((l) => ({
+      _id: String(l._id),
+      levelId: String(l._id),
+      name: String(l.name || '').trim(),
+      levelNumber: l.levelNumber ?? null,
+      category: l.category || '',
+    }));
+
+    const resolvedExempt = Array.isArray(dashboard.rules?.exemptLevels)
+      ? dashboard.rules.exemptLevels
+      : availableLevels
+          .filter((l) => isDefaultPastDaysExemptLevelName(l.name))
+          .map((l) => ({ levelId: l._id, name: l.name, levelNumber: l.levelNumber }));
+
+    res.json({
+      success: true,
+      companyId: String(companyId),
+      data: {
+        ...dashboard,
+        rules: {
+          ...dashboard.rules,
+          exemptLevels: resolvedExempt,
+        },
+        availableLevels,
+        canManageStatus: access.isCompanyAdmin(req.user),
+        canEditRules: access.isCompanyAdmin(req.user),
+      },
+    });
+  } catch (err) {
+    res.status(err.status || 500).json({ success: false, message: err.message });
+  }
+};
+
+/**
+ * PUT /api/expense/outstation/employees/:userId/status
+ * Super Admin & Company Admin ONLY — change any employee's status between NORMAL and OUTSTATION.
+ */
+exports.updateEmployeeOutstationStatus = async (req, res) => {
+  try {
+    if (!access.isCompanyAdmin(req.user)) {
+      return res.status(403).json({ success: false, message: 'Only Super Admin or Company Admin can change employee Outstation status.' });
+    }
+    const companyId = await resolveTenantCompanyId(req);
+    if (!companyId) return res.status(400).json({ success: false, message: 'Company context missing.' });
+    const targetUserId = String(req.params.userId || '').trim();
+    if (!mongoose.Types.ObjectId.isValid(targetUserId)) {
+      return res.status(400).json({ success: false, message: 'Invalid employee ID.' });
+    }
+    const nextStatus = String(req.body?.status || '').trim().toUpperCase();
+    if (!['OUTSTATION', 'NORMAL'].includes(nextStatus)) {
+      return res.status(400).json({ success: false, message: 'Status must be OUTSTATION or NORMAL.' });
+    }
+
+    const outstationService = require('../../../../services/outstationService');
+    const startedAfterCutoff = req.body?.startedAfterCutoff !== undefined ? Boolean(req.body.startedAfterCutoff) : null;
+    const effectiveDate = req.body?.effectiveDate ? String(req.body.effectiveDate).trim() : null;
+    const effectiveTime = req.body?.effectiveTime ? String(req.body.effectiveTime).trim() : null;
+    const result = await outstationService.adminSetEmployeeOutstationStatus({
+      companyId,
+      targetUserId,
+      status: nextStatus,
+      effectiveDate,
+      effectiveTime,
+      startedAfterCutoff,
+      adminUserId: req.user?._id || req.user?.id || null,
+      io: req.app?.get ? req.app.get('io') : null,
+    });
+
+    await access.audit({
+      req,
+      action: 'OUTSTATION_STATUS_CHANGED',
+      entity: 'OutstationSession',
+      entityId: String(result.session?._id || targetUserId),
+      claim: { companyId },
+      description: `Admin changed employee ${targetUserId} status to ${nextStatus}${effectiveDate ? ` effective ${effectiveDate}` : ''}${effectiveTime ? ` at ${effectiveTime}` : ''}.`,
+      after: { targetUserId, status: nextStatus, effectiveDate, effectiveTime, startedAfterCutoff },
+    });
+
+    res.json({
+      success: true,
+      message: nextStatus === 'OUTSTATION' ? 'Employee marked as Outstation.' : 'Employee set to Normal.',
+      data: result,
+    });
+  } catch (err) {
+    res.status(err.status || 500).json({ success: false, message: err.message });
   }
 };
 

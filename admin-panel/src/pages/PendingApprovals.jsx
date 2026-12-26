@@ -1365,11 +1365,7 @@ const PendingApprovals = () => {
       const list = res.data.data || [];
       setCompanies(list);
     } catch (_) {
-      try {
-        const res2 = await api.get('/companies');
-        const list2 = res2.data.data || res2.data || [];
-        if (Array.isArray(list2)) setCompanies(list2);
-      } catch (_) { }
+      // Non-fatal
     }
   };
 

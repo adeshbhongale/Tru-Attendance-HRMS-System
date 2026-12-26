@@ -24,6 +24,8 @@ import {
   X
 } from "lucide-react-native";
 import { useCallback, useEffect, useMemo, useState } from "react";
+import OutstationStatusOverlay from "../components/OutstationStatusOverlay";
+import expenseApi from "../modules/hr/expense/api/expenseApi";
 import {
   ActivityIndicator,
   Alert,
@@ -58,6 +60,8 @@ const DashboardScreen = ({ navigation, route }) => {
   const [notifDrawerVisible, setNotifDrawerVisible] = useState(false);
   const [unreadNotifications, setUnreadNotifications] = useState(0);
   const [outstationInfo, setOutstationInfo] = useState(null);
+  const [outstationState, setOutstationState] = useState(null);
+  const [latestCoords, setLatestCoords] = useState(null);
 
   // Automatically open Notification Drawer when launched from push notification click
   useEffect(() => {
@@ -71,56 +75,53 @@ const DashboardScreen = ({ navigation, route }) => {
 
   const fetchAttendanceStatus = useCallback(async () => {
     try {
-      // 1. Check server todayAttendance first
-      const [authRes, officeRes] = await Promise.allSettled([
+      // Grab last known GPS coords if foreground permission already granted (non-blocking)
+      let coords = null;
+      try {
+        const fgPerm = typeof Location.getForegroundPermissionsAsync === 'function'
+          ? await Location.getForegroundPermissionsAsync()
+          : { status: 'denied' };
+        if (fgPerm.status === 'granted') {
+          let pos = await Location.getLastKnownPositionAsync().catch(() => null);
+          const posAgeMs = pos?.timestamp ? Date.now() - pos.timestamp : Infinity;
+          if (!pos?.coords || posAgeMs > 2 * 60 * 1000) {
+            const livePos = await Promise.race([
+              Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced }).catch(() => null),
+              new Promise((resolve) => setTimeout(() => resolve(null), 4000)),
+            ]);
+            if (livePos?.coords) pos = livePos;
+          }
+          if (pos?.coords) {
+            coords = { lat: pos.coords.latitude, lng: pos.coords.longitude };
+            setLatestCoords(coords);
+          }
+        }
+      } catch (_) {}
+
+      // 1. Check authoritative OutstationSession status + todayAttendance + office
+      const [authRes, officeRes, outStatusRes] = await Promise.allSettled([
         api.get('/auth/me'),
-        api.get('/settings/office')
+        api.get('/settings/office'),
+        expenseApi.getOutstationStatus(coords),
       ]);
 
       const att = authRes.status === 'fulfilled' ? authRes.value.data?.todayAttendance : null;
-      const office = officeRes.status === 'fulfilled' ? officeRes.value.data?.data : null;
+      const outData = outStatusRes.status === 'fulfilled' && outStatusRes.value?.success ? outStatusRes.value.data : null;
+      const thresholdKm = outData?.thresholdKm || 150;
 
-      if (att?.isOutstation) {
-        setOutstationInfo({
-          isOutstation: true,
-          distanceKm: att.outstationDistanceKm || 0
-        });
-        return;
+      if (outData) {
+        setOutstationState(outData);
       }
 
-      // 2. If not flagged yet on server, check device GPS relative to office only when foreground location permission is already granted
-      if (office && office.latitude && office.longitude) {
-        try {
-          const fgPerm = typeof Location.getForegroundPermissionsAsync === 'function'
-            ? await Location.getForegroundPermissionsAsync()
-            : { status: 'denied' };
-          if (fgPerm.status === 'granted') {
-            const isClockedIn = !!(att && att.punchIn?.time && !att.punchOut?.time);
-            let pos = await Location.getLastKnownPositionAsync().catch(() => null);
-            if (!pos && isClockedIn) {
-              pos = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced }).catch(() => null);
-            }
-            if (pos?.coords) {
-              const R = 6371e3;
-              const p1 = (pos.coords.latitude * Math.PI) / 180;
-              const p2 = (office.latitude * Math.PI) / 180;
-              const dp = ((office.latitude - pos.coords.latitude) * Math.PI) / 180;
-              const dl = ((office.longitude - pos.coords.longitude) * Math.PI) / 180;
-              const a = Math.sin(dp / 2) * Math.sin(dp / 2) + Math.cos(p1) * Math.cos(p2) * Math.sin(dl / 2) * Math.sin(dl / 2);
-              const distMeters = R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-
-              if (distMeters >= 150000) {
-                setOutstationInfo({
-                  isOutstation: true,
-                  distanceKm: Math.round(distMeters / 1000)
-                });
-                return;
-              }
-            }
-          }
-        } catch (locErr) {
-          console.warn('[DashboardScreen] GPS check note:', locErr?.message);
-        }
+      // Show Outstation Active when an ACTIVE OutstationSession exists (either auto >= Outstation Distance or Manager Approved)
+      if (outData?.isOutstationActive) {
+        setOutstationInfo({
+          isOutstation: true,
+          distanceKm: outData.activeSession?.maxDistanceKm || outData.activeSession?.startDistanceKm || att?.outstationDistanceKm || 0,
+          thresholdKm,
+          isManagerApproved: outData.activeSession?.startSource === 'MANAGER_APPROVED',
+        });
+        return;
       }
 
       setOutstationInfo(null);
@@ -763,10 +764,25 @@ const DashboardScreen = ({ navigation, route }) => {
               </View>
             </View>
             <View className="bg-[#ede9fe] border border-[#c4b5fd] px-2.5 py-1 rounded-lg">
-              <Text className="text-[#6d28d9] font-extrabold text-[10px] tracking-wider">150+ KM</Text>
+              <Text className="text-[#6d28d9] font-extrabold text-[10px] tracking-wider">
+                {outstationInfo.isManagerApproved ? 'APPROVED' : `${outstationInfo.thresholdKm || 150}+ KM`}
+              </Text>
             </View>
           </TouchableOpacity>
         )}
+
+        {/* Near-Workplace Close Outstation Popup (only when active outstation & near workplace after punch-in) */}
+        <OutstationStatusOverlay
+          outstationState={outstationState}
+          coords={latestCoords}
+          showBanner={false}
+          onStateUpdated={(next) => {
+            setOutstationState(next);
+            if (!next?.isOutstationActive) {
+              setOutstationInfo(null);
+            }
+          }}
+        />
 
         {/* Mini Calendar Component */}
         <MiniCalendar

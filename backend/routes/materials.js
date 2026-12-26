@@ -14,11 +14,11 @@ router.use(protect);
 
 router.route('/')
   .get(getMaterials)
-  .post(createMaterial);
+  .post(authorize('admin'), createMaterial);
 
 router.route('/:id')
   .get(getMaterialById)
-  .put(updateMaterial)
-  .delete(deleteMaterial);
+  .put(authorize('admin'), updateMaterial)
+  .delete(authorize('admin'), deleteMaterial);
 
 module.exports = router;

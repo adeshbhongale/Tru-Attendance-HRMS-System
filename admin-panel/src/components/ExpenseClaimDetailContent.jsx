@@ -57,6 +57,25 @@ const formatDateTime = (val) => {
   });
 };
 
+const formatOutstationDistance = (distanceKm, distanceMeters) => {
+  if (distanceMeters === null || distanceMeters === undefined) return '—';
+  if (distanceMeters < 1000) return `${distanceMeters} m`;
+  return `${Number(distanceKm).toFixed(1)} km`;
+};
+
+const formatOutstationSince = (val) => {
+  if (!val) return '';
+  const d = new Date(val);
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toLocaleString('en-IN', {
+    day: 'numeric',
+    month: 'short',
+    hour: 'numeric',
+    minute: '2-digit',
+    hour12: true,
+  });
+};
+
 const cleanExplanationText = (text) => {
   if (!text) return '';
   return String(text)
@@ -915,6 +934,19 @@ export default function ExpenseClaimDetailContent({ claim }) {
     !['PAID', 'DISBURSED'].includes(String(claim?.paymentStatus || '').toUpperCase())
   );
 
+  // Show compact Outstation info box ONLY for Food, Lodging, and Combined claims that include Food/Lodging
+  const hasFoodOrLodgingClaim = Boolean(
+    isLodging ||
+    claimTypeCodes.includes('FOOD') ||
+    claimTypeCodes.includes('LODGING') ||
+    foodEntriesInClaim.length > 0 ||
+    Boolean(foodSummary)
+  );
+  const outstationInfoMap =
+    hasFoodOrLodgingClaim && claim?.outstationInfoByEmployee && typeof claim.outstationInfoByEmployee === 'object'
+      ? claim.outstationInfoByEmployee
+      : null;
+
   return (
     <div className="space-y-4 text-slate-800">
       {isAccountsConfirmedPending && (
@@ -959,29 +991,54 @@ export default function ExpenseClaimDetailContent({ claim }) {
           </span>
         </div>
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-          {employeeSlots.map((emp, i) => (
-            <div key={emp._id || i} className="rounded-lg border border-slate-200 bg-slate-50/70 p-3">
-              <div className="flex items-center gap-2 mb-1.5">
-                <span className="px-2 py-0.5 rounded text-[10px] font-extrabold bg-indigo-600 text-white">
-                  #{i + 1}
-                </span>
-                <span className="text-[11px] font-bold text-slate-600">
-                  {i === 0 ? 'Employee #1 (Primary / Myself)' : `Employee #${i + 1}`}
-                </span>
-              </div>
-              <p className="text-sm font-extrabold text-slate-900">
-                {emp.name}{' '}
-                {emp.employeeIdCode ? (
-                  <span className="text-xs font-bold text-indigo-600">[{emp.employeeIdCode}]</span>
-                ) : null}
-              </p>
-              {(emp.designation || emp.levelName || emp.department) && (
-                <p className="text-xs text-slate-500 mt-0.5">
-                  {[emp.designation || emp.levelName, emp.department].filter(Boolean).join(' • ')}
+          {employeeSlots.map((emp, i) => {
+            const rawOutInfo = outstationInfoMap
+              ? (outstationInfoMap[String(emp._id || '')] ||
+                  (i === 0 ? outstationInfoMap[String(claim.submittedBy?._id || claim.submittedBy || '')] : null) ||
+                  null)
+              : null;
+            // Always show historical Outstation values ONLY for Food/Lodging/Combined-with-Food; never show Normal status
+            const outInfo = rawOutInfo && rawOutInfo.status === 'OUTSTATION' ? rawOutInfo : null;
+            return (
+              <div key={emp._id || i} className="rounded-lg border border-slate-200 bg-slate-50/70 p-3">
+                <div className="flex items-center gap-2 mb-1.5">
+                  <span className="px-2 py-0.5 rounded text-[10px] font-extrabold bg-indigo-600 text-white">
+                    #{i + 1}
+                  </span>
+                  <span className="text-[11px] font-bold text-slate-600">
+                    {i === 0 ? 'Employee #1 (Primary / Myself)' : `Employee #${i + 1}`}
+                  </span>
+                </div>
+                <p className="text-sm font-extrabold text-slate-900">
+                  {emp.name}{' '}
+                  {emp.employeeIdCode ? (
+                    <span className="text-xs font-bold text-indigo-600">[{emp.employeeIdCode}]</span>
+                  ) : null}
                 </p>
-              )}
-            </div>
-          ))}
+                {(emp.designation || emp.levelName || emp.department) && (
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    {[emp.designation || emp.levelName, emp.department].filter(Boolean).join(' • ')}
+                  </p>
+                )}
+                {outInfo && (
+                  <div className="mt-2 inline-flex flex-wrap items-center gap-x-2.5 gap-y-1 px-2.5 py-1.5 rounded-lg border text-[11px] bg-purple-50/90 border-purple-200 text-purple-900">
+                    <span className="font-extrabold text-slate-800 whitespace-nowrap">
+                      {formatOutstationDistance(outInfo.distanceKm, outInfo.distanceMeters)}
+                    </span>
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-extrabold border bg-purple-100 text-purple-800 border-purple-200">
+                      <span className="w-1.5 h-1.5 rounded-full bg-purple-600" />
+                      Outstation
+                    </span>
+                    {outInfo.activeSession?.startedAt ? (
+                      <span className="text-[10px] font-semibold text-slate-600 whitespace-nowrap">
+                        Since {formatOutstationSince(outInfo.activeSession.startedAt)}
+                      </span>
+                    ) : null}
+                  </div>
+                )}
+              </div>
+            );
+          })}
         </div>
       </div>
 

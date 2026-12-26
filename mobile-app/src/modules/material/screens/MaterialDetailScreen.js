@@ -485,8 +485,8 @@ const MaterialDetailScreen = ({ route, navigation }) => {
       const gps = geoData.gps || {};
       const res = await materialApi.receiveTransaction(id, {
         receiverGeo: {
-          lat: gps.latitude || gps.lat || (geoData.coordinates ? geoData.coordinates[1] : 18.5204),
-          lng: gps.longitude || gps.lng || (geoData.coordinates ? geoData.coordinates[0] : 73.8567),
+          lat: gps.latitude || gps.lat || (geoData.coordinates ? geoData.coordinates[1] : null),
+          lng: gps.longitude || gps.lng || (geoData.coordinates ? geoData.coordinates[0] : null),
           address: gps.address || 'Address unavailable',
         },
         materialCondition: 'good',
